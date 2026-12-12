@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/vix-core",
     "crates/vix-tui",
+    "crates/vix",
 ]
 
 [workspace.package]

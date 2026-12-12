@@ -1,0 +1,11 @@
+[package]
+name = "vix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vix-core = { path = "../vix-core" }
+vix-tui = { path = "../vix-tui" }
+crossterm.workspace = true
+ratatui.workspace = true
