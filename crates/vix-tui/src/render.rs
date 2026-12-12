@@ -28,10 +28,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             if layout.gutter.width > 0 {
                 let gutter_rect = Rect::new(layout.gutter.x, y, layout.gutter.width, 1);
                 if line_idx < line_count {
-                    let gutter_text = format!("{:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
+                    let gutter_text = format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
                     frame.render_widget(Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)), gutter_rect);
                 } else {
-                    frame.render_widget(Paragraph::new("~").style(Style::default().fg(theme.gutter_fg)), gutter_rect);
+                    frame.render_widget(Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)), gutter_rect);
                 }
             }
 
@@ -120,12 +120,21 @@ mod tests {
     use std::path::PathBuf;
     use vix_core::{AppState, Buffer as VixBuffer, Config, Command, Direction};
 
-    fn render_to_string(state: &AppState, width: u16, height: u16) -> Buffer {
+    fn get_line(buf: &Buffer, y: u16) -> String {
+        let mut s = String::new();
+        for x in 0..buf.area.width {
+            s.push_str(buf.cell((x, y)).unwrap().symbol());
+        }
+        s
+    }
+
+    fn render_to_buffer_and_cursor(state: &AppState, width: u16, height: u16) -> (Buffer, Option<(u16, u16)>) {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let theme = Theme::default();
         terminal.draw(|f| render(f, state, &theme)).unwrap();
-        terminal.backend().buffer().clone()
+        let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
+        (terminal.backend().buffer().clone(), pos)
     }
 
     #[test]
@@ -137,10 +146,24 @@ mod tests {
         state.dispatch(Command::Move(Direction::Right));
         state.dispatch(Command::Move(Direction::Right));
 
-        // This will panic with todo!() initially
-        let _buffer = render_to_string(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
         
-        // Assertions skipped for now because it fails on todo!() anyway, but in TDD we can add basic checks.
+        let l0 = get_line(&buffer, 0);
+        assert!(l0.starts_with('╭'));
+        
+        let l1 = get_line(&buffer, 1);
+        assert!(l1.contains(" 1 │ fn main() {}"), "Actual line 1: {:?}", l1);
+        
+        let l2 = get_line(&buffer, 2);
+        assert!(l2.contains("~"));
+
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" NORMAL "));
+        assert!(status_line.contains("test.rs"));
+        assert!(status_line.contains("1:4"));
+
+        let layout = compute_layout(Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        assert_eq!(cursor, Some((layout.text.x + 3, layout.text.y)));
     }
 
     #[test]
@@ -151,16 +174,28 @@ mod tests {
         state.dispatch(Command::EnterCommandMode);
         state.dispatch(Command::CommandPushChar('q'));
 
-        let _buffer = render_to_string(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" COMMAND "));
+
+        let command_line = get_line(&buffer, 7);
+        assert!(command_line.starts_with(":q"));
+
+        let layout = compute_layout(Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        assert_eq!(cursor, Some((2, layout.command.y)));
     }
 
     #[test]
     fn renders_wide_chars_clipped_at_left_and_right_viewport_edges_without_panic() {
         let buf = VixBuffer::from_text("a界b界c界", Some(PathBuf::from("test.rs")));
         let config = Config::default();
-        let state = AppState::new(buf, &config);
+        let mut state = AppState::new(buf, &config);
+        state.viewport.left_col = 2;
 
-        let _buffer = render_to_string(&state, 20, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 20, 8);
+        assert_eq!(buffer.area.width, 20);
+        assert_eq!(buffer.area.height, 8);
     }
 
     #[test]
@@ -169,7 +204,10 @@ mod tests {
         let config = Config::default();
         let state = AppState::new(buf, &config);
 
-        render_to_string(&state, 4, 2);
-        render_to_string(&state, 1, 1);
+        let (buf4x2, _) = render_to_buffer_and_cursor(&state, 4, 2);
+        assert_eq!(buf4x2.area.width, 4);
+
+        let (buf1x1, _) = render_to_buffer_and_cursor(&state, 1, 1);
+        assert_eq!(buf1x1.area.width, 1);
     }
 }
