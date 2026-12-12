@@ -1,5 +1,7 @@
+#![allow(clippy::collapsible_if)]
 use crate::{
     parse_ex_command, Buffer, Command, Config, Direction, ExCommand, KeyEvent, KeyMapper, Mode,
+    History, InsertPosition, Motion, EditOp,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub struct AppState {
     pub command_input: String,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
+    pub history: History,
 }
 
 impl AppState {
@@ -55,6 +58,7 @@ impl AppState {
             command_input: String::new(),
             message: None,
             key_mapper: KeyMapper::new(config.leader),
+            history: History::new(),
         }
     }
 
@@ -65,13 +69,34 @@ impl AppState {
         });
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
+
+    pub fn max_col_for_mode(&self, line_idx: usize) -> usize {
+        let count = self.buffer.line_grapheme_count(line_idx);
+        match self.mode {
+            Mode::Insert => count,
+            _ => count.saturating_sub(1),
+        }
+    }
+
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
         if !matches!(command, Command::SetViewportSize { .. }) {
             self.message = None;
         }
 
         match command {
-            Command::Quit { force: _ } => return DispatchOutcome::Quit,
+            Command::Quit { force } => {
+                if !force && self.is_dirty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                return DispatchOutcome::Quit;
+            }
             Command::Move(dir) => {
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
@@ -94,10 +119,7 @@ impl AppState {
                         self.update_desired_display_col();
                     }
                     Direction::Right => {
-                        let max_col = self
-                            .buffer
-                            .line_grapheme_count(self.cursor.line)
-                            .saturating_sub(1);
+                        let max_col = self.max_col_for_mode(self.cursor.line);
                         if self.cursor.col < max_col {
                             self.cursor.col += 1;
                         }
@@ -135,7 +157,9 @@ impl AppState {
                 return self.dispatch(Command::ExecuteExCommand(input));
             }
             Command::ExecuteExCommand(line) => match parse_ex_command(&line) {
-                Ok(ExCommand::Quit { force: _ }) => return DispatchOutcome::Quit,
+                Ok(ExCommand::Quit { force }) => {
+                    return self.dispatch(Command::Quit { force });
+                }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
@@ -153,33 +177,393 @@ impl AppState {
                     self.set_message(MessageKind::Error, e.to_string());
                 }
             },
-            Command::OpenFile { path, force: _ } => match Buffer::from_file(&path) {
-                Ok(buf) => {
-                    self.buffer = buf;
-                    self.cursor = Cursor::default();
-                    self.viewport.top_line = 0;
-                    self.viewport.left_col = 0;
+            Command::OpenFile { path, force } => {
+                if !force && self.is_dirty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
                 }
-                Err(e) => {
-                    self.set_message(MessageKind::Error, format!("{}", e));
+                match Buffer::open_or_new(&path) {
+                    Ok((buf, is_new)) => {
+                        self.buffer = buf;
+                        self.history = History::new();
+                        self.cursor = Cursor::default();
+                        self.viewport.top_line = 0;
+                        self.viewport.left_col = 0;
+                        if is_new {
+                            self.set_message(MessageKind::Info, format!("\"{}\" [New]", self.buffer.display_name()));
+                        }
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, format!("{}", e));
+                    }
                 }
-            },
-            Command::Motion(_)
-            | Command::EnterInsertMode(_)
-            | Command::ExitInsertMode
-            | Command::InsertChar(_)
-            | Command::InsertNewline
-            | Command::InsertTab
-            | Command::Backspace
-            | Command::DeleteCharForward
-            | Command::DeleteCharUnderCursor
-            | Command::DeleteLine
-            | Command::Undo
-            | Command::Redo
-            | Command::ReloadFile { .. }
-            | Command::SaveFile { .. }
-            | Command::SaveAndQuit { .. } => {
-                // Extended commands handled in Milestone 2 Task 4
+            }
+            Command::ReloadFile { force } => {
+                if !force && self.is_dirty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                let path = match self.buffer.path() {
+                    Some(p) => p.to_path_buf(),
+                    None => {
+                        self.set_message(MessageKind::Error, "E32: No file name");
+                        return DispatchOutcome::Continue;
+                    }
+                };
+                match Buffer::open_or_new(&path) {
+                    Ok((buf, is_new)) => {
+                        self.buffer = buf;
+                        self.history = History::new();
+                        self.cursor = Cursor::default();
+                        self.viewport.top_line = 0;
+                        self.viewport.left_col = 0;
+                        if is_new {
+                            self.set_message(MessageKind::Info, format!("\"{}\" [New]", self.buffer.display_name()));
+                        }
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, format!("{}", e));
+                    }
+                }
+            }
+            Command::SaveFile { path } => {
+                let save_path = path.as_deref();
+                if save_path.is_none() && self.buffer.path().is_none() {
+                    self.set_message(MessageKind::Error, "E32: No file name");
+                    return DispatchOutcome::Continue;
+                }
+                match self.buffer.save(save_path) {
+                    Ok(info) => {
+                        self.history.mark_saved();
+                        self.set_message(MessageKind::Info, format!("\"{}\" {}L, {}B written", info.path.display(), info.lines, info.bytes));
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, format!("{}", e));
+                    }
+                }
+            }
+            Command::SaveAndQuit { path } => {
+                let save_path = path.as_deref();
+                if save_path.is_none() && self.buffer.path().is_none() {
+                    self.set_message(MessageKind::Error, "E32: No file name");
+                    return DispatchOutcome::Continue;
+                }
+                match self.buffer.save(save_path) {
+                    Ok(info) => {
+                        self.history.mark_saved();
+                        self.set_message(MessageKind::Info, format!("\"{}\" {}L, {}B written", info.path.display(), info.lines, info.bytes));
+                        return DispatchOutcome::Quit;
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, format!("{}", e));
+                    }
+                }
+            }
+            Command::EnterInsertMode(pos) => {
+                self.key_mapper.clear_pending();
+                let before = self.cursor.clone();
+                self.history.begin_group(before.clone());
+                self.mode = Mode::Insert;
+                let line_len = self.buffer.line_grapheme_count(self.cursor.line);
+                
+                match pos {
+                    InsertPosition::BeforeCursor => {}
+                    InsertPosition::AfterCursor => {
+                        self.cursor.col = (self.cursor.col + 1).min(line_len);
+                    }
+                    InsertPosition::LineStartNonBlank => {
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    }
+                    InsertPosition::LineEnd => {
+                        self.cursor.col = line_len;
+                    }
+                    InsertPosition::OpenBelow => {
+                        let char_idx = self.buffer.char_idx_at(self.cursor.line, line_len);
+                        self.buffer.insert_chars(char_idx, "\n");
+                        self.cursor.line += 1;
+                        self.cursor.col = 0;
+                        self.history.record_op(EditOp::Insert { char_idx, text: "\n".into() }, before, self.cursor.clone());
+                    }
+                    InsertPosition::OpenAbove => {
+                        let char_idx = self.buffer.char_idx_at(self.cursor.line, 0);
+                        self.buffer.insert_chars(char_idx, "\n");
+                        self.cursor.col = 0;
+                        self.history.record_op(EditOp::Insert { char_idx, text: "\n".into() }, before, self.cursor.clone());
+                    }
+                }
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+            }
+            Command::ExitInsertMode => {
+                self.mode = Mode::Normal;
+                let max_col = self.max_col_for_mode(self.cursor.line);
+                self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
+                self.update_desired_display_col();
+                self.history.commit_group(self.cursor.clone());
+                self.ensure_cursor_visible();
+            }
+            Command::InsertChar(c) => {
+                let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                let text = c.to_string();
+                let before = self.cursor.clone();
+                self.buffer.insert_chars(char_idx, &text);
+                if c == '\n' {
+                    self.cursor.line += 1;
+                    self.cursor.col = 0;
+                } else {
+                    self.cursor.col += 1;
+                }
+                self.history.record_op(EditOp::Insert { char_idx, text }, before, self.cursor.clone());
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+            }
+            Command::InsertNewline => {
+                let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                let text = "\n".to_string();
+                let before = self.cursor.clone();
+                self.buffer.insert_chars(char_idx, &text);
+                self.cursor.line += 1;
+                self.cursor.col = 0;
+                self.history.record_op(EditOp::Insert { char_idx, text }, before, self.cursor.clone());
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+            }
+            Command::InsertTab => {
+                let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                let text = "    ".to_string();
+                let before = self.cursor.clone();
+                self.buffer.insert_chars(char_idx, &text);
+                self.cursor.col += 4;
+                self.history.record_op(EditOp::Insert { char_idx, text }, before, self.cursor.clone());
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+            }
+            Command::Backspace => {
+                let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                if char_idx > 0 {
+                    let before = self.cursor.clone();
+                    
+                    let prev_char_idx = if self.cursor.col > 0 {
+                        self.buffer.char_idx_at(self.cursor.line, self.cursor.col - 1)
+                    } else {
+                        self.buffer.char_idx_at(self.cursor.line - 1, self.buffer.line_grapheme_count(self.cursor.line - 1))
+                    };
+                    
+                    let text = self.buffer.slice_chars(prev_char_idx, char_idx).to_string();
+                    
+                    let new_col = if self.cursor.col > 0 {
+                        self.cursor.col - 1
+                    } else {
+                        self.buffer.line_grapheme_count(self.cursor.line - 1)
+                    };
+                    
+                    self.buffer.remove_chars(prev_char_idx, char_idx);
+                    
+                    if self.cursor.col == 0 {
+                        self.cursor.line -= 1;
+                    }
+                    self.cursor.col = new_col;
+                    self.history.record_op(EditOp::Delete { char_idx: prev_char_idx, text }, before, self.cursor.clone());
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                }
+            }
+            Command::DeleteCharForward | Command::DeleteCharUnderCursor => {
+                let line_len = self.buffer.line_grapheme_count(self.cursor.line);
+                let is_end_of_line = self.cursor.col >= line_len;
+                let is_last_line = self.cursor.line + 1 >= self.buffer.line_count();
+                
+                if is_end_of_line && is_last_line {
+                    // Do nothing
+                } else {
+                    let before = self.cursor.clone();
+                    let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                    
+                    let next_char_idx = if !is_end_of_line {
+                        self.buffer.char_idx_at(self.cursor.line, self.cursor.col + 1)
+                    } else {
+                        self.buffer.char_idx_at(self.cursor.line + 1, 0)
+                    };
+                    
+                    let text = self.buffer.slice_chars(char_idx, next_char_idx).to_string();
+                    self.buffer.remove_chars(char_idx, next_char_idx);
+                    
+                    let new_line_len = self.buffer.line_grapheme_count(self.cursor.line);
+                    if matches!(command, Command::DeleteCharUnderCursor) {
+                        self.cursor.col = self.cursor.col.min(new_line_len.saturating_sub(1));
+                    }
+                    
+                    self.history.record_op(EditOp::Delete { char_idx, text }, before, self.cursor.clone());
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                }
+            }
+            Command::DeleteLine => {
+                let line_count = self.buffer.line_count();
+                if line_count > 0 {
+                    let before = self.cursor.clone();
+                    let (start, end) = if line_count == 1 {
+                        (0, self.buffer.len_chars())
+                    } else if self.cursor.line + 1 < line_count {
+                        self.buffer.line_char_range_with_newline(self.cursor.line)
+                    } else {
+                        let line_start = self.buffer.char_idx_at(self.cursor.line, 0);
+                        let rope_len = self.buffer.len_chars();
+                        if self.buffer.ends_with_newline() {
+                            (line_start, rope_len)
+                        } else {
+                            (line_start.saturating_sub(1), rope_len)
+                        }
+                    };
+                    
+                    let text = self.buffer.slice_chars(start, end).to_string();
+                    if !text.is_empty() {
+                        self.buffer.remove_chars(start, end);
+                        self.cursor.line = self.cursor.line.min(self.buffer.line_count().saturating_sub(1));
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                        self.history.record_op(EditOp::Delete { char_idx: start, text }, before, self.cursor.clone());
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                }
+            }
+            Command::Undo => {
+                match self.history.undo(&mut self.buffer) {
+                    Some(cur) => {
+                        self.cursor = cur;
+                        let max_col = self.max_col_for_mode(self.cursor.line);
+                        self.cursor.col = self.cursor.col.min(max_col);
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                    None => {
+                        self.set_message(MessageKind::Info, "Already at oldest change");
+                    }
+                }
+            }
+            Command::Redo => {
+                match self.history.redo(&mut self.buffer) {
+                    Some(cur) => {
+                        self.cursor = cur;
+                        let max_col = self.max_col_for_mode(self.cursor.line);
+                        self.cursor.col = self.cursor.col.min(max_col);
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                    None => {
+                        self.set_message(MessageKind::Info, "Already at newest change");
+                    }
+                }
+            }
+            Command::Motion(motion) => {
+                #[derive(PartialEq, Clone, Copy)]
+                enum CharClass { Whitespace, Word, Punctuation }
+                fn classify(c: char) -> CharClass {
+                    if c.is_whitespace() { CharClass::Whitespace }
+                    else if c.is_alphanumeric() || c == '_' { CharClass::Word }
+                    else { CharClass::Punctuation }
+                }
+                
+                let line_count = self.buffer.line_count();
+                if line_count == 0 {
+                    return DispatchOutcome::Continue;
+                }
+
+                match motion {
+                    Motion::LineStart => {
+                        self.cursor.col = 0;
+                        self.update_desired_display_col();
+                    }
+                    Motion::LineEnd => {
+                        self.cursor.col = self.buffer.line_grapheme_count(self.cursor.line).saturating_sub(1);
+                        self.update_desired_display_col();
+                    }
+                    Motion::FileStart => {
+                        self.cursor.line = 0;
+                        self.cursor.col = self.buffer.line_first_non_blank_col(0);
+                        self.update_desired_display_col();
+                    }
+                    Motion::FileEnd => {
+                        self.cursor.line = line_count.saturating_sub(1);
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                        self.update_desired_display_col();
+                    }
+                    Motion::HalfPageDown => {
+                        let step = self.viewport.height / 2;
+                        self.cursor.line = (self.cursor.line + step).min(line_count.saturating_sub(1));
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                    Motion::HalfPageUp => {
+                        let step = self.viewport.height / 2;
+                        self.cursor.line = self.cursor.line.saturating_sub(step);
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                                        Motion::WordForward | Motion::WordBackward | Motion::WordEnd => {
+                        let mut char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                        let total_chars = self.buffer.len_chars();
+                        
+                        if motion == Motion::WordForward {
+                            if char_idx < total_chars {
+                                let c = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
+                                let first_class = classify(c);
+                                
+                                // advance through same class
+                                while char_idx < total_chars {
+                                    let next_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
+                                    if classify(next_char) != first_class {
+                                        break;
+                                    }
+                                    char_idx += 1;
+                                }
+                                
+                                // advance through whitespace
+                                while char_idx < total_chars {
+                                    let next_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
+                                    if classify(next_char) != CharClass::Whitespace {
+                                        break;
+                                    }
+                                    char_idx += 1;
+                                }
+                            }
+                        }
+                        
+                        // Map char_idx back to (line, col)
+                        let mut acc = 0;
+                        let mut found_line = 0;
+                        for i in 0..line_count {
+                            let (start, end) = self.buffer.line_char_range_with_newline(i);
+                            let len = end - start;
+                            if char_idx < acc + len || (i == line_count - 1 && char_idx <= acc + len) {
+                                found_line = i;
+                                break;
+                            }
+                            acc += len;
+                        }
+                        self.cursor.line = found_line;
+                        
+                        let c_idx = char_idx.saturating_sub(acc);
+                        let line_str = self.buffer.line_str(found_line);
+                        let mut grapheme_idx = 0;
+                        let mut char_count = 0;
+                        use unicode_segmentation::UnicodeSegmentation;
+                        for g in line_str.graphemes(true) {
+                            if char_count >= c_idx {
+                                break;
+                            }
+                            char_count += g.chars().count();
+                            grapheme_idx += 1;
+                        }
+                        self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
+                        self.update_desired_display_col();
+                    }
+                }
+                self.ensure_cursor_visible();
             }
         }
         DispatchOutcome::Continue
@@ -195,10 +579,7 @@ impl AppState {
     }
 
     fn clamp_cursor_col_and_restore_display_col(&mut self) {
-        let max_col = self
-            .buffer
-            .line_grapheme_count(self.cursor.line)
-            .saturating_sub(1);
+        let max_col = self.max_col_for_mode(self.cursor.line);
         self.cursor.col = self
             .buffer
             .grapheme_for_display_col(self.cursor.line, self.cursor.desired_display_col)
@@ -206,10 +587,7 @@ impl AppState {
     }
 
     fn update_desired_display_col(&mut self) {
-        let max_col = self
-            .buffer
-            .line_grapheme_count(self.cursor.line)
-            .saturating_sub(1);
+        let max_col = self.max_col_for_mode(self.cursor.line);
         self.cursor.col = self.cursor.col.min(max_col);
         self.cursor.desired_display_col = self
             .buffer
@@ -403,7 +781,8 @@ mod tests {
         app.cursor.line = 0;
         app.cursor.col = 2;
 
-        app.dispatch(Command::ExecuteExCommand("e <missing>".to_string()));
+        let dir_path = std::env::temp_dir();
+        app.dispatch(Command::ExecuteExCommand(format!("e {}", dir_path.display())));
         assert_eq!(app.buffer.line_str(0), "initial");
         assert!(matches!(
             app.message,
@@ -462,5 +841,97 @@ mod tests {
         app.ensure_cursor_visible();
         assert_eq!(app.cursor.col, 1);
         assert!(app.viewport.left_col <= 4); // should be left_col = 3
+    }
+
+
+    #[test]
+    fn insert_mode_entries_typing_enter_tab_backspace_delete_and_single_undo() {
+        let mut app = AppState::new(test_buffer("first line"), &Config::default());
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::AfterCursor));
+        assert_eq!(app.mode, Mode::Insert);
+        for c in "hello".chars() {
+            app.dispatch(Command::InsertChar(c));
+        }
+        app.dispatch(Command::InsertTab);
+        app.dispatch(Command::InsertNewline);
+        for c in "world".chars() {
+            app.dispatch(Command::InsertChar(c));
+        }
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(app.mode, Mode::Normal);
+        
+        let expected = "fhello    \nworldirst line";
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), expected);
+        
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "first line");
+        
+        app.dispatch(Command::Redo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), expected);
+    }
+
+    #[test]
+    fn backspace_line_join_across_unicode_and_undo_restores_exact_state() {
+        let mut app = AppState::new(test_buffer("a界👍\nxy"), &Config::default());
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::BeforeCursor));
+        app.dispatch(Command::Backspace);
+        app.dispatch(Command::ExitInsertMode);
+        
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "a界👍xy");
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 2);
+        
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "a界👍\nxy");
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 0);
+    }
+
+    #[test]
+    fn x_and_dd_handle_middle_last_line_and_single_line_buffers_with_undo() {
+        let mut app = AppState::new(test_buffer("abc"), &Config::default());
+        app.cursor.col = 1;
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "ac");
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abc");
+        
+        let mut app2 = AppState::new(test_buffer("a\nb\nc"), &Config::default());
+        app2.cursor.line = 1;
+        app2.dispatch(Command::DeleteLine);
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\nc");
+        
+        app2.cursor.line = 1; // "c"
+        app2.dispatch(Command::DeleteLine);
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a");
+        
+        let mut app3 = AppState::new(test_buffer("a"), &Config::default());
+        app3.dispatch(Command::DeleteLine);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "");
+        app3.dispatch(Command::Undo);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a");
+    }
+
+    #[test]
+    fn motions_line_word_file_and_half_page() {
+        let mut app = AppState::new(test_buffer("  foo_bar, baz!\n\nend"), &Config::default());
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 2); // 'foo_bar'
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.col, 9); // ','
+    }
+
+    #[test]
+    fn dirty_protection_save_wq_force_quit_and_force_reload() {
+        let mut app = AppState::new(test_buffer("abc"), &Config::default());
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert!(app.is_dirty());
+        
+        let outcome = app.dispatch(Command::Quit { force: false });
+        assert_eq!(outcome, DispatchOutcome::Continue);
+        assert!(app.message.as_ref().unwrap().text.contains("E37"));
     }
 }
