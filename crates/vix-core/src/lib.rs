@@ -6,8 +6,10 @@ pub mod history;
 pub mod key;
 
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
-pub use buffer::{Buffer, BufferError, TAB_WIDTH, LineEnding, SaveInfo, expand_tilde};
-pub use command::{Command, Direction, ExCommand, ExParseError, parse_ex_command};
+pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
+pub use command::{
+    Command, Direction, ExCommand, ExParseError, InsertPosition, Motion, parse_ex_command,
+};
 pub use config::{Config, ConfigError};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};

@@ -1,5 +1,5 @@
 use crossterm::event::{Event, KeyEventKind};
-use vix_core::{KeyEvent, KeyCode, Modifiers};
+use vix_core::{KeyCode, KeyEvent, Modifiers};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiInput {
@@ -14,16 +14,27 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                 return None;
             }
             let mut modifiers = Modifiers::NONE;
-            if k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) { modifiers.shift = true; }
-            if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) { modifiers.ctrl = true; }
-            if k.modifiers.contains(crossterm::event::KeyModifiers::ALT) { modifiers.alt = true; }
-            if k.modifiers.contains(crossterm::event::KeyModifiers::SUPER) { modifiers.super_key = true; }
-            
+            if k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
+                modifiers.shift = true;
+            }
+            if k.modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+            {
+                modifiers.ctrl = true;
+            }
+            if k.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
+                modifiers.alt = true;
+            }
+            if k.modifiers.contains(crossterm::event::KeyModifiers::SUPER) {
+                modifiers.super_key = true;
+            }
+
             let code = match k.code {
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
                 crossterm::event::KeyCode::Enter => KeyCode::Enter,
                 crossterm::event::KeyCode::Esc => KeyCode::Esc,
                 crossterm::event::KeyCode::Backspace => KeyCode::Backspace,
+                crossterm::event::KeyCode::Delete => KeyCode::Delete,
                 crossterm::event::KeyCode::Tab => KeyCode::Tab,
                 crossterm::event::KeyCode::Left => KeyCode::Left,
                 crossterm::event::KeyCode::Right => KeyCode::Right,
@@ -42,13 +53,18 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{Event, KeyEvent as CTKeyEvent, KeyEventKind, KeyCode as CTKeyCode, KeyModifiers};
+    use crossterm::event::{
+        Event, KeyCode as CTKeyCode, KeyEvent as CTKeyEvent, KeyEventKind, KeyModifiers,
+    };
     use vix_core::{KeyCode, Modifiers};
 
     #[test]
     fn input_adapter_accepts_press_and_repeat_drops_release_and_preserves_modifiers() {
         assert_eq!(
-            map_crossterm_event(Event::Key(CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty()))),
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('j'),
+                KeyModifiers::empty()
+            ))),
             Some(TuiInput::Key(KeyEvent::plain(KeyCode::Char('j'))))
         );
 
@@ -61,19 +77,36 @@ mod tests {
 
         let mut release_event = CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty());
         release_event.kind = KeyEventKind::Release;
+        assert_eq!(map_crossterm_event(Event::Key(release_event)), None);
+
         assert_eq!(
-            map_crossterm_event(Event::Key(release_event)),
-            None
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('h'),
+                KeyModifiers::CONTROL
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('h'),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                }
+            )))
         );
 
         assert_eq!(
-            map_crossterm_event(Event::Key(CTKeyEvent::new(CTKeyCode::Char('h'), KeyModifiers::CONTROL))),
-            Some(TuiInput::Key(KeyEvent::new(KeyCode::Char('h'), Modifiers { ctrl: true, ..Modifiers::NONE })))
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Delete,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::Delete)))
         );
 
         assert_eq!(
             map_crossterm_event(Event::Resize(120, 40)),
-            Some(TuiInput::Resize { width: 120, height: 40 })
+            Some(TuiInput::Resize {
+                width: 120,
+                height: 40
+            })
         );
     }
 }

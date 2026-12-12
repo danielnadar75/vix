@@ -29,6 +29,7 @@ impl Theme {
         match mode {
             Mode::Normal => Style::default().fg(self.normal_accent),
             Mode::Command => Style::default().fg(self.command_accent),
+            Mode::Insert => Style::default().fg(self.insert_accent),
         }
     }
 
@@ -36,6 +37,7 @@ impl Theme {
         match mode {
             Mode::Normal => Style::default().bg(self.normal_accent).fg(Color::Black),
             Mode::Command => Style::default().bg(self.command_accent).fg(Color::Black),
+            Mode::Insert => Style::default().bg(self.insert_accent).fg(Color::Black),
         }
     }
 }

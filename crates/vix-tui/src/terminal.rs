@@ -1,16 +1,18 @@
-use ratatui::layout::Rect;
-use vix_core::{AppState, Mode, Command};
-use std::io::{self, Stdout};
-use ratatui::backend::CrosstermBackend;
-use ratatui::Terminal;
-use std::sync::atomic::{AtomicBool, Ordering};
 use crossterm::{
-    event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags, PopKeyboardEnhancementFlags},
-    terminal::{enable_raw_mode, disable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement},
     cursor::{SetCursorStyle, Show},
-    execute,
-    queue,
+    event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags},
+    execute, queue,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, BeginSynchronizedUpdate,
+        EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
+use std::io::{self, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+use vix_core::{AppState, Command, Mode};
 
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -84,7 +86,7 @@ impl TerminalGuard {
         if self.last_mode != Some(mode) {
             let style = match mode {
                 Mode::Normal => SetCursorStyle::SteadyBlock,
-                Mode::Command => SetCursorStyle::SteadyBar,
+                Mode::Command | Mode::Insert => SetCursorStyle::SteadyBar,
             };
             queue!(self.terminal.backend_mut(), style)?;
             self.last_mode = Some(mode);
@@ -106,7 +108,9 @@ impl Drop for TerminalGuard {
 
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     let layout = crate::compute_layout(terminal_area, state.buffer.line_count());
-    if state.viewport.width != layout.text.width as usize || state.viewport.height != layout.text.height as usize {
+    if state.viewport.width != layout.text.width as usize
+        || state.viewport.height != layout.text.height as usize
+    {
         state.dispatch(Command::SetViewportSize {
             width: layout.text.width,
             height: layout.text.height,
@@ -117,8 +121,8 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vix_core::{Buffer, Config};
     use std::io::Write;
+    use vix_core::{Buffer, Config};
 
     #[test]
     fn sync_viewport_updates_width_when_e_changes_gutter_digits() {
@@ -138,7 +142,10 @@ mod tests {
         }
         f.flush().unwrap();
 
-        state.dispatch(Command::OpenFile { path: path.clone() });
+        state.dispatch(Command::OpenFile {
+            path: path.clone(),
+            force: false,
+        });
 
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
         assert_eq!(state.viewport.width, 70);
