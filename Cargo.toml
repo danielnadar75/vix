@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/vix-core",
+    "crates/vix-tui",
 ]
 
 [workspace.package]
@@ -10,6 +11,8 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+ratatui = "0.30"
+crossterm = "0.29"
 ropey = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

@@ -1,0 +1,79 @@
+use crossterm::event::{Event, KeyEventKind};
+use vix_core::{KeyEvent, KeyCode, Modifiers};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TuiInput {
+    Key(KeyEvent),
+    Resize { width: u16, height: u16 },
+}
+
+pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
+    match event {
+        Event::Key(k) => {
+            if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                return None;
+            }
+            let mut modifiers = Modifiers::NONE;
+            if k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) { modifiers.shift = true; }
+            if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) { modifiers.ctrl = true; }
+            if k.modifiers.contains(crossterm::event::KeyModifiers::ALT) { modifiers.alt = true; }
+            if k.modifiers.contains(crossterm::event::KeyModifiers::SUPER) { modifiers.super_key = true; }
+            
+            let code = match k.code {
+                crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
+                crossterm::event::KeyCode::Enter => KeyCode::Enter,
+                crossterm::event::KeyCode::Esc => KeyCode::Esc,
+                crossterm::event::KeyCode::Backspace => KeyCode::Backspace,
+                crossterm::event::KeyCode::Tab => KeyCode::Tab,
+                crossterm::event::KeyCode::Left => KeyCode::Left,
+                crossterm::event::KeyCode::Right => KeyCode::Right,
+                crossterm::event::KeyCode::Up => KeyCode::Up,
+                crossterm::event::KeyCode::Down => KeyCode::Down,
+                crossterm::event::KeyCode::F(n) => KeyCode::F(n),
+                _ => return None,
+            };
+            Some(TuiInput::Key(KeyEvent::new(code, modifiers)))
+        }
+        Event::Resize(width, height) => Some(TuiInput::Resize { width, height }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{Event, KeyEvent as CTKeyEvent, KeyEventKind, KeyCode as CTKeyCode, KeyModifiers};
+    use vix_core::{KeyCode, Modifiers};
+
+    #[test]
+    fn input_adapter_accepts_press_and_repeat_drops_release_and_preserves_modifiers() {
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty()))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::Char('j'))))
+        );
+
+        let mut repeat_event = CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty());
+        repeat_event.kind = KeyEventKind::Repeat;
+        assert_eq!(
+            map_crossterm_event(Event::Key(repeat_event)),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::Char('j'))))
+        );
+
+        let mut release_event = CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty());
+        release_event.kind = KeyEventKind::Release;
+        assert_eq!(
+            map_crossterm_event(Event::Key(release_event)),
+            None
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(CTKeyCode::Char('h'), KeyModifiers::CONTROL))),
+            Some(TuiInput::Key(KeyEvent::new(KeyCode::Char('h'), Modifiers { ctrl: true, ..Modifiers::NONE })))
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Resize(120, 40)),
+            Some(TuiInput::Resize { width: 120, height: 40 })
+        );
+    }
+}
