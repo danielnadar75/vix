@@ -5,6 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 use vix_core::{AppState, MessageKind, Mode};
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
@@ -69,8 +70,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         } else {
             ""
         };
+        let dirty = if state.is_dirty() {
+            " [+]"
+        } else {
+            ""
+        };
+        
         let cursor = &state.cursor;
-        let right_status = format!("{}:{} ", cursor.line + 1, cursor.col + 1);
+        
+        let right_status = if let Some(pending) = state.key_mapper.pending_keys() {
+            format!("{}  {}:{} ", pending, cursor.line + 1, cursor.col + 1)
+        } else {
+            format!("{}:{} ", cursor.line + 1, cursor.col + 1)
+        };
 
         let status_line = Line::from(vec![
             Span::styled(
@@ -79,7 +91,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     .mode_pill_style(state.mode)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(" {}{} ", file_name, ro)),
+            Span::raw(format!(" {}{}{} ", file_name, dirty, ro)),
         ]);
 
         let right_line = Line::from(vec![Span::raw(right_status)]);
@@ -118,16 +130,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         Mode::Normal | Mode::Insert => {
             if cursor.line >= viewport.top_line
                 && cursor.line < viewport.top_line + layout.text.height as usize
-                && cursor.col >= viewport.left_col
             {
                 let display_col = state
                     .buffer
                     .display_col_for_grapheme(cursor.line, cursor.col);
-                let left_display_col = state
-                    .buffer
-                    .display_col_for_grapheme(cursor.line, viewport.left_col);
-                if display_col >= left_display_col {
-                    let cx = (display_col - left_display_col) as u16;
+                
+                if display_col >= viewport.left_col {
+                    let cx = (display_col - viewport.left_col) as u16;
                     if cx < layout.text.width {
                         frame.set_cursor_position((
                             layout.text.x + cx,
@@ -139,14 +148,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
         Mode::Command => {
             if layout.command.height > 0 {
-                let cmd_len = state.command_input.len() as u16;
-                frame.set_cursor_position((layout.command.x + 1 + cmd_len, layout.command.y));
+                let cmd_width = state.command_input.as_str().width() as u16;
+                let max_x = layout.command.width.saturating_sub(1);
+                let cx = (1 + cmd_width).min(max_x);
+                frame.set_cursor_position((layout.command.x + cx, layout.command.y));
             }
         }
     }
 }
 
 #[cfg(test)]
+#[allow(unused_variables)]
 mod tests {
     use super::*;
     use ratatui::buffer::Buffer;
@@ -247,5 +259,106 @@ mod tests {
 
         let (buf1x1, _) = render_to_buffer_and_cursor(&state, 1, 1);
         assert_eq!(buf1x1.area.width, 1);
+    }
+}
+
+#[cfg(test)]
+#[allow(unused_variables)]
+mod tests2 {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::path::PathBuf;
+    use vix_core::{AppState, Buffer as VixBuffer, Command, Config, Direction, InsertPosition};
+    use crate::theme::Theme;
+
+    fn get_line(buf: &Buffer, y: u16) -> String {
+        let mut s = String::new();
+        for x in 0..buf.area.width {
+            s.push_str(buf.cell((x, y)).unwrap().symbol());
+        }
+        s
+    }
+
+    fn render_to_buffer_and_cursor(
+        state: &AppState,
+        width: u16,
+        height: u16,
+    ) -> (Buffer, Option<(u16, u16)>) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal.draw(|f| render(f, state, &theme)).unwrap();
+        let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
+        (terminal.backend().buffer().clone(), pos)
+    }
+
+    #[test]
+    fn renders_insert_mode_red_border_pill_dirty_badge_and_eol_cursor() {
+        let buf = VixBuffer::from_text("hi", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        
+        state.dispatch(Command::EnterInsertMode(InsertPosition::LineEnd));
+        state.dispatch(Command::InsertChar('!'));
+
+        let theme = Theme::default();
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" INSERT "));
+        assert!(status_line.contains("[+]"));
+        assert!(!status_line.contains("[RO]"));
+
+        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.insert_accent);
+
+        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        assert_eq!(cursor, Some((layout.text.x + 3, layout.text.y)));
+    }
+
+    #[test]
+    fn renders_normal_cursor_aligned_when_scrolled_past_tabs_and_wide_chars() {
+        let buf = VixBuffer::from_text("\t界abcd", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        
+        // Move to 'c'
+        state.dispatch(Command::Move(Direction::Right));
+        state.dispatch(Command::Move(Direction::Right));
+        state.dispatch(Command::Move(Direction::Right));
+        state.dispatch(Command::Move(Direction::Right));
+
+        state.viewport.left_col = 3;
+
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        
+        assert_eq!(cursor, Some((layout.text.x + 5, layout.text.y)));
+    }
+
+    #[test]
+    fn renders_pending_key_indicator_and_clamps_long_unicode_command_cursor() {
+        let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        
+        // Send 'g' directly to handle_key to get a pending key
+        use vix_core::{KeyEvent, KeyCode};
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let status_line = get_line(&buffer, 6);
+        // It should contain 'g' right before the line/col indicator
+        assert!(status_line.contains("g"));
+
+        state.dispatch(Command::EnterCommandMode);
+        for _ in 0..50 {
+            state.dispatch(Command::CommandPushChar('界'));
+        }
+
+        let (_buffer2, cursor2) = render_to_buffer_and_cursor(&state, 20, 8);
+        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 20, 8), state.buffer.line_count());
+        
+        assert!(cursor2.unwrap().0 < layout.command.x + layout.command.width);
     }
 }
