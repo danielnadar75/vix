@@ -438,7 +438,20 @@ pub fn is_read_only(&self) -> bool {
         let start = start_char.min(self.rope.len_chars());
         let end = end_char.min(self.rope.len_chars()).max(start);
         self.rope.remove(start..end);
-    }}
+    }
+
+    pub fn apply_edit(&mut self, op: &crate::history::EditOp) {
+        match op {
+            crate::history::EditOp::Insert { char_idx, text } => {
+                self.insert_chars(*char_idx, text);
+            }
+            crate::history::EditOp::Delete { char_idx, text } => {
+                let end = char_idx.saturating_add(text.chars().count());
+                self.remove_chars(*char_idx, end);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
