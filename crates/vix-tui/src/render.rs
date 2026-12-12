@@ -1,10 +1,10 @@
 use crate::layout::compute_layout;
 use crate::theme::Theme;
+use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 use vix_core::{AppState, MessageKind, Mode};
 
@@ -70,14 +70,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         } else {
             ""
         };
-        let dirty = if state.is_dirty() {
-            " [+]"
-        } else {
-            ""
-        };
-        
+        let dirty = if state.is_dirty() { " [+]" } else { "" };
+
         let cursor = &state.cursor;
-        
+
         let right_status = if let Some(pending) = state.key_mapper.pending_keys() {
             format!("{}  {}:{} ", pending, cursor.line + 1, cursor.col + 1)
         } else {
@@ -134,7 +130,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 let display_col = state
                     .buffer
                     .display_col_for_grapheme(cursor.line, cursor.col);
-                
+
                 if display_col >= viewport.left_col {
                     let cx = (display_col - viewport.left_col) as u16;
                     if cx < layout.text.width {
@@ -162,9 +158,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 mod tests {
     use super::*;
     use ratatui::buffer::Buffer;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{Terminal, backend::TestBackend};
     use std::path::PathBuf;
-    use vix_core::{AppState, Buffer as VixBuffer, Command, Config, Direction};
+    use vix_core::{AppState, Buffer as VixBuffer, Command, Config, Direction, InsertPosition};
 
     fn get_line(buf: &Buffer, y: u16) -> String {
         let mut s = String::new();
@@ -260,45 +256,13 @@ mod tests {
         let (buf1x1, _) = render_to_buffer_and_cursor(&state, 1, 1);
         assert_eq!(buf1x1.area.width, 1);
     }
-}
-
-#[cfg(test)]
-#[allow(unused_variables)]
-mod tests2 {
-    use super::*;
-    use ratatui::buffer::Buffer;
-    use ratatui::{backend::TestBackend, Terminal};
-    use std::path::PathBuf;
-    use vix_core::{AppState, Buffer as VixBuffer, Command, Config, Direction, InsertPosition};
-    use crate::theme::Theme;
-
-    fn get_line(buf: &Buffer, y: u16) -> String {
-        let mut s = String::new();
-        for x in 0..buf.area.width {
-            s.push_str(buf.cell((x, y)).unwrap().symbol());
-        }
-        s
-    }
-
-    fn render_to_buffer_and_cursor(
-        state: &AppState,
-        width: u16,
-        height: u16,
-    ) -> (Buffer, Option<(u16, u16)>) {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
-        terminal.draw(|f| render(f, state, &theme)).unwrap();
-        let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
-        (terminal.backend().buffer().clone(), pos)
-    }
 
     #[test]
     fn renders_insert_mode_red_border_pill_dirty_badge_and_eol_cursor() {
         let buf = VixBuffer::from_text("hi", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
-        
+
         state.dispatch(Command::EnterInsertMode(InsertPosition::LineEnd));
         state.dispatch(Command::InsertChar('!'));
 
@@ -312,7 +276,10 @@ mod tests2 {
 
         assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.insert_accent);
 
-        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 40, 8),
+            state.buffer.line_count(),
+        );
         assert_eq!(cursor, Some((layout.text.x + 3, layout.text.y)));
     }
 
@@ -321,7 +288,7 @@ mod tests2 {
         let buf = VixBuffer::from_text("\t界abcd", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
-        
+
         // Move to 'c'
         state.dispatch(Command::Move(Direction::Right));
         state.dispatch(Command::Move(Direction::Right));
@@ -331,8 +298,11 @@ mod tests2 {
         state.viewport.left_col = 3;
 
         let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
-        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 40, 8), state.buffer.line_count());
-        
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 40, 8),
+            state.buffer.line_count(),
+        );
+
         assert_eq!(cursor, Some((layout.text.x + 5, layout.text.y)));
     }
 
@@ -341,9 +311,9 @@ mod tests2 {
         let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
-        
+
         // Send 'g' directly to handle_key to get a pending key
-        use vix_core::{KeyEvent, KeyCode};
+        use vix_core::{KeyCode, KeyEvent};
         state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
 
         let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
@@ -357,8 +327,11 @@ mod tests2 {
         }
 
         let (_buffer2, cursor2) = render_to_buffer_and_cursor(&state, 20, 8);
-        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 20, 8), state.buffer.line_count());
-        
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 20, 8),
+            state.buffer.line_count(),
+        );
+
         assert!(cursor2.unwrap().0 < layout.command.x + layout.command.width);
     }
 }

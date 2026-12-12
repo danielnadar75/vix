@@ -13,7 +13,7 @@ pub struct PaneLayout {
 pub fn compute_layout(area: Rect, line_count: usize) -> PaneLayout {
     let mut command = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
     let mut status = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
-    
+
     if area.height == 0 {
         command.height = 0;
         status.height = 0;
@@ -23,10 +23,10 @@ pub fn compute_layout(area: Rect, line_count: usize) -> PaneLayout {
         status.height = 0;
         status.y = area.y;
     }
-    
+
     let pane_height = area.height.saturating_sub(2);
     let pane = Rect::new(area.x, area.y, area.width, pane_height);
-    
+
     let inner_width = pane.width.saturating_sub(2);
     let inner_height = pane.height.saturating_sub(2);
     let inner_x = pane.x.saturating_add(1);
@@ -34,13 +34,13 @@ pub fn compute_layout(area: Rect, line_count: usize) -> PaneLayout {
 
     let gutter_digits = line_count.to_string().len().max(2);
     let gutter_width = (gutter_digits as u16 + 4).min(inner_width);
-    
+
     let gutter = Rect::new(inner_x, inner_y, gutter_width, inner_height);
-    
+
     let text_x = inner_x + gutter_width;
     let text_width = inner_width.saturating_sub(gutter_width);
     let text = Rect::new(text_x, inner_y, text_width, inner_height);
-    
+
     PaneLayout {
         pane,
         gutter,
@@ -70,7 +70,10 @@ mod tests {
 
     #[test]
     fn compute_layout_grows_gutter_for_large_files_and_handles_tiny_terminals() {
-        assert_eq!(compute_layout(Rect::new(0, 0, 80, 24), 1000).gutter_digits, 4);
+        assert_eq!(
+            compute_layout(Rect::new(0, 0, 80, 24), 1000).gutter_digits,
+            4
+        );
         let tiny = compute_layout(Rect::new(0, 0, 4, 2), 10);
         assert!(tiny.text.width <= 4 && tiny.text.height <= 2); // never panics or underflows
     }

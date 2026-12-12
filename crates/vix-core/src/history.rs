@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::{Buffer, Cursor};
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum EditOp {
@@ -53,7 +53,11 @@ impl History {
     }
 
     pub fn is_dirty(&self) -> bool {
-        if self.active_group.as_ref().is_some_and(|g| !g.ops.is_empty()) {
+        if self
+            .active_group
+            .as_ref()
+            .is_some_and(|g| !g.ops.is_empty())
+        {
             return true;
         }
         self.current_revision != self.saved_revision
@@ -180,8 +184,16 @@ mod tests {
             text: "hi".to_string(),
         };
         buffer.apply_edit(&op);
-        let before_cursor = Cursor { line: 0, col: 0, desired_display_col: 0 };
-        let after_cursor = Cursor { line: 0, col: 2, desired_display_col: 2 };
+        let before_cursor = Cursor {
+            line: 0,
+            col: 0,
+            desired_display_col: 0,
+        };
+        let after_cursor = Cursor {
+            line: 0,
+            col: 2,
+            desired_display_col: 2,
+        };
 
         history.record_op(op.clone(), before_cursor.clone(), after_cursor.clone());
         assert_eq!(buffer.line_str(0), "hi");
@@ -216,7 +228,11 @@ mod tests {
         let mut buffer = Buffer::empty();
         let mut history = History::new();
 
-        let c00 = Cursor { line: 0, col: 0, desired_display_col: 0 };
+        let c00 = Cursor {
+            line: 0,
+            col: 0,
+            desired_display_col: 0,
+        };
         history.begin_group(c00.clone());
         history.commit_group(c00.clone());
         assert_eq!(history.undo(&mut buffer), None);
@@ -224,23 +240,83 @@ mod tests {
 
         history.begin_group(c00.clone());
 
-        let op1 = EditOp::Insert { char_idx: 0, text: "a".to_string() };
+        let op1 = EditOp::Insert {
+            char_idx: 0,
+            text: "a".to_string(),
+        };
         buffer.apply_edit(&op1);
-        history.record_op(op1, c00.clone(), Cursor { line: 0, col: 1, desired_display_col: 1 });
+        history.record_op(
+            op1,
+            c00.clone(),
+            Cursor {
+                line: 0,
+                col: 1,
+                desired_display_col: 1,
+            },
+        );
 
-        let op2 = EditOp::Insert { char_idx: 1, text: "b".to_string() };
+        let op2 = EditOp::Insert {
+            char_idx: 1,
+            text: "b".to_string(),
+        };
         buffer.apply_edit(&op2);
-        history.record_op(op2, Cursor { line: 0, col: 1, desired_display_col: 1 }, Cursor { line: 0, col: 2, desired_display_col: 2 });
+        history.record_op(
+            op2,
+            Cursor {
+                line: 0,
+                col: 1,
+                desired_display_col: 1,
+            },
+            Cursor {
+                line: 0,
+                col: 2,
+                desired_display_col: 2,
+            },
+        );
 
-        let op3 = EditOp::Delete { char_idx: 1, text: "b".to_string() };
+        let op3 = EditOp::Delete {
+            char_idx: 1,
+            text: "b".to_string(),
+        };
         buffer.apply_edit(&op3);
-        history.record_op(op3, Cursor { line: 0, col: 2, desired_display_col: 2 }, Cursor { line: 0, col: 1, desired_display_col: 1 });
+        history.record_op(
+            op3,
+            Cursor {
+                line: 0,
+                col: 2,
+                desired_display_col: 2,
+            },
+            Cursor {
+                line: 0,
+                col: 1,
+                desired_display_col: 1,
+            },
+        );
 
-        let op4 = EditOp::Insert { char_idx: 1, text: "c".to_string() };
+        let op4 = EditOp::Insert {
+            char_idx: 1,
+            text: "c".to_string(),
+        };
         buffer.apply_edit(&op4);
-        history.record_op(op4, Cursor { line: 0, col: 1, desired_display_col: 1 }, Cursor { line: 0, col: 2, desired_display_col: 2 });
+        history.record_op(
+            op4,
+            Cursor {
+                line: 0,
+                col: 1,
+                desired_display_col: 1,
+            },
+            Cursor {
+                line: 0,
+                col: 2,
+                desired_display_col: 2,
+            },
+        );
 
-        let c01 = Cursor { line: 0, col: 1, desired_display_col: 1 };
+        let c01 = Cursor {
+            line: 0,
+            col: 1,
+            desired_display_col: 1,
+        };
         history.commit_group(c01.clone());
 
         assert_eq!(buffer.line_str(0), "ac");
@@ -261,18 +337,44 @@ mod tests {
         let mut history = History::new();
 
         // Edit 1 -> mark_saved() -> is_dirty() == false
-        let op1 = EditOp::Insert { char_idx: 0, text: "hello".to_string() };
+        let op1 = EditOp::Insert {
+            char_idx: 0,
+            text: "hello".to_string(),
+        };
         buffer.apply_edit(&op1);
-        history.record_op(op1, Cursor::default(), Cursor { line: 0, col: 5, desired_display_col: 5 });
+        history.record_op(
+            op1,
+            Cursor::default(),
+            Cursor {
+                line: 0,
+                col: 5,
+                desired_display_col: 5,
+            },
+        );
         assert!(history.is_dirty());
 
         history.mark_saved();
         assert!(!history.is_dirty());
 
         // Edit 2 -> is_dirty() == true -> undo -> is_dirty() == false (back at saved_revision!)
-        let op2 = EditOp::Insert { char_idx: 5, text: " world".to_string() };
+        let op2 = EditOp::Insert {
+            char_idx: 5,
+            text: " world".to_string(),
+        };
         buffer.apply_edit(&op2);
-        history.record_op(op2, Cursor { line: 0, col: 5, desired_display_col: 5 }, Cursor { line: 0, col: 11, desired_display_col: 11 });
+        history.record_op(
+            op2,
+            Cursor {
+                line: 0,
+                col: 5,
+                desired_display_col: 5,
+            },
+            Cursor {
+                line: 0,
+                col: 11,
+                desired_display_col: 11,
+            },
+        );
         assert!(history.is_dirty());
 
         history.undo(&mut buffer);
@@ -290,9 +392,24 @@ mod tests {
         assert!(!history.is_dirty());
 
         // Edit 3 -> redo returns None (redo cleared)
-        let op3 = EditOp::Insert { char_idx: 5, text: "!".to_string() };
+        let op3 = EditOp::Insert {
+            char_idx: 5,
+            text: "!".to_string(),
+        };
         buffer.apply_edit(&op3);
-        history.record_op(op3, Cursor { line: 0, col: 5, desired_display_col: 5 }, Cursor { line: 0, col: 6, desired_display_col: 6 });
+        history.record_op(
+            op3,
+            Cursor {
+                line: 0,
+                col: 5,
+                desired_display_col: 5,
+            },
+            Cursor {
+                line: 0,
+                col: 6,
+                desired_display_col: 6,
+            },
+        );
         assert!(history.is_dirty());
         assert_eq!(history.redo(&mut buffer), None);
     }
@@ -308,9 +425,20 @@ mod tests {
         assert!(!history.is_dirty());
 
         // edit
-        let op = EditOp::Insert { char_idx: 0, text: "x".to_string() };
+        let op = EditOp::Insert {
+            char_idx: 0,
+            text: "x".to_string(),
+        };
         buffer.apply_edit(&op);
-        history.record_op(op, Cursor::default(), Cursor { line: 0, col: 1, desired_display_col: 1 });
+        history.record_op(
+            op,
+            Cursor::default(),
+            Cursor {
+                line: 0,
+                col: 1,
+                desired_display_col: 1,
+            },
+        );
         assert!(history.is_dirty());
 
         // :w after edit
@@ -327,12 +455,30 @@ mod tests {
 
     #[test]
     fn edit_op_invert_is_symmetric() {
-        let op_ins = EditOp::Insert { char_idx: 42, text: "test text".to_string() };
-        assert_eq!(op_ins.invert(), EditOp::Delete { char_idx: 42, text: "test text".to_string() });
+        let op_ins = EditOp::Insert {
+            char_idx: 42,
+            text: "test text".to_string(),
+        };
+        assert_eq!(
+            op_ins.invert(),
+            EditOp::Delete {
+                char_idx: 42,
+                text: "test text".to_string()
+            }
+        );
         assert_eq!(op_ins.invert().invert(), op_ins);
 
-        let op_del = EditOp::Delete { char_idx: 10, text: "foo\nbar".to_string() };
-        assert_eq!(op_del.invert(), EditOp::Insert { char_idx: 10, text: "foo\nbar".to_string() });
+        let op_del = EditOp::Delete {
+            char_idx: 10,
+            text: "foo\nbar".to_string(),
+        };
+        assert_eq!(
+            op_del.invert(),
+            EditOp::Insert {
+                char_idx: 10,
+                text: "foo\nbar".to_string()
+            }
+        );
         assert_eq!(op_del.invert().invert(), op_del);
     }
 

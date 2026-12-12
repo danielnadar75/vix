@@ -1,6 +1,6 @@
 use std::env;
-use std::process;
 use std::path::Path;
+use std::process;
 use vix_core::{AppState, Buffer, Config, MessageKind};
 
 fn main() {
@@ -31,7 +31,7 @@ fn main() {
 
     let mut buffer = Buffer::empty();
     let mut is_new_buffer = false;
-    
+
     if args.len() == 1 {
         match Buffer::open_or_new(Path::new(&args[0])) {
             Ok((buf, is_new)) => {
@@ -47,9 +47,15 @@ fn main() {
 
     let mut state = AppState::new(buffer, &config);
     if let Err(e) = config_res {
-        state.set_message(MessageKind::Error, format!("~/.vixrc error (using default leader): {e}"));
+        state.set_message(
+            MessageKind::Error,
+            format!("~/.vixrc error (using default leader): {e}"),
+        );
     } else if is_new_buffer {
-        state.set_message(MessageKind::Info, format!("\"{}\" [New]", state.buffer.display_name()));
+        state.set_message(
+            MessageKind::Info,
+            format!("\"{}\" [New]", state.buffer.display_name()),
+        );
     }
 
     if let Err(e) = vix_tui::run(state) {

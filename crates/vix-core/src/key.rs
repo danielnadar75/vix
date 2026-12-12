@@ -622,12 +622,14 @@ mod tests {
         assert!(Modifiers::CTRL.has_non_shift());
         assert!(Modifiers::ALT.has_non_shift());
         assert!(Modifiers::SUPER.has_non_shift());
-        assert!(Modifiers {
-            shift: true,
-            ctrl: true,
-            alt: false,
-            super_key: false,
-        }
-        .has_non_shift());
+        assert!(
+            Modifiers {
+                shift: true,
+                ctrl: true,
+                alt: false,
+                super_key: false,
+            }
+            .has_non_shift()
+        );
     }
 }

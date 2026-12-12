@@ -1,5 +1,5 @@
-use std::process::Command;
 use std::env;
+use std::process::Command;
 
 fn get_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_vix"))

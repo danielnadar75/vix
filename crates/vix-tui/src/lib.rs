@@ -1,19 +1,19 @@
-pub mod theme;
-pub mod layout;
 pub mod input;
+pub mod layout;
 pub mod render;
 pub mod terminal;
+pub mod theme;
 
-pub use theme::Theme;
-pub use layout::{PaneLayout, compute_layout};
 pub use input::{TuiInput, map_crossterm_event};
+pub use layout::{PaneLayout, compute_layout};
 pub use render::render;
 pub use terminal::{TerminalGuard, sync_viewport};
+pub use theme::Theme;
 
 pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
     use ratatui::layout::Rect;
     use vix_core::DispatchOutcome;
-    
+
     let mut guard = TerminalGuard::new()?;
     let theme = Theme::default();
 
