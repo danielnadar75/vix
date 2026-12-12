@@ -13,8 +13,12 @@ use crossterm::{
 };
 
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
+static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn restore_terminal() {
+    if !GUARD_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
     let mut stdout = io::stdout();
     let _ = execute!(stdout, EndSynchronizedUpdate);
     if KITTY_ENABLED.load(Ordering::SeqCst) {
@@ -36,6 +40,7 @@ pub struct TerminalGuard {
 
 impl TerminalGuard {
     pub fn new() -> io::Result<Self> {
+        GUARD_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
         enable_raw_mode()?;
         execute!(stdout, EnterAlternateScreen)?;

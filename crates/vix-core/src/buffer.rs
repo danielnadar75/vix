@@ -44,11 +44,25 @@ pub struct Buffer {
     path: Option<PathBuf>,
 }
 
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl Buffer {
     pub fn empty() -> Self {
         Self {
             rope: ropey::Rope::new(),
             path: None,
+        }
+    }
+
+    fn grapheme_display_width(g: &str) -> usize {
+        if g == "\t" {
+            TAB_WIDTH
+        } else {
+            UnicodeWidthStr::width(g)
         }
     }
 
@@ -119,11 +133,7 @@ impl Buffer {
     pub fn grapheme_width_at(&self, line_idx: usize, grapheme_idx: usize) -> usize {
         let line = self.line_str(line_idx);
         if let Some(g) = line.graphemes(true).nth(grapheme_idx) {
-            if g == "\t" {
-                TAB_WIDTH
-            } else {
-                UnicodeWidthStr::width(g)
-            }
+            Self::grapheme_display_width(g)
         } else {
             0
         }
@@ -136,34 +146,21 @@ impl Buffer {
             if i == grapheme_idx {
                 return col;
             }
-            let w = if g == "\t" {
-                TAB_WIDTH
-            } else {
-                UnicodeWidthStr::width(g)
-            };
-            col += w;
+            col += Self::grapheme_display_width(g);
         }
         col
     }
 
     pub fn grapheme_for_display_col(&self, line_idx: usize, target_display_col: usize) -> usize {
         let line = self.line_str(line_idx);
-        let count = line.graphemes(true).count();
-        if count == 0 {
-            return 0;
-        }
+        if line.is_empty() { return 0; }
 
         let mut current_col = 0;
         let mut last_idx = 0;
 
         for (idx, g) in line.graphemes(true).enumerate() {
             last_idx = idx;
-            let w = if g == "\t" {
-                TAB_WIDTH
-            } else {
-                UnicodeWidthStr::width(g)
-            };
-            let next_col = current_col + w;
+            let next_col = current_col + Self::grapheme_display_width(g);
             if target_display_col < next_col {
                 return idx;
             }
@@ -184,11 +181,7 @@ impl Buffer {
         let mut current_col = 0;
 
         for g in line.graphemes(true) {
-            let w = if g == "\t" {
-                TAB_WIDTH
-            } else {
-                UnicodeWidthStr::width(g)
-            };
+            let w = Self::grapheme_display_width(g);
             let start = current_col;
             let end = current_col + w;
             current_col = end;

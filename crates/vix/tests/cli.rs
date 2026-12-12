@@ -24,7 +24,8 @@ fn cli_help_and_version_exit_zero() {
 #[test]
 fn cli_missing_file_directory_and_invalid_utf8_exit_nonzero_with_stderr() {
     // Missing path -> non-zero exit, non-empty stderr
-    let output = get_bin().arg("missing_file.txt").output().unwrap();
+    let missing_path = env::temp_dir().join(format!("vix_missing_file_{}.txt", std::process::id()));
+    let output = get_bin().arg(&missing_path).output().unwrap();
     assert!(!output.status.success());
     assert!(!output.stderr.is_empty());
 

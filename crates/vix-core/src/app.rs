@@ -193,7 +193,7 @@ impl AppState {
             if start_col < self.viewport.left_col {
                 self.viewport.left_col = start_col;
             } else if start_col + glyph_w > self.viewport.left_col + self.viewport.width {
-                self.viewport.left_col = start_col + glyph_w - self.viewport.width;
+                self.viewport.left_col = (start_col + glyph_w).saturating_sub(self.viewport.width).min(start_col);
             }
         }
     }
@@ -375,5 +375,22 @@ mod tests {
             kind: MessageKind::Error,
             text: "E492: Not a vix command: foo".to_string(),
         }));
+    }
+
+    #[test]
+    fn ensure_cursor_visible_when_glyph_wider_than_viewport() {
+        let mut app = AppState::new(test_buffer("\tabc"), &Config::default());
+        app.dispatch(Command::SetViewportSize { width: 2, height: 10 });
+        
+        // moving into tab at col 0, width 4
+        // start_col = 0, glyph_w = 4
+        app.ensure_cursor_visible();
+        assert_eq!(app.viewport.left_col, 0);
+
+        // move to 'a' at col 1, start_col = 4, glyph_w = 1
+        app.dispatch(Command::Move(Direction::Right));
+        app.ensure_cursor_visible();
+        assert_eq!(app.cursor.col, 1);
+        assert!(app.viewport.left_col <= 4); // should be left_col = 3
     }
 }
