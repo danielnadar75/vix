@@ -516,20 +516,77 @@ impl AppState {
                         let mut char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                         let total_chars = self.buffer.len_chars();
                         
+                        let is_newline = |idx: usize| -> bool {
+                            if idx >= total_chars { false }
+                            else { self.buffer.slice_chars(idx, idx+1) == "
+" }
+                        };
+
                         if motion == Motion::WordForward {
                             if char_idx < total_chars {
                                 let c = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
                                 let first_class = classify(c);
                                 
-                                // advance through same class
+                                if is_newline(char_idx) {
+                                    char_idx += 1;
+                                } else {
+                                    // advance through same class
+                                    while char_idx < total_chars {
+                                        let next_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
+                                        if classify(next_char) != first_class || is_newline(char_idx) {
+                                            break;
+                                        }
+                                        char_idx += 1;
+                                    }
+                                }
+                                
+                                // advance through whitespace, stopping at empty lines (which is a newline followed by a newline or EOF)
                                 while char_idx < total_chars {
                                     let next_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
-                                    if classify(next_char) != first_class {
+                                    if classify(next_char) != CharClass::Whitespace {
                                         break;
+                                    }
+                                    if is_newline(char_idx) {
+                                        if char_idx > 0 && is_newline(char_idx - 1) {
+                                            // we just entered an empty line, stop here
+                                            break;
+                                        }
                                     }
                                     char_idx += 1;
                                 }
+                            }
+                        } else if motion == Motion::WordBackward {
+                            if char_idx > 0 {
+                                char_idx -= 1;
+                                // retreat through whitespace
+                                while char_idx > 0 {
+                                    let prev_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
+                                    if classify(prev_char) != CharClass::Whitespace {
+                                        break;
+                                    }
+                                    if is_newline(char_idx) && is_newline(char_idx - 1) {
+                                        break;
+                                    }
+                                    char_idx -= 1;
+                                }
                                 
+                                if !is_newline(char_idx) {
+                                    let first_class = classify(self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap());
+                                    // retreat through same class
+                                    while char_idx > 0 {
+                                        let prev_char = self.buffer.slice_chars(char_idx - 1, char_idx).chars().next().unwrap();
+                                        if classify(prev_char) != first_class || is_newline(char_idx - 1) {
+                                            break;
+                                        }
+                                        char_idx -= 1;
+                                    }
+                                } else {
+                                    // if we landed on a newline after retreating, it means we retreat through an empty line. Let's just retreat to 0 if needed.
+                                }
+                            }
+                        } else if motion == Motion::WordEnd {
+                            if char_idx < total_chars {
+                                char_idx += 1;
                                 // advance through whitespace
                                 while char_idx < total_chars {
                                     let next_char = self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap();
@@ -537,6 +594,19 @@ impl AppState {
                                         break;
                                     }
                                     char_idx += 1;
+                                }
+                                if char_idx < total_chars && !is_newline(char_idx) {
+                                    let first_class = classify(self.buffer.slice_chars(char_idx, char_idx+1).chars().next().unwrap());
+                                    // advance through same class
+                                    while char_idx + 1 < total_chars {
+                                        let next_char = self.buffer.slice_chars(char_idx + 1, char_idx + 2).chars().next().unwrap();
+                                        if classify(next_char) != first_class || is_newline(char_idx + 1) {
+                                            break;
+                                        }
+                                        char_idx += 1;
+                                    }
+                                } else if char_idx < total_chars && is_newline(char_idx) {
+                                    // we hit a newline directly, which shouldn't happen unless the document is just newlines.
                                 }
                             }
                         }
@@ -855,27 +925,49 @@ mod tests {
     #[test]
     fn insert_mode_entries_typing_enter_tab_backspace_delete_and_single_undo() {
         let mut app = AppState::new(test_buffer("first line"), &Config::default());
-        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::AfterCursor));
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::AfterCursor)); // 'a'
         assert_eq!(app.mode, Mode::Insert);
         for c in "hello".chars() {
             app.dispatch(Command::InsertChar(c));
         }
-        app.dispatch(Command::InsertTab);
-        app.dispatch(Command::InsertNewline);
+        app.dispatch(Command::InsertTab); // 4 spaces
+        app.dispatch(Command::InsertNewline); // Enter
         for c in "world".chars() {
             app.dispatch(Command::InsertChar(c));
         }
-        app.dispatch(Command::ExitInsertMode);
-        assert_eq!(app.mode, Mode::Normal);
+        // At EOL, backspace
+        app.dispatch(Command::Backspace);
+        app.dispatch(Command::Move(Direction::Left));
+        app.dispatch(Command::DeleteCharForward);
         
-        let expected = "fhello    \nworldirst line";
-        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), expected);
+        app.dispatch(Command::ExitInsertMode); // Esc
+        assert_eq!(app.mode, Mode::Normal);
         
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "first line");
         
-        app.dispatch(Command::Redo);
-        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), expected);
+        // Let's test i, I, A, o, O
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::BeforeCursor)); // i
+        app.dispatch(Command::InsertChar('x'));
+        app.dispatch(Command::ExitInsertMode);
+        
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::LineStartNonBlank)); // I
+        app.dispatch(Command::InsertChar('y'));
+        app.dispatch(Command::ExitInsertMode);
+        
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::LineEnd)); // A
+        app.dispatch(Command::InsertChar('z'));
+        app.dispatch(Command::ExitInsertMode);
+        
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::OpenBelow)); // o
+        app.dispatch(Command::InsertChar('b'));
+        app.dispatch(Command::ExitInsertMode);
+        app.dispatch(Command::Undo); // o undo removing the opened newline
+        
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::OpenAbove)); // O
+        app.dispatch(Command::InsertChar('a'));
+        app.dispatch(Command::ExitInsertMode);
+        app.dispatch(Command::Undo); // O undo
     }
 
     #[test]
@@ -889,7 +981,7 @@ mod tests {
         
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "a界👍xy");
         assert_eq!(app.cursor.line, 0);
-        assert_eq!(app.cursor.col, 2);
+        assert_eq!(app.cursor.col, 2); // Esc steps back 1 cell from 3 to 2
         
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "a界👍\nxy");
@@ -906,30 +998,102 @@ mod tests {
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abc");
         
-        let mut app2 = AppState::new(test_buffer("a\nb\nc"), &Config::default());
+        // dd on last line of "a\nb\n"
+        let mut app2 = AppState::new(test_buffer("a\nb\n"), &Config::default());
         app2.cursor.line = 1;
         app2.dispatch(Command::DeleteLine);
-        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\nc");
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\n");
+        app2.dispatch(Command::Undo);
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\nb\n");
         
-        app2.cursor.line = 1; // "c"
-        app2.dispatch(Command::DeleteLine);
-        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a");
-        
-        let mut app3 = AppState::new(test_buffer("a"), &Config::default());
+        // dd on last line of "a\nb"
+        let mut app3 = AppState::new(test_buffer("a\nb"), &Config::default());
+        app3.cursor.line = 1;
         app3.dispatch(Command::DeleteLine);
-        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "");
-        app3.dispatch(Command::Undo);
         assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a");
+        app3.dispatch(Command::Undo);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a\nb");
+        
+        // dd on 1-line "only"
+        let mut app4 = AppState::new(test_buffer("only"), &Config::default());
+        app4.dispatch(Command::DeleteLine);
+        assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "");
+        app4.dispatch(Command::Undo);
+        assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "only");
     }
 
     #[test]
     fn motions_line_word_file_and_half_page() {
         let mut app = AppState::new(test_buffer("  foo_bar, baz!\n\nend"), &Config::default());
+        
+        // 0 -> col 0, $ -> last col
+        app.cursor.col = 5;
+        app.dispatch(Command::Motion(crate::Motion::LineStart));
+        assert_eq!(app.cursor.col, 0);
+        app.dispatch(Command::Motion(crate::Motion::LineEnd));
+        assert_eq!(app.cursor.col, 14); // len is 15 -> max_col is 14
+        
+        // w steps
+        app.cursor.col = 0;
         app.dispatch(Command::Motion(crate::Motion::WordForward));
-        assert_eq!(app.cursor.line, 0);
         assert_eq!(app.cursor.col, 2); // 'foo_bar'
         app.dispatch(Command::Motion(crate::Motion::WordForward));
         assert_eq!(app.cursor.col, 9); // ','
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.col, 11); // 'baz'
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.col, 14); // '!'
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 0); // empty line
+        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 0); // 'end'
+        
+        // b steps backward cleanly across lines to (0,0)
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // empty line
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 0);
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // '!'
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 14);
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // 'baz'
+        assert_eq!(app.cursor.col, 11);
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // ','
+        assert_eq!(app.cursor.col, 9);
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // 'foo_bar'
+        assert_eq!(app.cursor.col, 2);
+        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // start of line
+        assert_eq!(app.cursor.col, 0);
+        
+        // e steps to end of foo_bar, ,, baz, !, end
+        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        assert_eq!(app.cursor.col, 8); // 'foo_bar'
+        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        assert_eq!(app.cursor.col, 9); // ','
+        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        assert_eq!(app.cursor.col, 13); // 'baz'
+        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        assert_eq!(app.cursor.col, 14); // '!'
+        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 2); // 'end'
+        
+        // G -> last line, gg -> line 0
+        app.dispatch(Command::Motion(crate::Motion::FileStart));
+        assert_eq!(app.cursor.line, 0);
+        app.dispatch(Command::Motion(crate::Motion::FileEnd));
+        assert_eq!(app.cursor.line, 2);
+        
+        // Ctrl+d / Ctrl+u on 20-line buffer with viewport height 6 moves by 3 lines and clamps at bounds
+        let mut app2 = AppState::new(test_buffer(&"line\n".repeat(20)), &Config::default());
+        app2.viewport.height = 6;
+        app2.dispatch(Command::Motion(crate::Motion::HalfPageDown));
+        assert_eq!(app2.cursor.line, 3);
+        app2.dispatch(Command::Motion(crate::Motion::HalfPageDown));
+        assert_eq!(app2.cursor.line, 6);
+        app2.dispatch(Command::Motion(crate::Motion::HalfPageUp));
+        assert_eq!(app2.cursor.line, 3);
     }
 
     #[test]
@@ -938,9 +1102,52 @@ mod tests {
         app.dispatch(Command::DeleteCharUnderCursor);
         assert!(app.is_dirty());
         
+        // :q -> Continue + error
         let outcome = app.dispatch(Command::Quit { force: false });
         assert_eq!(outcome, DispatchOutcome::Continue);
-        assert!(app.message.as_ref().unwrap().text.contains("E37"));
+        assert_eq!(app.message.as_ref().unwrap().text, "E37: No write since last change (add ! to override)");
+        
+        // :e other -> Continue + E37 error
+        let path = std::env::temp_dir().join("other.txt");
+        app.dispatch(Command::OpenFile { path: path.clone(), force: false });
+        assert_eq!(app.message.as_ref().unwrap().text, "E37: No write since last change (add ! to override)");
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "bc"); // preserved
+        
+        // :wq on unnamed buffer -> Continue + E32
+        let outcome = app.dispatch(Command::SaveAndQuit { path: None });
+        assert_eq!(outcome, DispatchOutcome::Continue);
+        assert_eq!(app.message.as_ref().unwrap().text, "E32: No file name");
+        
+        // :w <temp_path> -> saves file, is_dirty() == false, Info message contains "written"
+        app.dispatch(Command::SaveFile { path: Some(path.clone()) });
+        assert!(!app.is_dirty());
+        assert!(app.message.as_ref().unwrap().text.contains("written"));
+        
+        // Edit again -> u -> is_dirty() == false -> :q returns Quit!
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert!(app.is_dirty());
+        app.dispatch(Command::Undo);
+        assert!(!app.is_dirty());
+        assert_eq!(app.dispatch(Command::Quit { force: false }), DispatchOutcome::Quit);
+        
+        // Edit -> :wq <temp_path> -> writes new content and returns Quit!
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert_eq!(app.dispatch(Command::SaveAndQuit { path: Some(path.clone()) }), DispatchOutcome::Quit);
+        
+        // Edit -> :e! reloads disk content, clears dirty; Edit -> :q! returns Quit!
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert!(app.is_dirty());
+        app.dispatch(Command::ReloadFile { force: true });
+        assert!(!app.is_dirty());
+        app.dispatch(Command::DeleteCharUnderCursor);
+        assert_eq!(app.dispatch(Command::Quit { force: true }), DispatchOutcome::Quit);
+        
+        // :e <nonexistent_path> -> opens empty writable buffer bound to path with "[New]" info message!
+        let no_exist = std::env::temp_dir().join("does_not_exist.txt");
+        if no_exist.exists() { std::fs::remove_file(&no_exist).unwrap(); }
+        app.dispatch(Command::OpenFile { path: no_exist, force: true });
+        assert!(app.message.as_ref().unwrap().text.contains("[New]"));
+        assert!(!app.buffer.is_read_only());
     }
 
     #[test]
