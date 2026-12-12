@@ -4,6 +4,29 @@ use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveInfo {
+    pub path: PathBuf,
+    pub lines: usize,
+    pub bytes: usize,
+}
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    expand_tilde_with_home(path, std::env::var_os("HOME").as_deref())
+}
+
+pub fn expand_tilde_with_home(path: &Path, home: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let (Ok(rest), Some(home)) = (path.strip_prefix("~"), home) {
+        return PathBuf::from(home).join(rest);
+    }
+    path.to_path_buf()
+}
 pub const TAB_WIDTH: usize = 4;
 
 #[derive(Debug)]
@@ -11,6 +34,7 @@ pub enum BufferError {
     Io { path: PathBuf, source: std::io::Error },
     IsDirectory(PathBuf),
     InvalidUtf8(PathBuf),
+    NoFileName,
 }
 
 impl fmt::Display for BufferError {
@@ -24,6 +48,9 @@ impl fmt::Display for BufferError {
             }
             BufferError::InvalidUtf8(path) => {
                 write!(f, "File is not valid UTF-8: {}", path.display())
+            }
+            BufferError::NoFileName => {
+                write!(f, "E32: No file name")
             }
         }
     }
@@ -42,6 +69,8 @@ impl std::error::Error for BufferError {
 pub struct Buffer {
     rope: ropey::Rope,
     path: Option<PathBuf>,
+    read_only: bool,
+    line_ending: LineEnding,
 }
 
 impl Default for Buffer {
@@ -55,6 +84,8 @@ impl Buffer {
         Self {
             rope: ropey::Rope::new(),
             path: None,
+            read_only: false,
+            line_ending: LineEnding::Lf,
         }
     }
 
@@ -67,9 +98,17 @@ impl Buffer {
     }
 
     pub fn from_text(text: &str, path: Option<PathBuf>) -> Self {
+        let (line_ending, normalized) = if text.contains("\r\n") {
+            (LineEnding::Crlf, text.replace("\r\n", "\n"))
+        } else {
+            (LineEnding::Lf, text.to_string())
+        };
+
         Self {
-            rope: ropey::Rope::from_str(text),
+            rope: ropey::Rope::from_str(&normalized),
             path,
+            read_only: false,
+            line_ending,
         }
     }
 
@@ -239,11 +278,167 @@ impl Buffer {
             None => "[No Name]".to_string(),
         }
     }
-
-    pub fn is_read_only(&self) -> bool {
-        true
+pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
-}
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    pub fn open_or_new(path: &Path) -> Result<(Self, bool), BufferError> {
+        let expanded = expand_tilde(path);
+        match Self::from_file(&expanded) {
+            Ok(buf) => Ok((buf, false)),
+            Err(BufferError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                let mut buf = Self::empty();
+                buf.path = Some(expanded);
+                Ok((buf, true))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&mut self, path_override: Option<&Path>) -> Result<SaveInfo, BufferError> {
+        let target_path = match path_override {
+            Some(p) => expand_tilde(p),
+            None => self.path.clone().ok_or(BufferError::NoFileName)?,
+        };
+
+        let content = if self.rope.len_bytes() == 0 {
+            String::new()
+        } else {
+            let s = self.rope.to_string();
+            let s = if !s.ends_with('\n') {
+                format!("{}\n", s)
+            } else {
+                s
+            };
+            if self.line_ending == LineEnding::Crlf {
+                s.replace('\n', "\r\n")
+            } else {
+                s
+            }
+        };
+
+        let target_dir = target_path.parent().unwrap_or(Path::new(""));
+        let target_dir = if target_dir.as_os_str().is_empty() { Path::new(".") } else { target_dir };
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp_name = format!(".vix-tmp-{}-{}", std::process::id(), id);
+        let tmp_path = target_dir.join(tmp_name);
+
+        let written_bytes = content.len();
+        
+        let success = std::fs::write(&tmp_path, &content).and_then(|_| {
+            std::fs::rename(&tmp_path, &target_path)
+        });
+
+        if success.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(&target_path, &content).map_err(|source| BufferError::Io {
+                path: target_path.clone(),
+                source,
+            })?;
+        }
+
+        self.path = Some(target_path.clone());
+
+        Ok(SaveInfo {
+            path: target_path,
+            lines: self.line_count(),
+            bytes: written_bytes,
+        })
+    }
+
+    pub fn char_idx_at(&self, line_idx: usize, grapheme_idx: usize) -> usize {
+        let line_char_start = self.rope.line_to_char(line_idx);
+        let line_str = self.line_str(line_idx);
+        let mut char_offset = 0;
+        
+        for (i, g) in line_str.graphemes(true).enumerate() {
+            if i == grapheme_idx {
+                return line_char_start + char_offset;
+            }
+            char_offset += g.chars().count();
+        }
+        
+        if grapheme_idx >= line_str.graphemes(true).count() {
+            return line_char_start + char_offset;
+        }
+        
+        line_char_start + char_offset
+    }
+
+    pub fn grapheme_char_range(&self, line_idx: usize, grapheme_idx: usize) -> Option<(usize, usize)> {
+        let line_char_start = self.rope.line_to_char(line_idx);
+        let line_str = self.line_str(line_idx);
+        let mut char_offset = 0;
+        
+        for (i, g) in line_str.graphemes(true).enumerate() {
+            let count = g.chars().count();
+            if i == grapheme_idx {
+                return Some((line_char_start + char_offset, line_char_start + char_offset + count));
+            }
+            char_offset += count;
+        }
+        None
+    }
+
+    pub fn line_char_range_with_newline(&self, line_idx: usize) -> (usize, usize) {
+        let start = self.rope.line_to_char(line_idx);
+        let end = if line_idx + 1 < self.rope.len_lines() {
+            self.rope.line_to_char(line_idx + 1)
+        } else {
+            self.rope.len_chars()
+        };
+        (start, end)
+    }
+
+    pub fn line_first_non_blank_col(&self, line_idx: usize) -> usize {
+        let line_str = self.line_str(line_idx);
+        let mut col = 0;
+        for g in line_str.graphemes(true) {
+            if g.chars().all(|c| c.is_whitespace() && c != '\n') {
+                col += Self::grapheme_display_width(g);
+            } else {
+                break;
+            }
+        }
+        col
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn ends_with_newline(&self) -> bool {
+        let len = self.rope.len_bytes();
+        if len == 0 {
+            false
+        } else {
+            self.rope.byte(len - 1) == b'\n'
+        }
+    }
+
+    pub fn slice_chars(&self, start_char: usize, end_char: usize) -> String {
+        let start = start_char.min(self.rope.len_chars());
+        let end = end_char.min(self.rope.len_chars()).max(start);
+        self.rope.slice(start..end).to_string()
+    }
+
+    pub fn insert_chars(&mut self, char_idx: usize, text: &str) {
+        let char_idx = char_idx.min(self.rope.len_chars());
+        self.rope.insert(char_idx, text);
+    }
+
+    pub fn remove_chars(&mut self, start_char: usize, end_char: usize) {
+        let start = start_char.min(self.rope.len_chars());
+        let end = end_char.min(self.rope.len_chars()).max(start);
+        self.rope.remove(start..end);
+    }}
 
 #[cfg(test)]
 mod tests {
@@ -256,8 +451,116 @@ mod tests {
         assert_eq!(buf.line_str(0), "");
         assert_eq!(buf.line_grapheme_count(0), 0);
         assert_eq!(buf.display_name(), "[No Name]");
-        assert!(buf.is_read_only());
+        assert!(!buf.is_read_only());
     }
+
+#[test]
+fn expand_tilde_expands_home_and_leaves_other_paths_alone() {
+    let home = std::ffi::OsStr::new("/home/alice");
+    assert_eq!(expand_tilde_with_home(Path::new("~"), Some(home)), PathBuf::from("/home/alice"));
+    assert_eq!(expand_tilde_with_home(Path::new("~/notes/a.md"), Some(home)), PathBuf::from("/home/alice/notes/a.md"));
+    assert_eq!(expand_tilde_with_home(Path::new("~bob/a.md"), Some(home)), PathBuf::from("~bob/a.md"));
+    assert_eq!(expand_tilde_with_home(Path::new("~/a.md"), None), PathBuf::from("~/a.md"));
+    assert_eq!(expand_tilde_with_home(Path::new("rel/file.rs"), Some(home)), PathBuf::from("rel/file.rs"));
+}
+
+#[test]
+fn open_or_new_creates_new_buffer_for_missing_file_and_detects_crlf() {
+    let tmp = std::env::temp_dir();
+    let missing = tmp.join(format!("vix_missing_{}", std::process::id()));
+    
+    // Missing path -> Ok((buf, true)), buf.line_count() == 1, buf.line_ending() == LineEnding::Lf, buf.path() == Some(&missing)
+    let (buf, is_new) = Buffer::open_or_new(&missing).unwrap();
+    assert!(is_new);
+    assert_eq!(buf.line_count(), 1);
+    assert_eq!(buf.line_ending(), LineEnding::Lf);
+    assert_eq!(buf.path(), Some(missing.as_path()));
+    
+    // Existing CRLF file "hi\r\nbye\r\n" -> Ok((buf, false)), buf.line_ending() == LineEnding::Crlf, buf.line_str(0) == "hi"
+    let crlf_file = tmp.join(format!("vix_crlf_{}", std::process::id()));
+    std::fs::write(&crlf_file, b"hi\r\nbye\r\n").unwrap();
+    let (buf, is_new) = Buffer::open_or_new(&crlf_file).unwrap();
+    assert!(!is_new);
+    assert_eq!(buf.line_ending(), LineEnding::Crlf);
+    assert_eq!(buf.line_str(0), "hi");
+    assert_eq!(buf.line_str(1), "bye");
+
+    // Directory
+    match Buffer::open_or_new(&tmp) {
+        Err(BufferError::IsDirectory(_)) => {},
+        other => panic!("expected IsDirectory, got {:?}", other),
+    }
+
+    std::fs::remove_file(&crlf_file).unwrap();
+}
+
+#[test]
+fn save_writes_atomically_preserves_crlf_and_errors_without_filename() {
+    let mut buf = Buffer::empty();
+    
+    // Unnamed buffer save(None) -> Err(BufferError::NoFileName) with Display == "E32: No file name"
+    match buf.save(None) {
+        Err(BufferError::NoFileName) => {
+            assert_eq!(format!("{}", BufferError::NoFileName), "E32: No file name");
+        },
+        other => panic!("expected NoFileName, got {:?}", other),
+    }
+
+    let tmp: PathBuf = std::env::temp_dir();
+    let empty_file = tmp.join(format!("vix_empty_{}", std::process::id()));
+    
+    // Empty buffer save(Some(&p)) -> writes 0 bytes
+    let info = buf.save(Some(&empty_file)).unwrap();
+    assert_eq!(info.bytes, 0);
+    assert_eq!(info.lines, 1);
+    assert_eq!(info.path, empty_file);
+    assert_eq!(std::fs::read(&empty_file).unwrap().len(), 0);
+
+    // LF buffer "hello\nworld" save -> disk bytes == b"hello\nworld\n"
+    let mut buf = Buffer::from_text("hello\nworld", Some(empty_file.clone()));
+    let info = buf.save(None).unwrap();
+    assert_eq!(info.lines, 2);
+    assert_eq!(info.bytes, 12);
+    assert_eq!(std::fs::read(&empty_file).unwrap(), b"hello\nworld\n");
+
+    // CRLF buffer loaded from "a\r\nb\r\n" -> save -> disk bytes == b"a\r\nb\r\n"
+    let crlf_file = tmp.join(format!("vix_crlf_save_{}", std::process::id()));
+    std::fs::write(&crlf_file, b"a\r\nb\r\n").unwrap();
+    let (mut buf, _) = Buffer::open_or_new(&crlf_file).unwrap();
+    buf.save(None).unwrap();
+    assert_eq!(std::fs::read(&crlf_file).unwrap(), b"a\r\nb\r\n");
+
+    // Save with path_override updates buf.path()
+    let new_file = tmp.join(format!("vix_new_{}", std::process::id()));
+    buf.save(Some(&new_file)).unwrap();
+    assert_eq!(buf.path(), Some(new_file.as_path()));
+
+    std::fs::remove_file(&empty_file).unwrap();
+    std::fs::remove_file(&crlf_file).unwrap();
+    std::fs::remove_file(&new_file).unwrap();
+}
+
+#[test]
+fn char_offset_and_rope_mutation_helpers_handle_unicode_and_eol() {
+    let mut buf = Buffer::from_text("a界👍\n  hi", None);
+    
+    assert_eq!(buf.char_idx_at(0, 0), 0);
+    assert_eq!(buf.char_idx_at(0, 1), 1);
+    assert_eq!(buf.char_idx_at(0, 2), 2);
+    assert_eq!(buf.char_idx_at(0, 3), 3); // EOL
+    assert_eq!(buf.char_idx_at(1, 0), 4);
+    
+    assert_eq!(buf.grapheme_char_range(0, 1), Some((1, 2))); // '界'
+    assert_eq!(buf.grapheme_char_range(0, 3), None); // Out of grapheme bounds on that line
+
+    assert_eq!(buf.line_first_non_blank_col(1), 2);
+    
+    buf.insert_chars(2, "X");
+    assert_eq!(buf.line_str(0), "a界X👍");
+    
+    buf.remove_chars(2, 3);
+    assert_eq!(buf.line_str(0), "a界👍");
+}
 
     #[test]
     fn trailing_newline_does_not_create_phantom_line() {
