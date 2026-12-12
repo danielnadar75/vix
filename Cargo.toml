@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vix-core",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ropey = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+unicode-segmentation = "1"
+unicode-width = "0.2"
