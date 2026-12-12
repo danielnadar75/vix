@@ -14,9 +14,23 @@ use crossterm::{
 
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
 
+fn restore_terminal() {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, EndSynchronizedUpdate);
+    if KITTY_ENABLED.load(Ordering::SeqCst) {
+        let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        stdout,
+        SetCursorStyle::DefaultUserShape,
+        Show,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
+}
+
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
-    kitty_enabled: bool,
     last_mode: Option<Mode>,
 }
 
@@ -41,17 +55,7 @@ impl TerminalGuard {
 
         let original_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |panic_info| {
-            let mut stdout = io::stdout();
-            if KITTY_ENABLED.load(Ordering::SeqCst) {
-                let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-            }
-            let _ = execute!(
-                stdout,
-                SetCursorStyle::DefaultUserShape,
-                Show,
-                LeaveAlternateScreen
-            );
-            let _ = disable_raw_mode();
+            restore_terminal();
             original_hook(panic_info);
         }));
 
@@ -60,7 +64,6 @@ impl TerminalGuard {
 
         Ok(Self {
             terminal,
-            kitty_enabled,
             last_mode: None,
         })
     }
@@ -92,17 +95,7 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let mut stdout = io::stdout();
-        if self.kitty_enabled {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(
-            stdout,
-            SetCursorStyle::DefaultUserShape,
-            Show,
-            LeaveAlternateScreen
-        );
-        let _ = disable_raw_mode();
+        restore_terminal();
     }
 }
 
