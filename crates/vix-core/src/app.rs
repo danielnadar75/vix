@@ -319,7 +319,22 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
-                Ok(ExCommand::GotoLine(_)) | Ok(ExCommand::Substitute { .. }) => {}
+                Ok(ExCommand::GotoLine(line)) => {
+                    return self.dispatch(Command::JumpToLine(line));
+                }
+                Ok(ExCommand::Substitute {
+                    range,
+                    pattern,
+                    replacement,
+                    global,
+                }) => {
+                    return self.dispatch(Command::Substitute {
+                        range,
+                        pattern,
+                        replacement,
+                        global,
+                    });
+                }
 
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
@@ -1553,7 +1568,9 @@ impl AppState {
                     let c = chars[i];
                     let mut is_num = false;
 
-                    if (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) || c.is_ascii_digit() {
+                    if (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+                        || c.is_ascii_digit()
+                    {
                         is_num = true;
                     }
 
@@ -1624,11 +1641,7 @@ impl AppState {
                         insert_ops: vec![],
                     });
 
-                    if self.search.highlighted {
-                        let q = self.search.query.clone();
-                        let w = self.search.whole_word;
-                        self.search.update_matches_with_options(&self.buffer, &q, w);
-                    }
+                    buffer_changed = true;
                 }
             }
             Command::Motion { motion, count } => {
@@ -4925,6 +4938,39 @@ mod task3_fix_tests {
             exact_col: false,
         });
         assert_eq!(app.message.as_ref().unwrap().text, "E20: Mark not set");
+    }
+
+    #[test]
+    fn test_execute_ex_goto_line_and_substitute() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("foo bar\nfoo bar\nfoo bar", None),
+            &Config::default(),
+        );
+
+        app.dispatch(Command::ExecuteExCommand("2".to_string()));
+        assert_eq!(app.cursor.line, 1);
+
+        app.dispatch(Command::ExecuteExCommand("%s/foo/bar/g".to_string()));
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "bar bar\nbar bar\nbar bar"
+        );
+
+        // Visual `:` -> push `"s/bar/baz/g"` -> `SubmitCommandLine`
+        app.cursor.line = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Line));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::EnterCommandMode);
+        assert_eq!(app.command_input, "'<,'>");
+        app.command_input.push_str("s/bar/baz/g");
+        app.dispatch(Command::SubmitCommandLine);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "baz baz\nbaz baz\nbar bar"
+        );
     }
 
     #[test]
