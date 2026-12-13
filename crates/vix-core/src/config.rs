@@ -3,17 +3,22 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub leader: char,
+    pub relative_number: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { leader: ' ' }
+        Self {
+            leader: ' ',
+            relative_number: false,
+        }
     }
 }
 
 #[derive(serde::Deserialize)]
 struct RawConfig {
     leader: Option<String>,
+    relative_number: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -72,7 +77,12 @@ impl Config {
             }
         };
 
-        Ok(Config { leader })
+        let relative_number = raw.relative_number.unwrap_or(false);
+
+        Ok(Config {
+            leader,
+            relative_number,
+        })
     }
 
     /// Load configuration from a specified file path.
@@ -144,6 +154,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_toml_accepts_relative_number() {
+        let config = Config::parse_toml(r#"relative_number = true"#).unwrap();
+        assert!(config.relative_number);
+        assert_eq!(config.leader, ' ');
+
+        let config2 = Config::parse_toml(r#"relative_number = false"#).unwrap();
+        assert!(!config2.relative_number);
+
+        let config3 = Config::parse_toml(
+            r#"leader = ","
+relative_number = true"#,
+        )
+        .unwrap();
+        assert!(config3.relative_number);
+        assert_eq!(config3.leader, ',');
+    }
+
+    #[test]
     fn load_from_path_returns_none_when_missing_and_some_when_present() {
         let missing_path = std::env::temp_dir().join("nonexistent-vix-config-file.toml");
         let missing = missing_path.as_path();
@@ -156,7 +184,13 @@ mod tests {
         let loaded = Config::load_from_path(&config_path).unwrap();
         let _ = std::fs::remove_file(&config_path);
 
-        assert_eq!(loaded, Some(Config { leader: ';' }));
+        assert_eq!(
+            loaded,
+            Some(Config {
+                leader: ';',
+                relative_number: false
+            })
+        );
     }
 
     #[test]

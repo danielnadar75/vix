@@ -15,6 +15,7 @@ pub enum Operator {
 pub enum VisualKind {
     Char,
     Line,
+    Block,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
@@ -242,6 +243,22 @@ pub enum Command {
         delta: isize,
         count: usize,
     },
+    SwapVisualAnchor,
+    ReselectVisual,
+    VisualBlockInsert {
+        append: bool,
+    },
+    PromptMoveLeft,
+    PromptMoveRight,
+    PromptMoveHome,
+    PromptMoveEnd,
+    PromptDelete,
+    PromptHistoryPrev,
+    PromptHistoryNext,
+    PromptComplete {
+        reverse: bool,
+    },
+    SetRelativeNumber(Option<bool>),
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -268,6 +285,7 @@ pub enum ExCommand {
         replacement: String,
         global: bool,
     },
+    SetRelativeNumber(Option<bool>),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -277,6 +295,7 @@ pub enum ExParseError {
     UnknownCommand(String),
     InvalidLineNumber(String),
     InvalidSubstitute(String),
+    UnknownOption(String),
 }
 
 impl std::fmt::Display for ExParseError {
@@ -285,6 +304,7 @@ impl std::fmt::Display for ExParseError {
             Self::UnknownCommand(cmd) => write!(f, "E492: Not a vix command: {cmd}"),
             Self::InvalidLineNumber(l) => write!(f, "Invalid line number: {}", l),
             Self::InvalidSubstitute(s) => write!(f, "Invalid substitute command: {}", s),
+            Self::UnknownOption(opt) => write!(f, "E518: Unknown option: {opt}"),
             Self::MissingArgument { command } => {
                 write!(f, "E471: Argument required: :{command} <path>")
             }
@@ -436,6 +456,18 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
+        "set" => {
+            if rest.is_empty() {
+                Err(ExParseError::UnknownOption("".to_string()))
+            } else {
+                match rest {
+                    "rnu" | "relativenumber" => Ok(ExCommand::SetRelativeNumber(Some(true))),
+                    "nornu" | "norelativenumber" => Ok(ExCommand::SetRelativeNumber(Some(false))),
+                    "rnu!" | "relativenumber!" => Ok(ExCommand::SetRelativeNumber(None)),
+                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                }
+            }
+        }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
@@ -516,6 +548,46 @@ mod tests {
         assert_eq!(
             parse_ex_command("noh extra").unwrap_err().to_string(),
             "E492: Not a vix command: noh extra"
+        );
+    }
+
+    #[test]
+    fn parse_ex_command_set_rnu() {
+        assert_eq!(
+            parse_ex_command("set rnu"),
+            Ok(ExCommand::SetRelativeNumber(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set relativenumber"),
+            Ok(ExCommand::SetRelativeNumber(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set nornu"),
+            Ok(ExCommand::SetRelativeNumber(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set norelativenumber"),
+            Ok(ExCommand::SetRelativeNumber(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set rnu!"),
+            Ok(ExCommand::SetRelativeNumber(None))
+        );
+        assert_eq!(
+            parse_ex_command("set relativenumber!"),
+            Ok(ExCommand::SetRelativeNumber(None))
+        );
+        assert_eq!(
+            parse_ex_command("set foo"),
+            Err(ExParseError::UnknownOption("foo".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("set "),
+            Err(ExParseError::UnknownOption("".to_string()))
+        );
+        assert_eq!(
+            ExParseError::UnknownOption("foo".to_string()).to_string(),
+            "E518: Unknown option: foo"
         );
     }
 
@@ -694,6 +766,7 @@ mod tests {
             Command::Quit { force: true },
             Command::EnterVisual(VisualKind::Char),
             Command::EnterVisual(VisualKind::Line),
+            Command::EnterVisual(VisualKind::Block),
             Command::ExitVisual,
             Command::EnterSearch(SearchDirection::Forward),
             Command::EnterSearch(SearchDirection::Backward),
@@ -727,6 +800,22 @@ mod tests {
                 delta: -1,
                 count: 2,
             },
+            Command::SwapVisualAnchor,
+            Command::ReselectVisual,
+            Command::VisualBlockInsert { append: true },
+            Command::VisualBlockInsert { append: false },
+            Command::PromptMoveLeft,
+            Command::PromptMoveRight,
+            Command::PromptMoveHome,
+            Command::PromptMoveEnd,
+            Command::PromptDelete,
+            Command::PromptHistoryPrev,
+            Command::PromptHistoryNext,
+            Command::PromptComplete { reverse: true },
+            Command::PromptComplete { reverse: false },
+            Command::SetRelativeNumber(Some(true)),
+            Command::SetRelativeNumber(Some(false)),
+            Command::SetRelativeNumber(None),
         ];
 
         for cmd in commands {
@@ -751,7 +840,7 @@ mod tests {
             assert_eq!(r, serde_json::from_str(&json).unwrap());
         }
 
-        let visual_kinds = vec![VisualKind::Char, VisualKind::Line];
+        let visual_kinds = vec![VisualKind::Char, VisualKind::Line, VisualKind::Block];
         for vk in visual_kinds {
             let json = serde_json::to_string(&vk).unwrap();
             assert_eq!(vk, serde_json::from_str(&json).unwrap());

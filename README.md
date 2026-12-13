@@ -1,0 +1,138 @@
+# vix — Vi eXpress
+
+A scratch-built Rust Vim-native TUI for the AI era. `vix` leverages the native Ghostty/Kitty Keyboard Protocol, features zero plugin sprawl, and uses a decoupled `vix-core` `serde` `Command` bus designed for future human–AI parity.
+
+## Quick Start
+
+```bash
+cargo build --release
+cargo run -- [file]
+# or
+./target/release/vix [file]
+```
+
+## Configuration (`~/.vixrc`)
+
+`vix` can be configured using a `~/.vixrc` file. Here is an example:
+
+```toml
+# Set leader key (e.g., " ", "<space>", ",")
+leader = "<space>"
+
+# Toggle relative line numbers (default is false)
+relative_number = true
+```
+
+## Workspace Architecture
+
+The workspace is organized into three decoupled crates:
+- **`vix-core`**: The pure engine. Contains the decoupled, TUI-independent state, command bus, and editing logic. All actions flow through `serde`-serializable `Command`s.
+- **`vix-tui`**: The ratatui-based TUI renderer. Translates the `vix-core` state into the terminal interface.
+- **`vix`**: The executable CLI entry point that wires `vix-core` and `vix-tui` together.
+
+## Supported Operations
+
+### Modes & Visual Theme
+| Mode | Appearance |
+|---|---|
+| **Normal** | Cyan status, standard block cursor |
+| **Insert** | Red status, bar cursor |
+| **Visual / V-Line / V-Block** | Blue status, blue selection bounds |
+| **Command / Search** | Amber status, bar cursor |
+
+### Motions
+| Category | Keys |
+|---|---|
+| **Basic** | `h` / `j` / `k` / `l` / arrows |
+| **Line Jumps** | `0` / `$` / `^` / `g_` |
+| **Words** | `w` / `b` / `e` / `ge` (and `W` / `B` / `E` for big words) |
+| **Paragraphs** | `{` / `}` |
+| **Viewport Align** | `H` (top) / `M` (mid) / `L` (bottom) / `zz` / `zt` / `zb` |
+| **File Jumps** | `gg` / `G` |
+| **Scroll** | `Ctrl+d` / `Ctrl+u` / `Ctrl+f` / `Ctrl+b` |
+| **Search/Find** | `f` / `F` / `t` / `T` + `;` / `,` |
+| **Brackets** | `%` |
+| **Lists & Marks** | `Ctrl+o` / `Ctrl+i` (jump list), `m<a-z>` / `'<a-z>` / `` `<a-z> `` (marks) |
+
+### Text Objects
+| Object | Keys |
+|---|---|
+| **Words** | `iw` / `aw`, `iW` / `aW` |
+| **Quotes** | `i"` / `a"`, `i'` / `a'`, `` i` `` / `` a` `` |
+| **Brackets** | `i(` / `)` / `b` & `a(` / `)` / `b` |
+| **Square Brackets** | `i[` / `]` & `a[` / `]` |
+| **Curly Braces** | `i{` / `}` / `B` & `a{` / `}` / `B` |
+
+### Operators & Composable Grammar
+Format: `[count][register][operator][motion|text-object]`
+| Operator | Action |
+|---|---|
+| `d` | Delete / Cut |
+| `c` | Change |
+| `y` | Yank / Copy |
+| `>` / `<` | Indent / Dedent |
+| `>>` / `<<` | Line Indent / Dedent |
+| `.` | Dot-repeat |
+
+### Insert & Quick Edits
+| Key | Action |
+|---|---|
+| `i` / `a` / `I` / `A` / `o` / `O` | Insert modes (with auto-indent on `Enter` / `o` / `O`) |
+| `x` | Delete char under cursor |
+| `dd` / `D` / `C` / `Y` / `s` / `S` | Line-based or rest-of-line quick edits |
+| `~` / `r<char>` / `J` | Toggle case / Replace char / Join lines |
+| `p` / `P` | Paste (charwise, linewise, or blockwise) |
+| `Ctrl+a` / `Ctrl+x` | Increment / Decrement numbers |
+| `u` / `Ctrl+r` | Undo / Redo |
+
+### Visual Modes
+| Key | Action |
+|---|---|
+| `v` | Visual Character |
+| `V` | Visual Line |
+| `Ctrl+v` | Visual Block |
+| *Inside Visual* | `d` / `x` / `y` / `c` / `I` / `A` / `~` / `r` / `>` / `<` / `:` |
+| `o` | Swap anchor / cursor |
+| `gv` | Reselect previous visual selection |
+
+### Registers & Clipboard
+| Register | Name / Content |
+|---|---|
+| `""` | Unnamed register |
+| `"a`–`"z` | Named registers |
+| `"A`–`"Z` | Append to named register |
+| `"+` | OSC 52 System clipboard (native Ghostty/Kitty integration) |
+
+### Search & Substitute
+| Command | Action |
+|---|---|
+| `/` / `?` | Search forward / backward |
+| `*` / `#` | Whole-word search under cursor |
+| `n` / `N` | Next / Previous match |
+| `:noh` | Clear search highlights |
+| `:s/old/new/[g]` | Substitute on current line |
+| `:%s/old/new/[g]` | Substitute across file |
+| `:'<,'>s/old/new/[g]` | Substitute in visual selection |
+*(Note: Search matching currently uses literal string matching, not Regex.)*
+
+### Ex Commands & Prompt Editing
+| Command | Action |
+|---|---|
+| `:e <file>` / `:e!` | Edit / Reload |
+| `:w` / `:wq` / `:x` | Write / Write & Quit |
+| `:q` / `:q!` | Quit / Force Quit |
+| `:<line>` | Jump to line |
+| `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
+| **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
+| **History** | `Up` / `Down` (separate histories for search and command) |
+| **Autocomplete** | `Tab` / `Shift+Tab` file path autocomplete for `:e` / `:w` / `:wq` |
+
+## Not Yet Supported / Upcoming Roadmap
+
+The following standard Vim features are **not** supported yet:
+- Regex search & substitute (currently literal strings)
+- Macros (`q` / `@`), folding, soft word wrap, mouse support
+- Multi-buffer & split panes (`:sp`, `:vsp`, `Ctrl+h/j/k/l`, fuzzy picker `<leader>ff`) — **Milestone 5**
+- Lightweight opt-in Tree-sitter syntax highlighting — **Milestone 6**
+- Built-in file tree, Git diff review & agent panels — **Milestone 7**
+- Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

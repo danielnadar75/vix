@@ -1,0 +1,355 @@
+use std::fs;
+use std::path::Path;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Debug, Clone)]
+pub struct PromptState {
+    input: String,
+    cursor: usize,
+    history: Vec<String>,
+    history_idx: usize,
+    draft: String,
+}
+
+impl Default for PromptState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PromptState {
+    pub fn new() -> Self {
+        Self {
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: 0,
+            draft: String::new(),
+        }
+    }
+
+    pub fn open(&mut self, initial: &str) {
+        self.input = initial.to_string();
+        self.cursor = self.input.graphemes(true).count();
+        self.history_idx = self.history.len();
+        self.draft.clear();
+    }
+
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn push_char(&mut self, c: char) {
+        let mut graphemes: Vec<&str> = self.input.graphemes(true).collect();
+        let c_str = c.to_string();
+        graphemes.insert(self.cursor, &c_str);
+        self.input = graphemes.join("");
+        self.cursor += 1;
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if self.input.is_empty() {
+            return false;
+        }
+        if self.cursor == 0 {
+            return true;
+        }
+        let mut graphemes: Vec<&str> = self.input.graphemes(true).collect();
+        graphemes.remove(self.cursor - 1);
+        self.input = graphemes.join("");
+        self.cursor -= 1;
+        true
+    }
+
+    pub fn delete(&mut self) {
+        let mut graphemes: Vec<&str> = self.input.graphemes(true).collect();
+        if self.cursor < graphemes.len() {
+            graphemes.remove(self.cursor);
+            self.input = graphemes.join("");
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let count = self.input.graphemes(true).count();
+        if self.cursor < count {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.input.graphemes(true).count();
+    }
+
+    pub fn set_input_end(&mut self, s: &str) {
+        self.input = s.to_string();
+        self.cursor = self.input.graphemes(true).count();
+    }
+
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+    }
+
+    pub fn cursor_display_width(&self) -> usize {
+        self.input
+            .graphemes(true)
+            .take(self.cursor)
+            .map(|g| g.width())
+            .sum()
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        if self.history_idx == self.history.len() {
+            self.draft = self.input.clone();
+        }
+        if self.history_idx > 0 {
+            self.history_idx -= 1;
+            self.set_input_end(&self.history[self.history_idx].clone());
+        }
+    }
+
+    pub fn history_next(&mut self) {
+        if self.history_idx < self.history.len() {
+            self.history_idx += 1;
+            if self.history_idx == self.history.len() {
+                self.set_input_end(&self.draft.clone());
+            } else {
+                self.set_input_end(&self.history[self.history_idx].clone());
+            }
+        }
+    }
+
+    pub fn submit(&mut self) -> String {
+        let res = self.input.clone();
+        if !res.is_empty() && (self.history.is_empty() || self.history.last().unwrap() != &res) {
+            self.history.push(res.clone());
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+        }
+        self.clear_input();
+        self.history_idx = self.history.len();
+        self.draft.clear();
+        res
+    }
+}
+
+pub fn complete_ex_path(input: &str) -> Option<Vec<String>> {
+    let mut parts = input.splitn(2, ' ');
+    let cmd = parts.next()?;
+
+    let is_valid_cmd = matches!(cmd, "e" | "e!" | "edit" | "edit!" | "w" | "write" | "wq");
+
+    if !is_valid_cmd || input.len() == cmd.len() {
+        return None;
+    }
+
+    let space_len = input[cmd.len()..].chars().take_while(|c| *c == ' ').count();
+    let prefix_len = cmd.len() + space_len;
+    if space_len == 0 {
+        return None;
+    }
+
+    let cmd_prefix = &input[..prefix_len];
+    let path_fragment = &input[prefix_len..];
+
+    let mut dir_to_scan;
+    let file_prefix;
+    let display_prefix;
+
+    if path_fragment == "~" {
+        dir_to_scan = std::env::var("HOME").unwrap_or_default();
+        file_prefix = String::new();
+        display_prefix = "~/".to_string();
+    } else if let Some(stripped) = path_fragment.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if let Some(last_slash) = stripped.rfind('/') {
+            let dir_part = &stripped[..last_slash];
+            dir_to_scan = format!("{}/{}", home, dir_part);
+            file_prefix = stripped[last_slash + 1..].to_string();
+            display_prefix = format!("~/{}/", dir_part);
+        } else {
+            dir_to_scan = home;
+            file_prefix = stripped.to_string();
+            display_prefix = "~/".to_string();
+        }
+    } else if let Some(last_slash) = path_fragment.rfind('/') {
+        dir_to_scan = path_fragment[..last_slash].to_string();
+        if dir_to_scan.is_empty() {
+            dir_to_scan = "/".to_string();
+        }
+        file_prefix = path_fragment[last_slash + 1..].to_string();
+        display_prefix = format!("{}/", &path_fragment[..last_slash]);
+    } else {
+        dir_to_scan = ".".to_string();
+        file_prefix = path_fragment.to_string();
+        display_prefix = "".to_string();
+    }
+
+    if dir_to_scan.is_empty() {
+        dir_to_scan = ".".to_string();
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(entries) = fs::read_dir(Path::new(&dir_to_scan)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') && !file_prefix.starts_with('.') {
+                continue;
+            }
+            if name.starts_with(&file_prefix) {
+                let is_dir = entry.path().is_dir();
+                let suffix = if is_dir { "/" } else { "" };
+                candidates.push(format!(
+                    "{}{}{}{}",
+                    cmd_prefix, display_prefix, name, suffix
+                ));
+            }
+        }
+    }
+
+    candidates.sort();
+    Some(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_prompt_state_basic() {
+        let mut state = PromptState::new();
+        state.open("hello");
+        assert_eq!(state.input(), "hello");
+        assert_eq!(state.cursor(), 5);
+
+        state.move_left();
+        assert_eq!(state.cursor(), 4);
+        state.push_char('a');
+        assert_eq!(state.input(), "hellao");
+        assert_eq!(state.cursor(), 5);
+
+        assert!(state.backspace());
+        assert_eq!(state.input(), "hello");
+        assert_eq!(state.cursor(), 4);
+
+        state.delete();
+        assert_eq!(state.input(), "hell");
+        assert_eq!(state.cursor(), 4);
+
+        state.move_home();
+        assert_eq!(state.cursor(), 0);
+        state.delete();
+        assert_eq!(state.input(), "ell");
+    }
+
+    #[test]
+    fn test_prompt_state_unicode() {
+        let mut state = PromptState::new();
+        state.open("a界👍b");
+        assert_eq!(state.cursor(), 4);
+        assert_eq!(state.cursor_display_width(), 1 + 2 + 2 + 1); // a=1, 界=2, 👍=2, b=1
+
+        state.move_left();
+        assert_eq!(state.cursor(), 3);
+        assert_eq!(state.cursor_display_width(), 5);
+        state.delete();
+        assert_eq!(state.input(), "a界👍");
+
+        state.move_left();
+        assert_eq!(state.cursor(), 2);
+        assert!(state.backspace());
+        assert_eq!(state.input(), "a👍");
+        assert_eq!(state.cursor(), 1);
+    }
+
+    #[test]
+    fn test_prompt_state_history() {
+        let mut state = PromptState::new();
+        state.open("a");
+        state.submit();
+        state.open("b");
+        state.submit();
+
+        state.open("draft");
+        state.history_prev();
+        assert_eq!(state.input(), "b");
+        state.history_prev();
+        assert_eq!(state.input(), "a");
+        state.history_prev(); // doesn't go before 0
+        assert_eq!(state.input(), "a");
+
+        state.history_next();
+        assert_eq!(state.input(), "b");
+        state.history_next();
+        assert_eq!(state.input(), "draft");
+        state.history_next(); // doesn't go past draft
+        assert_eq!(state.input(), "draft");
+    }
+
+    #[test]
+    fn test_prompt_state_empty_backspace() {
+        let mut state = PromptState::new();
+        assert!(!state.backspace()); // empty -> false
+        state.push_char('a');
+        state.move_left();
+        assert!(state.backspace()); // no-op but true
+        assert_eq!(state.input(), "a");
+    }
+
+    #[test]
+    fn test_complete_ex_path() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let path = std::env::temp_dir().join(format!("vix_test_complete_{}", timestamp));
+        fs::create_dir_all(&path).unwrap();
+
+        fs::File::create(path.join("file1.txt")).unwrap();
+        fs::File::create(path.join("file2.rs")).unwrap();
+        fs::create_dir(path.join("src")).unwrap();
+        fs::File::create(path.join(".hidden")).unwrap();
+
+        // Temporarily change current dir for test
+        let old_pwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&path).unwrap();
+
+        let c = complete_ex_path("e f").unwrap();
+        assert_eq!(c, vec!["e file1.txt", "e file2.rs"]);
+
+        let c = complete_ex_path("edit  f").unwrap();
+        assert_eq!(c, vec!["edit  file1.txt", "edit  file2.rs"]);
+
+        let c = complete_ex_path("e s").unwrap();
+        assert_eq!(c, vec!["e src/"]);
+
+        let c = complete_ex_path("e .").unwrap();
+        assert!(c.contains(&"e .hidden".to_string()));
+
+        let c = complete_ex_path("set f");
+        assert_eq!(c, None);
+
+        std::env::set_current_dir(old_pwd).unwrap();
+        fs::remove_dir_all(&path).unwrap();
+    }
+}

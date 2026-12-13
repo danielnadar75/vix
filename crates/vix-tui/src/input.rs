@@ -36,6 +36,9 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                 crossterm::event::KeyCode::Backspace => KeyCode::Backspace,
                 crossterm::event::KeyCode::Delete => KeyCode::Delete,
                 crossterm::event::KeyCode::Tab => KeyCode::Tab,
+                crossterm::event::KeyCode::BackTab => KeyCode::BackTab,
+                crossterm::event::KeyCode::Home => KeyCode::Home,
+                crossterm::event::KeyCode::End => KeyCode::End,
                 crossterm::event::KeyCode::Left => KeyCode::Left,
                 crossterm::event::KeyCode::Right => KeyCode::Right,
                 crossterm::event::KeyCode::Up => KeyCode::Up,
@@ -107,6 +110,29 @@ mod tests {
                 width: 120,
                 height: 40
             })
+        );
+
+        // Test Home, End, BackTab
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Home,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::Home)))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::End,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::End)))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::BackTab,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::BackTab)))
         );
     }
 }

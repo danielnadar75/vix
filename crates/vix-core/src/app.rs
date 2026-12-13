@@ -1,4 +1,5 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
+use crate::prompt::{PromptState, complete_ex_path};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
     KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
@@ -58,12 +59,39 @@ pub struct JumpList {
     pub index: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastVisual {
+    pub kind: VisualKind,
+    pub anchor: (usize, usize),
+    pub cursor: (usize, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockInsertState {
+    pub min_line: usize,
+    pub max_line: usize,
+    pub target_col: usize,
+    pub append: bool,
+    pub is_change: bool,
+    pub typed: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionState {
+    pub candidates: Vec<String>,
+    pub index: usize,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
     pub viewport: Viewport,
     pub mode: Mode,
-    pub command_input: String,
+    pub command_prompt: PromptState,
+    pub search_prompt: PromptState,
+    pub completion: Option<CompletionState>,
+    pub relative_number: bool,
+    pub has_ever_edited: bool,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -76,6 +104,8 @@ pub struct AppState {
     pub recording_insert: Option<RecordedEdit>,
     pub replaying_dot: bool,
     pub last_visual_lines: Option<(usize, usize)>,
+    pub last_visual: Option<LastVisual>,
+    pub block_insert: Option<BlockInsertState>,
     pub jump_list: JumpList,
     pub marks: std::collections::HashMap<char, (usize, usize)>,
 }
@@ -91,7 +121,11 @@ impl AppState {
             cursor: Cursor::default(),
             viewport: Viewport::default(),
             mode: Mode::Normal,
-            command_input: String::new(),
+            command_prompt: PromptState::new(),
+            search_prompt: PromptState::new(),
+            completion: None,
+            relative_number: config.relative_number,
+            has_ever_edited: false,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -104,6 +138,8 @@ impl AppState {
             recording_insert: None,
             replaying_dot: false,
             last_visual_lines: None,
+            last_visual: None,
+            block_insert: None,
             jump_list: JumpList::default(),
             marks: std::collections::HashMap::new(),
         }
@@ -119,6 +155,52 @@ impl AppState {
             self.jump_list.entries.remove(0);
         }
         self.jump_list.index = self.jump_list.entries.len();
+    }
+    pub fn prompt_cursor_display_width(&self) -> usize {
+        match self.mode {
+            Mode::Command => self.command_prompt.cursor_display_width(),
+            Mode::Search => self.search_prompt.cursor_display_width(),
+            _ => 0,
+        }
+    }
+
+    pub fn refresh_search_preview(&mut self) {
+        self.search.input = self.search_prompt.input().to_string();
+        let q = self.search.input.clone();
+        if q.is_empty() {
+            self.search.matches.clear();
+            self.search.current_match = None;
+            self.cursor.line = self.search.pre_search_cursor.line;
+            self.cursor.col = self.search.pre_search_cursor.col;
+        } else {
+            self.search.update_matches(&self.buffer, &q);
+            if !self.search.matches.is_empty() {
+                if let Some(jump) = self.search.find_from(
+                    self.search.pre_search_cursor.line,
+                    self.search.pre_search_cursor.col,
+                    self.search.direction,
+                    true,
+                ) {
+                    self.search.current_match = Some(jump.match_idx);
+                    self.cursor.line = jump.line;
+                    self.cursor.col = jump.col;
+                }
+            } else {
+                self.search.current_match = None;
+                self.cursor.line = self.search.pre_search_cursor.line;
+                self.cursor.col = self.search.pre_search_cursor.col;
+            }
+        }
+        self.update_desired_display_col();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn show_welcome(&self) -> bool {
+        self.mode == Mode::Normal
+            && !self.has_ever_edited
+            && self.buffer.path().is_none()
+            && self.buffer.line_count() == 1
+            && self.buffer.line_str(0).is_empty()
     }
 
     pub fn set_message(&mut self, kind: MessageKind, text: impl Into<String>) {
@@ -155,6 +237,7 @@ impl AppState {
                     });
                 }
                 Command::Move { .. } if self.mode == Mode::Insert => {
+                    self.block_insert = None;
                     if let Some(ref mut rec) = self.recording_insert {
                         // reset to a fresh burst
                         *rec = RecordedEdit {
@@ -176,23 +259,30 @@ impl AppState {
                     }
                 }
                 Command::ExitInsertMode => {
+                    let was_block_insert = self.block_insert.is_some();
                     if let Some(rec) = self.recording_insert.take() {
-                        // "if nothing is typed after the arrow before Esc, do NOT overwrite prior last_edit"
                         let is_fresh_reset = matches!(
                             rec.initial,
                             Command::EnterInsertMode(crate::InsertPosition::BeforeCursor)
                         );
-                        if !(is_fresh_reset && rec.insert_ops.is_empty()) {
+                        if !was_block_insert && !(is_fresh_reset && rec.insert_ops.is_empty()) {
                             self.last_edit = Some(rec);
                         }
                     }
                 }
                 Command::DeleteCharUnderCursor { .. }
-                | Command::ApplyOperator { .. }
                 | Command::Paste { .. }
                 | Command::ToggleCase { .. }
                 | Command::ReplaceChar { .. }
                 | Command::JoinLines { .. } => {
+                    if self.mode != Mode::VisualBlock {
+                        self.last_edit = Some(RecordedEdit {
+                            initial: command.clone(),
+                            insert_ops: vec![],
+                        });
+                    }
+                }
+                Command::ApplyOperator { .. } if self.mode != Mode::VisualBlock => {
                     self.last_edit = Some(RecordedEdit {
                         initial: command.clone(),
                         insert_ops: vec![],
@@ -219,6 +309,7 @@ impl AppState {
             | Command::Undo
             | Command::Redo => {
                 buffer_changed = true;
+                self.has_ever_edited = true;
             }
             _ => {}
         }
@@ -276,7 +367,10 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::EnterCommandMode => {
-                if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     if let Some(anchor) = self.visual_anchor {
                         let mut start = anchor.0;
                         let mut end = self.cursor.line;
@@ -284,34 +378,42 @@ impl AppState {
                             std::mem::swap(&mut start, &mut end);
                         }
                         self.last_visual_lines = Some((start, end));
-                        self.command_input = "'<,'>".to_string();
-                        self.visual_anchor = None;
+                        self.command_prompt.open("'<,'>");
                     }
+                    self.dispatch(Command::ExitVisual);
+                    self.mode = Mode::Command;
+                    self.completion = None;
                 } else {
-                    self.command_input.clear();
+                    self.command_prompt.open("");
+                    self.mode = Mode::Command;
+                    self.completion = None;
                 }
-                self.mode = Mode::Command;
             }
             Command::CancelCommandMode => {
                 self.mode = Mode::Normal;
-                self.command_input.clear();
+                self.command_prompt.clear_input();
+                self.completion = None;
             }
             Command::CommandPushChar(c) => {
-                self.command_input.push(c);
+                self.command_prompt.push_char(c);
+                self.completion = None;
             }
             Command::CommandBackspace => {
-                if self.command_input.is_empty() {
+                if !self.command_prompt.backspace() {
                     self.mode = Mode::Normal;
-                } else {
-                    self.command_input.pop();
                 }
+                self.completion = None;
             }
             Command::SubmitCommandLine => {
-                let input = std::mem::take(&mut self.command_input);
+                let input = self.command_prompt.submit();
                 self.mode = Mode::Normal;
+                self.completion = None;
                 return self.dispatch(Command::ExecuteExCommand(input));
             }
             Command::ExecuteExCommand(line) => match parse_ex_command(&line) {
+                Ok(ExCommand::SetRelativeNumber(val)) => {
+                    return self.dispatch(Command::SetRelativeNumber(val));
+                }
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
                 }
@@ -369,8 +471,11 @@ impl AppState {
                         self.viewport.left_col = 0;
                         self.search = SearchState::default();
                         self.last_visual_lines = None;
+                        self.last_visual = None;
+                        self.block_insert = None;
                         self.marks.clear();
                         self.jump_list = JumpList::default();
+                        self.has_ever_edited = true;
                         if is_new {
                             self.set_message(
                                 MessageKind::Info,
@@ -407,6 +512,8 @@ impl AppState {
                         self.viewport.left_col = 0;
                         self.search = SearchState::default();
                         self.last_visual_lines = None;
+                        self.last_visual = None;
+                        self.block_insert = None;
                         self.marks.clear();
                         self.jump_list = JumpList::default();
                         if is_new {
@@ -471,6 +578,7 @@ impl AppState {
                 }
             }
             Command::EnterInsertMode(pos) => {
+                self.has_ever_edited = true;
                 self.key_mapper.clear_pending();
                 let before = self.cursor.clone();
                 self.history.begin_group(before.clone());
@@ -528,6 +636,30 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::ExitInsertMode => {
+                if let Some(bi) = self.block_insert.take()
+                    && !bi.typed.is_empty()
+                {
+                    for line in (bi.min_line + 1..=bi.max_line).rev() {
+                        let line_len = self.buffer.line_grapheme_count(line);
+                        if !bi.append
+                            && !bi.is_change
+                            && bi.target_col > 0
+                            && line_len < bi.target_col
+                        {
+                            continue;
+                        }
+                        let col = bi.target_col.min(line_len);
+                        let char_idx = self.buffer.char_idx_at(line, col);
+                        let edit = EditOp::Insert {
+                            char_idx,
+                            text: bi.typed.clone(),
+                        };
+                        self.buffer.apply_edit(&edit);
+                        self.history
+                            .record_op(edit, self.cursor.clone(), self.cursor.clone());
+                        buffer_changed = true;
+                    }
+                }
                 self.mode = Mode::Normal;
                 let max_col = self.max_col_for_mode(self.cursor.line);
                 self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
@@ -536,6 +668,9 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::InsertChar(c) => {
+                if let Some(bi) = &mut self.block_insert {
+                    bi.typed.push(c);
+                }
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                 let text = c.to_string();
                 let before = self.cursor.clone();
@@ -555,6 +690,7 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::InsertNewline => {
+                self.block_insert = None;
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
 
                 let line_str = self.buffer.line_str(self.cursor.line);
@@ -578,6 +714,9 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::InsertTab => {
+                if let Some(bi) = &mut self.block_insert {
+                    bi.typed.push('\t');
+                }
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                 let text = "    ".to_string();
                 let before = self.cursor.clone();
@@ -592,6 +731,11 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::Backspace => {
+                if let Some(bi) = &mut self.block_insert
+                    && bi.typed.pop().is_none()
+                {
+                    self.block_insert = None;
+                }
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                 if char_idx > 0 {
                     let before = self.cursor.clone();
@@ -642,6 +786,9 @@ impl AppState {
                 }
             }
             Command::DeleteCharForward | Command::DeleteCharUnderCursor { .. } => {
+                if self.mode == Mode::Insert {
+                    self.block_insert = None;
+                }
                 let (c, reg) = match command {
                     Command::DeleteCharUnderCursor { count, register } => (count.max(1), register),
                     _ => (1, None),
@@ -695,13 +842,49 @@ impl AppState {
                 self.apply_paste(before, count, register);
             }
             Command::EnterVisual(kind) => {
-                self.mode = match kind {
-                    VisualKind::Char => Mode::Visual,
-                    VisualKind::Line => Mode::VisualLine,
-                };
-                self.visual_anchor = Some((self.cursor.line, self.cursor.col));
+                if self.mode == Mode::VisualBlock && matches!(kind, VisualKind::Block) {
+                    self.last_visual = Some(LastVisual {
+                        kind: VisualKind::Block,
+                        anchor: self
+                            .visual_anchor
+                            .unwrap_or((self.cursor.line, self.cursor.col)),
+                        cursor: (self.cursor.line, self.cursor.col),
+                    });
+                    self.mode = Mode::Normal;
+                    self.visual_anchor = None;
+                } else {
+                    let target_mode = match kind {
+                        VisualKind::Char => Mode::Visual,
+                        VisualKind::Line => Mode::VisualLine,
+                        VisualKind::Block => Mode::VisualBlock,
+                    };
+                    if !matches!(
+                        self.mode,
+                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                    ) {
+                        self.visual_anchor = Some((self.cursor.line, self.cursor.col));
+                    }
+                    self.mode = target_mode;
+                }
             }
             Command::ExitVisual => {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
+                    self.last_visual = Some(LastVisual {
+                        kind: match self.mode {
+                            Mode::Visual => VisualKind::Char,
+                            Mode::VisualLine => VisualKind::Line,
+                            Mode::VisualBlock => VisualKind::Block,
+                            _ => VisualKind::Char,
+                        },
+                        anchor: self
+                            .visual_anchor
+                            .unwrap_or((self.cursor.line, self.cursor.col)),
+                        cursor: (self.cursor.line, self.cursor.col),
+                    });
+                }
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
@@ -714,7 +897,8 @@ impl AppState {
                 self.mode = Mode::Search;
             }
             Command::SearchPushChar(c) => {
-                self.search.input.push(c);
+                self.search_prompt.push_char(c);
+                self.search.input = self.search_prompt.input().to_string();
                 let q = self.search.input.clone();
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.matches.is_empty() {
@@ -737,11 +921,11 @@ impl AppState {
                 }
             }
             Command::SearchBackspace => {
-                if self.search.input.is_empty() {
+                if !self.search_prompt.backspace() {
                     // Route through exact same cancellation logic
                     return self.dispatch(Command::CancelSearch);
                 } else {
-                    self.search.input.pop();
+                    self.search.input = self.search_prompt.input().to_string();
                     let q = self.search.input.clone();
                     self.search.update_matches(&self.buffer, &q);
                     if !self.search.matches.is_empty() {
@@ -766,6 +950,8 @@ impl AppState {
                 }
             }
             Command::CancelSearch => {
+                self.search_prompt.clear_input();
+                self.search.input.clear();
                 self.mode = Mode::Normal;
                 self.cursor = self.search.pre_search_cursor.clone();
                 // Restore the matches for the confirmed query
@@ -793,11 +979,13 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::SubmitSearch => {
+                let query = self.search_prompt.submit();
+                self.search.input.clear();
                 self.mode = Mode::Normal;
-                if self.search.input.is_empty() {
+                if query.is_empty() {
                     // reuse query
                 } else {
-                    self.search.query = self.search.input.clone();
+                    self.search.query = query;
                 }
 
                 let q = self.search.query.clone();
@@ -881,6 +1069,97 @@ impl AppState {
                     }
                 }
             }
+            Command::SetRelativeNumber(val) => {
+                if let Some(b) = val {
+                    self.relative_number = b;
+                } else {
+                    self.relative_number = !self.relative_number;
+                }
+            }
+            Command::PromptMoveLeft => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_left();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_left();
+                }
+            }
+            Command::PromptMoveRight => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_right();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_right();
+                }
+            }
+            Command::PromptMoveHome => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_home();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_home();
+                }
+            }
+            Command::PromptMoveEnd => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_end();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_end();
+                }
+            }
+            Command::PromptDelete => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.delete();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.delete();
+                    self.refresh_search_preview();
+                }
+            }
+            Command::PromptHistoryPrev => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.history_prev();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.history_prev();
+                    self.refresh_search_preview();
+                }
+            }
+            Command::PromptHistoryNext => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.history_next();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.history_next();
+                    self.refresh_search_preview();
+                }
+            }
+            Command::PromptComplete { reverse } => {
+                if self.mode == Mode::Command {
+                    if let Some(ref mut comp) = self.completion {
+                        if !comp.candidates.is_empty() {
+                            if reverse {
+                                comp.index = (comp.index + comp.candidates.len() - 1)
+                                    % comp.candidates.len();
+                            } else {
+                                comp.index = (comp.index + 1) % comp.candidates.len();
+                            }
+                            self.command_prompt
+                                .set_input_end(&comp.candidates[comp.index].clone());
+                        }
+                    } else if let Some(candidates) = complete_ex_path(self.command_prompt.input())
+                        && !candidates.is_empty()
+                    {
+                        let idx = if reverse { candidates.len() - 1 } else { 0 };
+                        self.command_prompt.set_input_end(&candidates[idx].clone());
+                        self.completion = Some(CompletionState {
+                            candidates,
+                            index: idx,
+                        });
+                    }
+                }
+            }
             Command::ClearSearchHighlight => {
                 self.search.highlighted = false;
                 self.search.recompute_confirmed(&self.buffer);
@@ -931,7 +1210,10 @@ impl AppState {
                         self.cursor.col = end_col.min(self.max_col_for_mode(self.cursor.line));
                         self.update_desired_display_col();
                     }
-                } else if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
+                } else if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let mut ops = Vec::new();
                     let before_cursor = self.cursor.clone();
                     for line_idx in (0..self.buffer.line_count()).rev() {
@@ -972,48 +1254,122 @@ impl AppState {
                         self.history
                             .record_op(op, before_cursor.clone(), before_cursor.clone());
                     }
+
+                    let mut final_cursor = self.cursor.clone();
+                    if self.mode == Mode::VisualBlock
+                        && let Some((min_line, _, min_col, _)) = self.visual_block_bounds()
+                    {
+                        final_cursor.line = min_line;
+                        final_cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                        final_cursor.desired_display_col = self
+                            .buffer
+                            .display_col_for_grapheme(final_cursor.line, final_cursor.col);
+                    }
+
                     self.history.commit_group(self.cursor.clone());
                     self.dispatch(Command::ExitVisual);
+
+                    if final_cursor != self.cursor {
+                        self.cursor = final_cursor;
+                    }
                 }
             }
             Command::ReplaceChar { ch, count } => {
                 let count = count.max(1);
-                let len = self.buffer.line_grapheme_count(self.cursor.line);
-                if self.cursor.col + count <= len {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let mut ops = Vec::new();
-                    let mut char_idxs = Vec::new();
-                    for i in 0..count {
-                        char_idxs.push(
-                            self.buffer
-                                .char_idx_at(self.cursor.line, self.cursor.col + i),
-                        );
+                    let before_cursor = self.cursor.clone();
+                    for line_idx in (0..self.buffer.line_count()).rev() {
+                        if let Some((start_col, end_col)) =
+                            self.visual_selection_line_range(line_idx)
+                        {
+                            for current_col in (start_col..end_col).rev() {
+                                if let Some((start_char, end_char)) =
+                                    self.buffer.grapheme_char_range(line_idx, current_col)
+                                {
+                                    let old_c =
+                                        self.buffer.slice_chars(start_char, end_char).to_string();
+                                    ops.push(EditOp::Delete {
+                                        char_idx: start_char,
+                                        text: old_c,
+                                    });
+                                    ops.push(EditOp::Insert {
+                                        char_idx: start_char,
+                                        text: ch.to_string(),
+                                    });
+                                }
+                            }
+                        }
                     }
-                    for &ch_idx in char_idxs.iter().rev() {
-                        let old_c = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
-                        let op_del = EditOp::Delete {
-                            char_idx: ch_idx,
-                            text: old_c,
-                        };
-                        let op_ins = EditOp::Insert {
-                            char_idx: ch_idx,
-                            text: ch.to_string(),
-                        };
-                        self.buffer.apply_edit(&op_del);
-                        self.buffer.apply_edit(&op_ins);
-                        ops.push(op_ins);
-                        ops.push(op_del);
-                    }
-                    ops.reverse();
-                    let cursor_before = self.cursor.clone();
-                    self.history.begin_group(cursor_before.clone());
+                    self.history.begin_group(before_cursor.clone());
                     for op in ops {
+                        self.buffer.apply_edit(&op);
                         self.history
-                            .record_op(op, cursor_before.clone(), cursor_before.clone());
+                            .record_op(op, before_cursor.clone(), before_cursor.clone());
                     }
+
+                    let mut final_cursor = self.cursor.clone();
+                    if self.mode == Mode::VisualBlock
+                        && let Some((min_line, _, min_col, _)) = self.visual_block_bounds()
+                    {
+                        final_cursor.line = min_line;
+                        final_cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                        final_cursor.desired_display_col = self
+                            .buffer
+                            .display_col_for_grapheme(final_cursor.line, final_cursor.col);
+                    }
+
                     self.history.commit_group(self.cursor.clone());
-                    self.cursor.col += count - 1;
-                    self.cursor.col = self.cursor.col.min(self.max_col_for_mode(self.cursor.line));
-                    self.update_desired_display_col();
+                    self.dispatch(Command::ExitVisual);
+
+                    if final_cursor != self.cursor {
+                        self.cursor = final_cursor;
+                    }
+                } else {
+                    let len = self.buffer.line_grapheme_count(self.cursor.line);
+                    if self.cursor.col + count <= len {
+                        let mut ops = Vec::new();
+                        let mut char_idxs = Vec::new();
+                        for i in 0..count {
+                            char_idxs.push(
+                                self.buffer
+                                    .char_idx_at(self.cursor.line, self.cursor.col + i),
+                            );
+                        }
+                        for &ch_idx in char_idxs.iter().rev() {
+                            let old_c = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
+                            let op_del = EditOp::Delete {
+                                char_idx: ch_idx,
+                                text: old_c,
+                            };
+                            let op_ins = EditOp::Insert {
+                                char_idx: ch_idx,
+                                text: ch.to_string(),
+                            };
+                            self.buffer.apply_edit(&op_del);
+                            self.buffer.apply_edit(&op_ins);
+                            ops.push(op_ins);
+                            ops.push(op_del);
+                        }
+                        ops.reverse();
+                        let cursor_before = self.cursor.clone();
+                        self.history.begin_group(cursor_before.clone());
+                        for op in ops {
+                            self.history.record_op(
+                                op,
+                                cursor_before.clone(),
+                                cursor_before.clone(),
+                            );
+                        }
+                        self.history.commit_group(self.cursor.clone());
+                        self.cursor.col += count - 1;
+                        self.cursor.col =
+                            self.cursor.col.min(self.max_col_for_mode(self.cursor.line));
+                        self.update_desired_display_col();
+                    }
                 }
             }
             Command::JoinLines { count } => {
@@ -1647,6 +2003,76 @@ impl AppState {
             Command::Motion { motion, count } => {
                 self.apply_motion(motion, count);
             }
+            Command::SwapVisualAnchor => {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) && let Some(anchor) = self.visual_anchor
+                {
+                    let new_anchor = (self.cursor.line, self.cursor.col);
+                    self.visual_anchor = Some(new_anchor);
+                    self.cursor.line = anchor.0;
+                    self.cursor.col = anchor.1;
+                    self.cursor.desired_display_col = self
+                        .buffer
+                        .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+                }
+            }
+            Command::ReselectVisual => {
+                if let Some(lv) = &self.last_visual {
+                    self.mode = match lv.kind {
+                        VisualKind::Char => Mode::Visual,
+                        VisualKind::Line => Mode::VisualLine,
+                        VisualKind::Block => Mode::VisualBlock,
+                    };
+                    let line_count = self.buffer.line_count();
+                    let anchor_line = lv.anchor.0.min(line_count.saturating_sub(1));
+                    let anchor_col = lv.anchor.1.min(self.max_col_for_mode(anchor_line));
+                    self.visual_anchor = Some((anchor_line, anchor_col));
+
+                    let cursor_line = lv.cursor.0.min(line_count.saturating_sub(1));
+                    let cursor_col = lv.cursor.1.min(self.max_col_for_mode(cursor_line));
+                    self.cursor.line = cursor_line;
+                    self.cursor.col = cursor_col;
+                    self.cursor.desired_display_col = self
+                        .buffer
+                        .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+                }
+            }
+            Command::VisualBlockInsert { append } => {
+                self.has_ever_edited = true;
+                if self.mode == Mode::VisualBlock
+                    && let Some((min_line, max_line, min_col, max_col)) = self.visual_block_bounds()
+                {
+                    self.last_visual = Some(LastVisual {
+                        kind: VisualKind::Block,
+                        anchor: self
+                            .visual_anchor
+                            .unwrap_or((self.cursor.line, self.cursor.col)),
+                        cursor: (self.cursor.line, self.cursor.col),
+                    });
+                    self.mode = Mode::Insert;
+                    self.visual_anchor = None;
+
+                    let target_line_len = self.buffer.line_grapheme_count(min_line);
+                    let target_col = if append { max_col + 1 } else { min_col };
+                    let start_col = target_col.min(target_line_len);
+                    self.cursor.line = min_line;
+                    self.cursor.col = start_col;
+                    self.cursor.desired_display_col =
+                        self.buffer.display_col_for_grapheme(min_line, start_col);
+
+                    self.history.begin_group(self.cursor.clone());
+                    self.block_insert = Some(BlockInsertState {
+                        min_line,
+                        max_line,
+                        target_col,
+                        append,
+                        is_change: false,
+                        typed: String::new(),
+                    });
+                }
+            }
         }
         if buffer_changed {
             self.search.recompute_confirmed(&self.buffer);
@@ -1709,12 +2135,34 @@ impl AppState {
     }
 
     pub fn visual_selection_line_range(&self, line_idx: usize) -> Option<(usize, usize)> {
-        if !matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+        if !matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             return None;
         }
         let anchor = self.visual_anchor?;
         let (mut start_line, mut start_col) = anchor;
         let (mut end_line, mut end_col) = (self.cursor.line, self.cursor.col);
+
+        if self.mode == Mode::VisualBlock {
+            if start_line > end_line {
+                std::mem::swap(&mut start_line, &mut end_line);
+            }
+            if start_col > end_col {
+                std::mem::swap(&mut start_col, &mut end_col);
+            }
+            if line_idx < start_line || line_idx > end_line {
+                return None;
+            }
+            let line_len = self.buffer.line_grapheme_count(line_idx);
+            if line_len <= start_col {
+                return None;
+            }
+            let end = end_col.min(line_len.saturating_sub(1));
+            return Some((start_col, end + 1));
+        }
+
         if (start_line, start_col) > (end_line, end_col) {
             std::mem::swap(&mut start_line, &mut end_line);
             std::mem::swap(&mut start_col, &mut end_col);
@@ -2159,7 +2607,94 @@ impl AppState {
     }
 
     pub fn apply_paste(&mut self, before: bool, count: usize, register: Option<char>) {
+        if self.mode == Mode::VisualBlock {
+            return;
+        }
         if let Some(reg) = self.registers.read(register).cloned() {
+            if reg.text.is_empty() {
+                return;
+            }
+            if reg.blockwise {
+                let before_cursor = self.cursor.clone();
+                self.history.begin_group(before_cursor.clone());
+
+                let rows: Vec<&str> = reg.text.split('\n').collect();
+                // If text ends with \n (which happens if it was joined with \n and we yanked an empty line, or something),
+                // Actually `split('\n')` works perfectly. But we should respect `count`.
+                // Wait, count applies to the text horizontally? "split text by '\n'"
+                // If count > 1, vim pastes the block horizontally count times.
+                // Let's multiply the row text by count.
+                let mut multiplied_rows = Vec::new();
+                for row in &rows {
+                    multiplied_rows.push(row.repeat(count.max(1)));
+                }
+
+                let missing_lines = (self.cursor.line + multiplied_rows.len())
+                    .saturating_sub(self.buffer.line_count());
+                if missing_lines > 0 {
+                    let eof = self.buffer.len_chars();
+                    // if buffer doesn't end with newline, add one first
+                    let mut missing_str = String::new();
+                    if !self.buffer.ends_with_newline() && self.buffer.line_count() > 0 {
+                        missing_str.push('\n');
+                    }
+                    missing_str.push_str(&"\n".repeat(missing_lines));
+                    let op = EditOp::Insert {
+                        char_idx: eof,
+                        text: missing_str,
+                    };
+                    self.buffer.apply_edit(&op);
+                    self.history
+                        .record_op(op, before_cursor.clone(), before_cursor.clone());
+                }
+
+                let line_len_0 = self.buffer.line_grapheme_count(self.cursor.line);
+                let base_col = if !before {
+                    if line_len_0 == 0 {
+                        0
+                    } else {
+                        self.cursor.col + 1
+                    }
+                } else {
+                    self.cursor.col
+                };
+
+                for i in (0..multiplied_rows.len()).rev() {
+                    let target_line = self.cursor.line + i;
+                    let line_len = self.buffer.line_grapheme_count(target_line);
+                    let row = &multiplied_rows[i];
+
+                    if row.is_empty() {
+                        continue;
+                    }
+
+                    let mut text_to_insert = String::new();
+
+                    let target_col = if line_len < base_col {
+                        text_to_insert.push_str(&" ".repeat(base_col - line_len));
+                        text_to_insert.push_str(row);
+                        line_len
+                    } else {
+                        text_to_insert.push_str(row);
+                        base_col
+                    };
+
+                    let char_idx = self.buffer.char_idx_at(target_line, target_col);
+                    let op = EditOp::Insert {
+                        char_idx,
+                        text: text_to_insert,
+                    };
+                    self.buffer.apply_edit(&op);
+                    self.history
+                        .record_op(op, before_cursor.clone(), before_cursor.clone());
+                }
+
+                self.cursor.col = base_col.min(self.max_col_for_mode(self.cursor.line));
+                self.update_desired_display_col();
+                self.history.commit_group(self.cursor.clone());
+                return;
+            }
+
             let c = count.max(1);
             let mut text = String::new();
             for _ in 0..c {
@@ -2494,6 +3029,107 @@ impl AppState {
         }
     }
 
+    pub fn visual_block_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.mode != Mode::VisualBlock {
+            return None;
+        }
+        let anchor = self.visual_anchor?;
+        let min_line = anchor.0.min(self.cursor.line);
+        let max_line = anchor.0.max(self.cursor.line);
+        let min_col = anchor.1.min(self.cursor.col);
+        let max_col = anchor.1.max(self.cursor.col);
+        Some((min_line, max_line, min_col, max_col))
+    }
+
+    pub fn apply_operator_visual_block(&mut self, op: Operator, register: Option<char>) {
+        if let Some((min_line, max_line, min_col, max_col)) = self.visual_block_bounds() {
+            let mut yanked_rows = Vec::new();
+            for line in min_line..=max_line {
+                let line_len = self.buffer.line_grapheme_count(line);
+                if line_len <= min_col {
+                    yanked_rows.push("".to_string());
+                } else {
+                    let col_end = max_col.min(line_len.saturating_sub(1));
+                    if let Some((start_char, _)) = self.buffer.grapheme_char_range(line, min_col) {
+                        if let Some((_, end_char)) = self.buffer.grapheme_char_range(line, col_end)
+                        {
+                            yanked_rows
+                                .push(self.buffer.slice_chars(start_char, end_char).to_string());
+                        } else {
+                            yanked_rows.push("".to_string());
+                        }
+                    } else {
+                        yanked_rows.push("".to_string());
+                    }
+                }
+            }
+            let text = yanked_rows.join("\n");
+
+            if let Some(osc52) = self.registers.write_blockwise(register, text) {
+                self.pending_clipboard_write = Some(osc52);
+            }
+
+            if op == Operator::Yank {
+                self.dispatch(Command::ExitVisual);
+                self.cursor.line = min_line;
+                self.cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                self.update_desired_display_col();
+                return;
+            }
+
+            if op == Operator::Delete || op == Operator::Change {
+                let before_cursor = self.cursor.clone();
+                self.history.begin_group(before_cursor.clone());
+                for line in (min_line..=max_line).rev() {
+                    let line_len = self.buffer.line_grapheme_count(line);
+                    if line_len > min_col {
+                        let col_end = max_col.min(line_len.saturating_sub(1));
+                        if let Some((start_char, _)) =
+                            self.buffer.grapheme_char_range(line, min_col)
+                            && let Some((_, end_char)) =
+                                self.buffer.grapheme_char_range(line, col_end)
+                        {
+                            let text = self.buffer.slice_chars(start_char, end_char).to_string();
+                            let edit = EditOp::Delete {
+                                char_idx: start_char,
+                                text,
+                            };
+                            self.buffer.apply_edit(&edit);
+                            self.history.record_op(
+                                edit,
+                                before_cursor.clone(),
+                                before_cursor.clone(),
+                            );
+                        }
+                    }
+                }
+
+                if op == Operator::Change {
+                    self.dispatch(Command::ExitVisual);
+                    self.cursor.line = min_line;
+                    let len = self.buffer.line_grapheme_count(min_line);
+                    self.cursor.col = min_col.min(len);
+                    self.update_desired_display_col();
+                    self.mode = Mode::Insert;
+                    self.block_insert = Some(BlockInsertState {
+                        min_line,
+                        max_line,
+                        target_col: min_col,
+                        append: false,
+                        is_change: true,
+                        typed: String::new(),
+                    });
+                } else {
+                    self.history.commit_group(self.cursor.clone());
+                    self.dispatch(Command::ExitVisual);
+                    self.cursor.line = min_line;
+                    self.cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                    self.update_desired_display_col();
+                }
+            }
+        }
+    }
+
     pub fn apply_operator(
         &mut self,
         op: Operator,
@@ -2503,6 +3139,13 @@ impl AppState {
     ) {
         let count = count.max(1);
         let mut actual_target = target;
+
+        if self.mode == Mode::VisualBlock
+            && matches!(actual_target, OperatorTarget::VisualSelection)
+        {
+            self.apply_operator_visual_block(op, register);
+            return;
+        }
 
         if op == Operator::Change
             && let OperatorTarget::Motion(Motion::WordForward) = target
@@ -3237,7 +3880,7 @@ mod tests {
         app.dispatch(Command::CommandPushChar('x'));
         app.dispatch(Command::CancelCommandMode);
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.command_input, "");
+        assert_eq!(app.command_prompt.input(), "");
     }
 
     #[test]
@@ -4964,8 +5607,8 @@ mod task3_fix_tests {
             count: 1,
         });
         app.dispatch(Command::EnterCommandMode);
-        assert_eq!(app.command_input, "'<,'>");
-        app.command_input.push_str("s/bar/baz/g");
+        assert_eq!(app.command_prompt.input(), "'<,'>");
+        app.command_prompt.set_input_end("'<,'>s/bar/baz/g");
         app.dispatch(Command::SubmitCommandLine);
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -5024,5 +5667,608 @@ mod task3_fix_tests {
         // Single Undo
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.line_str(3), "6");
+    }
+}
+
+#[cfg(test)]
+mod test_visual_block {
+    use super::*;
+    use crate::{
+        Buffer, Config,
+        command::{Operator, OperatorTarget, VisualKind},
+    };
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_visual_block_toggle_and_render() {
+        let mut app = setup_app("12345\n67890\nabcde");
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        assert_eq!(app.mode, Mode::VisualBlock);
+        assert_eq!(app.visual_anchor, Some((0, 1)));
+
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 2,
+        });
+        // cursor is at (1, 3), anchor at (0, 1)
+
+        let segs = app.render_styled_line(0, 0, 10);
+        // "1" (Normal), "234" (Selection), "5" (Normal)
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[1].text, "234");
+        assert_eq!(segs[1].highlight, Some(crate::HighlightKind::Selection));
+
+        // toggle off
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.last_visual.is_some());
+    }
+
+    #[test]
+    fn test_visual_block_ragged_y_p() {
+        let mut app = setup_app("short\nvery_long_line\nfoo");
+        app.cursor.line = 0;
+        app.cursor.col = 6; // beyond "short"
+        app.cursor.desired_display_col = 6;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.cursor.line = 2;
+        app.cursor.col = 8;
+        app.cursor.desired_display_col = 8;
+        // anchor (0, 6), cursor (2, 8)
+        // lines:
+        // 0: len 5 (short). min_col=6. skipped.
+        // 1: len 14. 6..=8 -> "ong"
+        // 2: len 3. skipped.
+
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+
+        assert_eq!(app.mode, Mode::Normal);
+        let reg = app.registers.unnamed().unwrap();
+        assert!(reg.blockwise);
+        assert_eq!(reg.text, "\nong\n"); // line 0 empty, line 1 "ong", line 2 empty
+    }
+}
+
+#[cfg(test)]
+mod task3_more_tests {
+    use super::*;
+    use crate::{
+        Buffer, Config,
+        command::{Operator, OperatorTarget, VisualKind},
+    };
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_visual_block_d_p_undo() {
+        let mut app = setup_app("12345\n67890\nabcde");
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 2,
+        });
+        assert_eq!(app.cursor.col, 3);
+        // col 1 to 3
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "15\n60\nae"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.cursor.line = 0;
+        app.cursor.col = 1; // '5'
+        app.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: None,
+        });
+        // base_col = 2
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "15234\n60789\naebcd"
+        );
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "15\n60\nae"
+        );
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "12345\n67890\nabcde"
+        );
+    }
+
+    #[test]
+    fn test_visual_block_insert_a() {
+        let mut app = setup_app("foo\nbarbaz\nqux");
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        // cols 1 to 2
+        app.dispatch(Command::VisualBlockInsert { append: true });
+        assert_eq!(app.mode, Mode::Insert);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 3);
+
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::ExitInsertMode);
+
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "fooX\nbarXbaz\nquxX"
+        );
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "foo\nbarbaz\nqux"
+        );
+    }
+
+    #[test]
+    fn test_visual_block_c_and_swap_anchor() {
+        let mut app = setup_app("123\n456");
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.cursor.desired_display_col = 0;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        // anchor (0,0), cursor (1,1)
+
+        app.dispatch(Command::SwapVisualAnchor);
+        assert_eq!(app.visual_anchor, Some((1, 1)));
+        assert_eq!(app.cursor.line, 0);
+
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        app.dispatch(Command::InsertChar('A'));
+        app.dispatch(Command::ExitInsertMode);
+
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "A3\nA6");
+    }
+
+    #[test]
+    fn test_gv_reselect() {
+        let mut app = setup_app("abc\ndef\nghi");
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::ExitVisual);
+
+        app.cursor.line = 2;
+        app.dispatch(Command::ReselectVisual);
+        assert_eq!(app.mode, Mode::VisualBlock);
+        assert_eq!(app.visual_anchor, Some((0, 0)));
+        assert_eq!(app.cursor.line, 1);
+    }
+}
+
+#[cfg(test)]
+mod task3_fix2_tests {
+    use super::*;
+    use crate::{Buffer, Config, command::VisualKind};
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_visual_block_toggle_case_ragged_unicode() {
+        let mut app = setup_app("aßc\nx\nDEF");
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+
+        // lines 0..=2, cols 1..=2
+        app.dispatch(Command::ToggleCase { count: 1 });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "aSSC\nx\nDef"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 1);
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "aßc\nx\nDEF"
+        );
+    }
+
+    #[test]
+    fn test_visual_block_replace_char_ragged() {
+        let mut app = setup_app("1234\n5\n6789");
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+
+        // lines 0..=2, cols 1..=2
+        app.dispatch(Command::ReplaceChar { ch: 'X', count: 1 });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "1XX4\n5\n6XX9"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 1);
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "1234\n5\n6789"
+        );
+    }
+
+    #[test]
+    fn test_visual_block_insert_newline_cancels() {
+        let mut app = setup_app("foo\nbar\nbaz");
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::InsertNewline); // cancels block insert!
+        app.dispatch(Command::InsertChar('Y'));
+        app.dispatch(Command::ExitInsertMode);
+
+        // ONLY line 0 got X\nY, line 1 and 2 did not get X
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "fX\nYoo\nbar\nbaz"
+        );
+    }
+}
+#[cfg(test)]
+mod task4_prompt_tests {
+    #[test]
+    fn test_task4_prompt_midline_editing() {
+        let mut app = setup_app("foo");
+        app.dispatch(Command::EnterCommandMode);
+
+        // Type "abcd"
+        for c in "abcd".chars() {
+            app.dispatch(Command::CommandPushChar(c));
+        }
+
+        // Move Left 2 -> cursor between b and c
+        app.dispatch(Command::PromptMoveLeft);
+        app.dispatch(Command::PromptMoveLeft);
+        assert_eq!(app.command_prompt.cursor(), 2);
+
+        // Backspace -> removes 'b', string is "acd", cursor 1
+        app.dispatch(Command::CommandBackspace);
+        assert_eq!(app.command_prompt.input(), "acd");
+        assert_eq!(app.command_prompt.cursor(), 1);
+
+        // Delete -> removes 'c', string is "ad", cursor 1
+        app.dispatch(Command::PromptDelete);
+        assert_eq!(app.command_prompt.input(), "ad");
+        assert_eq!(app.command_prompt.cursor(), 1);
+
+        // Home -> cursor 0
+        app.dispatch(Command::PromptMoveHome);
+        assert_eq!(app.command_prompt.cursor(), 0);
+
+        // End -> cursor 2
+        app.dispatch(Command::PromptMoveEnd);
+        assert_eq!(app.command_prompt.cursor(), 2);
+
+        // Test unicode width
+        app.dispatch(Command::CancelCommandMode);
+        app.dispatch(Command::EnterCommandMode);
+        for c in "界👍".chars() {
+            app.dispatch(Command::CommandPushChar(c));
+        }
+        // 界 is 2, 👍 is 2, so width is 4
+        assert_eq!(app.prompt_cursor_display_width(), 4);
+    }
+
+    #[test]
+    fn test_task4_search_midline_editing_and_history() {
+        let mut app = setup_app("alpha\nbeta\ngamma\nalpha");
+
+        // Enter search and type "alpha"
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "alpha".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+
+        // Search again, type "beta"
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "beta".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+
+        // Search again to test history and midline edit
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+
+        // History Prev -> should populate "beta"
+        app.dispatch(Command::PromptHistoryPrev);
+        assert_eq!(app.search_prompt.input(), "beta");
+        assert_eq!(app.search.matches.len(), 1);
+        assert_eq!(app.search.current_match, Some(0));
+
+        // History Prev -> should populate "alpha"
+        app.dispatch(Command::PromptHistoryPrev);
+        assert_eq!(app.search_prompt.input(), "alpha");
+        assert_eq!(app.search.matches.len(), 2); // Wait, "alpha" appears twice in buffer setup? Let's check text: "alpha\nbeta\ngamma\nalpha" -> 2
+
+        // Move Left 2, cursor is before 'h'
+        app.dispatch(Command::PromptMoveLeft);
+        app.dispatch(Command::PromptMoveLeft);
+
+        // Delete -> removes 'h', "alpa" -> no matches
+        app.dispatch(Command::PromptDelete);
+        assert_eq!(app.search_prompt.input(), "alpa");
+        assert_eq!(app.search.matches.len(), 0);
+        assert_eq!(app.search.current_match, None);
+        // Cursor should restore to origin
+        assert_eq!(app.cursor.line, app.search.pre_search_cursor.line);
+
+        app.dispatch(Command::CancelSearch);
+    }
+
+    #[test]
+    fn test_task4_welcome_dismissal_on_open_file() {
+        let mut app = setup_app("");
+        assert!(app.show_welcome());
+
+        // OpenFile should dismiss welcome
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("foo.txt"),
+            force: false,
+        });
+        assert!(!app.show_welcome());
+    }
+
+    use super::*;
+    use crate::{Buffer, Config, command::VisualKind, search::SearchDirection};
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_task4_prompt_state_sync() {
+        let mut app = setup_app("foo");
+        app.dispatch(Command::EnterCommandMode);
+        assert_eq!(app.command_prompt.input(), "");
+        app.dispatch(Command::CommandPushChar('a'));
+        assert_eq!(app.command_prompt.input(), "a");
+        assert_eq!(app.prompt_cursor_display_width(), 1);
+        app.dispatch(Command::CancelCommandMode);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.command_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_search_sync() {
+        let mut app = setup_app("foo\nbar");
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        app.dispatch(Command::SearchPushChar('a'));
+        assert_eq!(app.search_prompt.input(), "a");
+        assert_eq!(app.search.input, "a"); // Synced!
+        app.dispatch(Command::CancelSearch);
+        assert_eq!(app.search_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_prompt_history() {
+        let mut app = setup_app("foo");
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::CommandPushChar('a'));
+        app.dispatch(Command::SubmitCommandLine);
+
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::PromptHistoryPrev);
+        assert_eq!(app.command_prompt.input(), "a");
+        app.dispatch(Command::PromptHistoryNext);
+        assert_eq!(app.command_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_prompt_completion() {
+        let mut app = setup_app("");
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::CommandPushChar('e'));
+        app.dispatch(Command::CommandPushChar(' '));
+        app.dispatch(Command::CommandPushChar('C'));
+        app.dispatch(Command::PromptComplete { reverse: false });
+        // Should complete Cargo.toml or Cargo.lock since this is vix-core dir
+        assert!(app.command_prompt.input().starts_with("e Cargo."));
+        app.dispatch(Command::PromptComplete { reverse: true });
+        // Should cycle through
+        app.dispatch(Command::CancelCommandMode);
+    }
+
+    #[test]
+    fn test_task4_relative_number() {
+        let mut app = setup_app("foo\nbar\nbaz");
+        assert!(!app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu".to_string()));
+        assert!(app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set nornu".to_string()));
+        assert!(!app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu!".to_string()));
+        assert!(app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu!".to_string()));
+        assert!(!app.relative_number);
+    }
+
+    #[test]
+    fn test_task4_welcome_screen() {
+        let mut app = setup_app("");
+        assert!(app.show_welcome());
+
+        app.dispatch(Command::EnterInsertMode(
+            crate::InsertPosition::BeforeCursor,
+        ));
+        app.dispatch(Command::ExitInsertMode);
+
+        assert!(!app.show_welcome()); // has_ever_edited is true
+    }
+
+    #[test]
+    fn test_task4_block_insert_cancel_on_move() {
+        let mut app = setup_app("foo\nbar");
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        assert!(app.block_insert.is_none());
+    }
+
+    #[test]
+    fn test_ragged_blockwise_paste_no_trailing_spaces() {
+        let mut app = setup_app("123\n1\n123");
+        // yank blockwise cols 1-2 on lines 0-1
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+
+        // Go to line 2, col 3
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 2,
+        }); // now at col 3, end of "123"
+
+        // Paste after cursor
+        app.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: None,
+        });
+
+        let content = app.buffer.slice_chars(0, app.buffer.len_chars());
+        // line 2 was "123", we pasted after col 2 (so at col 3).
+        // block is "23" and "" (since line 1 was just "1", col 1-2 is out of bounds/empty).
+        // Paste blockwise on line 2 (and 3 which is out of bounds, so it gets appended).
+        // Wait, line 2 gets "23" appended -> "12323".
+        // Line 3 gets "" appended -> it should NOT have trailing spaces!
+
+        // Let's just assert that there are no trailing spaces on the newly created line.
+        assert!(!content.contains("   "));
+
+        let mut app2 = setup_app("123\n123\n\n123");
+        app2.registers.write_blockwise(None, "abc\n");
+        app2.cursor.line = 2; // empty line
+        app2.cursor.col = 0;
+        app2.apply_paste(false, 1, None);
+
+        let content2 = app2.buffer.slice_chars(0, app2.buffer.len_chars());
+        let lines: Vec<&str> = content2.split('\n').collect();
+        assert_eq!(lines[2], "abc");
+        assert_eq!(lines[3], "123"); // empty row pasted does not inject spaces or modify the next line unnecessarilly
     }
 }
