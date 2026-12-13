@@ -1,6 +1,5 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
-#[allow(unused_imports)]
 use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
 use crate::prompt::{PromptState, complete_ex_path};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
@@ -9,7 +8,6 @@ use crate::{
     KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
 };
 use std::collections::BTreeMap;
-#[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -347,8 +347,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         Rect::new(inner.x, inner.y, inner.width, 1),
                     );
 
-                    let q_len =
-                        unicode_width::UnicodeWidthStr::width(picker.query()) as u16;
+                    let q_len = unicode_width::UnicodeWidthStr::width(picker.query()) as u16;
                     let cx = (inner.x + 2 + q_len).min(inner.right().saturating_sub(1));
                     frame.set_cursor_position((cx, inner.y));
                 }
@@ -392,14 +391,21 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     "".to_string()
                                 };
                                 if !badge_str.is_empty() {
-                                    spans.push(Span::raw(badge_str));
+                                    spans.push(Span::raw(badge_str.clone()));
                                 }
 
-                                let mut current_idx = 0;
-                                for c in item.label.chars() {
-                                    let c_len = c.len_utf8();
+                                let mut current_width =
+                                    2 + unicode_width::UnicodeWidthStr::width(badge_str.as_str())
+                                        as u16;
+                                for (char_idx, c) in item.label.chars().enumerate() {
+                                    let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+                                        as u16;
+                                    if current_width + w > list_rect.width {
+                                        break;
+                                    }
+                                    current_width += w;
                                     let s = c.to_string();
-                                    if filtered_item.matched_indices.contains(&current_idx) {
+                                    if filtered_item.matched_indices.contains(&char_idx) {
                                         spans.push(Span::styled(
                                             s,
                                             Style::default()
@@ -409,7 +415,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     } else {
                                         spans.push(Span::raw(s));
                                     }
-                                    current_idx += c_len;
                                 }
 
                                 let line = Line::from(spans);
@@ -995,7 +1000,6 @@ mod tests {
         let theme = Theme::default();
         let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 20);
 
-
         // left pane border inactive
         assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.gutter_fg);
         // right pane border active
@@ -1016,8 +1020,10 @@ mod tests {
 
         // Both panes show the LIVE text because they share the same buffer.
         // We will make them share the same buffer by passing None for path.
-        
-        state.dispatch(Command::EnterInsertMode(vix_core::InsertPosition::BeforeCursor));
+
+        state.dispatch(Command::EnterInsertMode(
+            vix_core::InsertPosition::BeforeCursor,
+        ));
         for c in "LIVE ".chars() {
             state.dispatch(Command::InsertChar(c));
         }
@@ -1078,7 +1084,7 @@ mod tests {
             if l.contains("main.rs") && i == 7 {
                 found_item = true;
                 // find selected row
-                
+
                 let mut found_selection_bg = false;
                 for col in 10..70 {
                     if buffer.cell((col, i)).unwrap().bg == theme.selection_bg {
@@ -1116,5 +1122,59 @@ mod tests {
 
         let (tiny_buf, _) = render_to_buffer_and_cursor(&state, 10, 4);
         assert_eq!(tiny_buf.area.width, 10);
+    }
+
+    #[test]
+    fn renders_fuzzy_picker_multibyte_unicode_char_highlights() {
+        use vix_core::picker::{PickerItem, PickerKind};
+        let buf1 = VixBuffer::from_text("", Some(PathBuf::from("dummy.rs")));
+        let config = Config::default();
+        let mut state = AppState::from_buffers(vec![buf1], &config);
+
+        let items = vec![PickerItem {
+            label: "界_main.rs".to_string(),
+            path: None,
+            doc_id: None,
+            badge: "".to_string(),
+        }];
+        state.picker = Some(vix_core::picker::PickerState::new(PickerKind::Files, items));
+        state.mode = Mode::Picker;
+        for c in "main".chars() {
+            state.dispatch(Command::PickerPushChar(c));
+        }
+
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+
+        let mut found_item_line = None;
+        for i in 0..24 {
+            let l = get_line(&buffer, i);
+            if l.contains("main.rs") {
+                found_item_line = Some(i);
+                break;
+            }
+        }
+
+        let item_line = found_item_line.expect("Expected to find item line");
+
+        let mut m_count = 0;
+        for col in 0..80 {
+            let cell = buffer.cell((col, item_line)).unwrap();
+            if cell.fg == theme.command_accent && cell.modifier.contains(Modifier::BOLD) {
+                let symbol = cell.symbol();
+                assert!(
+                    symbol == "m" || symbol == "a" || symbol == "i" || symbol == "n",
+                    "Unexpected highlighted character: {}",
+                    symbol
+                );
+                m_count += 1;
+            } else if cell.symbol() == "界" || cell.symbol() == "_" {
+                assert_ne!(
+                    cell.fg, theme.command_accent,
+                    "Expected '界' or '_' to NOT be highlighted"
+                );
+            }
+        }
+        assert_eq!(m_count, 4, "Expected 'm', 'a', 'i', 'n' to be highlighted");
     }
 }
