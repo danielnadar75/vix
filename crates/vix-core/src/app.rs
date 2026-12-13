@@ -379,7 +379,6 @@ impl AppState {
                 let max_col = self.max_col_for_mode(self.cursor.line);
                 self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
                 self.update_desired_display_col();
-                println!("Committing group with ops: {}", self.history.is_dirty());
                 self.history.commit_group(self.cursor.clone());
                 self.ensure_cursor_visible();
             }
@@ -1314,7 +1313,6 @@ impl AppState {
             }
         };
 
-        println!("Selection: {:?}", selection);
         let yanked = if selection.linewise {
             (selection.start_line..=selection.end_line)
                 .map(|i| self.buffer.line_str(i))
@@ -1416,7 +1414,6 @@ impl AppState {
                         .record_op(edit_op, before_cursor, self.cursor.clone());
                 }
             }
-            println!("Line count: {}", self.buffer.line_count());
             if op == Operator::Change {
                 self.cursor.line = selection.start_line;
             } else {
