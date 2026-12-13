@@ -255,14 +255,16 @@ impl AppState {
             }
             Command::EnterCommandMode => {
                 if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
-                    let mut start = self.visual_anchor.unwrap().0;
-                    let mut end = self.cursor.line;
-                    if start > end {
-                        std::mem::swap(&mut start, &mut end);
+                    if let Some(anchor) = self.visual_anchor {
+                        let mut start = anchor.0;
+                        let mut end = self.cursor.line;
+                        if start > end {
+                            std::mem::swap(&mut start, &mut end);
+                        }
+                        self.last_visual_lines = Some((start, end));
+                        self.command_input = "'<,'>".to_string();
+                        self.visual_anchor = None;
                     }
-                    self.last_visual_lines = Some((start, end));
-                    self.command_input = "'<,'>".to_string();
-                    self.visual_anchor = None;
                 } else {
                     self.command_input.clear();
                 }
@@ -663,6 +665,7 @@ impl AppState {
                 self.visual_anchor = None;
             }
             Command::EnterSearch(dir) => {
+                self.search.whole_word = false;
                 self.search.direction = dir;
                 self.search.active_direction = dir;
                 self.search.input.clear();
@@ -1226,12 +1229,11 @@ impl AppState {
                     self.set_message(MessageKind::Error, "E348: No string under cursor");
                 }
             }
-            Command::Substitute {
-                range,
-                pattern,
-                replacement,
-                global,
-            } => {
+            Command::Substitute { range, pattern, replacement, global } => {
+                if pattern.is_empty() {
+                    self.set_message(MessageKind::Error, "E486: Pattern not found: ");
+                    return DispatchOutcome::Continue;
+                }
                 let mut target_lines = Vec::new();
                 match range {
                     crate::command::SubstituteRange::CurrentLine => {
@@ -1269,8 +1271,9 @@ impl AppState {
                                 char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
                                 start = byte_idx + pattern.len();
                                 if pattern.is_empty() {
-                                    start += 1;
-                                    if start > line_str.len() {
+                                    if start < line_str.len() {
+                                        start += line_str[start..].chars().next().unwrap().len_utf8();
+                                    } else {
                                         break;
                                     }
                                 }
@@ -1416,13 +1419,13 @@ impl AppState {
 
                 if visual {
                     self.dispatch(Command::ExitVisual);
+                    self.last_edit = Some(RecordedEdit {
+                        initial: Command::IndentLines { outdent, count: end_line.saturating_sub(start_line) + 1, visual: false },
+                        insert_ops: vec![],
+                    });
                 } else {
                     self.last_edit = Some(RecordedEdit {
-                        initial: Command::IndentLines {
-                            outdent,
-                            count,
-                            visual: false,
-                        },
+                        initial: Command::IndentLines { outdent, count, visual: false },
                         insert_ops: vec![],
                     });
                 }
@@ -4454,7 +4457,7 @@ mod task3_tests {
         assert!(app.search.whole_word);
         assert_eq!(app.search.query, "id");
         assert_eq!(app.search.matches.len(), 4);
-        println!("matches: {:#?}", app.search.matches);
+
         assert_eq!(app.cursor.col, 17);
 
         app.dispatch(Command::SearchWordUnderCursor { backward: true });
@@ -4525,5 +4528,72 @@ mod task3_tests {
         app.dispatch(Command::InsertNewline);
         assert_eq!(app.cursor.line, 1);
         assert_eq!(app.cursor.col, 4); // preserved indent
+    }
+}
+
+#[cfg(test)]
+mod task3_fix_tests {
+    use super::*;
+    use crate::command::{Command, VisualKind};
+    use crate::search::SearchDirection;
+
+    #[test]
+    fn test_substitute_utf8_empty_pattern() {
+        let mut app = AppState::new(crate::Buffer::from_text("héllo 🦀", None), &Config::default());
+        app.dispatch(Command::Substitute {
+            range: crate::command::SubstituteRange::CurrentLine,
+            pattern: "".to_string(),
+            replacement: "x".to_string(),
+            global: true,
+        });
+        // Error E486 is set, buffer remains the same, NO PANIC
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "héllo 🦀");
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+        assert!(app.message.as_ref().unwrap().text.contains("E486"));
+        
+        app.dispatch(Command::Substitute {
+            range: crate::command::SubstituteRange::CurrentLine,
+            pattern: "🦀".to_string(),
+            replacement: "foo 🦀 foo".to_string(),
+            global: true,
+        });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "héllo foo 🦀 foo");
+    }
+
+    #[test]
+    fn test_slash_resets_whole_word() {
+        let mut app = AppState::new(crate::Buffer::from_text("id next_id id", None), &Config::default());
+        app.dispatch(Command::SearchWordUnderCursor { backward: false });
+        assert_eq!(app.search.matches.len(), 2);
+        assert!(app.search.whole_word);
+        
+        // Enter search mode for /
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert!(!app.search.whole_word);
+        
+        app.dispatch(Command::SearchPushChar('i'));
+        app.dispatch(Command::SearchPushChar('d'));
+        app.dispatch(Command::SubmitSearch);
+        
+        assert_eq!(app.search.query, "id");
+        assert_eq!(app.search.matches.len(), 3);
+        assert!(!app.search.whole_word);
+    }
+
+    #[test]
+    fn test_visual_indent_repeat() {
+        let mut app = AppState::new(crate::Buffer::from_text("line1\nline2\nline3", None), &Config::default());
+        app.cursor.line = 0;
+        app.dispatch(Command::EnterVisual(VisualKind::Line));
+        app.dispatch(Command::Move { dir: crate::Direction::Down, count: 1 });
+        
+        // Visual indent >
+        app.dispatch(Command::IndentLines { outdent: false, count: 1, visual: true });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "    line1\n    line2\nline3");
+        assert_eq!(app.mode, Mode::Normal);
+        
+        // Repeat .
+        app.dispatch(Command::RepeatLastEdit { count: None });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "        line1\n        line2\nline3");
     }
 }
