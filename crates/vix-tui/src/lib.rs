@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod input;
 pub mod layout;
 pub mod render;
+pub mod telemetry;
 pub mod terminal;
 pub mod theme;
 
@@ -12,30 +13,78 @@ pub use layout::{
     compute_workspace_areas,
 };
 pub use render::render;
+pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
 pub use terminal::{TerminalGuard, sync_viewport};
 pub use theme::Theme;
 
-pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
-    use ratatui::layout::Rect;
-    use vix_core::DispatchOutcome;
+use ratatui::layout::Rect;
+use std::time::Instant;
+use vix_core::{AppState, DispatchOutcome};
 
+pub fn run(state: AppState) -> std::io::Result<()> {
+    run_with_log(state, None)
+}
+
+pub fn run_with_log(
+    mut state: AppState,
+    log_path: Option<&std::path::Path>,
+) -> std::io::Result<()> {
     let mut guard = TerminalGuard::new()?;
     let theme = Theme::default();
+
+    let recorder = if let Some(path) = log_path {
+        let r = FlightRecorder::open(path, DEFAULT_HANG_THRESHOLD)?;
+        r.log_session_start(
+            env!("CARGO_PKG_VERSION"),
+            state.doc_count(),
+            state.pane_count(),
+        );
+        Some(r)
+    } else {
+        None
+    };
 
     loop {
         let sz = guard.terminal_mut().size()?;
         sync_viewport(&mut state, Rect::new(0, 0, sz.width, sz.height));
 
+        let t0 = Instant::now();
         guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
+        let render_us = t0.elapsed().as_micros() as u64;
+        state.record_render_us(render_us);
+        if let Some(r) = &recorder {
+            r.log_render(&format!("{:?}", state.mode), state.pane_count(), render_us);
+        }
 
         let event = crossterm::event::read()?;
         if let Some(tui_input) = map_crossterm_event(event) {
             match tui_input {
                 TuiInput::Key(k) => {
+                    let op_label = format!("{:?}", k);
+                    let mode_str = format!("{:?}", state.mode);
+                    let recent = state
+                        .perf
+                        .recent_commands()
+                        .iter()
+                        .map(|c| c.command.clone())
+                        .collect::<Vec<_>>();
+                    if let Some(r) = &recorder {
+                        r.begin_op(&op_label, &mode_str, &recent);
+                    }
+                    let t0 = Instant::now();
+
                     let outcome = state.handle_key(k);
+
+                    if let Some(r) = &recorder {
+                        r.end_op(
+                            &op_label,
+                            state.perf.last_command().map(|c| c.command.as_str()),
+                            t0.elapsed().as_micros() as u64,
+                        );
+                    }
+
                     if let Some(clip) = state.take_pending_clipboard_write() {
                         let mut stdout = std::io::stdout();
-                        // We intentionally ignore clipboard IO errors so a failed clipboard write doesn't crash the TUI loop.
                         let _ = clipboard::write_osc52(&mut stdout, &clip);
                     }
                     if outcome == DispatchOutcome::Quit {
@@ -43,17 +92,42 @@ pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
                     }
                 }
                 TuiInput::Paste(text) => {
+                    let op_label = "PasteText(...)".to_string();
+                    let mode_str = format!("{:?}", state.mode);
+                    let recent = state
+                        .perf
+                        .recent_commands()
+                        .iter()
+                        .map(|c| c.command.clone())
+                        .collect::<Vec<_>>();
+                    if let Some(r) = &recorder {
+                        r.begin_op(&op_label, &mode_str, &recent);
+                    }
+                    let t0 = Instant::now();
+
                     let outcome = state.dispatch(vix_core::Command::PasteText(text));
+
+                    if let Some(r) = &recorder {
+                        r.end_op(
+                            &op_label,
+                            state.perf.last_command().map(|c| c.command.as_str()),
+                            t0.elapsed().as_micros() as u64,
+                        );
+                    }
+
                     if outcome == DispatchOutcome::Quit {
                         break;
                     }
                 }
                 TuiInput::Resize { .. } => {
-                    // loop immediately so step 1 syncs the new size and redraws.
                     continue;
                 }
             }
         }
+    }
+
+    if let Some(r) = &recorder {
+        r.log_session_end(&state.perf.stats());
     }
 
     Ok(())

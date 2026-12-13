@@ -1,16 +1,11 @@
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
-use vix_core::{AppState, Buffer, Config, MessageKind};
+use vix_core::{AppState, Buffer, Config, MessageKind, expand_tilde};
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-
-    if args.len() == 1 {
-        let arg = &args[0];
-        if arg == "-h" || arg == "--help" {
-            println!(
-                "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
+fn print_help() {
+    println!(
+        "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
 
 USAGE:
     vix [OPTIONS] [FILE ...]
@@ -18,6 +13,7 @@ USAGE:
 OPTIONS:
     -h, --help       Print help information
     -V, --version    Print version information
+    --log <PATH>     Enable JSONL telemetry logging to PATH (or VIX_LOG)
 
 ESSENTIAL KEYS:
     i / a / o / Esc  Insert mode variants and exit
@@ -43,6 +39,7 @@ OPTIONS & HELP:
     :set rnu!        Toggle relative line numbers
     :help [topic]    Open built-in help (supports Tab completion)
     :h [topic]       Alias for :help
+    :perf            Open performance telemetry buffer
 
 CONFIGURATION (~/.vixrc):
     leader = \" \"
@@ -50,19 +47,59 @@ CONFIGURATION (~/.vixrc):
 
 MANUAL:
     man ./man/vix.1 (or man vix once installed)",
-                env!("CARGO_PKG_VERSION")
-            );
-            process::exit(0);
-        }
-        if arg == "-V" || arg == "--version" {
-            println!("vix {}", env!("CARGO_PKG_VERSION"));
-            process::exit(0);
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn print_usage() {
+    eprintln!("Usage: vix [OPTIONS] [<path> ...]");
+    eprintln!("Options:");
+    eprintln!("  --log <PATH>   Write JSONL telemetry to PATH");
+}
+
+fn main() {
+    let mut args = env::args().skip(1).peekable();
+    let mut file_args = Vec::new();
+    let mut log_path: Option<PathBuf> = None;
+
+    if env::var_os("VIX_LOG").is_some() {
+        let p = env::var("VIX_LOG").unwrap();
+        if !p.is_empty() {
+            log_path = Some(expand_tilde(Path::new(&p)));
         }
     }
 
-    if args.iter().any(|a| a.starts_with('-')) {
-        eprintln!("Usage: vix [<path> ...]");
-        process::exit(2);
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            print_help();
+            process::exit(0);
+        } else if arg == "-V" || arg == "--version" {
+            println!("vix {}", env!("CARGO_PKG_VERSION"));
+            process::exit(0);
+        } else if arg.starts_with("--log=") {
+            let p = arg.trim_start_matches("--log=");
+            if p.is_empty() {
+                print_usage();
+                process::exit(2);
+            }
+            log_path = Some(expand_tilde(Path::new(p)));
+        } else if arg == "--log" {
+            if let Some(p) = args.next() {
+                if p.is_empty() || p.starts_with('-') {
+                    print_usage();
+                    process::exit(2);
+                }
+                log_path = Some(expand_tilde(Path::new(&p)));
+            } else {
+                print_usage();
+                process::exit(2);
+            }
+        } else if arg.starts_with('-') {
+            print_usage();
+            process::exit(2);
+        } else {
+            file_args.push(arg);
+        }
     }
 
     let config_res = Config::load_default();
@@ -74,10 +111,10 @@ MANUAL:
     let mut buffers = Vec::new();
     let mut new_buffers_count = 0;
 
-    if args.is_empty() {
+    if file_args.is_empty() {
         buffers.push(Buffer::empty());
     } else {
-        for arg in &args {
+        for arg in &file_args {
             match Buffer::open_or_new(Path::new(arg)) {
                 Ok((buf, is_new)) => {
                     buffers.push(buf);
@@ -94,21 +131,26 @@ MANUAL:
     }
 
     let mut state = AppState::from_buffers(buffers, &config);
+    state.log_path = log_path.as_ref().map(|p| p.display().to_string());
+
     if let Err(e) = config_res {
         state.set_message(
             MessageKind::Error,
             format!("~/.vixrc error (using default leader): {e}"),
         );
-    } else if args.len() > 1 {
-        state.set_message(MessageKind::Info, format!("{} files loaded", args.len()));
-    } else if args.len() == 1 && new_buffers_count == 1 {
+    } else if file_args.len() > 1 {
+        state.set_message(
+            MessageKind::Info,
+            format!("{} files loaded", file_args.len()),
+        );
+    } else if file_args.len() == 1 && new_buffers_count == 1 {
         state.set_message(
             MessageKind::Info,
             format!("\"{}\" [New]", state.buffer.display_name()),
         );
     }
 
-    if let Err(e) = vix_tui::run(state) {
+    if let Err(e) = vix_tui::run_with_log(state, log_path.as_deref()) {
         eprintln!("vix error: {}", e);
         process::exit(1);
     }

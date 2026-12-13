@@ -153,6 +153,7 @@ Format: `[count][register][operator][motion|text-object]`
 |---|---|
 | `:<line>` | Jump to line |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
+| `:perf` | Open performance telemetry buffer |
 | `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
