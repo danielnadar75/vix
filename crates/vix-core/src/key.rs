@@ -107,6 +107,9 @@ pub enum PendingState {
     AwaitingTextObject(crate::command::TextObjectScope),
     PrefixG,
     PrefixZ,
+    AwaitingMarkSet,
+    AwaitingMarkJump { exact_col: bool },
+    PendingIndent { outdent: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +205,12 @@ impl KeyMapper {
             PendingState::AwaitingTextObject(crate::command::TextObjectScope::Around) => {
                 self.pending_display.push('a')
             }
+
             PendingState::None => {}
+            PendingState::AwaitingMarkSet => self.pending_display.push('m'),
+            PendingState::AwaitingMarkJump { .. } => self.pending_display.push('\''),
+            PendingState::PendingIndent { outdent: false } => self.pending_display.push('>'),
+            PendingState::PendingIndent { outdent: true } => self.pending_display.push('<'),
         }
     }
 
@@ -449,6 +457,30 @@ impl KeyMapper {
                                 count: cnt,
                             });
                         }
+                        KeyCode::Char('o') | KeyCode::Char('O') => {
+                            self.clear_pending();
+                            return Some(Command::JumpListStep { forward: false });
+                        }
+                        KeyCode::Char('i') | KeyCode::Char('I') => {
+                            self.clear_pending();
+                            return Some(Command::JumpListStep { forward: true });
+                        }
+                        KeyCode::Char('a') | KeyCode::Char('A') => {
+                            let cnt = self.total_count().unwrap_or(1);
+                            self.clear_pending();
+                            return Some(Command::AdjustNumber {
+                                delta: 1,
+                                count: cnt,
+                            });
+                        }
+                        KeyCode::Char('x') | KeyCode::Char('X') => {
+                            let cnt = self.total_count().unwrap_or(1);
+                            self.clear_pending();
+                            return Some(Command::AdjustNumber {
+                                delta: -1,
+                                count: cnt,
+                            });
+                        }
                         _ => {
                             self.clear_pending();
                             return None;
@@ -479,6 +511,34 @@ impl KeyMapper {
                 };
 
                 match self.pending_state {
+                                        PendingState::AwaitingMarkSet => {
+                        self.clear_pending();
+                        if c.is_ascii_lowercase() {
+                            return Some(Command::SetMark(c));
+                        }
+                        return None;
+                    }
+                    PendingState::AwaitingMarkJump { exact_col } => {
+                        self.clear_pending();
+                        if c.is_ascii_lowercase() {
+                            return Some(Command::JumpToMark { mark: c, exact_col });
+                        }
+                        return None;
+                    }
+                    PendingState::PendingIndent { outdent } => {
+                        let cnt = self.take_count();
+                        self.clear_pending();
+                        let trigger_char = if outdent { '<' } else { '>' };
+                        if c == trigger_char {
+                            return Some(Command::IndentLines {
+                                outdent,
+                                count: cnt,
+                                visual: false,
+                            });
+                        } else {
+                            return None;
+                        }
+                    }
                     PendingState::AwaitingRegister => {
                         self.pending_register = Some(c);
                         self.pending_state = PendingState::None;
@@ -519,6 +579,7 @@ impl KeyMapper {
                         'g' => {
                             return self.handle_action(mode, Some(Motion::FileStart), None, None);
                         }
+
                         'e' => {
                             return self.handle_action(
                                 mode,
@@ -527,6 +588,15 @@ impl KeyMapper {
                                 None,
                             );
                         }
+                        '_' => {
+                            return self.handle_action(
+                                mode,
+                                Some(Motion::LineLastNonBlank),
+                                None,
+                                None,
+                            );
+                        }
+
                         _ => {
                             self.clear_pending();
                             return None;
@@ -542,6 +612,7 @@ impl KeyMapper {
                         self.clear_pending();
                         return cmd;
                     }
+
                     PendingState::None => {}
                 }
 
@@ -622,7 +693,67 @@ impl KeyMapper {
                         self.refresh_display();
                         None
                     }
+
                     'w' => self.handle_action(mode, Some(Motion::WordForward), None, None),
+                    '{' => self.handle_action(mode, Some(Motion::ParagraphBackward), None, None),
+                    '}' => self.handle_action(mode, Some(Motion::ParagraphForward), None, None),
+                    'H' => self.handle_action(mode, Some(Motion::ScreenTop), None, None),
+                    'M' => self.handle_action(mode, Some(Motion::ScreenMiddle), None, None),
+                    'L' => self.handle_action(mode, Some(Motion::ScreenBottom), None, None),
+                    '*' => {
+                        self.clear_pending();
+                        Some(Command::SearchWordUnderCursor { backward: false })
+                    }
+                    '#' => {
+                        self.clear_pending();
+                        Some(Command::SearchWordUnderCursor { backward: true })
+                    }
+                    'm' => {
+                        self.pending_state = PendingState::AwaitingMarkSet;
+                        self.refresh_display();
+                        None
+                    }
+                    '\'' => {
+                        self.pending_state = PendingState::AwaitingMarkJump { exact_col: false };
+                        self.refresh_display();
+                        None
+                    }
+                    '`' => {
+                        self.pending_state = PendingState::AwaitingMarkJump { exact_col: true };
+                        self.refresh_display();
+                        None
+                    }
+                    '>' => {
+                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                            let cnt = self.take_count();
+                            self.clear_pending();
+                            Some(Command::IndentLines {
+                                outdent: false,
+                                count: cnt,
+                                visual: true,
+                            })
+                        } else {
+                            self.pending_state = PendingState::PendingIndent { outdent: false };
+                            self.refresh_display();
+                            None
+                        }
+                    }
+                    '<' => {
+                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                            let cnt = self.take_count();
+                            self.clear_pending();
+                            Some(Command::IndentLines {
+                                outdent: true,
+                                count: cnt,
+                                visual: true,
+                            })
+                        } else {
+                            self.pending_state = PendingState::PendingIndent { outdent: true };
+                            self.refresh_display();
+                            None
+                        }
+                    }
+
                     'b' => self.handle_action(mode, Some(Motion::WordBackward), None, None),
                     'e' => self.handle_action(mode, Some(Motion::WordEnd), None, None),
                     'W' => self.handle_action(mode, Some(Motion::BigWordForward), None, None),
@@ -873,6 +1004,200 @@ impl KeyMapper {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maps_m4_1_motions_and_commands() {
+        let mut mapper = KeyMapper::new(' ');
+
+        let ctrl = |c| {
+            KeyEvent::new(
+                KeyCode::Char(c),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            )
+        };
+        let plain = |c| KeyEvent::plain(KeyCode::Char(c));
+
+        // Single keys
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('{')),
+            Some(Command::Motion {
+                motion: Motion::ParagraphBackward,
+                count: None
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('}')),
+            Some(Command::Motion {
+                motion: Motion::ParagraphForward,
+                count: None
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('H')),
+            Some(Command::Motion {
+                motion: Motion::ScreenTop,
+                count: None
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('M')),
+            Some(Command::Motion {
+                motion: Motion::ScreenMiddle,
+                count: None
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('L')),
+            Some(Command::Motion {
+                motion: Motion::ScreenBottom,
+                count: None
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('*')),
+            Some(Command::SearchWordUnderCursor { backward: false })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('#')),
+            Some(Command::SearchWordUnderCursor { backward: true })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, ctrl('o')),
+            Some(Command::JumpListStep { forward: false })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, ctrl('i')),
+            Some(Command::JumpListStep { forward: true })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, ctrl('a')),
+            Some(Command::AdjustNumber { delta: 1, count: 1 })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, ctrl('x')),
+            Some(Command::AdjustNumber {
+                delta: -1,
+                count: 1
+            })
+        );
+
+        // Operators & motions
+        mapper.map(Mode::Normal, plain('d'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('}')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Motion(Motion::ParagraphForward),
+                count: 1,
+                register: None
+            })
+        );
+
+        mapper.map(Mode::Normal, plain('y'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('{')),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::Motion(Motion::ParagraphBackward),
+                count: 1,
+                register: None
+            })
+        );
+
+        // Marks
+        mapper.map(Mode::Normal, plain('m'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('a')),
+            Some(Command::SetMark('a'))
+        );
+
+        mapper.map(Mode::Normal, plain('\''));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('b')),
+            Some(Command::JumpToMark {
+                mark: 'b',
+                exact_col: false
+            })
+        );
+
+        mapper.map(Mode::Normal, plain('`'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('c')),
+            Some(Command::JumpToMark {
+                mark: 'c',
+                exact_col: true
+            })
+        );
+
+        // Indents
+        mapper.map(Mode::Normal, plain('>'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('>')),
+            Some(Command::IndentLines {
+                outdent: false,
+                count: 1,
+                visual: false
+            })
+        );
+
+        mapper.map(Mode::Normal, plain('3'));
+        mapper.map(Mode::Normal, plain('<'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('<')),
+            Some(Command::IndentLines {
+                outdent: true,
+                count: 3,
+                visual: false
+            })
+        );
+
+        // Visual keys
+        assert_eq!(
+            mapper.map(Mode::Visual, plain('>')),
+            Some(Command::IndentLines {
+                outdent: false,
+                count: 1,
+                visual: true
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Visual, plain('<')),
+            Some(Command::IndentLines {
+                outdent: true,
+                count: 1,
+                visual: true
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Visual, plain(':')),
+            Some(Command::EnterCommandMode)
+        );
+
+        // g_
+        mapper.map(Mode::Normal, plain('g'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('_')),
+            Some(Command::Motion {
+                motion: Motion::LineLastNonBlank,
+                count: None
+            })
+        );
+
+        mapper.map(Mode::Normal, plain('d'));
+        mapper.map(Mode::Normal, plain('g'));
+        assert_eq!(
+            mapper.map(Mode::Normal, plain('_')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Motion(Motion::LineLastNonBlank),
+                count: 1,
+                register: None
+            })
+        );
+    }
+
     use crate::command::{CharFindKind, TextObjectKind, TextObjectScope, ViewportAlign};
     #[test]
     fn maps_m4_motions_char_find_viewport_and_quick_edits() {
@@ -1673,20 +1998,7 @@ mod tests {
             ),
             None
         );
-        assert_eq!(
-            mapper.map(
-                Mode::Normal,
-                KeyEvent::new(KeyCode::Char('H'), Modifiers::SHIFT)
-            ),
-            None
-        );
-        assert_eq!(
-            mapper.map(
-                Mode::Normal,
-                KeyEvent::new(KeyCode::Char('h'), Modifiers::SHIFT)
-            ),
-            None
-        );
+
         assert_eq!(
             mapper.map(
                 Mode::Normal,

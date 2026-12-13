@@ -15,7 +15,7 @@ pub mod search;
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
-    CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,
+    CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, SubstituteRange, Motion,
     TextObjectKind, TextObjectScope, ViewportAlign, parse_ex_command,
 };
 pub use config::{Config, ConfigError};

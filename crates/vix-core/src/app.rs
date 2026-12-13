@@ -282,6 +282,8 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::GotoLine(_)) | Ok(ExCommand::Substitute { .. }) => {}
+
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
                 }
@@ -1132,6 +1134,15 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at newest change");
                 }
             },
+
+            Command::SearchWordUnderCursor { .. }
+            | Command::Substitute { .. }
+            | Command::IndentLines { .. }
+            | Command::SetMark(_)
+            | Command::JumpToMark { .. }
+            | Command::JumpListStep { .. }
+            | Command::JumpToLine(_)
+            | Command::AdjustNumber { .. } => {}
             Command::Motion { motion, count } => {
                 self.apply_motion(motion, count);
             }
@@ -1416,6 +1427,12 @@ impl AppState {
                     self.cursor.line = self.cursor.line.saturating_sub(step);
                     self.clamp_cursor_col_and_restore_display_col();
                 }
+                Motion::ParagraphBackward
+                | Motion::ParagraphForward
+                | Motion::ScreenTop
+                | Motion::ScreenMiddle
+                | Motion::ScreenBottom
+                | Motion::LineLastNonBlank => {}
 
                 Motion::WordForward | Motion::WordBackward | Motion::WordEnd => {
                     let mut char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
