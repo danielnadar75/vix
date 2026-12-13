@@ -505,4 +505,20 @@ mod tests {
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains("3d"));
     }
+
+    #[test]
+    fn renders_pending_clipboard_register_sequence_in_status_bar() {
+        use vix_core::{KeyCode, KeyEvent};
+        let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.handle_key(KeyEvent::plain(KeyCode::Char('"')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('+')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains("\"+y"));
+    }
 }

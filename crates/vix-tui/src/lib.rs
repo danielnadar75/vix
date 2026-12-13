@@ -1,9 +1,11 @@
+pub mod clipboard;
 pub mod input;
 pub mod layout;
 pub mod render;
 pub mod terminal;
 pub mod theme;
 
+pub use clipboard::{encode_base64, format_osc52, write_osc52};
 pub use input::{TuiInput, map_crossterm_event};
 pub use layout::{PaneLayout, compute_layout};
 pub use render::render;
@@ -27,7 +29,12 @@ pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
         if let Some(tui_input) = map_crossterm_event(event) {
             match tui_input {
                 TuiInput::Key(k) => {
-                    if state.handle_key(k) == DispatchOutcome::Quit {
+                    let outcome = state.handle_key(k);
+                    if let Some(clip) = state.take_pending_clipboard_write() {
+                        let mut stdout = std::io::stdout();
+                        let _ = clipboard::write_osc52(&mut stdout, &clip);
+                    }
+                    if outcome == DispatchOutcome::Quit {
                         break;
                     }
                 }
