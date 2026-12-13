@@ -113,11 +113,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 Span::raw("Quit vix"),
             ]),
         ];
-        let h = welcome_lines.len() as u16;
+        let w = 40u16.min(layout.text.width);
+        let h = (welcome_lines.len() as u16).min(layout.text.height);
+        let start_x = layout.text.x + (layout.text.width.saturating_sub(w)) / 2;
         let start_y = layout.text.y + (layout.text.height.saturating_sub(h)) / 2;
-        let start_x = layout.text.x + (layout.text.width.saturating_sub(40)) / 2;
-
-        let welcome_rect = Rect::new(start_x, start_y, 40, h);
+        let welcome_rect = Rect::new(start_x, start_y, w, h);
 
         frame.render_widget(
             Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
@@ -676,7 +676,10 @@ mod tests {
     #[test]
     fn renders_hybrid_relative_line_numbers_and_highlights_current_line() {
         let buf = VixBuffer::from_text("L1\nL2\nL3\nL4\nL5", Some(PathBuf::from("test.rs")));
-        let config = Config { relative_number: true, ..Config::default() };
+        let config = Config {
+            relative_number: true,
+            ..Config::default()
+        };
         let mut state = AppState::new(buf, &config);
         state.dispatch(Command::Move {
             dir: Direction::Down,
@@ -754,19 +757,20 @@ mod tests {
             .join("\n");
         assert!(!small_screen.contains("Vi eXpress"));
 
-        let (narrow_buf1, _) = render_to_buffer_and_cursor(&state, 36, 12);
+        let (narrow_buf1, _) = render_to_buffer_and_cursor(&state, 38, 12);
         let narrow_screen1 = (0..12)
             .map(|i| get_line(&narrow_buf1, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(narrow_screen1.contains("Vi eXpress"));
+        for y in 1..9 {
+            assert_eq!(narrow_buf1.cell((37, y)).unwrap().symbol(), "│");
+        }
 
         let (narrow_buf2, _) = render_to_buffer_and_cursor(&state, 34, 10);
-        let narrow_screen2 = (0..10)
-            .map(|i| get_line(&narrow_buf2, i as u16))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // assert removed for 34x10
+        for y in 1..7 {
+            assert_eq!(narrow_buf2.cell((33, y)).unwrap().symbol(), "│");
+        }
 
         state.dispatch(Command::EnterInsertMode(
             vix_core::command::InsertPosition::BeforeCursor,
