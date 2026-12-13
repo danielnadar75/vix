@@ -4,6 +4,7 @@ use std::collections::HashMap;
 pub struct RegisterContent {
     pub text: String,
     pub linewise: bool,
+    pub blockwise: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,7 @@ impl Registers {
         self.unnamed = Some(RegisterContent {
             text: text.clone(),
             linewise,
+            blockwise: false,
         });
 
         if let Some(c) = reg {
@@ -46,24 +48,102 @@ impl Registers {
                 self.clipboard = Some(RegisterContent {
                     text: text.clone(),
                     linewise,
+                    blockwise: false,
                 });
                 return Some(text);
             } else if c.is_ascii_lowercase() {
-                self.named.insert(c, RegisterContent { text, linewise });
+                self.named.insert(
+                    c,
+                    RegisterContent {
+                        text,
+                        linewise,
+                        blockwise: false,
+                    },
+                );
             } else if c.is_ascii_uppercase() {
                 let lower = c.to_ascii_lowercase();
                 if let Some(existing) = self.named.get_mut(&lower) {
-                    if existing.linewise || linewise {
+                    if existing.linewise || linewise || existing.blockwise {
                         if !existing.text.ends_with('\n') {
                             existing.text.push('\n');
                         }
                         existing.text.push_str(&text);
                         existing.linewise = true;
+                        existing.blockwise = false;
                     } else {
                         existing.text.push_str(&text);
+                        existing.blockwise = false;
                     }
                 } else {
-                    self.named.insert(lower, RegisterContent { text, linewise });
+                    self.named.insert(
+                        lower,
+                        RegisterContent {
+                            text,
+                            linewise,
+                            blockwise: false,
+                        },
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    pub fn write_blockwise(
+        &mut self,
+        reg: Option<char>,
+        text: impl Into<String>,
+    ) -> Option<String> {
+        let text = text.into();
+        self.unnamed = Some(RegisterContent {
+            text: text.clone(),
+            linewise: false,
+            blockwise: true,
+        });
+
+        if let Some(c) = reg {
+            if c == '+' {
+                self.clipboard = Some(RegisterContent {
+                    text: text.clone(),
+                    linewise: false,
+                    blockwise: true,
+                });
+                return Some(text);
+            } else if c.is_ascii_lowercase() {
+                self.named.insert(
+                    c,
+                    RegisterContent {
+                        text,
+                        linewise: false,
+                        blockwise: true,
+                    },
+                );
+            } else if c.is_ascii_uppercase() {
+                let lower = c.to_ascii_lowercase();
+                if let Some(existing) = self.named.get_mut(&lower) {
+                    if existing.blockwise {
+                        if !existing.text.ends_with('\n') {
+                            existing.text.push('\n');
+                        }
+                        existing.text.push_str(&text);
+                        // blockwise remains true
+                    } else {
+                        if !existing.text.ends_with('\n') {
+                            existing.text.push('\n');
+                        }
+                        existing.text.push_str(&text);
+                        existing.linewise = true;
+                        existing.blockwise = false;
+                    }
+                } else {
+                    self.named.insert(
+                        lower,
+                        RegisterContent {
+                            text,
+                            linewise: false,
+                            blockwise: true,
+                        },
+                    );
                 }
             }
         }
@@ -109,14 +189,16 @@ mod tests {
             registers.read(Some('a')),
             Some(&RegisterContent {
                 text: "l1".to_string(),
-                linewise: true
+                linewise: true,
+                blockwise: false,
             })
         );
         assert_eq!(
             registers.read(None),
             Some(&RegisterContent {
                 text: "l1".to_string(),
-                linewise: true
+                linewise: true,
+                blockwise: false,
             })
         );
 
@@ -125,7 +207,8 @@ mod tests {
             registers.read(Some('a')),
             Some(&RegisterContent {
                 text: "l1\nl2".to_string(),
-                linewise: true
+                linewise: true,
+                blockwise: false,
             })
         );
 
@@ -135,7 +218,8 @@ mod tests {
             registers.read(Some('b')),
             Some(&RegisterContent {
                 text: "hi!".to_string(),
-                linewise: false
+                linewise: false,
+                blockwise: false,
             })
         );
 
@@ -147,7 +231,71 @@ mod tests {
             registers.read(Some('+')),
             Some(&RegisterContent {
                 text: "clip".to_string(),
-                linewise: false
+                linewise: false,
+                blockwise: false,
+            })
+        );
+    }
+
+    #[test]
+    fn blockwise_registers_and_append() {
+        let mut registers = Registers::new();
+
+        assert_eq!(registers.write_blockwise(Some('a'), "b1\nb2"), None);
+        assert_eq!(
+            registers.read(Some('a')),
+            Some(&RegisterContent {
+                text: "b1\nb2".to_string(),
+                linewise: false,
+                blockwise: true,
+            })
+        );
+
+        // Append blockwise to blockwise -> keeps blockwise
+        assert_eq!(registers.write_blockwise(Some('A'), "b3"), None);
+        assert_eq!(
+            registers.read(Some('a')),
+            Some(&RegisterContent {
+                text: "b1\nb2\nb3".to_string(),
+                linewise: false,
+                blockwise: true,
+            })
+        );
+
+        // Append normal text onto blockwise -> linewise
+        assert_eq!(registers.write(Some('A'), "linewise", true), None);
+        assert_eq!(
+            registers.read(Some('a')),
+            Some(&RegisterContent {
+                text: "b1\nb2\nb3\nlinewise".to_string(),
+                linewise: true,
+                blockwise: false,
+            })
+        );
+
+        // Append blockwise onto charwise -> linewise
+        registers.write(Some('c'), "c1", false);
+        registers.write_blockwise(Some('C'), "c2");
+        assert_eq!(
+            registers.read(Some('c')),
+            Some(&RegisterContent {
+                text: "c1\nc2".to_string(),
+                linewise: true,
+                blockwise: false,
+            })
+        );
+
+        // Clipboard
+        assert_eq!(
+            registers.write_blockwise(Some('+'), "clip_block"),
+            Some("clip_block".to_string())
+        );
+        assert_eq!(
+            registers.read(Some('+')),
+            Some(&RegisterContent {
+                text: "clip_block".to_string(),
+                linewise: false,
+                blockwise: true,
             })
         );
     }
@@ -163,6 +311,7 @@ mod tests {
             Some(&RegisterContent {
                 text: "char text".to_string(),
                 linewise: false,
+                blockwise: false,
             })
         );
 
@@ -172,6 +321,7 @@ mod tests {
             Some(&RegisterContent {
                 text: "line text\n".to_string(),
                 linewise: true,
+                blockwise: false,
             })
         );
     }
