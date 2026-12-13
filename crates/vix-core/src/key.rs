@@ -11,6 +11,7 @@ pub enum Mode {
     Insert,
     Visual,
     VisualLine,
+    VisualBlock,
     Command,
     Search,
 }
@@ -24,6 +25,9 @@ pub enum KeyCode {
     Backspace,
     Delete,
     Tab,
+    BackTab,
+    Home,
+    End,
     Left,
     Right,
     Up,
@@ -286,7 +290,7 @@ impl KeyMapper {
         }
 
         if let Some(new_op) = op {
-            if mode == Mode::Visual || mode == Mode::VisualLine {
+            if mode == Mode::Visual || mode == Mode::VisualLine || mode == Mode::VisualBlock {
                 return Some(Command::ApplyOperator {
                     op: new_op,
                     target: OperatorTarget::VisualSelection,
@@ -397,6 +401,20 @@ impl KeyMapper {
                     KeyCode::Esc => Some(Command::CancelCommandMode),
                     KeyCode::Backspace => Some(Command::CommandBackspace),
                     KeyCode::Enter => Some(Command::SubmitCommandLine),
+                    KeyCode::Left => Some(Command::PromptMoveLeft),
+                    KeyCode::Right => Some(Command::PromptMoveRight),
+                    KeyCode::Home => Some(Command::PromptMoveHome),
+                    KeyCode::End => Some(Command::PromptMoveEnd),
+                    KeyCode::Delete => Some(Command::PromptDelete),
+                    KeyCode::Up => Some(Command::PromptHistoryPrev),
+                    KeyCode::Down => Some(Command::PromptHistoryNext),
+                    KeyCode::Tab if !event.modifiers.shift => {
+                        Some(Command::PromptComplete { reverse: false })
+                    }
+                    KeyCode::Tab if event.modifiers.shift => {
+                        Some(Command::PromptComplete { reverse: true })
+                    }
+                    KeyCode::BackTab => Some(Command::PromptComplete { reverse: true }),
                     KeyCode::Char(c) => Some(Command::CommandPushChar(c)),
                     _ => None,
                 }
@@ -409,11 +427,18 @@ impl KeyMapper {
                     KeyCode::Esc => Some(Command::CancelSearch),
                     KeyCode::Backspace => Some(Command::SearchBackspace),
                     KeyCode::Enter => Some(Command::SubmitSearch),
+                    KeyCode::Left => Some(Command::PromptMoveLeft),
+                    KeyCode::Right => Some(Command::PromptMoveRight),
+                    KeyCode::Home => Some(Command::PromptMoveHome),
+                    KeyCode::End => Some(Command::PromptMoveEnd),
+                    KeyCode::Delete => Some(Command::PromptDelete),
+                    KeyCode::Up => Some(Command::PromptHistoryPrev),
+                    KeyCode::Down => Some(Command::PromptHistoryNext),
                     KeyCode::Char(c) => Some(Command::SearchPushChar(c)),
                     _ => None,
                 }
             }
-            Mode::Normal | Mode::Visual | Mode::VisualLine => {
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 if event.modifiers.has_non_shift() && !event.modifiers.ctrl {
                     self.clear_pending();
                     return None;
@@ -496,7 +521,8 @@ impl KeyMapper {
 
                 if event.code == KeyCode::Esc {
                     self.clear_pending();
-                    if mode == Mode::Visual || mode == Mode::VisualLine {
+                    if mode == Mode::Visual || mode == Mode::VisualLine || mode == Mode::VisualBlock
+                    {
                         return Some(Command::ExitVisual);
                     }
                 }
@@ -669,7 +695,8 @@ impl KeyMapper {
                     }
                     'i' if self.pending_op.is_some()
                         || mode == Mode::Visual
-                        || mode == Mode::VisualLine =>
+                        || mode == Mode::VisualLine
+                        || mode == Mode::VisualBlock =>
                     {
                         self.pending_state =
                             PendingState::AwaitingTextObject(TextObjectScope::Inner);
@@ -678,7 +705,8 @@ impl KeyMapper {
                     }
                     'a' if self.pending_op.is_some()
                         || mode == Mode::Visual
-                        || mode == Mode::VisualLine =>
+                        || mode == Mode::VisualLine
+                        || mode == Mode::VisualBlock =>
                     {
                         self.pending_state =
                             PendingState::AwaitingTextObject(TextObjectScope::Around);
@@ -730,7 +758,10 @@ impl KeyMapper {
                         None
                     }
                     '>' => {
-                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                        if mode == Mode::Visual
+                            || mode == Mode::VisualLine
+                            || mode == Mode::VisualBlock
+                        {
                             let cnt = self.take_count();
                             self.clear_pending();
                             Some(Command::IndentLines {
@@ -745,7 +776,10 @@ impl KeyMapper {
                         }
                     }
                     '<' => {
-                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                        if mode == Mode::Visual
+                            || mode == Mode::VisualLine
+                            || mode == Mode::VisualBlock
+                        {
                             let cnt = self.take_count();
                             self.clear_pending();
                             Some(Command::IndentLines {
@@ -836,7 +870,10 @@ impl KeyMapper {
                         let cnt = self.take_count();
                         let reg = self.pending_register;
                         self.clear_pending();
-                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                        if mode == Mode::Visual
+                            || mode == Mode::VisualLine
+                            || mode == Mode::VisualBlock
+                        {
                             return Some(Command::ApplyOperator {
                                 op: Operator::Delete,
                                 target: OperatorTarget::VisualSelection,

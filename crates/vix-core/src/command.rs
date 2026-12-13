@@ -15,6 +15,7 @@ pub enum Operator {
 pub enum VisualKind {
     Char,
     Line,
+    Block,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
@@ -242,6 +243,22 @@ pub enum Command {
         delta: isize,
         count: usize,
     },
+    SwapVisualAnchor,
+    ReselectVisual,
+    VisualBlockInsert {
+        append: bool,
+    },
+    PromptMoveLeft,
+    PromptMoveRight,
+    PromptMoveHome,
+    PromptMoveEnd,
+    PromptDelete,
+    PromptHistoryPrev,
+    PromptHistoryNext,
+    PromptComplete {
+        reverse: bool,
+    },
+    SetRelativeNumber(Option<bool>),
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -694,6 +711,7 @@ mod tests {
             Command::Quit { force: true },
             Command::EnterVisual(VisualKind::Char),
             Command::EnterVisual(VisualKind::Line),
+            Command::EnterVisual(VisualKind::Block),
             Command::ExitVisual,
             Command::EnterSearch(SearchDirection::Forward),
             Command::EnterSearch(SearchDirection::Backward),
@@ -727,6 +745,22 @@ mod tests {
                 delta: -1,
                 count: 2,
             },
+            Command::SwapVisualAnchor,
+            Command::ReselectVisual,
+            Command::VisualBlockInsert { append: true },
+            Command::VisualBlockInsert { append: false },
+            Command::PromptMoveLeft,
+            Command::PromptMoveRight,
+            Command::PromptMoveHome,
+            Command::PromptMoveEnd,
+            Command::PromptDelete,
+            Command::PromptHistoryPrev,
+            Command::PromptHistoryNext,
+            Command::PromptComplete { reverse: true },
+            Command::PromptComplete { reverse: false },
+            Command::SetRelativeNumber(Some(true)),
+            Command::SetRelativeNumber(Some(false)),
+            Command::SetRelativeNumber(None),
         ];
 
         for cmd in commands {
@@ -751,7 +785,7 @@ mod tests {
             assert_eq!(r, serde_json::from_str(&json).unwrap());
         }
 
-        let visual_kinds = vec![VisualKind::Char, VisualKind::Line];
+        let visual_kinds = vec![VisualKind::Char, VisualKind::Line, VisualKind::Block];
         for vk in visual_kinds {
             let json = serde_json::to_string(&vk).unwrap();
             assert_eq!(vk, serde_json::from_str(&json).unwrap());

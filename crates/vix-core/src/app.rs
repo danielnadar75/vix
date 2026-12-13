@@ -698,6 +698,7 @@ impl AppState {
                 self.mode = match kind {
                     VisualKind::Char => Mode::Visual,
                     VisualKind::Line => Mode::VisualLine,
+                    VisualKind::Block => Mode::VisualBlock,
                 };
                 self.visual_anchor = Some((self.cursor.line, self.cursor.col));
             }
@@ -1646,6 +1647,20 @@ impl AppState {
             }
             Command::Motion { motion, count } => {
                 self.apply_motion(motion, count);
+            }
+            Command::SwapVisualAnchor
+            | Command::ReselectVisual
+            | Command::VisualBlockInsert { .. }
+            | Command::PromptMoveLeft
+            | Command::PromptMoveRight
+            | Command::PromptMoveHome
+            | Command::PromptMoveEnd
+            | Command::PromptDelete
+            | Command::PromptHistoryPrev
+            | Command::PromptHistoryNext
+            | Command::PromptComplete { .. }
+            | Command::SetRelativeNumber(..) => {
+                // Task 2: minimal exhaustive arms
             }
         }
         if buffer_changed {

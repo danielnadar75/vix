@@ -64,6 +64,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Insert => " INSERT ",
             Mode::Visual => " VISUAL ",
             Mode::VisualLine => " V-LINE ",
+            Mode::VisualBlock => " V-BLOCK ",
             Mode::Search => " SEARCH ",
         };
         let file_name = if state.buffer.display_name().is_empty() {
@@ -107,7 +108,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
     if layout.command.height > 0 {
         match state.mode {
-            Mode::Visual | Mode::VisualLine => {}
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
             Mode::Command => {
                 let cmd = &state.command_input;
                 frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
@@ -142,7 +143,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let cursor = &state.cursor;
     let viewport = &state.viewport;
     match state.mode {
-        Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine => {
+        Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
             if cursor.line >= viewport.top_line
                 && cursor.line < viewport.top_line + layout.text.height as usize
             {
