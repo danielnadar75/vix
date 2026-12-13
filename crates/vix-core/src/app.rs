@@ -453,10 +453,11 @@ impl AppState {
             }
 
             if let Some(last) = segments.last_mut()
-                && last.highlight == highlight {
-                    last.text.push_str(&text_to_emit);
-                    continue;
-                }
+                && last.highlight == highlight
+            {
+                last.text.push_str(&text_to_emit);
+                continue;
+            }
             segments.push(StyledSegment {
                 text: text_to_emit,
                 highlight,
@@ -520,10 +521,7 @@ impl AppState {
         self.active_pane = target;
 
         if new_pane.doc_id != self.active_doc {
-            let mut old_doc = Document::new(
-                self.active_doc,
-                std::mem::take(&mut self.buffer),
-            );
+            let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
             old_doc.history = std::mem::replace(&mut self.history, History::new());
             old_doc.marks = std::mem::take(&mut self.marks);
             old_doc.has_ever_edited = self.has_ever_edited;
@@ -566,10 +564,7 @@ impl AppState {
             return;
         }
 
-        let mut old_doc = Document::new(
-            self.active_doc,
-            std::mem::take(&mut self.buffer),
-        );
+        let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
         old_doc.history = std::mem::replace(&mut self.history, History::new());
         old_doc.marks = std::mem::take(&mut self.marks);
         old_doc.has_ever_edited = self.has_ever_edited;
@@ -1620,16 +1615,34 @@ impl AppState {
 
                     let new_pane_id = PaneId(self.next_pane_id);
                     self.next_pane_id += 1;
+
+                    let mut new_pane = Pane::new(new_pane_id, target_doc_id);
+                    if target_doc_id == self.active_doc {
+                        new_pane.cursor = self.cursor.clone();
+                        new_pane.viewport = self.viewport.clone();
+                    } else {
+                        let doc = self.other_docs.get(&target_doc_id).unwrap();
+                        new_pane.cursor.line = doc.last_cursor.0;
+                        new_pane.cursor.col = doc.last_cursor.1;
+                    }
+                    self.other_panes.insert(new_pane_id, new_pane);
+
                     self.layout.split(self.active_pane, axis, new_pane_id);
                     self.focus_pane(new_pane_id);
-                    self.switch_to_doc(target_doc_id);
                 } else {
                     let new_pane_id = PaneId(self.next_pane_id);
                     self.next_pane_id += 1;
+
+                    let mut new_pane = Pane::new(new_pane_id, self.active_doc);
+                    new_pane.cursor = self.cursor.clone();
+                    new_pane.viewport = self.viewport.clone();
+                    self.other_panes.insert(new_pane_id, new_pane);
+
                     self.layout.split(self.active_pane, axis, new_pane_id);
                     self.focus_pane(new_pane_id);
                 }
             }
+
             Command::FocusPane(dir) => {
                 let rects = self.layout.compute_rects(self.workspace_area);
                 let current_rect = rects
@@ -1656,10 +1669,8 @@ impl AppState {
                         self.active_pane = next_pane_id;
 
                         if next_pane.doc_id != self.active_doc {
-                            let mut old_doc = Document::new(
-                                self.active_doc,
-                                std::mem::take(&mut self.buffer),
-                            );
+                            let mut old_doc =
+                                Document::new(self.active_doc, std::mem::take(&mut self.buffer));
                             old_doc.history = std::mem::replace(&mut self.history, History::new());
                             old_doc.marks = std::mem::take(&mut self.marks);
                             old_doc.has_ever_edited = self.has_ever_edited;
@@ -1828,22 +1839,24 @@ impl AppState {
 
                 let mut written = 0;
                 if self.is_dirty()
-                    && let Some(path) = self.buffer.path() {
-                        let content = self.buffer.slice_chars(0, self.buffer.len_chars());
+                    && let Some(path) = self.buffer.path()
+                {
+                    let content = self.buffer.slice_chars(0, self.buffer.len_chars());
+                    if std::fs::write(path, content).is_ok() {
+                        self.history.mark_saved();
+                        written += 1;
+                    }
+                }
+                for doc in self.other_docs.values_mut() {
+                    if doc.is_dirty()
+                        && let Some(path) = doc.buffer.path()
+                    {
+                        let content = doc.buffer.slice_chars(0, doc.buffer.len_chars());
                         if std::fs::write(path, content).is_ok() {
-                            self.history.mark_saved();
+                            doc.history.mark_saved();
                             written += 1;
                         }
                     }
-                for doc in self.other_docs.values_mut() {
-                    if doc.is_dirty()
-                        && let Some(path) = doc.buffer.path() {
-                            let content = doc.buffer.slice_chars(0, doc.buffer.len_chars());
-                            if std::fs::write(path, content).is_ok() {
-                                doc.history.mark_saved();
-                                written += 1;
-                            }
-                        }
                 }
                 self.set_message(MessageKind::Info, format!("{} buffer(s) written", written));
             }
@@ -7056,5 +7069,151 @@ mod task4_prompt_tests {
         let lines: Vec<&str> = content2.split('\n').collect();
         assert_eq!(lines[2], "abc");
         assert_eq!(lines[3], "123"); // empty row pasted does not inject spaces or modify the next line unnecessarilly
+    }
+}
+
+#[cfg(test)]
+mod task4_workspace_tests {
+    use super::*;
+    use crate::layout_tree::SplitAxis;
+    use crate::{Buffer, Config};
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_shared_document_live_sync_vsp() {
+        let mut app = setup_app("hello");
+        app.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: None,
+        });
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.doc_count(), 1);
+
+        app.dispatch(Command::InsertChar('x'));
+        assert_eq!(app.buffer.line_str(0), "xhello");
+
+        let pane1_id = app.layout.pane_ids()[0];
+        assert_eq!(
+            app.pane_view(pane1_id).unwrap().buffer.line_str(0),
+            "xhello"
+        );
+
+        app.dispatch(Command::FocusPane(Direction::Left));
+        assert_eq!(app.active_pane, pane1_id);
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "hello");
+    }
+
+    #[test]
+    fn test_multi_buffer_lifecycle_e_reusing_and_scratch() {
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        let p1 = std::env::temp_dir().join("p1.txt");
+        std::fs::write(&p1, "p1").unwrap();
+        app.dispatch(Command::OpenFile {
+            path: p1.clone(),
+            force: false,
+        });
+        assert_eq!(app.doc_count(), 1);
+        assert_eq!(app.buffer.line_str(0), "p1");
+
+        let p2 = std::env::temp_dir().join("p2.txt");
+        std::fs::write(&p2, "p2").unwrap();
+        app.dispatch(Command::OpenFile {
+            path: p2.clone(),
+            force: false,
+        });
+        assert_eq!(app.doc_count(), 2);
+        assert_eq!(app.buffer.line_str(0), "p2");
+
+        app.dispatch(Command::OpenFile {
+            path: p1.clone(),
+            force: false,
+        });
+        assert_eq!(app.doc_count(), 2);
+        assert_eq!(app.buffer.line_str(0), "p1");
+
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.buffer.line_str(0), "p2");
+        app.dispatch(Command::PrevBuffer);
+        assert_eq!(app.buffer.line_str(0), "p1");
+
+        app.dispatch(Command::SwitchBuffer(2));
+        assert_eq!(app.buffer.line_str(0), "p2");
+        app.dispatch(Command::SwitchBuffer(99));
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E86: Buffer 99 does not exist"
+        );
+
+        app.dispatch(Command::InsertChar('x'));
+        app.dispatch(Command::DeleteBuffer { force: false });
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E89: No write since last change for buffer (add ! to override)"
+        );
+
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.doc_count(), 1);
+        assert_eq!(app.buffer.line_str(0), "p1");
+    }
+
+    #[test]
+    fn test_multi_pane_lifecycle_and_quit() {
+        let mut app = setup_app("init");
+
+        let bad_path = std::env::temp_dir(); // A directory will fail to open
+        app.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(bad_path),
+        });
+        assert_eq!(app.pane_count(), 1);
+        assert!(app.message.is_some());
+
+        app.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: None,
+        });
+        assert_eq!(app.pane_count(), 2);
+
+        let p1 = app.active_pane;
+        app.dispatch(Command::FocusNextPane);
+        assert_ne!(app.active_pane, p1);
+
+        let outcome = app.dispatch(Command::Quit { force: false });
+        assert_eq!(outcome, DispatchOutcome::Continue);
+        assert_eq!(app.pane_count(), 1);
+
+        app.dispatch(Command::InsertChar('x'));
+        let outcome2 = app.dispatch(Command::Quit { force: false });
+        assert_eq!(outcome2, DispatchOutcome::Continue);
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E37: No write since last change (add ! to override)"
+        );
+    }
+
+    #[test]
+    fn test_transient_mode_exit_safety() {
+        let mut app = setup_app("init");
+        app.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: None,
+        });
+
+        app.dispatch(Command::EnterInsertMode(
+            crate::InsertPosition::BeforeCursor,
+        ));
+        app.dispatch(Command::InsertChar('x'));
+        app.dispatch(Command::FocusPane(Direction::Left));
+        assert_eq!(app.mode, Mode::Normal);
+
+        assert_eq!(app.buffer.line_str(0), "xinit");
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "init");
     }
 }
