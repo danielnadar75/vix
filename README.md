@@ -54,7 +54,14 @@ man ./man/vix.1
 
 # Install the man page system-wide
 sudo cp man/vix.1 /usr/local/share/man/man1/ && sudo mandb
+
+# Enable opt-in JSONL Flight Recorder + Hang Watchdog (>2s freeze detector)
+vix --log /tmp/vix.jsonl [file ...]
+# or via environment variable
+VIX_LOG=/tmp/vix.jsonl vix [file ...]
 ```
+
+Inside `vix`, run `:perf` at any time to open a live read-only `[Perf]` split showing dispatch & render latency percentiles (`p50`/`p95`/`p99`/`max`), slow-frame counts (`>16ms`), and recent commands.
 
 ## Workspace Architecture
 
