@@ -414,6 +414,36 @@ impl AppState {
                 Ok(ExCommand::SetRelativeNumber(val)) => {
                     return self.dispatch(Command::SetRelativeNumber(val));
                 }
+                Ok(ExCommand::Split { axis, path }) => {
+                    return self.dispatch(Command::SplitPane { axis, path });
+                }
+                Ok(ExCommand::Only) => {
+                    return self.dispatch(Command::CloseOtherPanes);
+                }
+                Ok(ExCommand::NextBuffer) => {
+                    return self.dispatch(Command::NextBuffer);
+                }
+                Ok(ExCommand::PrevBuffer) => {
+                    return self.dispatch(Command::PrevBuffer);
+                }
+                Ok(ExCommand::SwitchBuffer(n)) => {
+                    return self.dispatch(Command::SwitchBuffer(n));
+                }
+                Ok(ExCommand::DeleteBuffer { force }) => {
+                    return self.dispatch(Command::DeleteBuffer { force });
+                }
+                Ok(ExCommand::ListBuffers) => {
+                    return self.dispatch(Command::ListBuffers);
+                }
+                Ok(ExCommand::QuitAll { force }) => {
+                    return self.dispatch(Command::QuitAll { force });
+                }
+                Ok(ExCommand::WriteAll) => {
+                    return self.dispatch(Command::WriteAll);
+                }
+                Ok(ExCommand::WriteQuitAll) => {
+                    return self.dispatch(Command::WriteQuitAll);
+                }
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
                 }
@@ -1075,6 +1105,28 @@ impl AppState {
                 } else {
                     self.relative_number = !self.relative_number;
                 }
+            }
+            Command::SplitPane { .. }
+            | Command::FocusPane(_)
+            | Command::FocusNextPane
+            | Command::ClosePane { .. }
+            | Command::CloseOtherPanes
+            | Command::NextBuffer
+            | Command::PrevBuffer
+            | Command::SwitchBuffer(_)
+            | Command::DeleteBuffer { .. }
+            | Command::ListBuffers
+            | Command::QuitAll { .. }
+            | Command::WriteAll
+            | Command::WriteQuitAll
+            | Command::OpenPicker(_)
+            | Command::ClosePicker
+            | Command::PickerPushChar(_)
+            | Command::PickerBackspace
+            | Command::PickerMoveUp
+            | Command::PickerMoveDown
+            | Command::PickerSelect { .. } => {
+                // TODO: M5 placeholder
             }
             Command::PromptMoveLeft => {
                 self.completion = None;

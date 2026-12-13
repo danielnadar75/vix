@@ -86,7 +86,9 @@ impl TerminalGuard {
         if self.last_mode != Some(mode) {
             let style = match mode {
                 Mode::Normal => SetCursorStyle::SteadyBlock,
-                Mode::Command | Mode::Insert | Mode::Search => SetCursorStyle::SteadyBar,
+                Mode::Command | Mode::Insert | Mode::Search | Mode::Picker => {
+                    SetCursorStyle::SteadyBar
+                }
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
             };
             queue!(self.terminal.backend_mut(), style)?;

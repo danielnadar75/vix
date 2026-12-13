@@ -39,7 +39,7 @@ impl Theme {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 Style::default().fg(self.visual_accent)
             }
-            Mode::Search => Style::default().fg(self.command_accent),
+            Mode::Search | Mode::Picker => Style::default().fg(self.command_accent),
         }
     }
 
@@ -51,7 +51,9 @@ impl Theme {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 Style::default().bg(self.visual_accent).fg(Color::Black)
             }
-            Mode::Search => Style::default().bg(self.command_accent).fg(Color::Black),
+            Mode::Search | Mode::Picker => {
+                Style::default().bg(self.command_accent).fg(Color::Black)
+            }
         }
     }
 

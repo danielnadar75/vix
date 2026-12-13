@@ -147,6 +147,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::VisualLine => " V-LINE ",
             Mode::VisualBlock => " V-BLOCK ",
             Mode::Search => " SEARCH ",
+            Mode::Picker => " PICKER ",
         };
         let file_name = if state.buffer.display_name().is_empty() {
             "[No Name]".to_string()
@@ -194,6 +195,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 let cmd = state.command_prompt.input();
                 frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
             }
+            Mode::Picker => {}
             Mode::Search => {
                 use vix_core::search::SearchDirection;
                 let prompt = if state.search.active_direction == SearchDirection::Forward {
@@ -244,7 +246,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
 
-        Mode::Command | Mode::Search => {
+        Mode::Command | Mode::Search | Mode::Picker => {
             if layout.command.height > 0 && layout.command.width > 0 {
                 let cx = (1 + state.prompt_cursor_display_width())
                     .min(layout.command.width.saturating_sub(1) as usize)

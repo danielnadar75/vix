@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::layout_tree::SplitAxis;
+use crate::picker::PickerKind;
 use crate::search::SearchDirection;
 
 pub const MAX_COUNT: usize = 100_000;
@@ -259,6 +261,37 @@ pub enum Command {
         reverse: bool,
     },
     SetRelativeNumber(Option<bool>),
+    SplitPane {
+        axis: SplitAxis,
+        path: Option<PathBuf>,
+    },
+    FocusPane(Direction),
+    FocusNextPane,
+    ClosePane {
+        force: bool,
+    },
+    CloseOtherPanes,
+    NextBuffer,
+    PrevBuffer,
+    SwitchBuffer(usize),
+    DeleteBuffer {
+        force: bool,
+    },
+    ListBuffers,
+    QuitAll {
+        force: bool,
+    },
+    WriteAll,
+    WriteQuitAll,
+    OpenPicker(PickerKind),
+    ClosePicker,
+    PickerPushChar(char),
+    PickerBackspace,
+    PickerMoveUp,
+    PickerMoveDown,
+    PickerSelect {
+        split: Option<SplitAxis>,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -286,6 +319,23 @@ pub enum ExCommand {
         global: bool,
     },
     SetRelativeNumber(Option<bool>),
+    Split {
+        axis: SplitAxis,
+        path: Option<PathBuf>,
+    },
+    Only,
+    NextBuffer,
+    PrevBuffer,
+    SwitchBuffer(usize),
+    DeleteBuffer {
+        force: bool,
+    },
+    ListBuffers,
+    QuitAll {
+        force: bool,
+    },
+    WriteAll,
+    WriteQuitAll,
 }
 
 /// Errors arising during ex-command line parsing.
@@ -411,6 +461,44 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
+        "sp" | "split" | "vsp" | "vsplit" => {
+            let axis = if cmd.starts_with('v') {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            };
+            let path = if rest.is_empty() {
+                None
+            } else {
+                Some(crate::expand_tilde(std::path::Path::new(rest)))
+            };
+            Ok(ExCommand::Split { axis, path })
+        }
+        "only" => Ok(ExCommand::Only),
+        "bn" | "bnext" => Ok(ExCommand::NextBuffer),
+        "bp" | "bprev" | "bprevious" => Ok(ExCommand::PrevBuffer),
+        "b" | "buffer" => {
+            if let Ok(n) = rest.parse::<usize>() {
+                if n > 0 {
+                    Ok(ExCommand::SwitchBuffer(n))
+                } else {
+                    Err(ExParseError::UnknownCommand(format!("{} {}", cmd, rest)))
+                }
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{} {}", cmd, rest)))
+            }
+        }
+        "bd" | "bdelete" | "bd!" | "bdelete!" => {
+            let force = cmd.ends_with('!');
+            Ok(ExCommand::DeleteBuffer { force })
+        }
+        "ls" | "buffers" => Ok(ExCommand::ListBuffers),
+        "qa" | "qall" | "qa!" | "qall!" => {
+            let force = cmd.ends_with('!');
+            Ok(ExCommand::QuitAll { force })
+        }
+        "wa" | "wall" => Ok(ExCommand::WriteAll),
+        "wqa" | "wqall" | "xa" => Ok(ExCommand::WriteQuitAll),
         "w" | "write" => {
             let path = if rest.is_empty() {
                 None
@@ -816,6 +904,32 @@ mod tests {
             Command::SetRelativeNumber(Some(true)),
             Command::SetRelativeNumber(Some(false)),
             Command::SetRelativeNumber(None),
+            Command::SplitPane {
+                axis: SplitAxis::Horizontal,
+                path: Some(PathBuf::from("test.rs")),
+            },
+            Command::FocusPane(Direction::Left),
+            Command::FocusNextPane,
+            Command::ClosePane { force: true },
+            Command::CloseOtherPanes,
+            Command::NextBuffer,
+            Command::PrevBuffer,
+            Command::SwitchBuffer(1),
+            Command::DeleteBuffer { force: false },
+            Command::ListBuffers,
+            Command::QuitAll { force: true },
+            Command::WriteAll,
+            Command::WriteQuitAll,
+            Command::OpenPicker(PickerKind::Files),
+            Command::ClosePicker,
+            Command::PickerPushChar('a'),
+            Command::PickerBackspace,
+            Command::PickerMoveUp,
+            Command::PickerMoveDown,
+            Command::PickerSelect { split: None },
+            Command::PickerSelect {
+                split: Some(SplitAxis::Vertical),
+            },
         ];
 
         for cmd in commands {
@@ -863,4 +977,83 @@ mod tests {
             assert_eq!(sd, serde_json::from_str(&json).unwrap());
         }
     }
+}
+
+#[test]
+fn parse_ex_command_milestone_5_split_buffer() {
+    assert_eq!(
+        parse_ex_command("sp"),
+        Ok(ExCommand::Split {
+            axis: SplitAxis::Horizontal,
+            path: None
+        })
+    );
+    assert_eq!(
+        parse_ex_command("split"),
+        Ok(ExCommand::Split {
+            axis: SplitAxis::Horizontal,
+            path: None
+        })
+    );
+    assert_eq!(
+        parse_ex_command("vsp foo.rs"),
+        Ok(ExCommand::Split {
+            axis: SplitAxis::Vertical,
+            path: Some(PathBuf::from("foo.rs"))
+        })
+    );
+    assert_eq!(
+        parse_ex_command("vsplit bar.rs"),
+        Ok(ExCommand::Split {
+            axis: SplitAxis::Vertical,
+            path: Some(PathBuf::from("bar.rs"))
+        })
+    );
+    assert_eq!(parse_ex_command("only"), Ok(ExCommand::Only));
+    assert_eq!(parse_ex_command("bn"), Ok(ExCommand::NextBuffer));
+    assert_eq!(parse_ex_command("bnext"), Ok(ExCommand::NextBuffer));
+    assert_eq!(parse_ex_command("bp"), Ok(ExCommand::PrevBuffer));
+    assert_eq!(parse_ex_command("bprev"), Ok(ExCommand::PrevBuffer));
+    assert_eq!(parse_ex_command("bprevious"), Ok(ExCommand::PrevBuffer));
+    assert_eq!(parse_ex_command("b 2"), Ok(ExCommand::SwitchBuffer(2)));
+    assert_eq!(parse_ex_command("buffer 3"), Ok(ExCommand::SwitchBuffer(3)));
+    assert_eq!(
+        parse_ex_command("bd"),
+        Ok(ExCommand::DeleteBuffer { force: false })
+    );
+    assert_eq!(
+        parse_ex_command("bdelete"),
+        Ok(ExCommand::DeleteBuffer { force: false })
+    );
+    assert_eq!(
+        parse_ex_command("bd!"),
+        Ok(ExCommand::DeleteBuffer { force: true })
+    );
+    assert_eq!(
+        parse_ex_command("bdelete!"),
+        Ok(ExCommand::DeleteBuffer { force: true })
+    );
+    assert_eq!(parse_ex_command("ls"), Ok(ExCommand::ListBuffers));
+    assert_eq!(parse_ex_command("buffers"), Ok(ExCommand::ListBuffers));
+    assert_eq!(
+        parse_ex_command("qa"),
+        Ok(ExCommand::QuitAll { force: false })
+    );
+    assert_eq!(
+        parse_ex_command("qall"),
+        Ok(ExCommand::QuitAll { force: false })
+    );
+    assert_eq!(
+        parse_ex_command("qa!"),
+        Ok(ExCommand::QuitAll { force: true })
+    );
+    assert_eq!(
+        parse_ex_command("qall!"),
+        Ok(ExCommand::QuitAll { force: true })
+    );
+    assert_eq!(parse_ex_command("wa"), Ok(ExCommand::WriteAll));
+    assert_eq!(parse_ex_command("wall"), Ok(ExCommand::WriteAll));
+    assert_eq!(parse_ex_command("wqa"), Ok(ExCommand::WriteQuitAll));
+    assert_eq!(parse_ex_command("wqall"), Ok(ExCommand::WriteQuitAll));
+    assert_eq!(parse_ex_command("xa"), Ok(ExCommand::WriteQuitAll));
 }
