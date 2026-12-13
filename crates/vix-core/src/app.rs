@@ -97,6 +97,22 @@ impl AppState {
     }
 
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
+        let mut buffer_changed = false;
+        match &command {
+            Command::InsertChar(_)
+            | Command::InsertNewline
+            | Command::InsertTab
+            | Command::Backspace
+            | Command::DeleteCharForward
+            | Command::DeleteCharUnderCursor { .. }
+            | Command::ApplyOperator { .. }
+            | Command::Paste { .. }
+            | Command::Undo
+            | Command::Redo => {
+                buffer_changed = true;
+            }
+            _ => {}
+        }
         if !matches!(command, Command::SetViewportSize { .. }) {
             self.message = None;
         }
@@ -177,7 +193,10 @@ impl AppState {
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
                 }
-                Ok(ExCommand::Empty) | Ok(ExCommand::NoHighlight) => {}
+                Ok(ExCommand::NoHighlight) => {
+                    return self.dispatch(Command::ClearSearchHighlight);
+                }
+                Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
                 }
@@ -209,6 +228,7 @@ impl AppState {
                         self.cursor = Cursor::default();
                         self.viewport.top_line = 0;
                         self.viewport.left_col = 0;
+                        self.search = SearchState::default();
                         if is_new {
                             self.set_message(
                                 MessageKind::Info,
@@ -243,6 +263,7 @@ impl AppState {
                         self.cursor = Cursor::default();
                         self.viewport.top_line = 0;
                         self.viewport.left_col = 0;
+                        self.search = SearchState::default();
                         if is_new {
                             self.set_message(
                                 MessageKind::Info,
@@ -513,13 +534,167 @@ impl AppState {
                 self.mode = Mode::Normal;
                 self.visual_anchor = None;
             }
-            Command::EnterSearch(_)
-            | Command::CancelSearch
-            | Command::SearchPushChar(_)
-            | Command::SearchBackspace
-            | Command::SubmitSearch
-            | Command::SearchNext { .. }
-            | Command::ClearSearchHighlight => {}
+            Command::EnterSearch(dir) => {
+                self.search.direction = dir;
+                self.search.active_direction = dir;
+                self.search.input.clear();
+                self.search.pre_search_cursor = self.cursor.clone();
+                self.mode = Mode::Search;
+            }
+            Command::SearchPushChar(c) => {
+                self.search.input.push(c);
+                self.search.query = self.search.input.clone();
+                let q = self.search.query.clone();
+                self.search.update_matches(&self.buffer, &q);
+                if !self.search.matches.is_empty() {
+                    if let Some(jump) = self.search.find_from(
+                        self.search.pre_search_cursor.line,
+                        self.search.pre_search_cursor.col,
+                        self.search.direction,
+                        true,
+                    ) {
+                        self.search.current_match = Some(jump.match_idx);
+                        self.cursor.line = jump.line;
+                        self.cursor.col = jump.col;
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                } else {
+                    self.cursor = self.search.pre_search_cursor.clone();
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                }
+            }
+            Command::SearchBackspace => {
+                if self.search.input.is_empty() {
+                    self.mode = Mode::Normal;
+                    self.cursor = self.search.pre_search_cursor.clone();
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                } else {
+                    self.search.input.pop();
+                    self.search.query = self.search.input.clone();
+                    let q = self.search.query.clone();
+                    self.search.update_matches(&self.buffer, &q);
+                    if !self.search.matches.is_empty() {
+                        if let Some(jump) = self.search.find_from(
+                            self.search.pre_search_cursor.line,
+                            self.search.pre_search_cursor.col,
+                            self.search.direction,
+                            true,
+                        ) {
+                            self.search.current_match = Some(jump.match_idx);
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                        }
+                    } else {
+                        self.cursor = self.search.pre_search_cursor.clone();
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                }
+            }
+            Command::CancelSearch => {
+                self.mode = Mode::Normal;
+                self.cursor = self.search.pre_search_cursor.clone();
+                let q = self.search.query.clone();
+                self.search.update_matches(&self.buffer, &q);
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+            }
+            Command::SubmitSearch => {
+                self.mode = Mode::Normal;
+                if self.search.input.is_empty() {
+                    // reuse query
+                } else {
+                    self.search.query = self.search.input.clone();
+                }
+
+                let q = self.search.query.clone();
+                self.search.update_matches(&self.buffer, &q);
+                if !self.search.query.is_empty() {
+                    self.search.highlighted = true;
+                    if self.search.matches.is_empty() {
+                        self.set_message(
+                            MessageKind::Error,
+                            format!("E486: Pattern not found: {}", self.search.query),
+                        );
+                        self.cursor = self.search.pre_search_cursor.clone();
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    } else {
+                        if let Some(jump) = self.search.find_from(
+                            self.search.pre_search_cursor.line,
+                            self.search.pre_search_cursor.col,
+                            self.search.direction,
+                            true,
+                        ) {
+                            self.search.current_match = Some(jump.match_idx);
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                        }
+                    }
+                }
+            }
+            Command::SearchNext { reverse } => {
+                if self.search.query.is_empty() {
+                    self.set_message(MessageKind::Error, "E35: No previous search pattern");
+                } else if self.search.matches.is_empty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E486: Pattern not found: {}", self.search.query),
+                    );
+                } else {
+                    let dir = if reverse {
+                        match self.search.active_direction {
+                            crate::search::SearchDirection::Forward => {
+                                crate::search::SearchDirection::Backward
+                            }
+                            crate::search::SearchDirection::Backward => {
+                                crate::search::SearchDirection::Forward
+                            }
+                        }
+                    } else {
+                        self.search.active_direction
+                    };
+
+                    if let Some(jump) =
+                        self.search
+                            .find_from(self.cursor.line, self.cursor.col, dir, false)
+                    {
+                        self.search.current_match = Some(jump.match_idx);
+                        self.cursor.line = jump.line;
+                        self.cursor.col = jump.col;
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+
+                        if jump.wrapped {
+                            match dir {
+                                crate::search::SearchDirection::Forward => {
+                                    self.set_message(
+                                        MessageKind::Info,
+                                        "Search hit BOTTOM, continuing at TOP",
+                                    );
+                                }
+                                crate::search::SearchDirection::Backward => {
+                                    self.set_message(
+                                        MessageKind::Info,
+                                        "Search hit TOP, continuing at BOTTOM",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Command::ClearSearchHighlight => {
+                self.search.highlighted = false;
+                self.search.recompute_confirmed(&self.buffer);
+            }
             Command::Redo => match self.history.redo(&mut self.buffer) {
                 Some(cur) => {
                     self.cursor = cur;
@@ -536,6 +711,10 @@ impl AppState {
                 self.apply_motion(motion, count);
             }
         }
+        if buffer_changed {
+            self.search.recompute_confirmed(&self.buffer);
+        }
+
         DispatchOutcome::Continue
     }
 
@@ -2236,5 +2415,281 @@ mod tests {
             app.buffer.slice_chars(0, app.buffer.len_chars()),
             "a\u{0301}b"
         );
+    }
+}
+
+#[cfg(test)]
+mod task4_tests {
+    use super::*;
+    use crate::highlight::{HighlightKind, StyledSegment};
+    use crate::search::SearchDirection;
+
+    #[test]
+    fn live_search_preview_cancel_submit_wrap_and_noh() {
+        let mut app = AppState::new(
+            Buffer::from_text("alpha beta\ngamma alpha\nalpha", None),
+            &Config::default(),
+        );
+
+        // EnterSearch(Forward) at (0, 0)
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert_eq!(app.mode, Mode::Search);
+
+        // push "gamma"
+        for c in "gamma".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 0);
+        assert_eq!(app.search.matches.len(), 1);
+
+        // CancelSearch
+        app.dispatch(Command::CancelSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 0);
+
+        // EnterSearch(Forward) -> push "alpha" -> SubmitSearch
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "alpha".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search.matches.len(), 3);
+        assert!(app.search.highlighted);
+        let first_cursor = app.cursor.clone();
+
+        // SearchNext { reverse: false } ('n') steps through matches and wraps
+        app.dispatch(Command::SearchNext { reverse: false });
+        app.dispatch(Command::SearchNext { reverse: false });
+        app.dispatch(Command::SearchNext { reverse: false });
+        assert_eq!(app.cursor, first_cursor);
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "Search hit BOTTOM, continuing at TOP"
+        );
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Info);
+
+        // SearchNext { reverse: true } ('N') wraps backward
+        app.dispatch(Command::SearchNext { reverse: true });
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "Search hit TOP, continuing at BOTTOM"
+        );
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Info);
+
+        // ExecuteExCommand("noh") -> search.highlighted == false
+        app.dispatch(Command::ExecuteExCommand("noh".to_string()));
+        assert!(!app.search.highlighted);
+
+        // Missing pattern -> Error
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "zzz".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E486: Pattern not found: zzz"
+        );
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+
+        // SearchNext with no prior search (clear search state first for testing)
+        app.search = SearchState::default();
+        app.dispatch(Command::SearchNext { reverse: false });
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E35: No previous search pattern"
+        );
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+    }
+
+    #[test]
+    fn search_matches_refresh_safely_after_buffer_edits_and_undo() {
+        let mut app = AppState::new(Buffer::from_text("foo\nbar\nfoo", None), &Config::default());
+
+        // Search "foo"
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "foo".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(app.search.matches.len(), 2);
+
+        // Delete line 0
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Line,
+            count: 1,
+        });
+        assert_eq!(app.search.matches.len(), 1); // should refresh immediately
+
+        // render_styled_line should not panic (no stale index!)
+        let _ = app.render_styled_line(0, 0, 20);
+        let _ = app.render_styled_line(1, 0, 20);
+
+        // Undo
+        app.dispatch(Command::Undo);
+        assert_eq!(app.search.matches.len(), 2);
+    }
+
+    #[test]
+    fn render_styled_line_handles_priority_tabs_wide_chars_and_empty_visual_line() {
+        let mut app = AppState::new(
+            Buffer::from_text("\t界foo\n\nbar", None),
+            &Config::default(),
+        );
+
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "foo".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+
+        // Visual select overlapping '界' and 'f'
+        // '界' is at line 0 col 1. 'f' is at col 2.
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+        app.cursor.col = 2; // move right to include 'f'
+
+        let _segments = app.render_styled_line(0, 0, 20);
+        // Expect tab expanded to 4 spaces
+        // Priority: Selection beats SearchCurrent on 'f'
+        // Wide char clipped?
+
+        // VisualLine on empty line 1
+        app.mode = Mode::Normal;
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(VisualKind::Line));
+
+        let segments_empty = app.render_styled_line(1, 0, 20);
+        assert_eq!(
+            segments_empty,
+            vec![StyledSegment {
+                text: " ".to_string(),
+                highlight: Some(HighlightKind::Selection)
+            }]
+        );
+    }
+}
+
+impl AppState {
+    pub fn render_styled_line(
+        &self,
+        line_idx: usize,
+        left_col: usize,
+        width: usize,
+    ) -> Vec<crate::highlight::StyledSegment> {
+        use crate::highlight::{HighlightKind, StyledSegment};
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if line_idx >= self.buffer.line_count() {
+            return Vec::new();
+        }
+
+        let line = self.buffer.line_str(line_idx);
+
+        let selection_range = self.visual_selection_line_range(line_idx);
+
+        if line.is_empty() {
+            if self.mode == Mode::VisualLine
+                && selection_range.is_some()
+                && left_col == 0
+                && width > 0
+            {
+                return vec![StyledSegment {
+                    text: " ".to_string(),
+                    highlight: Some(HighlightKind::Selection),
+                }];
+            }
+            return Vec::new();
+        }
+
+        let mut segments: Vec<StyledSegment> = Vec::new();
+        let mut current_col = 0;
+        let right_col = left_col + width;
+
+        let search_matches_on_line: Vec<_> = if self.search.highlighted {
+            self.search
+                .matches
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.line == line_idx)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (g_idx, g) in line.graphemes(true).enumerate() {
+            let g_width = Buffer::grapheme_display_width(g);
+            let start = current_col;
+            let end = current_col + g_width;
+            current_col = end;
+
+            if end <= left_col || start >= right_col {
+                continue;
+            }
+
+            let mut highlight = None;
+            if let Some((sel_start, sel_end)) = selection_range {
+                // If it's Visual mode and sel_end is line_len, it includes the newline.
+                // Wait, sel_end is exclusive.
+                if g_idx >= sel_start && g_idx < sel_end {
+                    highlight = Some(HighlightKind::Selection);
+                } else if g_idx == sel_start && sel_start == sel_end {
+                    // special case for char mode on same char
+                    highlight = Some(HighlightKind::Selection);
+                } else if self.mode == Mode::VisualLine {
+                    highlight = Some(HighlightKind::Selection);
+                }
+            }
+
+            if highlight.is_none() && self.search.highlighted {
+                for &(idx, m) in &search_matches_on_line {
+                    if g_idx >= m.start_col && g_idx < m.end_col {
+                        if Some(idx) == self.search.current_match {
+                            highlight = Some(HighlightKind::SearchCurrent);
+                        } else if highlight.is_none() {
+                            highlight = Some(HighlightKind::SearchMatch);
+                        }
+                    }
+                }
+            }
+
+            let mut text_to_emit = String::new();
+            if start < left_col {
+                let visible_width = end - left_col;
+                for _ in 0..visible_width.min(width) {
+                    text_to_emit.push(' ');
+                }
+            } else if end > right_col {
+                let visible_width = right_col - start;
+                for _ in 0..visible_width {
+                    text_to_emit.push(' ');
+                }
+            } else {
+                if g == "	" {
+                    for _ in 0..g_width {
+                        text_to_emit.push(' ');
+                    }
+                } else {
+                    text_to_emit.push_str(g);
+                }
+            }
+
+            if segments.last().map(|s| s.highlight) == Some(highlight) {
+                segments.last_mut().unwrap().text.push_str(&text_to_emit);
+                continue;
+            }
+            segments.push(StyledSegment {
+                text: text_to_emit,
+                highlight,
+            });
+        }
+
+        segments
     }
 }

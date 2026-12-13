@@ -17,3 +17,5 @@ pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
 pub use register::{RegisterContent, Registers};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
+pub mod highlight;
+pub use highlight::{HighlightKind, StyledSegment};

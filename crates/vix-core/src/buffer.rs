@@ -91,7 +91,7 @@ impl Buffer {
         }
     }
 
-    fn grapheme_display_width(g: &str) -> usize {
+    pub(crate) fn grapheme_display_width(g: &str) -> usize {
         if g == "\t" {
             TAB_WIDTH
         } else {
