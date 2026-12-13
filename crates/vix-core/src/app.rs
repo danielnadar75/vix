@@ -123,6 +123,9 @@ pub struct AppState {
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
+    pub perf: crate::telemetry::PerfRecorder,
+    pub log_path: Option<String>,
+    dispatch_depth: usize,
 }
 
 impl AppState {
@@ -191,6 +194,9 @@ impl AppState {
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
+            perf: crate::telemetry::PerfRecorder::new(),
+            log_path: None,
+            dispatch_depth: 0,
         }
     }
 
@@ -633,7 +639,33 @@ impl AppState {
         self.ensure_cursor_visible();
     }
 
+    pub fn record_render_us(&mut self, duration_us: u64) {
+        self.perf.record_render(duration_us);
+    }
+
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
+        let is_top_level = self.dispatch_depth == 0;
+        let summary = if is_top_level {
+            Some(format!("{command:?}"))
+        } else {
+            None
+        };
+        let start = if is_top_level {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        self.dispatch_depth += 1;
+        let outcome = self.dispatch_inner(command);
+        self.dispatch_depth -= 1;
+        if let (Some(summary), Some(start)) = (summary, start) {
+            let us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            self.perf.record_dispatch(summary, us);
+        }
+        outcome
+    }
+
+    fn dispatch_inner(&mut self, command: Command) -> DispatchOutcome {
         match &command {
             Command::EnterInsertMode(_)
             | Command::VisualBlockInsert { .. }
@@ -763,7 +795,84 @@ impl AppState {
 
         match command {
             Command::OpenPerf => {
-                // Placeholder for Task 2
+                let active_lines = self.buffer.line_count();
+                let active_bytes = self.buffer.len_bytes();
+                let report = self.perf.format_report(
+                    self.doc_count(),
+                    self.pane_count(),
+                    active_lines,
+                    active_bytes,
+                    self.log_path.as_deref(),
+                );
+                let perf_buf = Buffer::from_read_only_virtual(&report, "[Perf]");
+
+                let mut existing_perf_doc_id = None;
+                if self.buffer.is_virtual() && self.buffer.display_name() == "[Perf]" {
+                    existing_perf_doc_id = Some(self.active_doc);
+                } else {
+                    for (id, doc) in &self.other_docs {
+                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Perf]" {
+                            existing_perf_doc_id = Some(*id);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(doc_id) = existing_perf_doc_id {
+                    let is_active = self.active_doc == doc_id;
+                    if is_active {
+                        self.buffer = perf_buf;
+                        self.cursor = Cursor::default();
+                        self.viewport.top_line = 0;
+                        self.viewport.left_col = 0;
+                    } else {
+                        if let Some(doc) = self.other_docs.get_mut(&doc_id) {
+                            doc.buffer = perf_buf;
+                            doc.last_cursor = (0, 0);
+                        }
+                        let mut target_pane = None;
+                        for (pid, pane) in self.other_panes.iter_mut() {
+                            if pane.doc_id == doc_id {
+                                pane.cursor = Cursor::default();
+                                pane.viewport.top_line = 0;
+                                pane.viewport.left_col = 0;
+                                target_pane = Some(*pid);
+                                break;
+                            }
+                        }
+                        if let Some(pid) = target_pane {
+                            self.focus_pane(pid);
+                        } else {
+                            let new_pane_id = PaneId(self.next_pane_id);
+                            self.next_pane_id += 1;
+                            let new_pane = Pane::new(new_pane_id, doc_id);
+                            self.other_panes.insert(new_pane_id, new_pane);
+                            self.layout.split(
+                                self.active_pane,
+                                crate::layout_tree::SplitAxis::Horizontal,
+                                new_pane_id,
+                            );
+                            self.focus_pane(new_pane_id);
+                        }
+                    }
+                } else {
+                    let new_doc_id = DocId(self.next_doc_id);
+                    self.next_doc_id += 1;
+                    self.other_docs
+                        .insert(new_doc_id, Document::new(new_doc_id, perf_buf));
+
+                    let new_pane_id = PaneId(self.next_pane_id);
+                    self.next_pane_id += 1;
+                    let new_pane = Pane::new(new_pane_id, new_doc_id);
+                    self.other_panes.insert(new_pane_id, new_pane);
+                    self.layout.split(
+                        self.active_pane,
+                        crate::layout_tree::SplitAxis::Horizontal,
+                        new_pane_id,
+                    );
+                    self.focus_pane(new_pane_id);
+                }
+                return DispatchOutcome::Continue;
             }
             Command::OpenHelp(topic) => {
                 let target_line = match topic {
@@ -7925,5 +8034,59 @@ mod task4_workspace_tests {
         app.open_file_picker_in(std::path::Path::new("."));
         app.dispatch(Command::PasteText("foo\nbar".to_string()));
         assert_eq!(app.picker.as_ref().unwrap().query(), "foobar");
+    }
+}
+
+#[cfg(test)]
+mod task2_perf_tests {
+    use super::*;
+    use crate::{Buffer, Config};
+
+    fn setup_app(text: &str) -> AppState {
+        let buf = Buffer::from_text(text, None);
+        AppState::new(buf, &Config::default())
+    }
+
+    #[test]
+    fn perf_dispatch_counting_and_open_perf() {
+        let mut app = setup_app("hello world");
+        assert_eq!(app.perf.stats().total_dispatches, 0);
+
+        // A complex command that involves recursive dispatching
+        app.dispatch(Command::ExecuteExCommand("echo hello".to_string()));
+        assert_eq!(app.perf.stats().total_dispatches, 1);
+
+        app.record_render_us(100);
+        assert_eq!(app.perf.stats().total_renders, 1);
+
+        // Open perf buffer
+        app.dispatch(Command::OpenPerf);
+        assert_eq!(app.perf.stats().total_dispatches, 2);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.buffer.display_name(), "[Perf]");
+
+        // Editing should be blocked
+        app.dispatch(Command::InsertChar('a'));
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E21: Cannot make changes, buffer is read-only"
+        );
+        app.message = None;
+        assert_eq!(app.perf.stats().total_dispatches, 3);
+
+        // Run :perf again to reuse pane
+        app.dispatch(Command::OpenPerf);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.perf.stats().total_dispatches, 4);
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("Performance & Telemetry")
+        );
+
+        // Quit closes it cleanly
+        app.dispatch(Command::ExecuteExCommand("q".to_string()));
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.perf.stats().total_dispatches, 5);
     }
 }
