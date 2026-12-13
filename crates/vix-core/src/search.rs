@@ -78,8 +78,7 @@ impl SearchState {
         matches
     }
 
-    pub fn update_matches(&mut self, buffer: &Buffer, pattern: &str) {
-        self.matches = Self::find_all(buffer, pattern);
+    fn clamp_current_match(&mut self) {
         if self.matches.is_empty() {
             self.current_match = None;
         } else if self
@@ -90,6 +89,11 @@ impl SearchState {
         }
     }
 
+    pub fn update_matches(&mut self, buffer: &Buffer, pattern: &str) {
+        self.matches = Self::find_all(buffer, pattern);
+        self.clamp_current_match();
+    }
+
     pub fn recompute_confirmed(&mut self, buffer: &Buffer) {
         if !self.highlighted {
             self.matches.clear();
@@ -97,14 +101,7 @@ impl SearchState {
             return;
         }
         self.matches = Self::find_all(buffer, &self.query);
-        if self.matches.is_empty() {
-            self.current_match = None;
-        } else if self
-            .current_match
-            .is_some_and(|idx| idx >= self.matches.len())
-        {
-            self.current_match = Some(self.matches.len() - 1);
-        }
+        self.clamp_current_match();
     }
 
     #[must_use]

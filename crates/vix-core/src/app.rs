@@ -1336,7 +1336,10 @@ impl AppState {
 
         if selection.linewise {
             let line_count = self.buffer.line_count();
-            if selection.start_line == 0 && selection.end_line + 1 == line_count {
+            if selection.start_line == 0
+                && selection.end_line + 1 == line_count
+                && op != Operator::Change
+            {
                 let start_char = 0;
                 let end_char = self.buffer.len_chars();
                 let text = self.buffer.slice_chars(start_char, end_char).to_string();
@@ -1376,7 +1379,15 @@ impl AppState {
             } else {
                 let start_char = self.buffer.char_idx_at(selection.start_line, 0);
                 if op == Operator::Change {
-                    let end_char = self.buffer.len_chars();
+                    let end_char_no_nl = self.buffer.char_idx_at(
+                        selection.end_line,
+                        self.buffer.line_grapheme_count(selection.end_line),
+                    );
+                    let end_char = if self.buffer.ends_with_newline() {
+                        end_char_no_nl
+                    } else {
+                        self.buffer.len_chars()
+                    };
                     let text = self.buffer.slice_chars(start_char, end_char).to_string();
                     let edit_op = EditOp::Delete {
                         char_idx: start_char,
@@ -1576,6 +1587,52 @@ mod tests {
         assert_eq!(
             app2.buffer.slice_chars(0, app2.buffer.len_chars()),
             "a\nhello\nc"
+        );
+
+        let mut app_last_nl = AppState::new(test_buffer("a\nb\n"), &Config::default());
+        app_last_nl.cursor.line = 1;
+        app_last_nl.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::Line,
+            count: 1,
+        });
+        app_last_nl.dispatch(Command::InsertChar('z'));
+        app_last_nl.dispatch(Command::ExitInsertMode);
+        assert_eq!(
+            app_last_nl
+                .buffer
+                .slice_chars(0, app_last_nl.buffer.len_chars()),
+            "a\nz\n"
+        );
+        app_last_nl.dispatch(Command::Undo);
+        assert_eq!(
+            app_last_nl
+                .buffer
+                .slice_chars(0, app_last_nl.buffer.len_chars()),
+            "a\nb\n"
+        );
+
+        let mut app_single_nl = AppState::new(test_buffer("hello\n"), &Config::default());
+        app_single_nl.cursor.line = 0;
+        app_single_nl.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::Line,
+            count: 1,
+        });
+        app_single_nl.dispatch(Command::InsertChar('w'));
+        app_single_nl.dispatch(Command::ExitInsertMode);
+        assert_eq!(
+            app_single_nl
+                .buffer
+                .slice_chars(0, app_single_nl.buffer.len_chars()),
+            "w\n"
+        );
+        app_single_nl.dispatch(Command::Undo);
+        assert_eq!(
+            app_single_nl
+                .buffer
+                .slice_chars(0, app_single_nl.buffer.len_chars()),
+            "hello\n"
         );
 
         let mut app3 = AppState::new(test_buffer("foo bar baz"), &Config::default());
@@ -2521,6 +2578,58 @@ mod task4_tests {
     }
 
     #[test]
+    fn cancel_search_and_empty_submit_preserve_confirmed_query() {
+        let mut app = AppState::new(
+            Buffer::from_text("alpha beta\ngamma alpha\nalpha", None),
+            &Config::default(),
+        );
+
+        // Confirmed search "alpha" (3 matches)
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "alpha".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search.query, "alpha");
+        assert_eq!(app.search.matches.len(), 3);
+        assert!(app.search.highlighted);
+
+        // Start new search "beta" -> CancelSearch restores search.query == "alpha" and 3 matches
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert_eq!(app.mode, Mode::Search);
+        for c in "beta".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        assert_eq!(app.search.matches.len(), 1);
+        app.dispatch(Command::CancelSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search.query, "alpha");
+        assert_eq!(app.search.matches.len(), 3);
+
+        // Start new search, push 'z', SearchBackspace, SubmitSearch (empty) -> reuses "alpha" cleanly
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert_eq!(app.mode, Mode::Search);
+        app.dispatch(Command::SearchPushChar('z'));
+        assert_eq!(app.search.matches.len(), 0);
+        app.dispatch(Command::SearchBackspace);
+        assert_eq!(app.search.input, "");
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search.query, "alpha");
+        assert_eq!(app.search.matches.len(), 3);
+
+        // Start new search, SearchBackspace on empty -> cancels and restores "alpha" matches
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert_eq!(app.mode, Mode::Search);
+        assert_eq!(app.search.input, "");
+        app.dispatch(Command::SearchBackspace);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.search.query, "alpha");
+        assert_eq!(app.search.matches.len(), 3);
+    }
+
+    #[test]
     fn search_matches_refresh_safely_after_buffer_edits_and_undo() {
         let mut app = AppState::new(Buffer::from_text("foo\nbar\nfoo", None), &Config::default());
 
@@ -2656,8 +2765,6 @@ impl AppState {
                     highlight = Some(HighlightKind::Selection);
                 } else if g_idx == sel_start && sel_start == sel_end {
                     // special case for char mode on same char
-                    highlight = Some(HighlightKind::Selection);
-                } else if self.mode == Mode::VisualLine {
                     highlight = Some(HighlightKind::Selection);
                 }
             }
