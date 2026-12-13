@@ -1,6 +1,7 @@
+use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
-    KeyMapper, Mode, Motion, parse_ex_command,
+    KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +37,15 @@ pub enum DispatchOutcome {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub linewise: bool,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -45,6 +55,9 @@ pub struct AppState {
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
+    pub registers: Registers,
+    pub visual_anchor: Option<(usize, usize)>,
+    pub search: SearchState,
 }
 
 impl AppState {
@@ -58,6 +71,9 @@ impl AppState {
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
+            registers: Registers::default(),
+            visual_anchor: None,
+            search: SearchState::default(),
         }
     }
 
@@ -96,33 +112,35 @@ impl AppState {
                 }
                 return DispatchOutcome::Quit;
             }
-            Command::Move { dir, count: _ } => {
+            Command::Move { dir, count } => {
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
                     return DispatchOutcome::Continue;
                 }
-
-                match dir {
-                    Direction::Up => {
-                        self.cursor.line = self.cursor.line.saturating_sub(1);
-                        self.clamp_cursor_col_and_restore_display_col();
-                    }
-                    Direction::Down => {
-                        if self.cursor.line + 1 < line_count {
-                            self.cursor.line += 1;
+                let c = count.max(1);
+                for _ in 0..c {
+                    match dir {
+                        Direction::Up => {
+                            self.cursor.line = self.cursor.line.saturating_sub(1);
+                            self.clamp_cursor_col_and_restore_display_col();
                         }
-                        self.clamp_cursor_col_and_restore_display_col();
-                    }
-                    Direction::Left => {
-                        self.cursor.col = self.cursor.col.saturating_sub(1);
-                        self.update_desired_display_col();
-                    }
-                    Direction::Right => {
-                        let max_col = self.max_col_for_mode(self.cursor.line);
-                        if self.cursor.col < max_col {
-                            self.cursor.col += 1;
+                        Direction::Down => {
+                            if self.cursor.line + 1 < line_count {
+                                self.cursor.line += 1;
+                            }
+                            self.clamp_cursor_col_and_restore_display_col();
                         }
-                        self.update_desired_display_col();
+                        Direction::Left => {
+                            self.cursor.col = self.cursor.col.saturating_sub(1);
+                            self.update_desired_display_col();
+                        }
+                        Direction::Right => {
+                            let max_col = self.max_col_for_mode(self.cursor.line);
+                            if self.cursor.col < max_col {
+                                self.cursor.col += 1;
+                            }
+                            self.update_desired_display_col();
+                        }
                     }
                 }
                 self.ensure_cursor_visible();
@@ -340,6 +358,7 @@ impl AppState {
                 let max_col = self.max_col_for_mode(self.cursor.line);
                 self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
                 self.update_desired_display_col();
+                println!("Committing group with ops: {}", self.history.is_dirty());
                 self.history.commit_group(self.cursor.clone());
                 self.ensure_cursor_visible();
             }
@@ -442,89 +461,31 @@ impl AppState {
                 }
             }
             Command::DeleteCharForward | Command::DeleteCharUnderCursor { .. } => {
-                let line_len = self.buffer.line_grapheme_count(self.cursor.line);
-                let is_end_of_line = self.cursor.col >= line_len;
-                let is_last_line = self.cursor.line + 1 >= self.buffer.line_count();
-
-                if is_end_of_line && is_last_line {
-                    // Do nothing
-                } else {
+                let c = match command {
+                    Command::DeleteCharUnderCursor { count } => count.max(1),
+                    _ => 1,
+                };
+                let line = self.cursor.line;
+                let col = self.cursor.col;
+                let max_col = self.buffer.line_grapheme_count(line);
+                let end_col = (col + c).min(max_col);
+                if col < end_col {
+                    let start_char = self.buffer.char_idx_at(line, col);
+                    let end_char = self.buffer.char_idx_at(line, end_col);
+                    let deleted_text = self.buffer.slice_chars(start_char, end_char).to_string();
+                    self.registers.set_unnamed(deleted_text.clone(), false);
                     let before = self.cursor.clone();
-                    let (char_idx, next_char_idx) = if !is_end_of_line {
-                        self.buffer
-                            .grapheme_char_range(self.cursor.line, self.cursor.col)
-                            .unwrap_or_else(|| {
-                                let c = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                                let n = self
-                                    .buffer
-                                    .char_idx_at(self.cursor.line, self.cursor.col + 1);
-                                (c, n)
-                            })
-                    } else {
-                        let c = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                        let n = self.buffer.char_idx_at(self.cursor.line + 1, 0);
-                        (c, n)
+                    let op = EditOp::Delete {
+                        char_idx: start_char,
+                        text: deleted_text,
                     };
-
-                    let text = self.buffer.slice_chars(char_idx, next_char_idx).to_string();
-                    self.buffer.remove_chars(char_idx, next_char_idx);
-
-                    let new_line_len = self.buffer.line_grapheme_count(self.cursor.line);
-                    if matches!(command, Command::DeleteCharUnderCursor { .. }) {
-                        self.cursor.col = self.cursor.col.min(new_line_len.saturating_sub(1));
-                    }
-
-                    self.history.record_op(
-                        EditOp::Delete { char_idx, text },
-                        before,
-                        self.cursor.clone(),
-                    );
-                    self.update_desired_display_col();
-                    self.ensure_cursor_visible();
+                    self.buffer.apply_edit(&op);
+                    self.history.record_op(op, before, self.cursor.clone());
+                    self.clamp_cursor_col_and_restore_display_col();
                 }
             }
-            Command::ApplyOperator {
-                op: crate::command::Operator::Delete,
-                target: crate::command::OperatorTarget::Line,
-                count: _,
-            } => {
-                let line_count = self.buffer.line_count();
-                if line_count > 0 {
-                    let before = self.cursor.clone();
-                    let (start, end) = if line_count == 1 {
-                        (0, self.buffer.len_chars())
-                    } else if self.cursor.line + 1 < line_count {
-                        self.buffer.line_char_range_with_newline(self.cursor.line)
-                    } else {
-                        let line_start = self.buffer.char_idx_at(self.cursor.line, 0);
-                        let rope_len = self.buffer.len_chars();
-                        if self.buffer.ends_with_newline() {
-                            (line_start, rope_len)
-                        } else {
-                            (line_start.saturating_sub(1), rope_len)
-                        }
-                    };
-
-                    let text = self.buffer.slice_chars(start, end).to_string();
-                    if !text.is_empty() {
-                        self.buffer.remove_chars(start, end);
-                        self.cursor.line = self
-                            .cursor
-                            .line
-                            .min(self.buffer.line_count().saturating_sub(1));
-                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
-                        self.history.record_op(
-                            EditOp::Delete {
-                                char_idx: start,
-                                text,
-                            },
-                            before,
-                            self.cursor.clone(),
-                        );
-                        self.update_desired_display_col();
-                        self.ensure_cursor_visible();
-                    }
-                }
+            Command::ApplyOperator { op, target, count } => {
+                self.apply_operator(op, target, count);
             }
             Command::Undo => match self.history.undo(&mut self.buffer) {
                 Some(cur) => {
@@ -538,6 +499,27 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at oldest change");
                 }
             },
+            Command::Paste { before, count } => {
+                self.apply_paste(before, count);
+            }
+            Command::EnterVisual(kind) => {
+                self.mode = match kind {
+                    VisualKind::Char => Mode::Visual,
+                    VisualKind::Line => Mode::VisualLine,
+                };
+                self.visual_anchor = Some((self.cursor.line, self.cursor.col));
+            }
+            Command::ExitVisual => {
+                self.mode = Mode::Normal;
+                self.visual_anchor = None;
+            }
+            Command::EnterSearch(_)
+            | Command::CancelSearch
+            | Command::SearchPushChar(_)
+            | Command::SearchBackspace
+            | Command::SubmitSearch
+            | Command::SearchNext { .. }
+            | Command::ClearSearchHighlight => {}
             Command::Redo => match self.history.redo(&mut self.buffer) {
                 Some(cur) => {
                     self.cursor = cur;
@@ -550,248 +532,9 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at newest change");
                 }
             },
-            Command::Motion { motion, count: _ } => {
-                #[derive(PartialEq, Clone, Copy)]
-                enum CharClass {
-                    Whitespace,
-                    Word,
-                    Punctuation,
-                }
-                fn classify(c: char) -> CharClass {
-                    if c.is_whitespace() {
-                        CharClass::Whitespace
-                    } else if c.is_alphanumeric() || c == '_' {
-                        CharClass::Word
-                    } else {
-                        CharClass::Punctuation
-                    }
-                }
-
-                let line_count = self.buffer.line_count();
-                if line_count == 0 {
-                    return DispatchOutcome::Continue;
-                }
-
-                match motion {
-                    Motion::LineStart => {
-                        self.cursor.col = 0;
-                        self.update_desired_display_col();
-                    }
-                    Motion::LineEnd => {
-                        self.cursor.col = self
-                            .buffer
-                            .line_grapheme_count(self.cursor.line)
-                            .saturating_sub(1);
-                        self.update_desired_display_col();
-                    }
-                    Motion::FileStart => {
-                        self.cursor.line = 0;
-                        self.cursor.col = self.buffer.line_first_non_blank_col(0);
-                        self.update_desired_display_col();
-                    }
-                    Motion::FileEnd => {
-                        self.cursor.line = line_count.saturating_sub(1);
-                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
-                        self.update_desired_display_col();
-                    }
-                    Motion::HalfPageDown => {
-                        let step = self.viewport.height / 2;
-                        self.cursor.line =
-                            (self.cursor.line + step).min(line_count.saturating_sub(1));
-                        self.clamp_cursor_col_and_restore_display_col();
-                    }
-                    Motion::HalfPageUp => {
-                        let step = self.viewport.height / 2;
-                        self.cursor.line = self.cursor.line.saturating_sub(step);
-                        self.clamp_cursor_col_and_restore_display_col();
-                    }
-                    Motion::WordForward | Motion::WordBackward | Motion::WordEnd => {
-                        let mut char_idx =
-                            self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                        let total_chars = self.buffer.len_chars();
-
-                        let is_newline = |idx: usize| -> bool {
-                            if idx >= total_chars {
-                                false
-                            } else {
-                                self.buffer.slice_chars(idx, idx + 1)
-                                    == "
-"
-                            }
-                        };
-
-                        if motion == Motion::WordForward {
-                            if char_idx < total_chars {
-                                let c = self
-                                    .buffer
-                                    .slice_chars(char_idx, char_idx + 1)
-                                    .chars()
-                                    .next()
-                                    .unwrap();
-                                let first_class = classify(c);
-
-                                if is_newline(char_idx) {
-                                    char_idx += 1;
-                                } else {
-                                    // advance through same class
-                                    while char_idx < total_chars {
-                                        let next_char = self
-                                            .buffer
-                                            .slice_chars(char_idx, char_idx + 1)
-                                            .chars()
-                                            .next()
-                                            .unwrap();
-                                        if classify(next_char) != first_class
-                                            || is_newline(char_idx)
-                                        {
-                                            break;
-                                        }
-                                        char_idx += 1;
-                                    }
-                                }
-
-                                // advance through whitespace, stopping at empty lines (which is a newline followed by a newline or EOF)
-                                while char_idx < total_chars {
-                                    let next_char = self
-                                        .buffer
-                                        .slice_chars(char_idx, char_idx + 1)
-                                        .chars()
-                                        .next()
-                                        .unwrap();
-                                    if classify(next_char) != CharClass::Whitespace {
-                                        break;
-                                    }
-                                    if is_newline(char_idx)
-                                        && char_idx > 0
-                                        && is_newline(char_idx - 1)
-                                    {
-                                        // we just entered an empty line, stop here
-                                        break;
-                                    }
-                                    char_idx += 1;
-                                }
-                            }
-                        } else if motion == Motion::WordBackward {
-                            if char_idx > 0 {
-                                char_idx -= 1;
-                                // retreat through whitespace
-                                while char_idx > 0 {
-                                    let prev_char = self
-                                        .buffer
-                                        .slice_chars(char_idx, char_idx + 1)
-                                        .chars()
-                                        .next()
-                                        .unwrap();
-                                    if classify(prev_char) != CharClass::Whitespace {
-                                        break;
-                                    }
-                                    if is_newline(char_idx) && is_newline(char_idx - 1) {
-                                        break;
-                                    }
-                                    char_idx -= 1;
-                                }
-
-                                if !is_newline(char_idx) {
-                                    let first_class = classify(
-                                        self.buffer
-                                            .slice_chars(char_idx, char_idx + 1)
-                                            .chars()
-                                            .next()
-                                            .unwrap(),
-                                    );
-                                    // retreat through same class
-                                    while char_idx > 0 {
-                                        let prev_char = self
-                                            .buffer
-                                            .slice_chars(char_idx - 1, char_idx)
-                                            .chars()
-                                            .next()
-                                            .unwrap();
-                                        if classify(prev_char) != first_class
-                                            || is_newline(char_idx - 1)
-                                        {
-                                            break;
-                                        }
-                                        char_idx -= 1;
-                                    }
-                                }
-                            }
-                        } else if motion == Motion::WordEnd && char_idx < total_chars {
-                            char_idx += 1;
-                            // advance through whitespace
-                            while char_idx < total_chars {
-                                let next_char = self
-                                    .buffer
-                                    .slice_chars(char_idx, char_idx + 1)
-                                    .chars()
-                                    .next()
-                                    .unwrap();
-                                if classify(next_char) != CharClass::Whitespace {
-                                    break;
-                                }
-                                char_idx += 1;
-                            }
-                            if char_idx < total_chars && !is_newline(char_idx) {
-                                let first_class = classify(
-                                    self.buffer
-                                        .slice_chars(char_idx, char_idx + 1)
-                                        .chars()
-                                        .next()
-                                        .unwrap(),
-                                );
-                                // advance through same class
-                                while char_idx + 1 < total_chars {
-                                    let next_char = self
-                                        .buffer
-                                        .slice_chars(char_idx + 1, char_idx + 2)
-                                        .chars()
-                                        .next()
-                                        .unwrap();
-                                    if classify(next_char) != first_class
-                                        || is_newline(char_idx + 1)
-                                    {
-                                        break;
-                                    }
-                                    char_idx += 1;
-                                }
-                            }
-                        }
-
-                        // Map char_idx back to (line, col)
-                        let mut acc = 0;
-                        let mut found_line = 0;
-                        for i in 0..line_count {
-                            let (start, end) = self.buffer.line_char_range_with_newline(i);
-                            let len = end - start;
-                            if char_idx < acc + len
-                                || (i == line_count - 1 && char_idx <= acc + len)
-                            {
-                                found_line = i;
-                                break;
-                            }
-                            acc += len;
-                        }
-                        self.cursor.line = found_line;
-
-                        let c_idx = char_idx.saturating_sub(acc);
-                        let line_str = self.buffer.line_str(found_line);
-                        let mut grapheme_idx = 0;
-                        let mut char_count = 0;
-                        use unicode_segmentation::UnicodeSegmentation;
-                        for g in line_str.graphemes(true) {
-                            if char_count >= c_idx {
-                                break;
-                            }
-                            char_count += g.chars().count();
-                            grapheme_idx += 1;
-                        }
-                        self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
-                        self.update_desired_display_col();
-                    }
-                }
-                self.ensure_cursor_visible();
+            Command::Motion { motion, count } => {
+                self.apply_motion(motion, count);
             }
-            _ => return DispatchOutcome::Continue,
         }
         DispatchOutcome::Continue
     }
@@ -848,10 +591,998 @@ impl AppState {
             }
         }
     }
+
+    pub fn visual_selection_line_range(&self, line_idx: usize) -> Option<(usize, usize)> {
+        if !matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+            return None;
+        }
+        let anchor = self.visual_anchor?;
+        let (mut start_line, mut start_col) = anchor;
+        let (mut end_line, mut end_col) = (self.cursor.line, self.cursor.col);
+        if (start_line, start_col) > (end_line, end_col) {
+            std::mem::swap(&mut start_line, &mut end_line);
+            std::mem::swap(&mut start_col, &mut end_col);
+        }
+
+        if line_idx < start_line || line_idx > end_line {
+            return None;
+        }
+
+        let line_len = self.buffer.line_grapheme_count(line_idx);
+
+        if self.mode == Mode::VisualLine {
+            return Some((0, line_len));
+        }
+
+        let lo_col = if line_idx == start_line { start_col } else { 0 };
+        let hi_col = if line_idx == end_line {
+            end_col + 1
+        } else {
+            line_len
+        };
+        let hi_col = hi_col.min(line_len);
+        Some((lo_col, hi_col))
+    }
+
+    pub fn apply_motion(&mut self, motion: Motion, count: Option<usize>) {
+        let line_count = self.buffer.line_count();
+        if line_count == 0 {
+            return;
+        }
+
+        match motion {
+            Motion::FileStart | Motion::FileEnd => {
+                let target_line = if let Some(n) = count {
+                    n.saturating_sub(1).min(line_count.saturating_sub(1))
+                } else if motion == Motion::FileStart {
+                    0
+                } else {
+                    line_count.saturating_sub(1)
+                };
+                self.cursor.line = target_line;
+                self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+                return;
+            }
+            _ => {}
+        }
+
+        #[derive(PartialEq, Clone, Copy)]
+        enum CharClass {
+            Whitespace,
+            Word,
+            Punctuation,
+        }
+        fn classify(c: char) -> CharClass {
+            if c.is_whitespace() {
+                CharClass::Whitespace
+            } else if c.is_alphanumeric() || c == '_' {
+                CharClass::Word
+            } else {
+                CharClass::Punctuation
+            }
+        }
+
+        let c = count.unwrap_or(1).max(1);
+        for _ in 0..c {
+            match motion {
+                Motion::LineStart => {
+                    self.cursor.col = 0;
+                    self.update_desired_display_col();
+                }
+                Motion::LineEnd => {
+                    self.cursor.col = self
+                        .buffer
+                        .line_grapheme_count(self.cursor.line)
+                        .saturating_sub(1);
+                    self.update_desired_display_col();
+                }
+                Motion::FileStart => {
+                    self.cursor.line = 0;
+                    self.cursor.col = self.buffer.line_first_non_blank_col(0);
+                    self.update_desired_display_col();
+                }
+                Motion::FileEnd => {
+                    self.cursor.line = line_count.saturating_sub(1);
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    self.update_desired_display_col();
+                }
+                Motion::HalfPageDown => {
+                    let step = self.viewport.height / 2;
+                    self.cursor.line = (self.cursor.line + step).min(line_count.saturating_sub(1));
+                    self.clamp_cursor_col_and_restore_display_col();
+                }
+                Motion::HalfPageUp => {
+                    let step = self.viewport.height / 2;
+                    self.cursor.line = self.cursor.line.saturating_sub(step);
+                    self.clamp_cursor_col_and_restore_display_col();
+                }
+                Motion::WordForward | Motion::WordBackward | Motion::WordEnd => {
+                    let mut char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                    let total_chars = self.buffer.len_chars();
+
+                    let is_newline = |idx: usize| -> bool {
+                        if idx >= total_chars {
+                            false
+                        } else {
+                            self.buffer.slice_chars(idx, idx + 1)
+                                == "
+"
+                        }
+                    };
+
+                    if motion == Motion::WordForward {
+                        if char_idx < total_chars {
+                            let c = self
+                                .buffer
+                                .slice_chars(char_idx, char_idx + 1)
+                                .chars()
+                                .next()
+                                .unwrap();
+                            let first_class = classify(c);
+
+                            if is_newline(char_idx) {
+                                char_idx += 1;
+                            } else {
+                                // advance through same class
+                                while char_idx < total_chars {
+                                    let next_char = self
+                                        .buffer
+                                        .slice_chars(char_idx, char_idx + 1)
+                                        .chars()
+                                        .next()
+                                        .unwrap();
+                                    if classify(next_char) != first_class || is_newline(char_idx) {
+                                        break;
+                                    }
+                                    char_idx += 1;
+                                }
+                            }
+
+                            // advance through whitespace, stopping at empty lines (which is a newline followed by a newline or EOF)
+                            while char_idx < total_chars {
+                                let next_char = self
+                                    .buffer
+                                    .slice_chars(char_idx, char_idx + 1)
+                                    .chars()
+                                    .next()
+                                    .unwrap();
+                                if classify(next_char) != CharClass::Whitespace {
+                                    break;
+                                }
+                                if is_newline(char_idx) && char_idx > 0 && is_newline(char_idx - 1)
+                                {
+                                    // we just entered an empty line, stop here
+                                    break;
+                                }
+                                char_idx += 1;
+                            }
+                        }
+                    } else if motion == Motion::WordBackward {
+                        if char_idx > 0 {
+                            char_idx -= 1;
+                            // retreat through whitespace
+                            while char_idx > 0 {
+                                let prev_char = self
+                                    .buffer
+                                    .slice_chars(char_idx, char_idx + 1)
+                                    .chars()
+                                    .next()
+                                    .unwrap();
+                                if classify(prev_char) != CharClass::Whitespace {
+                                    break;
+                                }
+                                if is_newline(char_idx) && is_newline(char_idx - 1) {
+                                    break;
+                                }
+                                char_idx -= 1;
+                            }
+
+                            if !is_newline(char_idx) {
+                                let first_class = classify(
+                                    self.buffer
+                                        .slice_chars(char_idx, char_idx + 1)
+                                        .chars()
+                                        .next()
+                                        .unwrap(),
+                                );
+                                // retreat through same class
+                                while char_idx > 0 {
+                                    let prev_char = self
+                                        .buffer
+                                        .slice_chars(char_idx - 1, char_idx)
+                                        .chars()
+                                        .next()
+                                        .unwrap();
+                                    if classify(prev_char) != first_class
+                                        || is_newline(char_idx - 1)
+                                    {
+                                        break;
+                                    }
+                                    char_idx -= 1;
+                                }
+                            }
+                        }
+                    } else if motion == Motion::WordEnd && char_idx < total_chars {
+                        char_idx += 1;
+                        // advance through whitespace
+                        while char_idx < total_chars {
+                            let next_char = self
+                                .buffer
+                                .slice_chars(char_idx, char_idx + 1)
+                                .chars()
+                                .next()
+                                .unwrap();
+                            if classify(next_char) != CharClass::Whitespace {
+                                break;
+                            }
+                            char_idx += 1;
+                        }
+                        if char_idx < total_chars && !is_newline(char_idx) {
+                            let first_class = classify(
+                                self.buffer
+                                    .slice_chars(char_idx, char_idx + 1)
+                                    .chars()
+                                    .next()
+                                    .unwrap(),
+                            );
+                            // advance through same class
+                            while char_idx + 1 < total_chars {
+                                let next_char = self
+                                    .buffer
+                                    .slice_chars(char_idx + 1, char_idx + 2)
+                                    .chars()
+                                    .next()
+                                    .unwrap();
+                                if classify(next_char) != first_class || is_newline(char_idx + 1) {
+                                    break;
+                                }
+                                char_idx += 1;
+                            }
+                        }
+                    }
+
+                    // Map char_idx back to (line, col)
+                    let mut acc = 0;
+                    let mut found_line = 0;
+                    for i in 0..line_count {
+                        let (start, end) = self.buffer.line_char_range_with_newline(i);
+                        let len = end - start;
+                        if char_idx < acc + len || (i == line_count - 1 && char_idx <= acc + len) {
+                            found_line = i;
+                            break;
+                        }
+                        acc += len;
+                    }
+                    self.cursor.line = found_line;
+
+                    let c_idx = char_idx.saturating_sub(acc);
+                    let line_str = self.buffer.line_str(found_line);
+                    let mut grapheme_idx = 0;
+                    let mut char_count = 0;
+                    use unicode_segmentation::UnicodeSegmentation;
+                    for g in line_str.graphemes(true) {
+                        if char_count >= c_idx {
+                            break;
+                        }
+                        char_count += g.chars().count();
+                        grapheme_idx += 1;
+                    }
+                    self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
+                    self.update_desired_display_col();
+                }
+            }
+        }
+        self.ensure_cursor_visible();
+    }
+
+    pub fn apply_paste(&mut self, before: bool, count: usize) {
+        if let Some(reg) = self.registers.unnamed().cloned() {
+            let c = count.max(1);
+            let mut text = String::new();
+            for _ in 0..c {
+                text.push_str(&reg.text);
+                if reg.linewise {
+                    text.push('\n');
+                }
+            }
+            if reg.linewise {
+                text.pop(); // Remove the trailing newline
+            }
+
+            let before_cursor = self.cursor.clone();
+            if reg.linewise {
+                if before {
+                    let start_char = self.buffer.char_idx_at(self.cursor.line, 0);
+                    let insert_text = format!("{}\n", text);
+                    let op = EditOp::Insert {
+                        char_idx: start_char,
+                        text: insert_text,
+                    };
+                    self.buffer.apply_edit(&op);
+                    self.history
+                        .record_op(op, before_cursor, self.cursor.clone());
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                } else {
+                    let is_last_line = self.cursor.line + 1 == self.buffer.line_count();
+                    let start_char = if is_last_line {
+                        self.buffer.len_chars()
+                    } else {
+                        self.buffer.char_idx_at(self.cursor.line + 1, 0)
+                    };
+                    let insert_text = if is_last_line && !self.buffer.ends_with_newline() {
+                        format!("\n{}", text)
+                    } else {
+                        format!("{}\n", text)
+                    };
+                    let op = EditOp::Insert {
+                        char_idx: start_char,
+                        text: insert_text,
+                    };
+                    self.buffer.apply_edit(&op);
+                    self.history
+                        .record_op(op, before_cursor, self.cursor.clone());
+                    self.cursor.line += 1;
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                }
+            } else {
+                if before {
+                    let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                    let op = EditOp::Insert {
+                        char_idx,
+                        text: text.clone(),
+                    };
+                    self.buffer.apply_edit(&op);
+                    self.history
+                        .record_op(op, before_cursor, self.cursor.clone());
+                } else {
+                    let max_col = self.buffer.line_grapheme_count(self.cursor.line);
+                    let next_col = if max_col > 0 {
+                        (self.cursor.col + 1).min(max_col)
+                    } else {
+                        0
+                    };
+                    let char_idx = self.buffer.char_idx_at(self.cursor.line, next_col);
+                    let op = EditOp::Insert {
+                        char_idx,
+                        text: text.clone(),
+                    };
+                    self.buffer.apply_edit(&op);
+                    let mut after_cursor = self.cursor.clone();
+                    after_cursor.col = next_col + c * reg.text.chars().count() - 1; // Approx
+                    self.history
+                        .record_op(op, before_cursor, after_cursor.clone());
+                    self.cursor = after_cursor;
+                }
+            }
+            self.history.commit_group(self.cursor.clone());
+            self.update_desired_display_col();
+            self.ensure_cursor_visible();
+        }
+    }
+
+    pub fn apply_operator(&mut self, op: Operator, target: OperatorTarget, count: usize) {
+        let count = count.max(1);
+        let mut actual_target = target;
+
+        if op == Operator::Change
+            && let OperatorTarget::Motion(Motion::WordForward) = target
+        {
+            actual_target = OperatorTarget::Motion(Motion::WordEnd);
+        }
+
+        let selection = match actual_target {
+            OperatorTarget::VisualSelection => {
+                let anchor = match self.visual_anchor {
+                    Some(a) => a,
+                    None => return,
+                };
+                let (mut start_line, mut start_col) = anchor;
+                let (mut end_line, mut end_col) = (self.cursor.line, self.cursor.col);
+                if (start_line, start_col) > (end_line, end_col) {
+                    std::mem::swap(&mut start_line, &mut end_line);
+                    std::mem::swap(&mut start_col, &mut end_col);
+                }
+                let linewise = self.mode == Mode::VisualLine;
+                let start_char = self.buffer.char_idx_at(start_line, start_col);
+                let end_grapheme = end_col + 1;
+                let end_char = self
+                    .buffer
+                    .char_idx_at(end_line, end_grapheme)
+                    .min(self.buffer.len_chars());
+
+                self.mode = Mode::Normal;
+                self.visual_anchor = None;
+
+                SelectionRange {
+                    start_char: if linewise {
+                        self.buffer.char_idx_at(start_line, 0)
+                    } else {
+                        start_char
+                    },
+                    end_char: if linewise {
+                        if end_line + 1 < self.buffer.line_count() {
+                            self.buffer.char_idx_at(end_line + 1, 0)
+                        } else {
+                            self.buffer.len_chars()
+                        }
+                    } else {
+                        end_char
+                    },
+                    linewise,
+                    start_line,
+                    end_line,
+                }
+            }
+            OperatorTarget::Line => {
+                let start_line = self.cursor.line;
+                let end_line =
+                    (start_line + count - 1).min(self.buffer.line_count().saturating_sub(1));
+                SelectionRange {
+                    start_char: self.buffer.char_idx_at(start_line, 0),
+                    end_char: self.buffer.len_chars(),
+                    linewise: true,
+                    start_line,
+                    end_line,
+                }
+            }
+            OperatorTarget::Direction(dir) => {
+                let start_line = self.cursor.line;
+                let start_col = self.cursor.col;
+                let start_char = self.buffer.char_idx_at(start_line, start_col);
+
+                let orig_cursor = self.cursor.clone();
+                for _ in 0..count {
+                    match dir {
+                        Direction::Up => self.cursor.line = self.cursor.line.saturating_sub(1),
+                        Direction::Down => {
+                            if self.cursor.line + 1 < self.buffer.line_count() {
+                                self.cursor.line += 1;
+                            }
+                        }
+                        Direction::Left => self.cursor.col = self.cursor.col.saturating_sub(1),
+                        Direction::Right => {
+                            let max_col = self.buffer.line_grapheme_count(self.cursor.line);
+                            if self.cursor.col < max_col {
+                                self.cursor.col += 1;
+                            }
+                        }
+                    }
+                }
+
+                let end_line = self.cursor.line;
+                let end_col = self.cursor.col;
+                let end_char = self.buffer.char_idx_at(end_line, end_col);
+                self.cursor = orig_cursor;
+
+                let (sc, ec) = if start_char < end_char {
+                    (start_char, end_char)
+                } else {
+                    (end_char, start_char)
+                };
+                let (sl, el) = if start_line < end_line {
+                    (start_line, end_line)
+                } else {
+                    (end_line, start_line)
+                };
+
+                SelectionRange {
+                    start_char: sc,
+                    end_char: ec,
+                    linewise: matches!(dir, Direction::Up | Direction::Down),
+                    start_line: sl,
+                    end_line: el,
+                }
+            }
+            OperatorTarget::Motion(motion) => {
+                let start_line = self.cursor.line;
+                let start_col = self.cursor.col;
+                let start_char = self.buffer.char_idx_at(start_line, start_col);
+
+                let orig_cursor = self.cursor.clone();
+                self.apply_motion(motion, Some(count));
+                let end_line = self.cursor.line;
+                let end_col = self.cursor.col;
+
+                let mut end_char = self.buffer.char_idx_at(end_line, end_col);
+                if motion == Motion::WordEnd
+                    || motion == Motion::LineEnd
+                    || (op == Operator::Change
+                        && target == OperatorTarget::Motion(Motion::WordForward))
+                {
+                    end_char = self
+                        .buffer
+                        .char_idx_at(end_line, end_col + 1)
+                        .min(self.buffer.len_chars());
+                }
+
+                self.cursor = orig_cursor;
+
+                let (sc, ec) = if start_char < end_char {
+                    (start_char, end_char)
+                } else {
+                    (end_char, start_char)
+                };
+                let (sl, el) = if start_line < end_line {
+                    (start_line, end_line)
+                } else {
+                    (end_line, start_line)
+                };
+
+                SelectionRange {
+                    start_char: sc,
+                    end_char: ec,
+                    linewise: false,
+                    start_line: sl,
+                    end_line: el,
+                }
+            }
+        };
+
+        println!("Selection: {:?}", selection);
+        let yanked = if selection.linewise {
+            (selection.start_line..=selection.end_line)
+                .map(|i| self.buffer.line_str(i))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.buffer
+                .slice_chars(selection.start_char, selection.end_char)
+                .to_string()
+        };
+        self.registers.set_unnamed(yanked, selection.linewise);
+
+        if op == Operator::Yank {
+            return;
+        }
+
+        let before_cursor = self.cursor.clone();
+        self.history.begin_group(before_cursor.clone());
+
+        if selection.linewise {
+            let line_count = self.buffer.line_count();
+            if selection.start_line == 0 && selection.end_line + 1 == line_count {
+                let start_char = 0;
+                let end_char = self.buffer.len_chars();
+                let text = self.buffer.slice_chars(start_char, end_char).to_string();
+                let edit_op = EditOp::Delete {
+                    char_idx: start_char,
+                    text,
+                };
+                self.buffer.apply_edit(&edit_op);
+                self.history
+                    .record_op(edit_op, before_cursor, self.cursor.clone());
+            } else if selection.end_line + 1 < line_count {
+                let start_char = self.buffer.char_idx_at(selection.start_line, 0);
+                let end_char = self.buffer.char_idx_at(selection.end_line + 1, 0);
+                if op == Operator::Change {
+                    let end_char_no_nl = end_char.saturating_sub(1);
+                    let text = self
+                        .buffer
+                        .slice_chars(start_char, end_char_no_nl)
+                        .to_string();
+                    let edit_op = EditOp::Delete {
+                        char_idx: start_char,
+                        text,
+                    };
+                    self.buffer.apply_edit(&edit_op);
+                    self.history
+                        .record_op(edit_op, before_cursor, self.cursor.clone());
+                } else {
+                    let text = self.buffer.slice_chars(start_char, end_char).to_string();
+                    let edit_op = EditOp::Delete {
+                        char_idx: start_char,
+                        text,
+                    };
+                    self.buffer.apply_edit(&edit_op);
+                    self.history
+                        .record_op(edit_op, before_cursor, self.cursor.clone());
+                }
+            } else {
+                let start_char = self.buffer.char_idx_at(selection.start_line, 0);
+                if op == Operator::Change {
+                    let end_char = self.buffer.len_chars();
+                    let text = self.buffer.slice_chars(start_char, end_char).to_string();
+                    let edit_op = EditOp::Delete {
+                        char_idx: start_char,
+                        text,
+                    };
+                    self.buffer.apply_edit(&edit_op);
+                    self.history
+                        .record_op(edit_op, before_cursor, self.cursor.clone());
+                } else {
+                    let end_char = self.buffer.len_chars();
+                    let actual_start_char = if self.buffer.ends_with_newline() {
+                        start_char
+                    } else {
+                        start_char.saturating_sub(1)
+                    };
+                    let text = self
+                        .buffer
+                        .slice_chars(actual_start_char, end_char)
+                        .to_string();
+                    let edit_op = EditOp::Delete {
+                        char_idx: actual_start_char,
+                        text,
+                    };
+                    self.buffer.apply_edit(&edit_op);
+                    self.history
+                        .record_op(edit_op, before_cursor, self.cursor.clone());
+                }
+            }
+            println!("Line count: {}", self.buffer.line_count());
+            if op == Operator::Change {
+                self.cursor.line = selection.start_line;
+            } else {
+                self.cursor.line = selection
+                    .start_line
+                    .min(self.buffer.line_count().saturating_sub(1));
+            }
+            if self.cursor.line < self.buffer.line_count() {
+                self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+            } else {
+                self.cursor.col = 0;
+            }
+        } else {
+            let text = self
+                .buffer
+                .slice_chars(selection.start_char, selection.end_char)
+                .to_string();
+            let edit_op = EditOp::Delete {
+                char_idx: selection.start_char,
+                text,
+            };
+            self.buffer.apply_edit(&edit_op);
+            self.history
+                .record_op(edit_op, before_cursor, self.cursor.clone());
+
+            let line = selection.start_line;
+            let mut col = 0;
+            while col < self.buffer.line_grapheme_count(line) {
+                if self.buffer.char_idx_at(line, col) >= selection.start_char {
+                    break;
+                }
+                col += 1;
+            }
+            self.cursor.line = line.min(self.buffer.line_count().saturating_sub(1));
+            let max_col = self.max_col_for_mode(self.cursor.line);
+            self.cursor.col = col.min(max_col);
+        }
+
+        if op == Operator::Change {
+            self.mode = Mode::Insert;
+        } else {
+            let final_cursor = self.cursor.clone();
+            self.history.commit_group(final_cursor);
+        }
+
+        self.clamp_cursor_col_and_restore_display_col();
+        self.ensure_cursor_visible();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn counts_apply_to_hjkl_motions_line_jumps_x_and_operators() {
+        let mut app = AppState::new(test_buffer(&"line\n".repeat(10)), &Config::default());
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 3,
+        });
+        assert_eq!(app.cursor.line, 3);
+        app.dispatch(Command::Move {
+            dir: Direction::Up,
+            count: 2,
+        });
+        assert_eq!(app.cursor.line, 1);
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileEnd,
+            count: Some(5),
+        });
+        assert_eq!(app.cursor.line, 4);
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileStart,
+            count: Some(2),
+        });
+        assert_eq!(app.cursor.line, 1);
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileEnd,
+            count: None,
+        });
+        assert_eq!(app.cursor.line, 9);
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileStart,
+            count: None,
+        });
+        assert_eq!(app.cursor.line, 0);
+
+        let mut app2 = AppState::new(test_buffer("abcdef"), &Config::default());
+        app2.cursor.col = 1;
+        app2.dispatch(Command::DeleteCharUnderCursor { count: 3 });
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "aef");
+        assert_eq!(app2.registers.unnamed().unwrap().text, "bcd");
+        assert!(!app2.registers.unnamed().unwrap().linewise);
+        app2.dispatch(Command::Undo);
+        assert_eq!(
+            app2.buffer.slice_chars(0, app2.buffer.len_chars()),
+            "abcdef"
+        );
+
+        let mut app3 = AppState::new(test_buffer("l1\nl2\nl3\nl4"), &Config::default());
+        app3.cursor.line = 1;
+        app3.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Line,
+            count: 2,
+        });
+        assert_eq!(
+            app3.buffer.slice_chars(0, app3.buffer.len_chars()),
+            "l1\nl4"
+        );
+        assert_eq!(app3.registers.unnamed().unwrap().text, "l2\nl3");
+        assert!(app3.registers.unnamed().unwrap().linewise);
+    }
+
+    #[test]
+    fn operators_d_c_y_with_motions_including_cw_and_single_undo_change() {
+        let mut app = AppState::new(test_buffer("foo bar baz"), &Config::default());
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Motion(crate::Motion::WordForward),
+            count: 1,
+        });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "bar baz");
+        assert_eq!(app.registers.unnamed().unwrap().text, "foo ");
+        assert!(!app.registers.unnamed().unwrap().linewise);
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "foo bar baz"
+        );
+
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::Motion(crate::Motion::WordForward),
+            count: 1,
+        });
+        app.dispatch(Command::InsertChar('q'));
+        app.dispatch(Command::InsertChar('u'));
+        app.dispatch(Command::InsertChar('x'));
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "qux bar baz"
+        );
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "foo bar baz"
+        );
+
+        let mut app2 = AppState::new(test_buffer("a\nhello\nc"), &Config::default());
+        app2.cursor.line = 1;
+        app2.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::Line,
+            count: 1,
+        });
+        app2.dispatch(Command::InsertChar('w'));
+        app2.dispatch(Command::InsertChar('o'));
+        app2.dispatch(Command::InsertChar('r'));
+        app2.dispatch(Command::InsertChar('l'));
+        app2.dispatch(Command::InsertChar('d'));
+        app2.dispatch(Command::ExitInsertMode);
+        assert_eq!(
+            app2.buffer.slice_chars(0, app2.buffer.len_chars()),
+            "a\nworld\nc"
+        );
+        app2.dispatch(Command::Undo);
+        assert_eq!(
+            app2.buffer.slice_chars(0, app2.buffer.len_chars()),
+            "a\nhello\nc"
+        );
+
+        let mut app3 = AppState::new(test_buffer("foo bar baz"), &Config::default());
+        app3.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Motion(crate::Motion::WordForward),
+            count: 1,
+        });
+        assert_eq!(app3.registers.unnamed().unwrap().text, "foo ");
+        assert!(!app3.registers.unnamed().unwrap().linewise);
+        assert_eq!(
+            app3.buffer.slice_chars(0, app3.buffer.len_chars()),
+            "foo bar baz"
+        );
+
+        app3.cursor.col = 4;
+        app3.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Motion(crate::Motion::LineEnd),
+            count: 1,
+        });
+        assert_eq!(app3.registers.unnamed().unwrap().text, "bar baz");
+        assert!(!app3.registers.unnamed().unwrap().linewise);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "foo ");
+
+        app3.dispatch(Command::Undo);
+        app3.cursor.col = 0;
+        app3.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Motion(crate::Motion::WordEnd),
+            count: 1,
+        });
+        assert_eq!(app3.registers.unnamed().unwrap().text, "foo");
+        assert!(!app3.registers.unnamed().unwrap().linewise);
+        assert_eq!(
+            app3.buffer.slice_chars(0, app3.buffer.len_chars()),
+            " bar baz"
+        );
+
+        let mut app4 = AppState::new(test_buffer("a\nb\nc"), &Config::default());
+        app4.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Direction(Direction::Down),
+            count: 1,
+        });
+        assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "c");
+        assert_eq!(app4.registers.unnamed().unwrap().text, "a\nb");
+        assert!(app4.registers.unnamed().unwrap().linewise);
+    }
+
+    #[test]
+    fn visual_and_visual_line_forward_and_backward_unicode_selection() {
+        let mut app = AppState::new(test_buffer("a界👍b"), &Config::default());
+        app.cursor.col = 2; // '👍'
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        }); // col 1 = '界'
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+        });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "ab");
+        assert_eq!(app.registers.unnamed().unwrap().text, "界👍");
+        assert!(!app.registers.unnamed().unwrap().linewise);
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "a界👍b");
+        app.cursor.col = 2;
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+        });
+        assert_eq!(app.registers.unnamed().unwrap().text, "界👍");
+        assert!(!app.registers.unnamed().unwrap().linewise);
+        assert_eq!(app.cursor.col, 1);
+
+        let mut app2 = AppState::new(test_buffer("l1\nl2\nl3"), &Config::default());
+        app2.cursor.line = 2;
+        app2.dispatch(Command::EnterVisual(VisualKind::Line));
+        app2.dispatch(Command::Move {
+            dir: Direction::Up,
+            count: 1,
+        });
+        app2.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+        });
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "l1");
+        assert_eq!(app2.registers.unnamed().unwrap().text, "l2\nl3");
+        assert!(app2.registers.unnamed().unwrap().linewise);
+
+        app2.dispatch(Command::Undo);
+        println!(
+            "Buffer after Undo: {:?}",
+            app2.buffer.slice_chars(0, app2.buffer.len_chars())
+        );
+        app2.cursor.line = 2;
+        app2.dispatch(Command::EnterVisual(VisualKind::Line));
+        app2.dispatch(Command::Move {
+            dir: Direction::Up,
+            count: 1,
+        });
+        app2.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+        });
+        println!(
+            "Buffer before X: {:?}",
+            app2.buffer.slice_chars(0, app2.buffer.len_chars())
+        );
+        println!("Cursor before X: {:?}", app2.cursor);
+        app2.dispatch(Command::InsertChar('X'));
+        app2.dispatch(Command::ExitInsertMode);
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "l1\nX");
+        app2.dispatch(Command::Undo);
+        assert_eq!(
+            app2.buffer.slice_chars(0, app2.buffer.len_chars()),
+            "l1\nl2\nl3"
+        );
+    }
+
+    #[test]
+    fn paste_charwise_and_linewise_with_counts_and_eof_edge_cases() {
+        let mut app = AppState::new(test_buffer("ad"), &Config::default());
+        app.registers.set_unnamed("bc".to_string(), false);
+        app.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+        });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abcd");
+        assert_eq!(app.cursor.col, 2);
+
+        let mut app2 = AppState::new(test_buffer("cd"), &Config::default());
+        app2.registers.set_unnamed("bc".to_string(), false);
+        app2.dispatch(Command::Paste {
+            before: true,
+            count: 1,
+        });
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "bccd");
+
+        app2.dispatch(Command::Undo);
+        app2.dispatch(Command::Paste {
+            before: true,
+            count: 2,
+        });
+        assert_eq!(
+            app2.buffer.slice_chars(0, app2.buffer.len_chars()),
+            "bcbccd"
+        );
+        app2.dispatch(Command::Undo);
+        assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "cd");
+
+        let mut app3 = AppState::new(test_buffer("a\nb"), &Config::default());
+        app3.cursor.line = 1;
+        app3.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+        });
+        assert_eq!(app3.registers.unnamed().unwrap().text, "b");
+        assert!(app3.registers.unnamed().unwrap().linewise);
+        app3.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+        });
+        assert_eq!(
+            app3.buffer.slice_chars(0, app3.buffer.len_chars()),
+            "a\nb\nb"
+        );
+        assert_eq!(app3.cursor.line, 2);
+        assert_eq!(app3.cursor.col, 0);
+        app3.dispatch(Command::Undo);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a\nb");
+
+        app3.cursor.line = 0;
+        app3.dispatch(Command::Paste {
+            before: true,
+            count: 1,
+        });
+        assert_eq!(
+            app3.buffer.slice_chars(0, app3.buffer.len_chars()),
+            "b\na\nb"
+        );
+        assert_eq!(app3.cursor.line, 0);
+        assert_eq!(app3.cursor.col, 0);
+        app3.dispatch(Command::Undo);
+        assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a\nb");
+    }
+
     use super::*;
     use std::io::Write;
 
