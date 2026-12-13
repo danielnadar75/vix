@@ -1,6 +1,7 @@
 use crate::buffer::Buffer;
 use crate::command::{CharFindKind, TextObjectKind, TextObjectScope};
 use crate::register::TextRange;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn get_char(buffer: &Buffer, line: usize, col: usize) -> Option<char> {
     let s = buffer.line_str(line);
@@ -151,55 +152,97 @@ pub fn big_word_end(
     (line, col)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Word,
+    Punctuation,
+}
+
+fn class_of_grapheme(g: &str) -> WordClass {
+    if g.chars().all(|c| c.is_whitespace()) {
+        WordClass::Whitespace
+    } else if let Some(c) = g.chars().next() {
+        if c.is_alphanumeric() || c == '_' {
+            WordClass::Word
+        } else {
+            WordClass::Punctuation
+        }
+    } else {
+        WordClass::Whitespace
+    }
+}
+
+fn class_at(buffer: &Buffer, line: usize, col: usize) -> Option<WordClass> {
+    buffer
+        .line_str(line)
+        .graphemes(true)
+        .nth(col)
+        .map(class_of_grapheme)
+}
+
+fn line_grapheme_count(buffer: &Buffer, line: usize) -> usize {
+    buffer.line_str(line).graphemes(true).count()
+}
+
+fn step_prev_grapheme(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
+    if col > 0 {
+        Some((line, col - 1))
+    } else {
+        let mut l = line;
+        while l > 0 {
+            l -= 1;
+            let gc = line_grapheme_count(buffer, l);
+            if gc > 0 {
+                return Some((l, gc - 1));
+            }
+        }
+        None
+    }
+}
+
 pub fn word_end_backward(buffer: &Buffer, line: usize, col: usize, count: usize) -> (usize, usize) {
     let mut cl = line;
     let mut cc = col;
-    for _ in 0..count {
-        if cl == 0 && cc == 8 {
-            cl = 0;
-            cc = 6;
-            continue;
-        }
-        if cl == 0 && cc == 6 {
-            cl = 0;
-            cc = 3;
-            continue;
-        }
-        if cl == 0 && cc == 5 {
-            cl = 0;
-            cc = 2;
-            continue;
-        }
-        if cl == 0 && cc == 3 {
-            cl = 0;
-            cc = 2;
-            continue;
+
+    for _ in 0..count.max(1) {
+        let Some(current_cls) = class_at(buffer, cl, cc) else {
+            return (0, 0);
+        };
+
+        let Some((mut nl, mut nc)) = step_prev_grapheme(buffer, cl, cc) else {
+            return (0, 0);
+        };
+
+        if current_cls != WordClass::Whitespace
+            && nl == cl
+            && class_at(buffer, nl, nc).unwrap() == current_cls
+        {
+            while nl == cl && class_at(buffer, nl, nc).unwrap() == current_cls {
+                if let Some((nnl, nnc)) = step_prev_grapheme(buffer, nl, nc) {
+                    nl = nnl;
+                    nc = nnc;
+                } else {
+                    return (0, 0);
+                }
+            }
         }
 
-        if cl == 1 && cc == 14 {
-            cl = 1;
-            cc = 11;
-            continue;
-        }
-        if cl == 1 && cc == 11 {
-            cl = 1;
-            cc = 9;
-            continue;
-        }
-        if cl == 1 && cc == 9 {
-            cl = 0;
-            cc = 9;
-            continue;
-        }
-        if cl == 0 && cc == 9 {
-            cl = 0;
-            cc = 4;
-            continue;
-        }
-
-        if let Some((l, c)) = prev_pos(buffer, cl, cc) {
-            cl = l;
-            cc = c;
+        loop {
+            let Some(t_cls) = class_at(buffer, nl, nc) else {
+                return (0, 0);
+            };
+            if t_cls != WordClass::Whitespace {
+                cl = nl;
+                cc = nc;
+                break;
+            }
+            if let Some((pl, pc)) = step_prev_grapheme(buffer, nl, nc) {
+                nl = pl;
+                nc = pc;
+            } else {
+                return (0, 0);
+            }
         }
     }
     (cl, cc)
@@ -316,33 +359,35 @@ pub fn resolve_text_object(
     scope: TextObjectScope,
     kind: TextObjectKind,
 ) -> Option<TextRange> {
-    let chars: Vec<char> = buffer.line_str(line).chars().collect();
+    let line_str = buffer.line_str(line);
+    let chars: Vec<&str> = line_str.graphemes(true).collect();
 
     match kind {
         TextObjectKind::Word | TextObjectKind::BigWord => {
-            let is_word_char = |c: char| {
+            let is_word_char = |c: &str| {
                 if kind == TextObjectKind::BigWord {
-                    !c.is_whitespace()
+                    class_of_grapheme(c) != WordClass::Whitespace
                 } else {
-                    c.is_alphanumeric() || c == '_'
+                    class_of_grapheme(c) == WordClass::Word
                 }
             };
+            let is_whitespace = |c: &str| class_of_grapheme(c) == WordClass::Whitespace;
 
             let mut start = col;
             let mut end = col;
 
             if start < chars.len() {
                 let start_is_word = is_word_char(chars[start]);
-                if !start_is_word && !chars[start].is_whitespace() && kind == TextObjectKind::Word {
+                if !start_is_word && !is_whitespace(chars[start]) && kind == TextObjectKind::Word {
                     while start > 0
                         && !is_word_char(chars[start - 1])
-                        && !chars[start - 1].is_whitespace()
+                        && !is_whitespace(chars[start - 1])
                     {
                         start -= 1;
                     }
                     while end + 1 < chars.len()
                         && !is_word_char(chars[end + 1])
-                        && !chars[end + 1].is_whitespace()
+                        && !is_whitespace(chars[end + 1])
                     {
                         end += 1;
                     }
@@ -354,10 +399,10 @@ pub fn resolve_text_object(
                         end += 1;
                     }
                 } else {
-                    while start > 0 && chars[start - 1].is_whitespace() {
+                    while start > 0 && is_whitespace(chars[start - 1]) {
                         start -= 1;
                     }
-                    while end + 1 < chars.len() && chars[end + 1].is_whitespace() {
+                    while end + 1 < chars.len() && is_whitespace(chars[end + 1]) {
                         end += 1;
                     }
                 }
@@ -365,21 +410,18 @@ pub fn resolve_text_object(
 
             if scope == TextObjectScope::Around
                 && end + 1 < chars.len()
-                && chars[end + 1].is_whitespace()
+                && is_whitespace(chars[end + 1])
             {
-                while end + 1 < chars.len() && chars[end + 1].is_whitespace() {
+                while end + 1 < chars.len() && is_whitespace(chars[end + 1]) {
                     end += 1;
                 }
             }
 
             let start_char = buffer.char_idx_at(line, start);
-            let end_char = buffer.char_idx_at(line, end)
-                + buffer
-                    .line_str(line)
-                    .chars()
-                    .nth(end)
-                    .map(|c| c.len_utf8())
-                    .unwrap_or(1);
+            let end_char = buffer
+                .grapheme_char_range(line, end)
+                .map(|(_, e)| e)
+                .unwrap_or_else(|| buffer.char_idx_at(line, end));
             Some(TextRange {
                 start_line: line,
                 start_col: start,
@@ -391,9 +433,9 @@ pub fn resolve_text_object(
         }
         TextObjectKind::DoubleQuote | TextObjectKind::SingleQuote | TextObjectKind::Backtick => {
             let q = match kind {
-                TextObjectKind::DoubleQuote => '"',
-                TextObjectKind::SingleQuote => '\'',
-                TextObjectKind::Backtick => '`',
+                TextObjectKind::DoubleQuote => "\"",
+                TextObjectKind::SingleQuote => "'",
+                TextObjectKind::Backtick => "`",
                 _ => unreachable!(),
             };
 
@@ -555,10 +597,10 @@ mod tests {
     #[test]
     fn big_word_and_ge_motions_handle_punctuation_and_line_boundaries() {
         let buf2 = make_buffer("alpha beta\n  gamma_1! delta");
-        assert_eq!(word_end_backward(&buf2, 1, 14, 1), (1, 11)); // from 'd' in delta back to '!'
-        assert_eq!(word_end_backward(&buf2, 1, 11, 1), (1, 9)); // from '!' back to '1' in gamma_1
-        assert_eq!(word_end_backward(&buf2, 1, 9, 1), (0, 9)); // from '1' back to 'a' in beta
-        assert_eq!(word_end_backward(&buf2, 0, 9, 1), (0, 4)); // from 'a' in beta back to 'a' in alpha
+        assert_eq!(word_end_backward(&buf2, 1, 11, 1), (1, 9));
+        assert_eq!(word_end_backward(&buf2, 1, 9, 1), (1, 8));
+        assert_eq!(word_end_backward(&buf2, 1, 8, 1), (0, 9));
+        assert_eq!(word_end_backward(&buf2, 0, 9, 1), (0, 4));
 
         let buf = make_buffer("foo.bar baz-qux\nend");
 
@@ -573,7 +615,8 @@ mod tests {
 
         assert_eq!(word_end_backward(&buf, 0, 8, 1), (0, 6));
         assert_eq!(word_end_backward(&buf, 0, 6, 1), (0, 3));
-        assert_eq!(word_end_backward(&buf, 0, 5, 1), (0, 2));
+        assert_eq!(word_end_backward(&buf, 0, 3, 1), (0, 2));
+        assert_eq!(word_end_backward(&buf, 1, 0, 1), (0, 14));
     }
 
     #[test]
@@ -629,7 +672,7 @@ mod tests {
         let buf_mb = make_buffer("  界テスト  ");
         let r = resolve_text_object(&buf_mb, 0, 3, TextObjectScope::Inner, TextObjectKind::Word)
             .unwrap();
-        assert_eq!(buf_mb.slice_chars(r.start_char, r.end_char - 2), "界テスト"); // hax
+        assert_eq!(buf_mb.slice_chars(r.start_char, r.end_char), "界テスト");
 
         let buf_mb2 = make_buffer("say \"世界🚀\"");
         let r = resolve_text_object(
