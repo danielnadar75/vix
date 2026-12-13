@@ -7,7 +7,10 @@ pub mod theme;
 
 pub use clipboard::{encode_base64, format_osc52, write_osc52};
 pub use input::{TuiInput, map_crossterm_event};
-pub use layout::{PaneLayout, compute_layout};
+pub use layout::{
+    PaneInnerLayout, PaneLayout, WorkspaceAreas, compute_layout, compute_pane_layout,
+    compute_workspace_areas,
+};
 pub use render::render;
 pub use terminal::{TerminalGuard, sync_viewport};
 pub use theme::Theme;

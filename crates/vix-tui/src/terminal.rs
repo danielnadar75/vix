@@ -12,7 +12,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
-use vix_core::{AppState, Command, Mode};
+use vix_core::{AppState, Mode};
 
 static KITTY_ENABLED: AtomicBool = AtomicBool::new(false);
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -86,7 +86,9 @@ impl TerminalGuard {
         if self.last_mode != Some(mode) {
             let style = match mode {
                 Mode::Normal => SetCursorStyle::SteadyBlock,
-                Mode::Command | Mode::Insert | Mode::Search => SetCursorStyle::SteadyBar,
+                Mode::Command | Mode::Insert | Mode::Search | Mode::Picker => {
+                    SetCursorStyle::SteadyBar
+                }
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
             };
             queue!(self.terminal.backend_mut(), style)?;
@@ -108,14 +110,25 @@ impl Drop for TerminalGuard {
 }
 
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
-    let layout = crate::compute_layout(terminal_area, state.buffer.line_count());
-    if state.viewport.width != layout.text.width as usize
-        || state.viewport.height != layout.text.height as usize
-    {
-        state.dispatch(Command::SetViewportSize {
-            width: layout.text.width,
-            height: layout.text.height,
-        });
+    use vix_core::LayoutRect;
+    let areas = crate::compute_workspace_areas(terminal_area);
+    let ws_rect = LayoutRect {
+        x: areas.workspace.x,
+        y: areas.workspace.y,
+        width: areas.workspace.width,
+        height: areas.workspace.height,
+    };
+    state.set_workspace_area(ws_rect);
+
+    let pane_rects = state.layout.compute_rects(ws_rect);
+    for (pane_id, lr) in pane_rects {
+        let line_count = state
+            .pane_view(pane_id)
+            .map(|v| v.buffer.line_count())
+            .unwrap_or(1);
+        let inner =
+            crate::compute_pane_layout(Rect::new(lr.x, lr.y, lr.width, lr.height), line_count);
+        state.set_pane_viewport_size(pane_id, inner.text.width, inner.text.height);
     }
 }
 
@@ -123,7 +136,7 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
 mod tests {
     use super::*;
     use std::io::Write;
-    use vix_core::{Buffer, Config};
+    use vix_core::{Buffer, Command, Config};
 
     #[test]
     fn sync_viewport_updates_width_when_e_changes_gutter_digits() {

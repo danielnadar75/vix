@@ -14,6 +14,7 @@ pub enum Mode {
     VisualBlock,
     Command,
     Search,
+    Picker,
 }
 
 /// Logical key codes independent of terminal encoding.
@@ -114,6 +115,9 @@ pub enum PendingState {
     AwaitingMarkSet,
     AwaitingMarkJump { exact_col: bool },
     PendingIndent { outdent: bool },
+    Window,
+    Leader,
+    LeaderFind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +129,12 @@ pub struct KeyMapper {
     pending_register: Option<char>,
     pending_state: PendingState,
     pending_display: String,
+}
+
+impl Default for KeyMapper {
+    fn default() -> Self {
+        Self::new(' ')
+    }
 }
 
 impl KeyMapper {
@@ -211,6 +221,23 @@ impl KeyMapper {
             }
 
             PendingState::None => {}
+            PendingState::Window => self.pending_display.push_str("^W"),
+            PendingState::Leader => {
+                if self.leader == ' ' {
+                    self.pending_display.push_str("<SPC>");
+                } else {
+                    self.pending_display.push(self.leader);
+                }
+            }
+            PendingState::LeaderFind => {
+                if self.leader == ' ' {
+                    self.pending_display.push_str("<SPC>f");
+                } else {
+                    self.pending_display.push(self.leader);
+                    self.pending_display.push('f');
+                }
+            }
+
             PendingState::AwaitingMarkSet => self.pending_display.push('m'),
             PendingState::AwaitingMarkJump { exact_col } => {
                 if exact_col {
@@ -419,6 +446,27 @@ impl KeyMapper {
                     _ => None,
                 }
             }
+            Mode::Picker => match event.code {
+                KeyCode::Esc => Some(Command::ClosePicker),
+                KeyCode::Enter => Some(Command::PickerSelect { split: None }),
+                KeyCode::Char('v') if event.modifiers.ctrl => Some(Command::PickerSelect {
+                    split: Some(crate::layout_tree::SplitAxis::Vertical),
+                }),
+                KeyCode::Char('s') | KeyCode::Char('x') if event.modifiers.ctrl => {
+                    Some(Command::PickerSelect {
+                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                    })
+                }
+                KeyCode::Up => Some(Command::PickerMoveUp),
+                KeyCode::Char('p') if event.modifiers.ctrl => Some(Command::PickerMoveUp),
+                KeyCode::Down => Some(Command::PickerMoveDown),
+                KeyCode::Char('n') if event.modifiers.ctrl => Some(Command::PickerMoveDown),
+                KeyCode::Backspace => Some(Command::PickerBackspace),
+                KeyCode::Char(c) if !event.modifiers.has_non_shift() => {
+                    Some(Command::PickerPushChar(c))
+                }
+                _ => None,
+            },
             Mode::Search => {
                 if event.modifiers.has_non_shift() {
                     return None;
@@ -452,6 +500,31 @@ impl KeyMapper {
 
                 if event.modifiers.ctrl {
                     match event.code {
+                        KeyCode::Char('h') | KeyCode::Char('H') => {
+                            self.clear_pending();
+                            return Some(Command::FocusPane(Direction::Left));
+                        }
+                        KeyCode::Char('j') | KeyCode::Char('J') => {
+                            self.clear_pending();
+                            return Some(Command::FocusPane(Direction::Down));
+                        }
+                        KeyCode::Char('k') | KeyCode::Char('K') => {
+                            self.clear_pending();
+                            return Some(Command::FocusPane(Direction::Up));
+                        }
+                        KeyCode::Char('l') | KeyCode::Char('L') => {
+                            self.clear_pending();
+                            return Some(Command::FocusPane(Direction::Right));
+                        }
+                        KeyCode::Char('w') | KeyCode::Char('W') => {
+                            if self.pending_state == PendingState::Window {
+                                self.clear_pending();
+                                return Some(Command::FocusNextPane);
+                            }
+                            self.pending_state = PendingState::Window;
+                            self.refresh_display();
+                            return None;
+                        }
                         KeyCode::Char('v') | KeyCode::Char('V') => {
                             self.clear_pending();
                             if mode == Mode::VisualBlock {
@@ -550,6 +623,74 @@ impl KeyMapper {
                 };
 
                 match self.pending_state {
+                    PendingState::Window => {
+                        self.clear_pending();
+                        match c {
+                            'h' => return Some(Command::FocusPane(Direction::Left)),
+                            'j' => return Some(Command::FocusPane(Direction::Down)),
+                            'k' => return Some(Command::FocusPane(Direction::Up)),
+                            'l' => return Some(Command::FocusPane(Direction::Right)),
+                            'w' => return Some(Command::FocusNextPane),
+                            'v' => {
+                                return Some(Command::SplitPane {
+                                    axis: crate::layout_tree::SplitAxis::Vertical,
+                                    path: None,
+                                });
+                            }
+                            's' => {
+                                return Some(Command::SplitPane {
+                                    axis: crate::layout_tree::SplitAxis::Horizontal,
+                                    path: None,
+                                });
+                            }
+                            'q' | 'c' => return Some(Command::ClosePane { force: false }),
+                            'o' => return Some(Command::CloseOtherPanes),
+                            _ => return None,
+                        }
+                    }
+                    PendingState::Leader => match c {
+                        'v' => {
+                            self.clear_pending();
+                            return Some(Command::SplitPane {
+                                axis: crate::layout_tree::SplitAxis::Vertical,
+                                path: None,
+                            });
+                        }
+                        's' => {
+                            self.clear_pending();
+                            return Some(Command::SplitPane {
+                                axis: crate::layout_tree::SplitAxis::Horizontal,
+                                path: None,
+                            });
+                        }
+                        'q' => {
+                            self.clear_pending();
+                            return Some(Command::ClosePane { force: false });
+                        }
+                        'f' => {
+                            self.pending_state = PendingState::LeaderFind;
+                            self.refresh_display();
+                            return None;
+                        }
+                        _ => {
+                            self.clear_pending();
+                            return None;
+                        }
+                    },
+                    PendingState::LeaderFind => {
+                        self.clear_pending();
+                        match c {
+                            'f' => {
+                                return Some(Command::OpenPicker(crate::picker::PickerKind::Files));
+                            }
+                            'b' => {
+                                return Some(Command::OpenPicker(
+                                    crate::picker::PickerKind::Buffers,
+                                ));
+                            }
+                            _ => return None,
+                        }
+                    }
                     PendingState::AwaitingMarkSet => {
                         self.clear_pending();
                         if c.is_ascii_lowercase() {
@@ -695,6 +836,16 @@ impl KeyMapper {
                     't' => {
                         self.pending_state =
                             PendingState::AwaitingCharFind(CharFindKind::TillForward);
+                        self.refresh_display();
+                        None
+                    }
+                    c if c == self.leader
+                        && self.pending_state == PendingState::None
+                        && self.pending_op.is_none()
+                        && self.pre_count.is_none()
+                        && mode == Mode::Normal =>
+                    {
+                        self.pending_state = PendingState::Leader;
                         self.refresh_display();
                         None
                     }
@@ -2253,7 +2404,7 @@ mod tests {
                 Mode::Normal,
                 KeyEvent::new(KeyCode::Char('h'), Modifiers::CTRL)
             ),
-            None
+            Some(Command::FocusPane(Direction::Left))
         );
         assert_eq!(
             mapper.map(
@@ -2645,6 +2796,320 @@ mod new_tests {
         assert_eq!(
             mapper.map(Mode::Search, KeyEvent::plain(KeyCode::Enter)),
             Some(Command::SubmitSearch)
+        );
+    }
+
+    #[test]
+    fn normal_mode_maps_leader_and_picker_keys() {
+        // Default space leader
+        let mut km = KeyMapper::new(' ');
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+        assert_eq!(km.pending_keys(), Some("<SPC>"));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::SplitPane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                path: None
+            })
+        );
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('s'))),
+            Some(Command::SplitPane {
+                axis: crate::layout_tree::SplitAxis::Horizontal,
+                path: None
+            })
+        );
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('q'))),
+            Some(Command::ClosePane { force: false })
+        );
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            None
+        );
+        assert_eq!(km.pending_keys(), Some("<SPC>f"));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            Some(Command::OpenPicker(crate::picker::PickerKind::Files))
+        );
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('b'))),
+            Some(Command::OpenPicker(crate::picker::PickerKind::Buffers))
+        );
+
+        // Invalid leader sequence cleanly cancels
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('x'))),
+            None
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' ')));
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('x'))),
+            None
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        // Custom leader
+        let mut km = KeyMapper::new(',');
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(','))),
+            None
+        );
+        assert_eq!(km.pending_keys(), Some(","));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::SplitPane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                path: None
+            })
+        );
+
+        km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            None
+        );
+        assert_eq!(km.pending_keys(), Some(",f"));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('b'))),
+            Some(Command::OpenPicker(crate::picker::PickerKind::Buffers))
+        );
+
+        // Space is ignored as leader here
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+
+        // Ctrl+h/j/k/l
+        let mut km = KeyMapper::new(' ');
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('h'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusPane(Direction::Left))
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('j'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusPane(Direction::Down))
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('k'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusPane(Direction::Up))
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusPane(Direction::Right))
+        );
+
+        // Ctrl+w
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL)
+            ),
+            None
+        );
+        assert_eq!(km.pending_keys(), Some("^W"));
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::SplitPane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                path: None
+            })
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('s'))),
+            Some(Command::SplitPane {
+                axis: crate::layout_tree::SplitAxis::Horizontal,
+                path: None
+            })
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('q'))),
+            Some(Command::ClosePane { force: false })
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('c'))),
+            Some(Command::ClosePane { force: false })
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('o'))),
+            Some(Command::CloseOtherPanes)
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('h'))),
+            Some(Command::FocusPane(Direction::Left))
+        );
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::FocusPane(Direction::Down))
+        );
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::FocusPane(Direction::Up))
+        );
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('l'))),
+            Some(Command::FocusPane(Direction::Right))
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('w'))),
+            Some(Command::FocusNextPane)
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusNextPane)
+        );
+
+        km.map(
+            Mode::Normal,
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        );
+        assert_eq!(km.map(Mode::Normal, KeyEvent::plain(KeyCode::Esc)), None);
+        assert_eq!(km.pending_keys(), None);
+
+        // Mode::Picker
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::ClosePicker)
+        );
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::PickerSelect { split: None })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Picker,
+                KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL)
+            ),
+            Some(Command::PickerSelect {
+                split: Some(crate::layout_tree::SplitAxis::Vertical)
+            })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Picker,
+                KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)
+            ),
+            Some(Command::PickerSelect {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal)
+            })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Picker,
+                KeyEvent::new(KeyCode::Char('x'), Modifiers::CTRL)
+            ),
+            Some(Command::PickerSelect {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal)
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::PickerMoveUp)
+        );
+        assert_eq!(
+            km.map(
+                Mode::Picker,
+                KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL)
+            ),
+            Some(Command::PickerMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::PickerMoveDown)
+        );
+        assert_eq!(
+            km.map(
+                Mode::Picker,
+                KeyEvent::new(KeyCode::Char('n'), Modifiers::CTRL)
+            ),
+            Some(Command::PickerMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Backspace)),
+            Some(Command::PickerBackspace)
+        );
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Char('a'))),
+            Some(Command::PickerPushChar('a'))
         );
     }
 }

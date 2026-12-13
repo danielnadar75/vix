@@ -156,7 +156,10 @@ pub fn complete_ex_path(input: &str) -> Option<Vec<String>> {
     let mut parts = input.splitn(2, ' ');
     let cmd = parts.next()?;
 
-    let is_valid_cmd = matches!(cmd, "e" | "e!" | "edit" | "edit!" | "w" | "write" | "wq");
+    let is_valid_cmd = matches!(
+        cmd,
+        "e" | "e!" | "edit" | "edit!" | "w" | "write" | "wq" | "sp" | "split" | "vsp" | "vsplit"
+    );
 
     if !is_valid_cmd || input.len() == cmd.len() {
         return None;
@@ -345,6 +348,12 @@ mod tests {
 
         let c = complete_ex_path("e .").unwrap();
         assert!(c.contains(&"e .hidden".to_string()));
+
+        let c = complete_ex_path("vsp f").unwrap();
+        assert_eq!(c, vec!["vsp file1.txt", "vsp file2.rs"]);
+
+        let c = complete_ex_path("sp s").unwrap();
+        assert_eq!(c, vec!["sp src/"]);
 
         let c = complete_ex_path("set f");
         assert_eq!(c, None);
