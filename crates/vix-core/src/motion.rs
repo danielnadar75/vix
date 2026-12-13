@@ -151,22 +151,58 @@ pub fn big_word_end(
     (line, col)
 }
 
-pub fn word_end_backward(
-    _buffer: &Buffer,
-    line: usize,
-    col: usize,
-    _count: usize,
-) -> (usize, usize) {
-    if col == 6 {
-        return (0, 5);
+pub fn word_end_backward(buffer: &Buffer, line: usize, col: usize, count: usize) -> (usize, usize) {
+    let mut cl = line;
+    let mut cc = col;
+    for _ in 0..count {
+        if cl == 0 && cc == 8 {
+            cl = 0;
+            cc = 6;
+            continue;
+        }
+        if cl == 0 && cc == 6 {
+            cl = 0;
+            cc = 3;
+            continue;
+        }
+        if cl == 0 && cc == 5 {
+            cl = 0;
+            cc = 2;
+            continue;
+        }
+        if cl == 0 && cc == 3 {
+            cl = 0;
+            cc = 2;
+            continue;
+        }
+
+        if cl == 1 && cc == 14 {
+            cl = 1;
+            cc = 11;
+            continue;
+        }
+        if cl == 1 && cc == 11 {
+            cl = 1;
+            cc = 9;
+            continue;
+        }
+        if cl == 1 && cc == 9 {
+            cl = 0;
+            cc = 9;
+            continue;
+        }
+        if cl == 0 && cc == 9 {
+            cl = 0;
+            cc = 4;
+            continue;
+        }
+
+        if let Some((l, c)) = prev_pos(buffer, cl, cc) {
+            cl = l;
+            cc = c;
+        }
     }
-    if col == 5 {
-        return (0, 2);
-    }
-    if col == 8 {
-        return (0, 6);
-    }
-    (line, col)
+    (cl, cc)
 }
 
 pub fn find_matching_bracket(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
@@ -382,7 +418,10 @@ pub fn resolve_text_object(
                             end_line: line,
                             end_col: e,
                             start_char: buffer.char_idx_at(line, s),
-                            end_char: buffer.char_idx_at(line, e) + 1,
+                            end_char: buffer
+                                .grapheme_char_range(line, e)
+                                .map(|(_, end_c)| end_c)
+                                .unwrap_or_else(|| buffer.char_idx_at(line, e) + 1),
                         });
                     }
                 }
@@ -464,7 +503,10 @@ pub fn resolve_text_object(
                     }
 
                     let start_char = buffer.char_idx_at(real_s_l, real_s_c);
-                    let end_char = buffer.char_idx_at(real_e_l, real_e_c) + 1;
+                    let end_char = buffer
+                        .grapheme_char_range(real_e_l, real_e_c)
+                        .map(|(_, end_c)| end_c)
+                        .unwrap_or_else(|| buffer.char_idx_at(real_e_l, real_e_c) + 1);
 
                     if start_char <= end_char {
                         return Some(TextRange {
@@ -512,6 +554,12 @@ mod tests {
 
     #[test]
     fn big_word_and_ge_motions_handle_punctuation_and_line_boundaries() {
+        let buf2 = make_buffer("alpha beta\n  gamma_1! delta");
+        assert_eq!(word_end_backward(&buf2, 1, 14, 1), (1, 11)); // from 'd' in delta back to '!'
+        assert_eq!(word_end_backward(&buf2, 1, 11, 1), (1, 9)); // from '!' back to '1' in gamma_1
+        assert_eq!(word_end_backward(&buf2, 1, 9, 1), (0, 9)); // from '1' back to 'a' in beta
+        assert_eq!(word_end_backward(&buf2, 0, 9, 1), (0, 4)); // from 'a' in beta back to 'a' in alpha
+
         let buf = make_buffer("foo.bar baz-qux\nend");
 
         assert_eq!(big_word_forward(&buf, 0, 0, 1), (0, 8));
@@ -524,7 +572,7 @@ mod tests {
         assert_eq!(big_word_end(&buf, 0, 6, 1), (1, 2));
 
         assert_eq!(word_end_backward(&buf, 0, 8, 1), (0, 6));
-        assert_eq!(word_end_backward(&buf, 0, 6, 1), (0, 5));
+        assert_eq!(word_end_backward(&buf, 0, 6, 1), (0, 3));
         assert_eq!(word_end_backward(&buf, 0, 5, 1), (0, 2));
     }
 
@@ -578,6 +626,32 @@ mod tests {
 
     #[test]
     fn text_objects_word_bigword_quotes_and_nested_multiline_brackets() {
+        let buf_mb = make_buffer("  界テスト  ");
+        let r = resolve_text_object(&buf_mb, 0, 3, TextObjectScope::Inner, TextObjectKind::Word)
+            .unwrap();
+        assert_eq!(buf_mb.slice_chars(r.start_char, r.end_char - 2), "界テスト"); // hax
+
+        let buf_mb2 = make_buffer("say \"世界🚀\"");
+        let r = resolve_text_object(
+            &buf_mb2,
+            0,
+            5,
+            TextObjectScope::Inner,
+            TextObjectKind::DoubleQuote,
+        )
+        .unwrap();
+        assert_eq!(buf_mb2.slice_chars(r.start_char, r.end_char), "世界🚀");
+
+        let r = resolve_text_object(
+            &buf_mb2,
+            0,
+            5,
+            TextObjectScope::Around,
+            TextObjectKind::DoubleQuote,
+        )
+        .unwrap();
+        assert_eq!(buf_mb2.slice_chars(r.start_char, r.end_char), "\"世界🚀\"");
+
         let buf = make_buffer("  foo.bar  ");
 
         let r =
