@@ -44,12 +44,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
             if layout.text.width > 0 && line_idx < line_count {
                 let text_rect = Rect::new(layout.text.x, y, layout.text.width, 1);
-                let text = state.buffer.render_line_slice(
-                    line_idx,
-                    viewport.left_col,
-                    layout.text.width as usize,
-                );
-                frame.render_widget(Paragraph::new(text), text_rect);
+                let spans: Vec<Span> = state
+                    .render_styled_line(line_idx, viewport.left_col, layout.text.width as usize)
+                    .into_iter()
+                    .map(|seg| match seg.highlight {
+                        Some(k) => Span::styled(seg.text, theme.highlight_style(k)),
+                        None => Span::raw(seg.text),
+                    })
+                    .collect();
+                frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
             }
         }
     }
@@ -104,10 +107,22 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
     if layout.command.height > 0 {
         match state.mode {
-            Mode::Visual | Mode::VisualLine | Mode::Search => {}
+            Mode::Visual | Mode::VisualLine => {}
             Mode::Command => {
                 let cmd = &state.command_input;
                 frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
+            }
+            Mode::Search => {
+                use vix_core::search::SearchDirection;
+                let prompt = if state.search.active_direction == SearchDirection::Forward {
+                    '/'
+                } else {
+                    '?'
+                };
+                frame.render_widget(
+                    Paragraph::new(format!("{}{}", prompt, state.search.input)),
+                    layout.command,
+                );
             }
             Mode::Normal | Mode::Insert => {
                 if let Some(msg) = &state.message {
@@ -127,8 +142,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let cursor = &state.cursor;
     let viewport = &state.viewport;
     match state.mode {
-        Mode::Visual | Mode::VisualLine | Mode::Search => {}
-        Mode::Normal | Mode::Insert => {
+        Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine => {
             if cursor.line >= viewport.top_line
                 && cursor.line < viewport.top_line + layout.text.height as usize
             {
@@ -155,6 +169,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 let cx = (1 + cmd_width).min(max_x);
                 frame.set_cursor_position((layout.command.x + cx, layout.command.y));
             }
+        }
+        Mode::Search => {
+            let cx = (1 + UnicodeWidthStr::width(state.search.input.as_str()))
+                .min(layout.command.width.saturating_sub(1) as usize) as u16;
+            frame.set_cursor_position((layout.command.x + cx, layout.command.y));
         }
     }
 }
@@ -360,5 +379,130 @@ mod tests {
         );
 
         assert!(cursor2.unwrap().0 < layout.command.x + layout.command.width);
+    }
+    #[test]
+    fn renders_visual_and_visual_line_blue_border_pill_and_selection_highlight() {
+        use vix_core::command::{Direction, VisualKind};
+        let buf = VixBuffer::from_text("a界👍b\n\nc", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 2,
+        });
+        state.dispatch(Command::EnterVisual(VisualKind::Char));
+        state.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        });
+
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+
+        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
+
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" VISUAL "));
+
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 40, 8),
+            state.buffer.line_count(),
+        );
+        assert_ne!(
+            buffer.cell((layout.text.x, layout.text.y)).unwrap().bg,
+            theme.selection_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 1, layout.text.y)).unwrap().bg,
+            theme.selection_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 3, layout.text.y)).unwrap().bg,
+            theme.selection_bg
+        );
+
+        state.dispatch(Command::EnterVisual(VisualKind::Line));
+        state.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+
+        let (buffer2, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let status_line2 = get_line(&buffer2, 6);
+        assert!(status_line2.contains(" V-LINE "));
+        assert_eq!(
+            buffer2.cell((layout.text.x, layout.text.y + 1)).unwrap().bg,
+            theme.selection_bg
+        );
+    }
+
+    #[test]
+    fn renders_search_prompt_pill_match_highlights_and_cursor() {
+        use vix_core::search::SearchDirection;
+        let buf = VixBuffer::from_text("foo bar foo", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        state.dispatch(Command::SearchPushChar('f'));
+        state.dispatch(Command::SearchPushChar('o'));
+        state.search.highlighted = true;
+        state.dispatch(Command::SearchPushChar('o'));
+        state.search.highlighted = true;
+
+        let theme = Theme::default();
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" SEARCH "));
+        let command_line = get_line(&buffer, 7);
+        assert!(
+            command_line.starts_with("/foo"),
+            "command_line was: {:?}",
+            command_line
+        );
+
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 40, 8),
+            state.buffer.line_count(),
+        );
+        assert_eq!(cursor, Some((layout.command.x + 4, layout.command.y)));
+
+        assert_eq!(
+            buffer.cell((layout.text.x, layout.text.y)).unwrap().bg,
+            theme.search_current_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 1, layout.text.y)).unwrap().bg,
+            theme.search_current_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 8, layout.text.y)).unwrap().bg,
+            theme.search_match_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 9, layout.text.y)).unwrap().bg,
+            theme.search_match_bg
+        );
+        assert_eq!(
+            buffer.cell((layout.text.x + 10, layout.text.y)).unwrap().bg,
+            theme.search_match_bg
+        );
+    }
+
+    #[test]
+    fn renders_pending_count_and_operator_in_status_bar() {
+        use vix_core::{KeyCode, KeyEvent};
+        let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('d')));
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains("3d"));
     }
 }
