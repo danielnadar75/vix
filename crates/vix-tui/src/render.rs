@@ -119,7 +119,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
 
-        if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 7 {
+        if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 8 {
             let welcome_lines = [
                 Line::from(vec![Span::styled(
                     format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
@@ -143,6 +143,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 Line::from(vec![
                     Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
                     Span::raw("Toggle relative line numbers"),
+                ]),
+                Line::from(vec![
+                    Span::styled(":help      ", Style::default().fg(theme.normal_accent)),
+                    Span::raw("Open built-in help"),
                 ]),
                 Line::from(vec![
                     Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
@@ -169,8 +173,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 welcome_lines[4].clone(),
                 welcome_lines[5].clone(),
                 welcome_lines[6].clone(),
+                welcome_lines[7].clone(),
             ];
-            let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 4);
+            let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 5);
             frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
         }
 
@@ -930,6 +935,7 @@ mod tests {
             .join("\n");
         assert!(screen.contains("Vi eXpress"));
         assert!(screen.contains(":e <file>"));
+        assert!(screen.contains(":help"));
 
         let (small_buffer, _) = render_to_buffer_and_cursor(&state, 10, 5);
         let small_screen = (0..5)

@@ -1,0 +1,65 @@
+.TH VIX 1 "2026-12-13" "vix 0.1.0" "User Commands"
+.SH NAME
+vix \- Vi eXpress, a modern Vim-native TUI editor
+.SH SYNOPSIS
+.B vix
+[\fIOPTIONS\fR] [\fIFILE\fR ...]
+.SH DESCRIPTION
+Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
+It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
+and a clean layout with multi-pane support.
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help information
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Print version information
+.SH MODES
+Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker
+.SH KEYBINDINGS
+.SS Motions
+hjkl, w, b, {, }, gg, G
+.SS Text Objects
+aw, iw, ap, ip
+.SS Operators & Quick Edits
+d, c, y, p, u, Ctrl+r, .
+.SS Visual & Visual-Block
+v, V, Ctrl+v
+.SS Registers
+"+ (OSC 52 clipboard integration)
+.SS Splits & <leader>
+<leader>v, <leader>s, <leader>q
+.SS Fuzzy Picker
+<leader>ff, <leader>fb
+.SH EX COMMANDS
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :help [topic], :h [topic]
+(plus prompt editing & Tab completion)
+.SH CONFIGURATION
+Configuration is stored in \fB~/.vixrc\fR in TOML format:
+.nf
+leader = " "
+relative_number = true
+.fi
+.SH FILES
+.TP
+\fB~/.vixrc\fR
+User configuration file.
+.SH EXAMPLES
+Open vix with an empty buffer:
+.IP
+.B vix
+.PP
+Open multiple files:
+.IP
+.B vix src/main.rs src/lib.rs
+.PP
+Open help for a specific topic:
+.IP
+.B :help rnu
+.PP
+Toggle relative line numbers:
+.IP
+.B :set rnu
+.SH SEE ALSO
+.BR vi (1)
