@@ -180,6 +180,10 @@ impl Buffer {
         }
     }
 
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
     pub fn line_grapheme_count(&self, line_idx: usize) -> usize {
         let line = self.line_str(line_idx);
         line.graphemes(true).count()

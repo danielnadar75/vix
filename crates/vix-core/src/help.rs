@@ -6,6 +6,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "modes",
     "motions",
     "options",
+    "perf",
     "picker",
     "registers",
     "relativenumber",
@@ -13,6 +14,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "search",
     "splits",
     "substitute",
+    "telemetry",
     "visual",
     "vixrc",
     "windows",
@@ -53,6 +55,9 @@ Visual (v), V-Line (V), Visual-Block (Ctrl+v I/A/c/d/y/~/r, blockwise p/P), o, g
 
 *commands*
 Full Ex Command & Prompt Editing/History/Autocomplete Reference
+
+*perf* *telemetry*
+:perf (performance stats), --log <path> / VIX_LOG=<path> (Flight Recorder), >2s Hang Watchdog
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -105,7 +110,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 17);
+        assert_eq!(HELP_TOPICS.len(), 19);
         for topic in HELP_TOPICS {
             assert!(
                 find_help_topic_line(topic).is_some(),
@@ -144,6 +149,8 @@ mod tests {
         }
 
         assert!(find_help_topic_line("indent").is_some());
+        assert!(find_help_topic_line("perf").is_some());
+        assert!(find_help_topic_line("telemetry").is_some());
         assert_eq!(find_help_topic_line(""), Some(0));
         assert_eq!(find_help_topic_line("zzz_nonexistent_topic"), None);
     }

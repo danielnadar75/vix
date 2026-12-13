@@ -15,6 +15,9 @@ fn cli_help_and_version_exit_zero() {
     assert!(stdout.contains(":set rnu"));
     assert!(stdout.contains("~/.vixrc"));
     assert!(stdout.contains("man vix"));
+    assert!(stdout.contains("--log"));
+    assert!(stdout.contains("VIX_LOG"));
+    assert!(stdout.contains(":perf"));
 
     let output = get_bin().arg("--version").output().unwrap();
     assert!(output.status.success());
@@ -39,6 +42,14 @@ fn cli_missing_file_directory_and_invalid_utf8_exit_nonzero_with_stderr() {
 
     let output = get_bin().arg("-x").output().unwrap();
     assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Usage:"));
+}
+
+#[test]
+fn cli_log_missing_value_exits_2() {
+    let output = get_bin().arg("--log").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("Usage:"));
 }
