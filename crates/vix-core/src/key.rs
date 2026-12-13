@@ -452,6 +452,13 @@ impl KeyMapper {
 
                 if event.modifiers.ctrl {
                     match event.code {
+                        KeyCode::Char('v') | KeyCode::Char('V') => {
+                            self.clear_pending();
+                            if mode == Mode::VisualBlock {
+                                return Some(Command::ExitVisual);
+                            }
+                            return Some(Command::EnterVisual(VisualKind::Block));
+                        }
                         KeyCode::Char('r') | KeyCode::Char('R') => {
                             self.clear_pending();
                             return Some(Command::Redo);
@@ -608,6 +615,10 @@ impl KeyMapper {
                         return self.handle_text_object(mode, kind);
                     }
                     PendingState::PrefixG => match c {
+                        'v' => {
+                            self.clear_pending();
+                            return Some(Command::ReselectVisual);
+                        }
                         'g' => {
                             return self.handle_action(mode, Some(Motion::FileStart), None, None);
                         }
@@ -984,7 +995,11 @@ impl KeyMapper {
                     }
                     'I' => {
                         self.clear_pending();
-                        Some(Command::EnterInsertMode(InsertPosition::LineStartNonBlank))
+                        if mode == Mode::VisualBlock {
+                            Some(Command::VisualBlockInsert { append: false })
+                        } else {
+                            Some(Command::EnterInsertMode(InsertPosition::LineStartNonBlank))
+                        }
                     }
                     'a' => {
                         self.clear_pending();
@@ -992,11 +1007,22 @@ impl KeyMapper {
                     }
                     'A' => {
                         self.clear_pending();
-                        Some(Command::EnterInsertMode(InsertPosition::LineEnd))
+                        if mode == Mode::VisualBlock {
+                            Some(Command::VisualBlockInsert { append: true })
+                        } else {
+                            Some(Command::EnterInsertMode(InsertPosition::LineEnd))
+                        }
                     }
                     'o' => {
                         self.clear_pending();
-                        Some(Command::EnterInsertMode(InsertPosition::OpenBelow))
+                        if mode == Mode::Visual
+                            || mode == Mode::VisualLine
+                            || mode == Mode::VisualBlock
+                        {
+                            Some(Command::SwapVisualAnchor)
+                        } else {
+                            Some(Command::EnterInsertMode(InsertPosition::OpenBelow))
+                        }
                     }
                     'O' => {
                         self.clear_pending();
@@ -1915,6 +1941,192 @@ mod tests {
             None
         );
         assert_eq!(mapper.pending_keys(), None);
+    }
+
+    #[test]
+    fn maps_m4_2_visual_block_and_prompt_keys() {
+        let mut km = KeyMapper::new(' ');
+
+        // Ctrl+v
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL);
+        assert_eq!(
+            km.map(Mode::Normal, ctrl_v),
+            Some(Command::EnterVisual(VisualKind::Block))
+        );
+        assert_eq!(
+            km.map(Mode::Visual, ctrl_v),
+            Some(Command::EnterVisual(VisualKind::Block))
+        );
+        assert_eq!(
+            km.map(Mode::VisualLine, ctrl_v),
+            Some(Command::EnterVisual(VisualKind::Block))
+        );
+        assert_eq!(km.map(Mode::VisualBlock, ctrl_v), Some(Command::ExitVisual));
+
+        // o
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('o'))),
+            Some(Command::SwapVisualAnchor)
+        );
+        assert_eq!(
+            km.map(Mode::VisualLine, KeyEvent::plain(KeyCode::Char('o'))),
+            Some(Command::SwapVisualAnchor)
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('o'))),
+            Some(Command::SwapVisualAnchor)
+        );
+
+        // gv
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::ReselectVisual)
+        );
+
+        // VisualBlock I, A, d, y, c, ~, r, >, <, :
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('I'))),
+            Some(Command::VisualBlockInsert { append: false })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('A'))),
+            Some(Command::VisualBlockInsert { append: true })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('d'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('y'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('c'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('~'))),
+            Some(Command::ToggleCase { count: 1 })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('r'))),
+            None // pending replace
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('X'))),
+            Some(Command::ReplaceChar { ch: 'X', count: 1 })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('>'))),
+            Some(Command::IndentLines {
+                outdent: false,
+                count: 1,
+                visual: true
+            })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char('<'))),
+            Some(Command::IndentLines {
+                outdent: true,
+                count: 1,
+                visual: true
+            })
+        );
+        assert_eq!(
+            km.map(Mode::VisualBlock, KeyEvent::plain(KeyCode::Char(':'))),
+            Some(Command::EnterCommandMode)
+        );
+
+        // Prompt keys in Mode::Command
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Left)),
+            Some(Command::PromptMoveLeft)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Right)),
+            Some(Command::PromptMoveRight)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Home)),
+            Some(Command::PromptMoveHome)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::End)),
+            Some(Command::PromptMoveEnd)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Delete)),
+            Some(Command::PromptDelete)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::PromptHistoryPrev)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::PromptHistoryNext)
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::Tab)),
+            Some(Command::PromptComplete { reverse: false })
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::new(KeyCode::Tab, Modifiers::SHIFT)),
+            Some(Command::PromptComplete { reverse: true })
+        );
+        assert_eq!(
+            km.map(Mode::Command, KeyEvent::plain(KeyCode::BackTab)),
+            Some(Command::PromptComplete { reverse: true })
+        );
+
+        // Prompt keys in Mode::Search
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Left)),
+            Some(Command::PromptMoveLeft)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Right)),
+            Some(Command::PromptMoveRight)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Home)),
+            Some(Command::PromptMoveHome)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::End)),
+            Some(Command::PromptMoveEnd)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Delete)),
+            Some(Command::PromptDelete)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::PromptHistoryPrev)
+        );
+        assert_eq!(
+            km.map(Mode::Search, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::PromptHistoryNext)
+        );
     }
 
     #[test]

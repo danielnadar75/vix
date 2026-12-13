@@ -348,6 +348,7 @@ impl AppState {
                 Ok(ExCommand::Reload { force }) => {
                     return self.dispatch(Command::ReloadFile { force });
                 }
+                Ok(ExCommand::SetRelativeNumber(_)) => {}
                 Err(e) => {
                     self.set_message(MessageKind::Error, e.to_string());
                 }

@@ -285,6 +285,7 @@ pub enum ExCommand {
         replacement: String,
         global: bool,
     },
+    SetRelativeNumber(Option<bool>),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -294,6 +295,7 @@ pub enum ExParseError {
     UnknownCommand(String),
     InvalidLineNumber(String),
     InvalidSubstitute(String),
+    UnknownOption(String),
 }
 
 impl std::fmt::Display for ExParseError {
@@ -302,6 +304,7 @@ impl std::fmt::Display for ExParseError {
             Self::UnknownCommand(cmd) => write!(f, "E492: Not a vix command: {cmd}"),
             Self::InvalidLineNumber(l) => write!(f, "Invalid line number: {}", l),
             Self::InvalidSubstitute(s) => write!(f, "Invalid substitute command: {}", s),
+            Self::UnknownOption(opt) => write!(f, "E518: Unknown option: {opt}"),
             Self::MissingArgument { command } => {
                 write!(f, "E471: Argument required: :{command} <path>")
             }
@@ -453,6 +456,18 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
+        "set" => {
+            if rest.is_empty() {
+                Err(ExParseError::UnknownOption("".to_string()))
+            } else {
+                match rest {
+                    "rnu" | "relativenumber" => Ok(ExCommand::SetRelativeNumber(Some(true))),
+                    "nornu" | "norelativenumber" => Ok(ExCommand::SetRelativeNumber(Some(false))),
+                    "rnu!" | "relativenumber!" => Ok(ExCommand::SetRelativeNumber(None)),
+                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                }
+            }
+        }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
@@ -533,6 +548,46 @@ mod tests {
         assert_eq!(
             parse_ex_command("noh extra").unwrap_err().to_string(),
             "E492: Not a vix command: noh extra"
+        );
+    }
+
+    #[test]
+    fn parse_ex_command_set_rnu() {
+        assert_eq!(
+            parse_ex_command("set rnu"),
+            Ok(ExCommand::SetRelativeNumber(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set relativenumber"),
+            Ok(ExCommand::SetRelativeNumber(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set nornu"),
+            Ok(ExCommand::SetRelativeNumber(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set norelativenumber"),
+            Ok(ExCommand::SetRelativeNumber(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set rnu!"),
+            Ok(ExCommand::SetRelativeNumber(None))
+        );
+        assert_eq!(
+            parse_ex_command("set relativenumber!"),
+            Ok(ExCommand::SetRelativeNumber(None))
+        );
+        assert_eq!(
+            parse_ex_command("set foo"),
+            Err(ExParseError::UnknownOption("foo".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("set "),
+            Err(ExParseError::UnknownOption("".to_string()))
+        );
+        assert_eq!(
+            ExParseError::UnknownOption("foo".to_string()).to_string(),
+            "E518: Unknown option: foo"
         );
     }
 
