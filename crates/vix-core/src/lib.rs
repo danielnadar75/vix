@@ -4,6 +4,8 @@ pub mod command;
 pub mod config;
 pub mod history;
 pub mod key;
+pub mod register;
+pub mod search;
 
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
@@ -13,3 +15,5 @@ pub use command::{
 pub use config::{Config, ConfigError};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
+pub use register::{RegisterContent, Registers};
+pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
