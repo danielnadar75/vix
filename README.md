@@ -118,21 +118,43 @@ Format: `[count][register][operator][motion|text-object]`
 ### Ex Commands & Prompt Editing
 | Command | Action |
 |---|---|
-| `:e <file>` / `:e!` | Edit / Reload |
-| `:w` / `:wq` / `:x` | Write / Write & Quit |
-| `:q` / `:q!` | Quit / Force Quit |
 | `:<line>` | Jump to line |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
 | **Autocomplete** | `Tab` / `Shift+Tab` file path autocomplete for `:e` / `:w` / `:wq` |
 
+### Workspace, Multi-Buffer & Split Panes
+| Command/Key | Action |
+|---|---|
+| `vix file1 file2` | CLI multi-file load |
+| `:e <file>` / `:e!` | Edit / Reload |
+| `:b <n>` / `:bn` / `:bp` | Switch buffers |
+| `:bd` / `:bd!` | Delete buffer |
+| `:ls` | List active buffers |
+| `:w` / `:wa` | Write / Write All |
+| `:q` / `:qa` / `:qa!` / `:wqa` / `:x` | Quit / Quit All / Write & Quit |
+| `:sp [file]` / `<leader>s` | Split horizontally |
+| `:vsp [file]` / `<leader>v` | Split vertically |
+| `Ctrl+w` + `h`/`j`/`k`/`l` / `w` | Focus pane (or `Ctrl+h`/`j`/`k`/`l`) |
+| `Ctrl+w` + `v`/`s`/`q`/`c`/`o` | Manage splits (or `<leader>q`, `:only`) |
+
+### Fuzzy Picker
+| Key | Action |
+|---|---|
+| `<leader>ff` | Fuzzy find files in project |
+| `<leader>fb` | Fuzzy find active buffers |
+| `Enter` | Open in current pane |
+| `Ctrl+v` | Open in vertical split |
+| `Ctrl+s` / `Ctrl+x` | Open in horizontal split |
+| `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate results |
+| `Esc` | Close picker |
+
 ## Not Yet Supported / Upcoming Roadmap
 
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
 - Macros (`q` / `@`), folding, soft word wrap, mouse support
-- Multi-buffer & split panes (`:sp`, `:vsp`, `Ctrl+h/j/k/l`, fuzzy picker `<leader>ff`) — **Milestone 5**
 - Lightweight opt-in Tree-sitter syntax highlighting — **Milestone 6**
 - Built-in file tree, Git diff review & agent panels — **Milestone 7**
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

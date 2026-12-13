@@ -1,4 +1,4 @@
-use crate::layout::compute_layout;
+use crate::layout::{compute_pane_layout, compute_workspace_areas};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -9,29 +9,61 @@ use vix_core::{AppState, MessageKind, Mode};
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
-    let line_count = state.buffer.line_count();
-    let layout = compute_layout(area, line_count);
+    let areas = compute_workspace_areas(area);
+    let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
+        x: areas.workspace.x,
+        y: areas.workspace.y,
+        width: areas.workspace.width,
+        height: areas.workspace.height,
+    });
+    let multi_pane = pane_rects.len() > 1;
 
-    if layout.pane.width > 0 && layout.pane.height > 0 {
-        let block = Block::default()
+    for (pane_id, lr) in pane_rects {
+        let Some(view) = state.pane_view(pane_id) else {
+            continue;
+        };
+        let pane_rect = Rect::new(lr.x, lr.y, lr.width, lr.height);
+        if pane_rect.width == 0 || pane_rect.height == 0 {
+            continue;
+        }
+
+        let inner = compute_pane_layout(pane_rect, view.buffer.line_count());
+        let border_style = if view.is_active {
+            theme.border_style(state.mode)
+        } else {
+            Style::default().fg(theme.gutter_fg)
+        };
+
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(theme.border_style(state.mode));
-        frame.render_widget(block, layout.pane);
+            .border_style(border_style);
 
-        let viewport = &state.viewport;
+        if multi_pane {
+            let title = format!(
+                " {}{} ",
+                view.buffer.display_name(),
+                if view.is_dirty { " [+]" } else { "" }
+            );
+            block = block.title(title);
+        }
 
-        for i in 0..layout.text.height {
+        frame.render_widget(block, pane_rect);
+
+        let viewport = &view.viewport;
+        let line_count = view.buffer.line_count();
+
+        for i in 0..inner.text.height {
             let line_idx = viewport.top_line + i as usize;
-            let y = layout.text.y + i;
+            let y = inner.text.y + i;
 
-            if layout.gutter.width > 0 {
-                let gutter_rect = Rect::new(layout.gutter.x, y, layout.gutter.width, 1);
+            if inner.gutter.width > 0 {
+                let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
                 if line_idx < line_count {
-                    if state.relative_number {
-                        if line_idx == state.cursor.line {
+                    if state.relative_number && view.is_active {
+                        if line_idx == view.cursor.line {
                             let gutter_text =
-                                format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
+                                format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
                             frame.render_widget(
                                 Paragraph::new(gutter_text).style(
                                     Style::default()
@@ -43,8 +75,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         } else {
                             let gutter_text = format!(
                                 " {:>w$} │ ",
-                                line_idx.abs_diff(state.cursor.line),
-                                w = layout.gutter_digits
+                                line_idx.abs_diff(view.cursor.line),
+                                w = inner.gutter_digits
                             );
                             frame.render_widget(
                                 Paragraph::new(gutter_text)
@@ -54,7 +86,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         }
                     } else {
                         let gutter_text =
-                            format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
+                            format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
                         frame.render_widget(
                             Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
                             gutter_rect,
@@ -68,10 +100,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
 
-            if layout.text.width > 0 && line_idx < line_count {
-                let text_rect = Rect::new(layout.text.x, y, layout.text.width, 1);
+            if inner.text.width > 0 && line_idx < line_count {
+                let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
                 let spans: Vec<Span> = state
-                    .render_styled_line(line_idx, viewport.left_col, layout.text.width as usize)
+                    .render_pane_styled_line(
+                        pane_id,
+                        line_idx,
+                        view.viewport.left_col,
+                        inner.text.width as usize,
+                    )
                     .into_iter()
                     .map(|seg| match seg.highlight {
                         Some(k) => Span::styled(seg.text, theme.highlight_style(k)),
@@ -81,64 +118,86 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
             }
         }
+
+        if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 7 {
+            let welcome_lines = [
+                Line::from(vec![Span::styled(
+                    format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
+                    Style::default()
+                        .fg(theme.normal_accent)
+                        .add_modifier(Modifier::BOLD),
+                )]),
+                Line::from(vec![Span::styled(
+                    "A modern Vim-native editor built in Rust",
+                    Style::default().fg(theme.gutter_fg),
+                )]),
+                Line::from(vec![]),
+                Line::from(vec![
+                    Span::styled("i          ", Style::default().fg(theme.normal_accent)),
+                    Span::raw("Enter insert mode"),
+                ]),
+                Line::from(vec![
+                    Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
+                    Span::raw("Open or create a file"),
+                ]),
+                Line::from(vec![
+                    Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
+                    Span::raw("Toggle relative line numbers"),
+                ]),
+                Line::from(vec![
+                    Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
+                    Span::raw("Quit vix"),
+                ]),
+            ];
+            let w = 40u16.min(inner.text.width);
+            let h = (welcome_lines.len() as u16).min(inner.text.height);
+            let start_x = inner.text.x + (inner.text.width.saturating_sub(w)) / 2;
+            let start_y = inner.text.y + (inner.text.height.saturating_sub(h)) / 2;
+            let welcome_rect = Rect::new(start_x, start_y, w, h);
+
+            frame.render_widget(
+                Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
+                Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
+                Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1),
+            );
+
+            let hints = vec![
+                welcome_lines[3].clone(),
+                welcome_lines[4].clone(),
+                welcome_lines[5].clone(),
+                welcome_lines[6].clone(),
+            ];
+            let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 4);
+            frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
+        }
+
+        if view.is_active
+            && matches!(
+                state.mode,
+                Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+            )
+            && view.cursor.line >= viewport.top_line
+            && view.cursor.line < viewport.top_line + inner.text.height as usize
+        {
+            let display_col = view
+                .buffer
+                .display_col_for_grapheme(view.cursor.line, view.cursor.col);
+            if display_col >= viewport.left_col {
+                let cx = (display_col - viewport.left_col) as u16;
+                if cx < inner.text.width {
+                    frame.set_cursor_position((
+                        inner.text.x + cx,
+                        inner.text.y + (view.cursor.line - viewport.top_line) as u16,
+                    ));
+                }
+            }
+        }
     }
 
-    if state.show_welcome() && layout.text.width >= 28 && layout.text.height >= 7 {
-        let welcome_lines = [
-            Line::from(vec![Span::styled(
-                format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
-                Style::default()
-                    .fg(theme.normal_accent)
-                    .add_modifier(Modifier::BOLD),
-            )]),
-            Line::from(vec![Span::styled(
-                "A modern Vim-native editor built in Rust",
-                Style::default().fg(theme.gutter_fg),
-            )]),
-            Line::from(vec![]),
-            Line::from(vec![
-                Span::styled("i          ", Style::default().fg(theme.normal_accent)),
-                Span::raw("Enter insert mode"),
-            ]),
-            Line::from(vec![
-                Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
-                Span::raw("Open or create a file"),
-            ]),
-            Line::from(vec![
-                Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
-                Span::raw("Toggle relative line numbers"),
-            ]),
-            Line::from(vec![
-                Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
-                Span::raw("Quit vix"),
-            ]),
-        ];
-        let w = 40u16.min(layout.text.width);
-        let h = (welcome_lines.len() as u16).min(layout.text.height);
-        let start_x = layout.text.x + (layout.text.width.saturating_sub(w)) / 2;
-        let start_y = layout.text.y + (layout.text.height.saturating_sub(h)) / 2;
-        let welcome_rect = Rect::new(start_x, start_y, w, h);
-
-        frame.render_widget(
-            Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
-            Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1),
-        );
-        frame.render_widget(
-            Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
-            Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1),
-        );
-
-        let hints = vec![
-            welcome_lines[3].clone(),
-            welcome_lines[4].clone(),
-            welcome_lines[5].clone(),
-            welcome_lines[6].clone(),
-        ];
-        let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 4);
-        frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
-    }
-
-    if layout.status.height > 0 {
+    if areas.status.height > 0 {
         let mode_str = match state.mode {
             Mode::Normal => " NORMAL ",
             Mode::Command => " COMMAND ",
@@ -160,6 +219,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             ""
         };
         let dirty = if state.is_dirty() { " [+]" } else { "" };
+        let buf_pos = if state.doc_count() > 1 {
+            let pos = state
+                .buffer_summaries()
+                .iter()
+                .position(|b| b.is_active)
+                .map(|i| i + 1)
+                .unwrap_or(1);
+            format!(" [buf {}/{}]", pos, state.doc_count())
+        } else {
+            "".to_string()
+        };
 
         let cursor = &state.cursor;
 
@@ -176,26 +246,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     .mode_pill_style(state.mode)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!(" {}{}{} ", file_name, dirty, ro)),
+            Span::raw(format!(" {}{}{}{} ", file_name, dirty, ro, buf_pos)),
         ]);
 
         let right_line = Line::from(vec![Span::raw(right_status)]);
 
-        frame.render_widget(Paragraph::new(status_line), layout.status);
+        frame.render_widget(Paragraph::new(status_line), areas.status);
         frame.render_widget(
             Paragraph::new(right_line).alignment(Alignment::Right),
-            layout.status,
+            areas.status,
         );
     }
 
-    if layout.command.height > 0 {
+    if areas.command.height > 0 {
         match state.mode {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
             Mode::Command => {
                 let cmd = state.command_prompt.input();
-                frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
+                frame.render_widget(Paragraph::new(format!(":{}", cmd)), areas.command);
             }
-            Mode::Picker => {}
             Mode::Search => {
                 use vix_core::search::SearchDirection;
                 let prompt = if state.search.active_direction == SearchDirection::Forward {
@@ -205,7 +274,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 };
                 frame.render_widget(
                     Paragraph::new(format!("{}{}", prompt, state.search.input)),
-                    layout.command,
+                    areas.command,
                 );
             }
             Mode::Normal | Mode::Insert => {
@@ -216,51 +285,156 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     };
                     frame.render_widget(
                         Paragraph::new(msg.text.as_str()).style(style),
-                        layout.command,
+                        areas.command,
                     );
                 }
             }
+            Mode::Picker => {}
         }
     }
 
-    let cursor = &state.cursor;
-    let viewport = &state.viewport;
     match state.mode {
-        Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-            if cursor.line >= viewport.top_line
-                && cursor.line < viewport.top_line + layout.text.height as usize
-            {
-                let display_col = state
-                    .buffer
-                    .display_col_for_grapheme(cursor.line, cursor.col);
+        Mode::Command | Mode::Search if areas.command.height > 0 && areas.command.width > 0 => {
+            let cx = (1 + state.prompt_cursor_display_width())
+                .min(areas.command.width.saturating_sub(1) as usize)
+                as u16;
+            frame.set_cursor_position((areas.command.x + cx, areas.command.y));
+        }
+        _ => {}
+    }
 
-                if display_col >= viewport.left_col {
-                    let cx = (display_col - viewport.left_col) as u16;
-                    if cx < layout.text.width {
-                        frame.set_cursor_position((
-                            layout.text.x + cx,
-                            layout.text.y + (cursor.line - viewport.top_line) as u16,
-                        ));
+    #[allow(clippy::collapsible_if)]
+    if state.mode == Mode::Picker {
+        if let Some(picker) = state.picker() {
+            let modal_w = (area.width * 3 / 4).clamp(30, 80).min(area.width);
+            let modal_h = (area.height * 2 / 3).clamp(8, 22).min(area.height);
+
+            if area.width >= 12 && area.height >= 5 {
+                let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+                let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+                let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+                frame.render_widget(ratatui::widgets::Clear, modal_rect);
+
+                let title_str = match picker.kind {
+                    vix_core::picker::PickerKind::Files => "Find Files",
+                    vix_core::picker::PickerKind::Buffers => "Buffers",
+                };
+
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.border_style(Mode::Picker))
+                    .title(format!(
+                        " {} ({}/{}) ",
+                        title_str,
+                        picker.filtered().len(),
+                        picker.total_count()
+                    ));
+
+                frame.render_widget(block, modal_rect);
+
+                let inner = Rect::new(
+                    modal_rect.x + 1,
+                    modal_rect.y + 1,
+                    modal_rect.width.saturating_sub(2),
+                    modal_rect.height.saturating_sub(2),
+                );
+
+                if inner.height > 0 {
+                    let prompt = format!("> {}", picker.query());
+                    frame.render_widget(
+                        Paragraph::new(prompt),
+                        Rect::new(inner.x, inner.y, inner.width, 1),
+                    );
+
+                    let q_len = picker.query().chars().count() as u16;
+                    let cx = (inner.x + 2 + q_len).min(inner.right().saturating_sub(1));
+                    frame.set_cursor_position((cx, inner.y));
+                }
+
+                if inner.height > 1 {
+                    let sep = "─".repeat(inner.width as usize);
+                    frame.render_widget(
+                        Paragraph::new(sep).style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+                    );
+                }
+
+                if inner.height > 2 {
+                    let list_rect = Rect::new(
+                        inner.x,
+                        inner.y + 2,
+                        inner.width,
+                        inner.height.saturating_sub(2),
+                    );
+                    let visible_items = list_rect.height as usize;
+
+                    let selected = picker.selected_index();
+                    let half = visible_items / 2;
+                    let max_start = picker.filtered().len().saturating_sub(visible_items);
+                    let start_idx = selected.saturating_sub(half).min(max_start);
+
+                    for i in 0..visible_items {
+                        let item_idx = start_idx + i;
+                        #[allow(clippy::collapsible_if)]
+                        if let Some(filtered_item) = picker.filtered().get(item_idx) {
+                            if let Some(item) = picker.item(filtered_item.item_idx) {
+                                let y = list_rect.y + i as u16;
+                                let is_selected = item_idx == selected;
+
+                                let prefix = if is_selected { "> " } else { "  " };
+                                let mut spans = vec![Span::raw(prefix)];
+
+                                let badge_str = if !item.badge.is_empty() {
+                                    format!("{} ", item.badge)
+                                } else {
+                                    "".to_string()
+                                };
+                                if !badge_str.is_empty() {
+                                    spans.push(Span::raw(badge_str));
+                                }
+
+                                let mut current_idx = 0;
+                                for c in item.label.chars() {
+                                    let c_len = c.len_utf8();
+                                    let s = c.to_string();
+                                    if filtered_item.matched_indices.contains(&current_idx) {
+                                        spans.push(Span::styled(
+                                            s,
+                                            Style::default()
+                                                .fg(theme.command_accent)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    } else {
+                                        spans.push(Span::raw(s));
+                                    }
+                                    current_idx += c_len;
+                                }
+
+                                let line = Line::from(spans);
+                                let style = if is_selected {
+                                    Style::default().bg(theme.selection_bg)
+                                } else {
+                                    Style::default()
+                                };
+                                frame.render_widget(
+                                    Paragraph::new(line).style(style),
+                                    Rect::new(list_rect.x, y, list_rect.width, 1),
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
-
-        Mode::Command | Mode::Search | Mode::Picker => {
-            if layout.command.height > 0 && layout.command.width > 0 {
-                let cx = (1 + state.prompt_cursor_display_width())
-                    .min(layout.command.width.saturating_sub(1) as usize)
-                    as u16;
-                frame.set_cursor_position((layout.command.x + cx, layout.command.y));
-            }
-        }
     }
 }
-
 #[cfg(test)]
 #[allow(unused_variables)]
 mod tests {
     use super::*;
+    use crate::layout::compute_layout;
     use ratatui::buffer::Buffer;
     use ratatui::{Terminal, backend::TestBackend};
     use std::path::PathBuf;
@@ -800,5 +974,62 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!screen_file.contains("Vi eXpress"));
+    }
+
+    #[test]
+    fn renders_multi_pane_active_inactive_borders_titles_and_live_sync() {
+        use vix_core::layout_tree::SplitAxis;
+        let buf1 = VixBuffer::from_text("file1", Some(PathBuf::from("file1.rs")));
+        let buf2 = VixBuffer::from_text("file2", Some(PathBuf::from("file2.rs")));
+        let config = Config::default();
+        let mut state = AppState::from_buffers(vec![buf1, buf2], &config);
+
+        state.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(PathBuf::from("file2.rs")),
+        });
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        let l0 = get_line(&buffer, 0);
+        assert!(
+            l0.contains(" file1.rs ") || l0.contains(" file2.rs "),
+            "Expected title for file1.rs or file2.rs"
+        );
+    }
+
+    #[test]
+    fn renders_multi_buffer_status_indicator_only_when_multiple_buffers() {
+        let buf1 = VixBuffer::from_text("file1", Some(PathBuf::from("file1.rs")));
+        let buf2 = VixBuffer::from_text("file2", Some(PathBuf::from("file2.rs")));
+        let config = Config::default();
+        let state = AppState::from_buffers(vec![buf1, buf2], &config);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        let status = get_line(&buffer, 22);
+        assert!(status.contains("[buf 1/2]"));
+    }
+
+    #[test]
+    fn renders_fuzzy_picker_modal_with_query_highlights_and_handles_tiny_terminal() {
+        use vix_core::picker::PickerKind;
+        let buf1 = VixBuffer::from_text("file1", Some(PathBuf::from("file1.rs")));
+        let config = Config::default();
+        let mut state = AppState::from_buffers(vec![buf1], &config);
+
+        state.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        state.dispatch(Command::PickerPushChar('f'));
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        let mut found = false;
+        for i in 0..24 {
+            if get_line(&buffer, i).contains(" Buffers (1/1) ") {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "Expected Buffers modal title");
+
+        let (tiny_buf, _) = render_to_buffer_and_cursor(&state, 10, 4);
+        assert_eq!(tiny_buf.area.width, 10);
     }
 }

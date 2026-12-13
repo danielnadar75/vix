@@ -1,6 +1,68 @@
 use ratatui::layout::Rect;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceAreas {
+    pub workspace: Rect,
+    pub status: Rect,
+    pub command: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneInnerLayout {
+    pub pane: Rect,
+    pub gutter: Rect,
+    pub text: Rect,
+    pub gutter_digits: usize,
+}
+
+pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
+    let mut command = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
+    let mut status = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
+
+    if area.height == 0 {
+        command.height = 0;
+        status.height = 0;
+        status.y = area.y;
+        command.y = area.y;
+    } else if area.height == 1 {
+        status.height = 0;
+        status.y = area.y;
+    }
+
+    let workspace_height = area.height.saturating_sub(2);
+    let workspace = Rect::new(area.x, area.y, area.width, workspace_height);
+
+    WorkspaceAreas {
+        workspace,
+        status,
+        command,
+    }
+}
+
+pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
+    let inner_width = pane_rect.width.saturating_sub(2);
+    let inner_height = pane_rect.height.saturating_sub(2);
+    let inner_x = pane_rect.x.saturating_add(1);
+    let inner_y = pane_rect.y.saturating_add(1);
+
+    let gutter_digits = line_count.to_string().len().max(2);
+    let gutter_width = (gutter_digits as u16 + 4).min(inner_width);
+
+    let gutter = Rect::new(inner_x, inner_y, gutter_width, inner_height);
+
+    let text_x = inner_x + gutter_width;
+    let text_width = inner_width.saturating_sub(gutter_width);
+    let text = Rect::new(text_x, inner_y, text_width, inner_height);
+
+    PaneInnerLayout {
+        pane: pane_rect,
+        gutter,
+        text,
+        gutter_digits,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneLayout {
     pub pane: Rect,
     pub gutter: Rect,
@@ -76,5 +138,20 @@ mod tests {
         );
         let tiny = compute_layout(Rect::new(0, 0, 4, 2), 10);
         assert!(tiny.text.width <= 4 && tiny.text.height <= 2); // never panics or underflows
+    }
+
+    #[test]
+    fn compute_workspace_areas_and_pane_layout_calculates_correctly() {
+        let wa = compute_workspace_areas(Rect::new(0, 0, 80, 24));
+        assert_eq!(wa.workspace, Rect::new(0, 0, 80, 22));
+        assert_eq!(wa.status, Rect::new(0, 22, 80, 1));
+        assert_eq!(wa.command, Rect::new(0, 23, 80, 1));
+
+        let pane = Rect::new(0, 0, 40, 22);
+        let pl = compute_pane_layout(pane, 50);
+        assert_eq!(pl.pane, Rect::new(0, 0, 40, 22));
+        assert_eq!(pl.gutter, Rect::new(1, 1, 6, 20));
+        assert_eq!(pl.text, Rect::new(7, 1, 32, 20));
+        assert_eq!(pl.gutter_digits, 2);
     }
 }
