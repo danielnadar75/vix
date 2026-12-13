@@ -619,6 +619,7 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::InsertNewline => {
+                self.block_insert = None;
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
 
                 let line_str = self.buffer.line_str(self.cursor.line);
@@ -1042,7 +1043,10 @@ impl AppState {
                         self.cursor.col = end_col.min(self.max_col_for_mode(self.cursor.line));
                         self.update_desired_display_col();
                     }
-                } else if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
+                } else if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let mut ops = Vec::new();
                     let before_cursor = self.cursor.clone();
                     for line_idx in (0..self.buffer.line_count()).rev() {
@@ -1083,8 +1087,22 @@ impl AppState {
                         self.history
                             .record_op(op, before_cursor.clone(), before_cursor.clone());
                     }
+                    
+                    let mut final_cursor = self.cursor.clone();
+                    if self.mode == Mode::VisualBlock {
+                        if let Some((min_line, _, min_col, _)) = self.visual_block_bounds() {
+                            final_cursor.line = min_line;
+                            final_cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                            final_cursor.desired_display_col = self.buffer.display_col_for_grapheme(final_cursor.line, final_cursor.col);
+                        }
+                    }
+
                     self.history.commit_group(self.cursor.clone());
                     self.dispatch(Command::ExitVisual);
+                    
+                    if final_cursor != self.cursor {
+                        self.cursor = final_cursor;
+                    }
                 }
             }
             Command::ReplaceChar { ch, count } => {
@@ -1123,8 +1141,22 @@ impl AppState {
                         self.history
                             .record_op(op, before_cursor.clone(), before_cursor.clone());
                     }
+
+                    let mut final_cursor = self.cursor.clone();
+                    if self.mode == Mode::VisualBlock {
+                        if let Some((min_line, _, min_col, _)) = self.visual_block_bounds() {
+                            final_cursor.line = min_line;
+                            final_cursor.col = min_col.min(self.max_col_for_mode(min_line));
+                            final_cursor.desired_display_col = self.buffer.display_col_for_grapheme(final_cursor.line, final_cursor.col);
+                        }
+                    }
+
                     self.history.commit_group(self.cursor.clone());
                     self.dispatch(Command::ExitVisual);
+
+                    if final_cursor != self.cursor {
+                        self.cursor = final_cursor;
+                    }
                 } else {
                     let len = self.buffer.line_grapheme_count(self.cursor.line);
                     if self.cursor.col + count <= len {
@@ -5695,5 +5727,72 @@ mod task3_more_tests {
         assert_eq!(app.mode, Mode::VisualBlock);
         assert_eq!(app.visual_anchor, Some((0, 0)));
         assert_eq!(app.cursor.line, 1);
+    }
+}
+
+#[cfg(test)]
+mod task3_fix2_tests {
+    use super::*;
+    use crate::{Buffer, Config, command::{VisualKind, Operator, OperatorTarget}};
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_visual_block_toggle_case_ragged_unicode() {
+        let mut app = setup_app("aßc\nx\nDEF");
+        app.cursor.line = 0; app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
+        app.dispatch(Command::Move { dir: Direction::Right, count: 1 });
+        
+        // lines 0..=2, cols 1..=2
+        app.dispatch(Command::ToggleCase { count: 1 });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "aSSC\nx\nDef");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 1);
+        
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "aßc\nx\nDEF");
+    }
+
+    #[test]
+    fn test_visual_block_replace_char_ragged() {
+        let mut app = setup_app("1234\n5\n6789");
+        app.cursor.line = 0; app.cursor.col = 1;
+        app.cursor.desired_display_col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
+        app.dispatch(Command::Move { dir: Direction::Right, count: 1 });
+        
+        // lines 0..=2, cols 1..=2
+        app.dispatch(Command::ReplaceChar { ch: 'X', count: 1 });
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "1XX4\n5\n6XX9");
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 1);
+        
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "1234\n5\n6789");
+    }
+
+    #[test]
+    fn test_visual_block_insert_newline_cancels() {
+        let mut app = setup_app("foo\nbar\nbaz");
+        app.cursor.line = 0; app.cursor.col = 1;
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+        
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::InsertNewline); // cancels block insert!
+        app.dispatch(Command::InsertChar('Y'));
+        app.dispatch(Command::ExitInsertMode);
+        
+        // ONLY line 0 got X\nY, line 1 and 2 did not get X
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "fX\nYoo\nbar\nbaz");
     }
 }
