@@ -1,5 +1,7 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
+#[allow(unused_imports)]
+use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
 use crate::prompt::{PromptState, complete_ex_path};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
@@ -7,6 +9,8 @@ use crate::{
     KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
 };
 use std::collections::BTreeMap;
+#[allow(unused_imports)]
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor {
@@ -120,9 +124,29 @@ pub struct AppState {
     pub other_panes: BTreeMap<PaneId, Pane>,
     pub next_doc_id: usize,
     pub next_pane_id: usize,
+    pub picker: Option<PickerState>,
 }
 
 impl AppState {
+    pub fn picker(&self) -> Option<&PickerState> {
+        self.picker.as_ref()
+    }
+
+    pub fn open_file_picker_in(&mut self, root: &Path) {
+        let files = collect_project_files(root, 10_000);
+        let items: Vec<PickerItem> = files
+            .into_iter()
+            .map(|rel| PickerItem {
+                label: rel.to_string_lossy().into_owned(),
+                path: Some(root.join(&rel)),
+                doc_id: None,
+                badge: String::new(),
+            })
+            .collect();
+        self.picker = Some(PickerState::new(PickerKind::Files, items));
+        self.mode = Mode::Picker;
+    }
+
     pub fn take_pending_clipboard_write(&mut self) -> Option<String> {
         self.pending_clipboard_write.take()
     }
@@ -168,6 +192,7 @@ impl AppState {
             other_panes: BTreeMap::new(),
             next_doc_id: 2,
             next_pane_id: 2,
+            picker: None,
         }
     }
 
@@ -1866,14 +1891,112 @@ impl AppState {
                     return DispatchOutcome::Quit;
                 }
             }
-            Command::OpenPicker(_)
-            | Command::ClosePicker
-            | Command::PickerPushChar(_)
-            | Command::PickerBackspace
-            | Command::PickerMoveUp
-            | Command::PickerMoveDown
-            | Command::PickerSelect { .. } => {
-                // TODO: M5 placeholder
+            Command::OpenPicker(kind) => {
+                self.commit_transient_modes();
+                if self.mode != Mode::Normal {
+                    self.mode = Mode::Normal;
+                }
+                match kind {
+                    PickerKind::Files => {
+                        let current_dir =
+                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                        self.open_file_picker_in(&current_dir);
+                    }
+                    PickerKind::Buffers => {
+                        let summaries = self.buffer_summaries();
+                        let items: Vec<PickerItem> = summaries
+                            .into_iter()
+                            .map(|s| {
+                                let label = if s.display_name.is_empty() {
+                                    format!("{}: [No Name]", s.id.0)
+                                } else {
+                                    format!("{}: {}", s.id.0, s.display_name)
+                                };
+                                let mut badge = String::new();
+                                if s.is_dirty {
+                                    badge.push_str("[+]");
+                                }
+                                if s.is_active {
+                                    badge.push_str(" *");
+                                }
+                                PickerItem {
+                                    label,
+                                    path: None,
+                                    doc_id: Some(s.id),
+                                    badge: badge.trim().to_string(),
+                                }
+                            })
+                            .collect();
+                        self.picker = Some(PickerState::new(PickerKind::Buffers, items));
+                        self.mode = Mode::Picker;
+                    }
+                }
+            }
+            Command::ClosePicker => {
+                self.picker = None;
+                self.mode = Mode::Normal;
+            }
+            Command::PickerPushChar(c) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.push_char(c);
+                }
+            }
+            Command::PickerBackspace => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.backspace();
+                }
+            }
+            Command::PickerMoveUp => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_up();
+                }
+            }
+            Command::PickerMoveDown => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.move_down();
+                }
+            }
+            Command::PickerSelect { split } => {
+                if let Some(p) = self.picker.take() {
+                    self.mode = Mode::Normal;
+                    if let Some(item) = p.selected_item().cloned() {
+                        let path = item.path;
+                        let doc_id = item.doc_id;
+                        if let Some(path) = path {
+                            if let Some(axis) = split {
+                                return self.dispatch(Command::SplitPane {
+                                    axis,
+                                    path: Some(path),
+                                });
+                            } else {
+                                return self.dispatch(Command::OpenFile { path, force: false });
+                            }
+                        } else if let Some(doc_id) = doc_id {
+                            if let Some(axis) = split {
+                                let new_pane_id = PaneId(self.next_pane_id);
+                                self.next_pane_id += 1;
+
+                                let mut new_pane = Pane::new(new_pane_id, doc_id);
+                                if doc_id == self.active_doc {
+                                    new_pane.cursor = self.cursor.clone();
+                                    new_pane.viewport = self.viewport.clone();
+                                } else if let Some(doc) = self.other_docs.get(&doc_id) {
+                                    new_pane.cursor = Cursor {
+                                        line: doc.last_cursor.0,
+                                        col: doc.last_cursor.1,
+                                        desired_display_col: doc.last_cursor.1,
+                                    };
+                                }
+
+                                self.other_panes.insert(new_pane_id, new_pane);
+                                self.layout.split(self.active_pane, axis, new_pane_id);
+                                self.focus_pane(new_pane_id);
+                            } else {
+                                return self.dispatch(Command::SwitchBuffer(doc_id.0));
+                            }
+                        }
+                    }
+                }
             }
             Command::PromptMoveLeft => {
                 self.completion = None;
@@ -7215,5 +7338,175 @@ mod task4_workspace_tests {
 
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.line_str(0), "init");
+    }
+
+    #[test]
+    fn test_picker_buffer_picker() {
+        use crate::picker::PickerKind;
+        let mut app = setup_app("buf1");
+
+        // Make active buffer dirty
+        app.dispatch(Command::EnterInsertMode(
+            crate::InsertPosition::BeforeCursor,
+        ));
+        app.dispatch(Command::InsertChar('x'));
+        app.mode = Mode::Normal;
+
+        // Open a second buffer
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("buf2.rs"),
+            force: false,
+        });
+
+        // Open buffer picker
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker().expect("picker should be active");
+        assert_eq!(picker.kind(), PickerKind::Buffers);
+        assert_eq!(picker.filtered().len(), 2);
+
+        // Type filter to find buf1
+        app.dispatch(Command::PickerPushChar('N'));
+        app.dispatch(Command::PickerPushChar('o'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+
+        // Verify badge [+]* or something
+        let selected = app.picker().unwrap().selected_item().unwrap();
+        assert!(selected.badge.contains("[+]"));
+        assert!(selected.doc_id.is_some());
+
+        // Select with Enter (switch buffer)
+        let doc_id = selected.doc_id.unwrap();
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.active_doc, doc_id);
+    }
+
+    #[test]
+    fn test_picker_file_picker() {
+        use crate::layout_tree::SplitAxis;
+        use crate::picker::PickerKind;
+        let mut app = setup_app("init");
+
+        let temp_dir = std::env::temp_dir().join("vix_test_file_picker");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        std::fs::write(temp_dir.join("test1.rs"), "test1").unwrap();
+        std::fs::write(temp_dir.join("test2.rs"), "test2").unwrap();
+        std::fs::write(temp_dir.join("other.txt"), "other").unwrap();
+
+        app.open_file_picker_in(&temp_dir);
+        assert_eq!(app.mode, Mode::Picker);
+        assert_eq!(app.picker().unwrap().kind(), PickerKind::Files);
+        assert_eq!(app.picker().unwrap().filtered().len(), 3);
+
+        // Filter "test"
+        app.dispatch(Command::PickerPushChar('t'));
+        app.dispatch(Command::PickerPushChar('e'));
+        app.dispatch(Command::PickerPushChar('s'));
+        app.dispatch(Command::PickerPushChar('t'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 2);
+
+        // Backspace widens
+        app.dispatch(Command::PickerBackspace);
+        // "tes" might match other if we type something else, but let's clear it all
+        app.dispatch(Command::PickerBackspace);
+        app.dispatch(Command::PickerBackspace);
+        app.dispatch(Command::PickerBackspace);
+        assert_eq!(app.picker().unwrap().filtered().len(), 3);
+
+        // Filter "other"
+        app.dispatch(Command::PickerPushChar('o'));
+        app.dispatch(Command::PickerPushChar('t'));
+        app.dispatch(Command::PickerPushChar('h'));
+        app.dispatch(Command::PickerPushChar('e'));
+        app.dispatch(Command::PickerPushChar('r'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+
+        // Ctrl+s to open in horizontal split
+        app.dispatch(Command::PickerSelect {
+            split: Some(SplitAxis::Horizontal),
+        });
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(
+            app.buffer.path(),
+            Some(temp_dir.join("other.txt")).as_deref()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_picker_empty_select_and_esc() {
+        use crate::picker::PickerKind;
+        let mut app = setup_app("init");
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+
+        // Esc closes picker
+        app.dispatch(Command::ClosePicker);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        // Type a filter that matches nothing
+        app.dispatch(Command::PickerPushChar('z'));
+        app.dispatch(Command::PickerPushChar('z'));
+        app.dispatch(Command::PickerPushChar('z'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 0);
+
+        // Select when empty doesn't panic and closes
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+    }
+
+    #[test]
+    fn test_picker_buffer_vertical_split() {
+        use crate::layout_tree::SplitAxis;
+        use crate::picker::PickerKind;
+        let mut app = setup_app("buf1");
+
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("buf2.rs"),
+            force: false,
+        });
+        let doc2 = app.active_doc;
+
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        app.dispatch(Command::PickerPushChar('N'));
+        app.dispatch(Command::PickerPushChar('o'));
+
+        // Ctrl+v opens in vertical split
+        app.dispatch(Command::PickerSelect {
+            split: Some(SplitAxis::Vertical),
+        });
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), 2);
+        assert_ne!(app.active_doc, doc2);
+    }
+
+    #[test]
+    fn test_picker_move_up_down() {
+        use crate::picker::PickerKind;
+        let mut app = setup_app("buf1");
+
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("buf2.rs"),
+            force: false,
+        });
+
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        let p = app.picker().unwrap();
+        let idx1 = p.selected_index();
+
+        app.dispatch(Command::PickerMoveDown);
+        let idx2 = app.picker().unwrap().selected_index();
+        assert_ne!(idx1, idx2);
+
+        app.dispatch(Command::PickerMoveUp);
+        let idx3 = app.picker().unwrap().selected_index();
+        assert_eq!(idx1, idx3);
     }
 }
