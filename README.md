@@ -23,6 +23,20 @@ leader = "<space>"
 relative_number = true
 ```
 
+## CLI Usage & Manual
+
+`vix` provides rich command-line help and a traditional Unix man page:
+```bash
+# View the rich CLI help menu
+vix --help
+
+# View the local man page
+man ./man/vix.1
+
+# Install the man page system-wide
+sudo cp man/vix.1 /usr/local/share/man/man1/ && sudo mandb
+```
+
 ## Workspace Architecture
 
 The workspace is organized into three decoupled crates:
@@ -120,6 +134,7 @@ Format: `[count][register][operator][motion|text-object]`
 |---|---|
 | `:<line>` | Jump to line |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
+| `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
 | **Autocomplete** | `Tab` / `Shift+Tab` file path autocomplete for `:e` / `:w` / `:wq` |

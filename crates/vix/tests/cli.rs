@@ -10,8 +10,11 @@ fn cli_help_and_version_exit_zero() {
     let output = get_bin().arg("--help").output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("vix"));
-    assert!(stdout.contains("<path> ..."));
+    assert!(stdout.contains("USAGE:"));
+    assert!(stdout.contains(":help"));
+    assert!(stdout.contains(":set rnu"));
+    assert!(stdout.contains("~/.vixrc"));
+    assert!(stdout.contains("man vix"));
 
     let output = get_bin().arg("--version").output().unwrap();
     assert!(output.status.success());

@@ -1,7 +1,7 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
 use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
-use crate::prompt::{PromptState, complete_ex_path};
+use crate::prompt::{PromptState, complete_ex_command};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
@@ -257,6 +257,18 @@ impl AppState {
             kind,
             text: text.into(),
         });
+    }
+
+    pub fn reject_if_read_only(&mut self) -> bool {
+        if self.buffer.is_read_only() {
+            self.set_message(
+                MessageKind::Error,
+                "E21: Cannot make changes, buffer is read-only",
+            );
+            true
+        } else {
+            false
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -622,6 +634,39 @@ impl AppState {
     }
 
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
+        match &command {
+            Command::EnterInsertMode(_)
+            | Command::VisualBlockInsert { .. }
+            | Command::InsertChar(_)
+            | Command::InsertNewline
+            | Command::InsertTab
+            | Command::Backspace
+            | Command::DeleteCharForward
+            | Command::DeleteCharUnderCursor { .. }
+            | Command::Paste { .. }
+            | Command::ToggleCase { .. }
+            | Command::ReplaceChar { .. }
+            | Command::JoinLines { .. }
+            | Command::SubstituteChar { .. }
+            | Command::Substitute { .. }
+            | Command::IndentLines { .. }
+            | Command::AdjustNumber { .. }
+            | Command::Undo
+            | Command::Redo
+            | Command::RepeatLastEdit { .. }
+                if self.reject_if_read_only() =>
+            {
+                return DispatchOutcome::Continue;
+            }
+            Command::ApplyOperator {
+                op: Operator::Delete | Operator::Change,
+                ..
+            } if self.reject_if_read_only() => {
+                return DispatchOutcome::Continue;
+            }
+            _ => {}
+        }
+
         if !self.replaying_dot {
             match &command {
                 Command::EnterInsertMode(_)
@@ -717,6 +762,86 @@ impl AppState {
         }
 
         match command {
+            Command::OpenHelp(topic) => {
+                let target_line = match topic {
+                    Some(ref t) => {
+                        if let Some(line) = crate::help::find_help_topic_line(t) {
+                            line
+                        } else {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E149: Sorry, no help for {}", t),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
+                    }
+                    None => 0,
+                };
+
+                let mut existing_help_doc_id = None;
+                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                    existing_help_doc_id = Some(self.active_doc);
+                } else {
+                    for (id, doc) in &self.other_docs {
+                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Help]" {
+                            existing_help_doc_id = Some(*id);
+                            break;
+                        }
+                    }
+                }
+
+                let help_doc_id = match existing_help_doc_id {
+                    Some(id) => id,
+                    None => {
+                        let doc_id = DocId(self.next_doc_id);
+                        self.next_doc_id += 1;
+                        let help_buffer =
+                            Buffer::from_read_only_virtual(crate::help::HELP_TEXT, "[Help]");
+                        self.other_docs
+                            .insert(doc_id, Document::new(doc_id, help_buffer));
+                        doc_id
+                    }
+                };
+
+                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                    // Already active, just jump
+                } else {
+                    let mut existing_help_pane_id = None;
+                    for (pane_id, pane) in &self.other_panes {
+                        if pane.doc_id == help_doc_id {
+                            existing_help_pane_id = Some(*pane_id);
+                            break;
+                        }
+                    }
+
+                    if let Some(pane_id) = existing_help_pane_id {
+                        self.focus_pane(pane_id);
+                    } else {
+                        let new_pane_id = PaneId(self.next_pane_id);
+                        self.next_pane_id += 1;
+                        let new_pane = Pane::new(new_pane_id, help_doc_id);
+                        self.other_panes.insert(new_pane_id, new_pane);
+                        self.layout.split(
+                            self.active_pane,
+                            crate::layout_tree::SplitAxis::Horizontal,
+                            new_pane_id,
+                        );
+                        self.focus_pane(new_pane_id);
+                    }
+                }
+
+                let clamped_line = target_line.min(self.buffer.line_count().saturating_sub(1));
+                self.cursor.line = clamped_line;
+                self.cursor.col = 0;
+                self.update_desired_display_col();
+                if clamped_line > 0 {
+                    self.viewport.top_line = clamped_line.saturating_sub(2);
+                } else {
+                    self.viewport.top_line = 0;
+                }
+                self.ensure_cursor_visible();
+                return DispatchOutcome::Continue;
+            }
             Command::Quit { force } => {
                 if self.pane_count() > 1 {
                     let _ = self.dispatch(Command::ClosePane { force: false });
@@ -856,6 +981,9 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::Help(topic)) => {
+                    return self.dispatch(Command::OpenHelp(topic));
+                }
                 Ok(ExCommand::GotoLine(line)) => {
                     return self.dispatch(Command::JumpToLine(line));
                 }
@@ -2068,7 +2196,8 @@ impl AppState {
                             self.command_prompt
                                 .set_input_end(&comp.candidates[comp.index].clone());
                         }
-                    } else if let Some(candidates) = complete_ex_path(self.command_prompt.input())
+                    } else if let Some(candidates) =
+                        complete_ex_command(self.command_prompt.input())
                         && !candidates.is_empty()
                     {
                         let idx = if reverse { candidates.len() - 1 } else { 0 };
@@ -7506,5 +7635,104 @@ mod task4_workspace_tests {
         app.dispatch(Command::PickerMoveUp);
         let idx3 = app.picker().unwrap().selected_index();
         assert_eq!(idx1, idx3);
+    }
+
+    #[test]
+    fn test_help_split_and_read_only_guard() {
+        use crate::command::{Operator, OperatorTarget};
+        let mut app = setup_app("buf1");
+
+        assert_eq!(app.pane_count(), 1);
+        app.dispatch(Command::ExecuteExCommand("help".to_string()));
+        assert_eq!(app.pane_count(), 2);
+        let help_doc = app.active_doc;
+        assert_eq!(app.buffer.display_name(), "[Help]");
+        assert!(app.buffer.is_read_only());
+        assert_eq!(app.cursor.line, 0);
+
+        let result = app.dispatch(Command::EnterInsertMode(
+            crate::InsertPosition::BeforeCursor,
+        ));
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E21: Cannot make changes, buffer is read-only"
+        );
+        assert_eq!(result, DispatchOutcome::Continue);
+        assert_eq!(app.mode, Mode::Normal);
+        app.message = None;
+
+        app.dispatch(Command::DeleteCharForward);
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E21: Cannot make changes, buffer is read-only"
+        );
+        app.message = None;
+
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E21: Cannot make changes, buffer is read-only"
+        );
+        app.message = None;
+
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        assert!(app.message.is_none());
+        assert_eq!(app.cursor.line, 1);
+
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert!(app.message.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.dispatch(Command::ExecuteExCommand(
+            "help nonexistent_xyz_topic".to_string(),
+        ));
+        assert_eq!(
+            app.message.as_ref().unwrap().text,
+            "E149: Sorry, no help for nonexistent_xyz_topic"
+        );
+        assert_eq!(app.pane_count(), 2);
+        app.message = None;
+
+        app.dispatch(Command::ExecuteExCommand("q".to_string()));
+        assert_eq!(app.pane_count(), 1);
+        assert_ne!(app.active_doc, help_doc);
+
+        app.dispatch(Command::ExecuteExCommand("help rnu".to_string()));
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.buffer.display_name(), "[Help]");
+        assert!(app.cursor.line > 0);
+
+        let current_pane = app.active_pane;
+        app.dispatch(Command::ExecuteExCommand("help splits".to_string()));
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.active_pane, current_pane);
+
+        app.dispatch(Command::EnterCommandMode);
+        app.command_prompt.open("h r");
+        app.dispatch(Command::PromptComplete { reverse: false });
+        let input = app.command_prompt.input().to_string();
+        assert!(
+            input.contains("registers")
+                || input.contains("relativenumber")
+                || input.contains("rnu")
+        );
     }
 }

@@ -9,7 +9,49 @@ fn main() {
     if args.len() == 1 {
         let arg = &args[0];
         if arg == "-h" || arg == "--help" {
-            println!("vix {}\nUsage: vix [<path> ...]", env!("CARGO_PKG_VERSION"));
+            println!(
+                "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
+
+USAGE:
+    vix [OPTIONS] [FILE ...]
+
+OPTIONS:
+    -h, --help       Print help information
+    -V, --version    Print version information
+
+ESSENTIAL KEYS:
+    i / a / o / Esc  Insert mode variants and exit
+    hjkl / w / b / {{}} / gg / G
+                     Motions and navigation
+    v / V / Ctrl+v   Visual, Visual-Line, Visual-Block
+    d / c / y / p / u / Ctrl+r / .
+                     Operators, undo/redo, repeat
+    / / ? / * / # / n / N
+                     Search forward/backward
+
+BUFFERS, SPLITS & PICKER:
+    :e, :bn, :bp, :bd, :ls
+                     Buffer management
+    :sp, :vsp, Ctrl+h/j/k/l, Ctrl+w ...
+                     Split creation and navigation
+    <leader>v / s / q, <leader>ff / fb
+                     Split shortcuts and Fuzzy Picker
+
+OPTIONS & HELP:
+    :set rnu         Enable relative line numbers
+    :set nornu       Disable relative line numbers
+    :set rnu!        Toggle relative line numbers
+    :help [topic]    Open built-in help (supports Tab completion)
+    :h [topic]       Alias for :help
+
+CONFIGURATION (~/.vixrc):
+    leader = \" \"
+    relative_number = true
+
+MANUAL:
+    man ./man/vix.1 (or man vix once installed)",
+                env!("CARGO_PKG_VERSION")
+            );
             process::exit(0);
         }
         if arg == "-V" || arg == "--version" {
