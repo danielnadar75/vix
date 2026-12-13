@@ -127,6 +127,7 @@ pub enum SubstituteRange {
 /// Canonical serializable command bus representing all state mutations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    OpenHelp(Option<String>),
     Move {
         dir: Direction,
         count: usize,
@@ -297,6 +298,7 @@ pub enum Command {
 /// Parsed ex-command actions supported in Milestone 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
+    Help(Option<String>),
     Quit {
         force: bool,
     },
@@ -453,6 +455,14 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
     let rest = rest.trim();
 
     match cmd {
+        "h" | "help" => {
+            let topic = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::Help(topic))
+        }
         "q" | "quit" | "q!" | "quit!" => {
             if rest.is_empty() {
                 let force = cmd.ends_with('!');
@@ -682,6 +692,8 @@ mod tests {
     #[test]
     fn command_serde_round_trip() {
         let commands = vec![
+            Command::OpenHelp(None),
+            Command::OpenHelp(Some("rnu".to_string())),
             Command::Move {
                 dir: Direction::Left,
                 count: 1,
@@ -1056,4 +1068,17 @@ fn parse_ex_command_milestone_5_split_buffer() {
     assert_eq!(parse_ex_command("wqa"), Ok(ExCommand::WriteQuitAll));
     assert_eq!(parse_ex_command("wqall"), Ok(ExCommand::WriteQuitAll));
     assert_eq!(parse_ex_command("xa"), Ok(ExCommand::WriteQuitAll));
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    #[test]
+    fn test_help_ex_command_parsing() {
+        assert_eq!(parse_ex_command("h"), Ok(ExCommand::Help(None)));
+        assert_eq!(parse_ex_command("help"), Ok(ExCommand::Help(None)));
+        assert_eq!(parse_ex_command("h rnu"), Ok(ExCommand::Help(Some("rnu".to_string()))));
+        assert_eq!(parse_ex_command("help   options  "), Ok(ExCommand::Help(Some("options".to_string()))));
+    }
 }

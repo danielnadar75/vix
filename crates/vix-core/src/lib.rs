@@ -7,6 +7,7 @@ pub mod buffer;
 pub mod command;
 pub mod config;
 pub mod history;
+pub mod help;
 pub mod key;
 pub mod layout_tree;
 pub mod motion;
@@ -28,7 +29,8 @@ pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
 pub use motion::{
     line_last_non_blank_col, paragraph_backward, paragraph_forward, word_under_cursor,
 };
-pub use prompt::{PromptState, complete_ex_path};
+pub use prompt::{PromptState, complete_ex_path, complete_ex_command};
+pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;

@@ -152,6 +152,24 @@ impl PromptState {
     }
 }
 
+pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
+    let lower_input = input.to_lowercase();
+    if lower_input.starts_with("h ") || lower_input.starts_with("help ") {
+        let (cmd, _rest) = input.split_once(' ').unwrap();
+        let spaces = input[cmd.len()..].chars().take_while(|c| *c == ' ').collect::<String>();
+        let cmd_prefix = format!("{}{}", cmd, spaces);
+        let topic_prefix = input[cmd_prefix.len()..].to_lowercase();
+        
+        let matches: Vec<String> = crate::help::HELP_TOPICS
+            .iter()
+            .filter(|t| t.starts_with(&topic_prefix))
+            .map(|t| format!("{}{}", cmd_prefix, t))
+            .collect();
+        return Some(matches);
+    }
+    complete_ex_path(input)
+}
+
 pub fn complete_ex_path(input: &str) -> Option<Vec<String>> {
     let mut parts = input.splitn(2, ' ');
     let cmd = parts.next()?;
@@ -317,6 +335,15 @@ mod tests {
         state.move_left();
         assert!(state.backspace()); // no-op but true
         assert_eq!(state.input(), "a");
+    }
+
+    #[test]
+    fn test_complete_ex_command_help() {
+        let c = complete_ex_command("h rn").unwrap();
+        assert_eq!(c, vec!["h rnu"]);
+        
+        let c = complete_ex_command("help   o").unwrap();
+        assert_eq!(c, vec!["help   options"]);
     }
 
     #[test]

@@ -717,6 +717,10 @@ impl AppState {
         }
 
         match command {
+            Command::OpenHelp(_topic) => {
+                // Task 2 will implement full behavior
+                return DispatchOutcome::Continue;
+            }
             Command::Quit { force } => {
                 if self.pane_count() > 1 {
                     let _ = self.dispatch(Command::ClosePane { force: false });
@@ -856,6 +860,9 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::Help(topic)) => {
+                    return self.dispatch(Command::OpenHelp(topic));
+                }
                 Ok(ExCommand::GotoLine(line)) => {
                     return self.dispatch(Command::JumpToLine(line));
                 }

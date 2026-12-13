@@ -71,6 +71,7 @@ impl std::error::Error for BufferError {
 pub struct Buffer {
     rope: ropey::Rope,
     path: Option<PathBuf>,
+    virtual_name: Option<String>,
     read_only: bool,
     line_ending: LineEnding,
 }
@@ -86,6 +87,7 @@ impl Buffer {
         Self {
             rope: ropey::Rope::new(),
             path: None,
+            virtual_name: None,
             read_only: false,
             line_ending: LineEnding::Lf,
         }
@@ -109,9 +111,21 @@ impl Buffer {
         Self {
             rope: ropey::Rope::from_str(&normalized),
             path,
+            virtual_name: None,
             read_only: false,
             line_ending,
         }
+    }
+
+    pub fn from_read_only_virtual(text: &str, name: impl Into<String>) -> Self {
+        let mut buf = Self::from_text(text, None);
+        buf.virtual_name = Some(name.into());
+        buf.read_only = true;
+        buf
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_name.is_some()
     }
 
     pub fn from_file(path: &Path) -> Result<Self, BufferError> {
@@ -277,6 +291,9 @@ impl Buffer {
     }
 
     pub fn display_name(&self) -> String {
+        if let Some(ref name) = self.virtual_name {
+            return name.clone();
+        }
         match &self.path {
             Some(p) => p.display().to_string(),
             None => "[No Name]".to_string(),
@@ -677,5 +694,18 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+}
+
+#[cfg(test)]
+mod virtual_tests {
+    use super::*;
+
+    #[test]
+    fn test_virtual_buffer() {
+        let buf = Buffer::from_read_only_virtual("hello", "virt_name");
+        assert!(buf.is_virtual());
+        assert!(buf.is_read_only());
+        assert_eq!(buf.display_name(), "virt_name");
     }
 }
