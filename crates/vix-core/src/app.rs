@@ -96,7 +96,7 @@ impl AppState {
                 }
                 return DispatchOutcome::Quit;
             }
-            Command::Move(dir) => {
+            Command::Move { dir, count: _ } => {
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
                     return DispatchOutcome::Continue;
@@ -159,7 +159,7 @@ impl AppState {
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
                 }
-                Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::Empty) | Ok(ExCommand::NoHighlight) => {}
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
                 }
@@ -441,7 +441,7 @@ impl AppState {
                     self.ensure_cursor_visible();
                 }
             }
-            Command::DeleteCharForward | Command::DeleteCharUnderCursor => {
+            Command::DeleteCharForward | Command::DeleteCharUnderCursor { .. } => {
                 let line_len = self.buffer.line_grapheme_count(self.cursor.line);
                 let is_end_of_line = self.cursor.col >= line_len;
                 let is_last_line = self.cursor.line + 1 >= self.buffer.line_count();
@@ -470,7 +470,7 @@ impl AppState {
                     self.buffer.remove_chars(char_idx, next_char_idx);
 
                     let new_line_len = self.buffer.line_grapheme_count(self.cursor.line);
-                    if matches!(command, Command::DeleteCharUnderCursor) {
+                    if matches!(command, Command::DeleteCharUnderCursor { .. }) {
                         self.cursor.col = self.cursor.col.min(new_line_len.saturating_sub(1));
                     }
 
@@ -483,7 +483,11 @@ impl AppState {
                     self.ensure_cursor_visible();
                 }
             }
-            Command::DeleteLine => {
+            Command::ApplyOperator {
+                op: crate::command::Operator::Delete,
+                target: crate::command::OperatorTarget::Line,
+                count: _,
+            } => {
                 let line_count = self.buffer.line_count();
                 if line_count > 0 {
                     let before = self.cursor.clone();
@@ -546,7 +550,7 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at newest change");
                 }
             },
-            Command::Motion(motion) => {
+            Command::Motion { motion, count: _ } => {
                 #[derive(PartialEq, Clone, Copy)]
                 enum CharClass {
                     Whitespace,
@@ -787,6 +791,7 @@ impl AppState {
                 }
                 self.ensure_cursor_visible();
             }
+            _ => return DispatchOutcome::Continue,
         }
         DispatchOutcome::Continue
     }
@@ -863,45 +868,66 @@ mod tests {
 
         // Move Right x5 -> col 5, desired_display_col 5
         for _ in 0..5 {
-            app.dispatch(Command::Move(Direction::Right));
+            app.dispatch(Command::Move {
+                dir: Direction::Right,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.col, 5);
         assert_eq!(app.cursor.desired_display_col, 5);
 
         // Move Down -> line 1, col 1 (clamped to 'y'), desired_display_col still 5
-        app.dispatch(Command::Move(Direction::Down));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
         assert_eq!(app.cursor.line, 1);
         assert_eq!(app.cursor.col, 1);
         assert_eq!(app.cursor.desired_display_col, 5);
 
         // Move Down -> line 2 (empty), col 0, desired_display_col still 5
-        app.dispatch(Command::Move(Direction::Down));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
         assert_eq!(app.cursor.line, 2);
         assert_eq!(app.cursor.col, 0);
         assert_eq!(app.cursor.desired_display_col, 5);
 
         // Move Down -> line 3, col 5 (restored!)
-        app.dispatch(Command::Move(Direction::Down));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
         assert_eq!(app.cursor.line, 3);
         assert_eq!(app.cursor.col, 5);
         assert_eq!(app.cursor.desired_display_col, 5);
 
         // Move Left -> line 3, col 4, desired_display_col 4
-        app.dispatch(Command::Move(Direction::Left));
+        app.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        });
         assert_eq!(app.cursor.line, 3);
         assert_eq!(app.cursor.col, 4);
         assert_eq!(app.cursor.desired_display_col, 4);
 
         // Move Left x20 -> clamped at col 0
         for _ in 0..20 {
-            app.dispatch(Command::Move(Direction::Left));
+            app.dispatch(Command::Move {
+                dir: Direction::Left,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.col, 0);
         assert_eq!(app.cursor.line, 3);
 
         // Move Up x20 -> clamped at line 0
         for _ in 0..20 {
-            app.dispatch(Command::Move(Direction::Up));
+            app.dispatch(Command::Move {
+                dir: Direction::Up,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.line, 0);
         assert_eq!(app.cursor.col, 0);
@@ -922,28 +948,40 @@ mod tests {
 
         // Move Down x3 -> cursor line 3, viewport.top_line == 1
         for _ in 0..3 {
-            app.dispatch(Command::Move(Direction::Down));
+            app.dispatch(Command::Move {
+                dir: Direction::Down,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.line, 3);
         assert_eq!(app.viewport.top_line, 1);
 
         // Move Right x6 -> cursor col 6, viewport.left_col == 2 (display col 6 fits in [2, 7))
         for _ in 0..6 {
-            app.dispatch(Command::Move(Direction::Right));
+            app.dispatch(Command::Move {
+                dir: Direction::Right,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.col, 6);
         assert_eq!(app.viewport.left_col, 2);
 
         // Move Up x3 -> cursor line 0, viewport.top_line == 0
         for _ in 0..3 {
-            app.dispatch(Command::Move(Direction::Up));
+            app.dispatch(Command::Move {
+                dir: Direction::Up,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.line, 0);
         assert_eq!(app.viewport.top_line, 0);
 
         // Move Left x6 -> cursor col 0, viewport.left_col == 0
         for _ in 0..6 {
-            app.dispatch(Command::Move(Direction::Left));
+            app.dispatch(Command::Move {
+                dir: Direction::Left,
+                count: 1,
+            });
         }
         assert_eq!(app.cursor.col, 0);
         assert_eq!(app.viewport.left_col, 0);
@@ -961,7 +999,10 @@ mod tests {
 
         // Moving to '界' (col 3, display cols 3..5)
         for _ in 0..3 {
-            app.dispatch(Command::Move(Direction::Right));
+            app.dispatch(Command::Move {
+                dir: Direction::Right,
+                count: 1,
+            });
         }
         // must advance left_col to 1 so both cells of '界' are visible.
         assert_eq!(app.cursor.col, 3);
@@ -1018,7 +1059,10 @@ mod tests {
         ));
 
         // Next Move(Left) clears transient message
-        app.dispatch(Command::Move(Direction::Left));
+        app.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        });
         assert!(app.message.is_none());
 
         app.dispatch(Command::ExecuteExCommand(format!("e {}", path_str)));
@@ -1062,7 +1106,10 @@ mod tests {
         assert_eq!(app.viewport.left_col, 0);
 
         // move to 'a' at col 1, start_col = 4, glyph_w = 1
-        app.dispatch(Command::Move(Direction::Right));
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
         app.ensure_cursor_visible();
         assert_eq!(app.cursor.col, 1);
         assert!(app.viewport.left_col <= 4); // should be left_col = 3
@@ -1083,7 +1130,10 @@ mod tests {
         }
         // At EOL, backspace
         app.dispatch(Command::Backspace);
-        app.dispatch(Command::Move(Direction::Left));
+        app.dispatch(Command::Move {
+            dir: Direction::Left,
+            count: 1,
+        });
         app.dispatch(Command::DeleteCharForward);
 
         app.dispatch(Command::ExitInsertMode); // Esc
@@ -1151,7 +1201,7 @@ mod tests {
     fn x_and_dd_handle_middle_last_line_and_single_line_buffers_with_undo() {
         let mut app = AppState::new(test_buffer("abc"), &Config::default());
         app.cursor.col = 1;
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "ac");
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abc");
@@ -1159,7 +1209,11 @@ mod tests {
         // dd on last line of "a\nb\n"
         let mut app2 = AppState::new(test_buffer("a\nb\n"), &Config::default());
         app2.cursor.line = 1;
-        app2.dispatch(Command::DeleteLine);
+        app2.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            target: crate::command::OperatorTarget::Line,
+            count: 1,
+        });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\n");
         app2.dispatch(Command::Undo);
         assert_eq!(
@@ -1170,14 +1224,22 @@ mod tests {
         // dd on last line of "a\nb"
         let mut app3 = AppState::new(test_buffer("a\nb"), &Config::default());
         app3.cursor.line = 1;
-        app3.dispatch(Command::DeleteLine);
+        app3.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            target: crate::command::OperatorTarget::Line,
+            count: 1,
+        });
         assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a");
         app3.dispatch(Command::Undo);
         assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a\nb");
 
         // dd on 1-line "only"
         let mut app4 = AppState::new(test_buffer("only"), &Config::default());
-        app4.dispatch(Command::DeleteLine);
+        app4.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            target: crate::command::OperatorTarget::Line,
+            count: 1,
+        });
         assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "");
         app4.dispatch(Command::Undo);
         assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "only");
@@ -1189,78 +1251,150 @@ mod tests {
 
         // 0 -> col 0, $ -> last col
         app.cursor.col = 5;
-        app.dispatch(Command::Motion(crate::Motion::LineStart));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::LineStart,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 0);
-        app.dispatch(Command::Motion(crate::Motion::LineEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::LineEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 14); // len is 15 -> max_col is 14
 
         // w steps
         app.cursor.col = 0;
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 2); // 'foo_bar'
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 9); // ','
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 11); // 'baz'
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 14); // '!'
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.line, 1);
         assert_eq!(app.cursor.col, 0); // empty line
-        app.dispatch(Command::Motion(crate::Motion::WordForward));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordForward,
+            count: None,
+        });
         assert_eq!(app.cursor.line, 2);
         assert_eq!(app.cursor.col, 0); // 'end'
 
         // b steps backward cleanly across lines to (0,0)
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // empty line
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // empty line
         assert_eq!(app.cursor.line, 1);
         assert_eq!(app.cursor.col, 0);
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // '!'
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // '!'
         assert_eq!(app.cursor.line, 0);
         assert_eq!(app.cursor.col, 14);
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // 'baz'
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // 'baz'
         assert_eq!(app.cursor.col, 11);
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // ','
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // ','
         assert_eq!(app.cursor.col, 9);
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // 'foo_bar'
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // 'foo_bar'
         assert_eq!(app.cursor.col, 2);
-        app.dispatch(Command::Motion(crate::Motion::WordBackward)); // start of line
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordBackward,
+            count: None,
+        }); // start of line
         assert_eq!(app.cursor.col, 0);
 
         // e steps to end of foo_bar, ,, baz, !, end
-        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 8); // 'foo_bar'
-        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 9); // ','
-        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 13); // 'baz'
-        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.col, 14); // '!'
-        app.dispatch(Command::Motion(crate::Motion::WordEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::WordEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.line, 2);
         assert_eq!(app.cursor.col, 2); // 'end'
 
         // G -> last line, gg -> line 0
-        app.dispatch(Command::Motion(crate::Motion::FileStart));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileStart,
+            count: None,
+        });
         assert_eq!(app.cursor.line, 0);
-        app.dispatch(Command::Motion(crate::Motion::FileEnd));
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileEnd,
+            count: None,
+        });
         assert_eq!(app.cursor.line, 2);
 
         // Ctrl+d / Ctrl+u on 20-line buffer with viewport height 6 moves by 3 lines and clamps at bounds
         let mut app2 = AppState::new(test_buffer(&"line\n".repeat(20)), &Config::default());
         app2.viewport.height = 6;
-        app2.dispatch(Command::Motion(crate::Motion::HalfPageDown));
+        app2.dispatch(Command::Motion {
+            motion: crate::Motion::HalfPageDown,
+            count: None,
+        });
         assert_eq!(app2.cursor.line, 3);
-        app2.dispatch(Command::Motion(crate::Motion::HalfPageDown));
+        app2.dispatch(Command::Motion {
+            motion: crate::Motion::HalfPageDown,
+            count: None,
+        });
         assert_eq!(app2.cursor.line, 6);
-        app2.dispatch(Command::Motion(crate::Motion::HalfPageUp));
+        app2.dispatch(Command::Motion {
+            motion: crate::Motion::HalfPageUp,
+            count: None,
+        });
         assert_eq!(app2.cursor.line, 3);
     }
 
     #[test]
     fn dirty_protection_save_wq_force_quit_and_force_reload() {
         let mut app = AppState::new(test_buffer("abc"), &Config::default());
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert!(app.is_dirty());
 
         // :q -> Continue + error
@@ -1296,7 +1430,7 @@ mod tests {
         assert!(app.message.as_ref().unwrap().text.contains("written"));
 
         // Edit again -> u -> is_dirty() == false -> :q returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert!(app.is_dirty());
         app.dispatch(Command::Undo);
         assert!(!app.is_dirty());
@@ -1306,7 +1440,7 @@ mod tests {
         );
 
         // Edit -> :wq <temp_path> -> writes new content and returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert_eq!(
             app.dispatch(Command::SaveAndQuit {
                 path: Some(path.clone())
@@ -1315,11 +1449,11 @@ mod tests {
         );
 
         // Edit -> :e! reloads disk content, clears dirty; Edit -> :q! returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert!(app.is_dirty());
         app.dispatch(Command::ReloadFile { force: true });
         assert!(!app.is_dirty());
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert_eq!(
             app.dispatch(Command::Quit { force: true }),
             DispatchOutcome::Quit
@@ -1343,7 +1477,7 @@ mod tests {
         let mut app = AppState::new(test_buffer("a\u{0301}b"), &Config::default());
 
         app.cursor.col = 0;
-        app.dispatch(Command::DeleteCharUnderCursor);
+        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "b");
 
         app.dispatch(Command::Undo);

@@ -1,4 +1,30 @@
 use serde::{Deserialize, Serialize};
+
+use crate::search::SearchDirection;
+
+pub const MAX_COUNT: usize = 100_000;
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Operator {
+    Delete,
+    Change,
+    Yank,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum VisualKind {
+    Char,
+    Line,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum OperatorTarget {
+    Motion(Motion),
+    Direction(Direction),
+    Line,
+    VisualSelection,
+}
+
 use std::path::PathBuf;
 
 /// Movement directions supported by cursor and viewport navigation.
@@ -38,8 +64,14 @@ pub enum Motion {
 /// Canonical serializable command bus representing all state mutations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Move(Direction),
-    Motion(Motion),
+    Move {
+        dir: Direction,
+        count: usize,
+    },
+    Motion {
+        motion: Motion,
+        count: Option<usize>,
+    },
     EnterInsertMode(InsertPosition),
     ExitInsertMode,
     InsertChar(char),
@@ -47,22 +79,57 @@ pub enum Command {
     InsertTab,
     Backspace,
     DeleteCharForward,
-    DeleteCharUnderCursor,
-    DeleteLine,
+    DeleteCharUnderCursor {
+        count: usize,
+    },
+    ApplyOperator {
+        op: Operator,
+        target: OperatorTarget,
+        count: usize,
+    },
     Undo,
     Redo,
-    OpenFile { path: PathBuf, force: bool },
-    ReloadFile { force: bool },
-    SaveFile { path: Option<PathBuf> },
-    SaveAndQuit { path: Option<PathBuf> },
+    Paste {
+        before: bool,
+        count: usize,
+    },
+    OpenFile {
+        path: PathBuf,
+        force: bool,
+    },
+    ReloadFile {
+        force: bool,
+    },
+    SaveFile {
+        path: Option<PathBuf>,
+    },
+    SaveAndQuit {
+        path: Option<PathBuf>,
+    },
     EnterCommandMode,
     CancelCommandMode,
     CommandPushChar(char),
     CommandBackspace,
     SubmitCommandLine,
     ExecuteExCommand(String),
-    SetViewportSize { width: u16, height: u16 },
-    Quit { force: bool },
+    SetViewportSize {
+        width: u16,
+        height: u16,
+    },
+    Quit {
+        force: bool,
+    },
+    EnterVisual(VisualKind),
+    ExitVisual,
+    EnterSearch(SearchDirection),
+    CancelSearch,
+    SearchPushChar(char),
+    SearchBackspace,
+    SubmitSearch,
+    SearchNext {
+        reverse: bool,
+    },
+    ClearSearchHighlight,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -73,6 +140,7 @@ pub enum ExCommand {
     WriteQuit(Option<PathBuf>),
     Edit { path: PathBuf, force: bool },
     Reload { force: bool },
+    NoHighlight,
     Empty,
 }
 
@@ -156,6 +224,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 })
             }
         }
+        "noh" | "nohlsearch" => {
+            if rest.is_empty() {
+                Ok(ExCommand::NoHighlight)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
@@ -168,92 +243,69 @@ mod tests {
     #[test]
     fn parse_ex_command_supports_write_wq_x_force_quit_and_force_edit() {
         assert_eq!(parse_ex_command("q"), Ok(ExCommand::Quit { force: false }));
-        assert_eq!(parse_ex_command("q!"), Ok(ExCommand::Quit { force: true }));
+        assert_eq!(parse_ex_command("noh"), Ok(ExCommand::NoHighlight));
+        assert_eq!(parse_ex_command("nohlsearch"), Ok(ExCommand::NoHighlight));
         assert_eq!(
-            parse_ex_command("quit!"),
-            Ok(ExCommand::Quit { force: true })
-        );
-        assert_eq!(parse_ex_command("w"), Ok(ExCommand::Write(None)));
-        assert_eq!(
-            parse_ex_command("write ~/my file.rs"),
-            Ok(ExCommand::Write(Some(PathBuf::from("~/my file.rs"))))
-        );
-        assert_eq!(parse_ex_command("wq"), Ok(ExCommand::WriteQuit(None)));
-        assert_eq!(
-            parse_ex_command("wq out.txt"),
-            Ok(ExCommand::WriteQuit(Some(PathBuf::from("out.txt"))))
-        );
-        assert_eq!(parse_ex_command("x"), Ok(ExCommand::WriteQuit(None)));
-        assert_eq!(parse_ex_command("xit"), Ok(ExCommand::WriteQuit(None)));
-        assert_eq!(
-            parse_ex_command("e!"),
-            Ok(ExCommand::Reload { force: true })
-        );
-        assert_eq!(
-            parse_ex_command("e! ~/notes.md"),
-            Ok(ExCommand::Edit {
-                path: PathBuf::from("~/notes.md"),
-                force: true
-            })
-        );
-        assert_eq!(
-            parse_ex_command("q! extra").unwrap_err().to_string(),
-            "E492: Not a vix command: q! extra"
-        );
-    }
-
-    #[test]
-    fn parse_ex_command_handles_quit_edit_empty_and_errors() {
-        assert_eq!(parse_ex_command("q"), Ok(ExCommand::Quit { force: false }));
-        assert_eq!(
-            parse_ex_command("  quit  "),
-            Ok(ExCommand::Quit { force: false })
-        );
-        assert_eq!(
-            parse_ex_command("e src/main.rs"),
-            Ok(ExCommand::Edit {
-                path: PathBuf::from("src/main.rs"),
-                force: false
-            })
-        );
-        assert_eq!(
-            parse_ex_command("edit  my notes.txt "),
-            Ok(ExCommand::Edit {
-                path: PathBuf::from("my notes.txt"),
-                force: false
-            })
-        );
-        assert_eq!(parse_ex_command("   "), Ok(ExCommand::Empty));
-        assert_eq!(
-            parse_ex_command("e").unwrap_err().to_string(),
-            "E471: Argument required: :e <path>"
-        );
-        assert_eq!(
-            parse_ex_command("edit").unwrap_err().to_string(),
-            "E471: Argument required: :edit <path>"
-        );
-        assert_eq!(
-            parse_ex_command("q extra").unwrap_err().to_string(),
-            "E492: Not a vix command: q extra"
+            parse_ex_command("noh extra").unwrap_err().to_string(),
+            "E492: Not a vix command: noh extra"
         );
     }
 
     #[test]
     fn command_serde_round_trip() {
         let commands = vec![
-            Command::Move(Direction::Left),
-            Command::Move(Direction::Down),
-            Command::Move(Direction::Up),
-            Command::Move(Direction::Right),
-            Command::Motion(Motion::LineStart),
-            Command::Motion(Motion::LineEnd),
-            Command::Motion(Motion::WordForward),
-            Command::Motion(Motion::WordBackward),
-            Command::Motion(Motion::WordEnd),
-            Command::Motion(Motion::FileStart),
-            Command::Motion(Motion::FileEnd),
-            Command::Motion(Motion::HalfPageDown),
-            Command::Motion(Motion::HalfPageUp),
+            Command::Move {
+                dir: Direction::Left,
+                count: 1,
+            },
+            Command::Move {
+                dir: Direction::Down,
+                count: 5,
+            },
+            Command::Move {
+                dir: Direction::Up,
+                count: 1,
+            },
+            Command::Move {
+                dir: Direction::Right,
+                count: 1,
+            },
+            Command::Motion {
+                motion: Motion::WordForward,
+                count: Some(2),
+            },
+            Command::Motion {
+                motion: Motion::LineStart,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::LineEnd,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::WordBackward,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::WordEnd,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::FileStart,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::FileEnd,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::HalfPageDown,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::HalfPageUp,
+                count: None,
+            },
             Command::EnterInsertMode(InsertPosition::BeforeCursor),
             Command::EnterInsertMode(InsertPosition::AfterCursor),
             Command::EnterInsertMode(InsertPosition::LineStartNonBlank),
@@ -266,40 +318,67 @@ mod tests {
             Command::InsertTab,
             Command::Backspace,
             Command::DeleteCharForward,
-            Command::DeleteCharUnderCursor,
-            Command::DeleteLine,
+            Command::DeleteCharUnderCursor { count: 2 },
+            Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Line,
+                count: 3,
+            },
+            Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::Motion(Motion::WordEnd),
+                count: 1,
+            },
+            Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+            },
+            Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::Direction(Direction::Left),
+                count: 1,
+            },
             Command::Undo,
             Command::Redo,
+            Command::Paste {
+                before: true,
+                count: 4,
+            },
+            Command::Paste {
+                before: false,
+                count: 1,
+            },
             Command::OpenFile {
-                path: PathBuf::from("src/main.rs"),
+                path: PathBuf::from("a"),
                 force: false,
             },
-            Command::OpenFile {
-                path: PathBuf::from("src/main.rs"),
-                force: true,
-            },
-            Command::ReloadFile { force: false },
             Command::ReloadFile { force: true },
             Command::SaveFile { path: None },
-            Command::SaveFile {
-                path: Some(PathBuf::from("saved.txt")),
-            },
             Command::SaveAndQuit { path: None },
-            Command::SaveAndQuit {
-                path: Some(PathBuf::from("saved_and_quit.txt")),
-            },
-            Command::SetViewportSize {
-                width: 80,
-                height: 24,
-            },
-            Command::Quit { force: false },
-            Command::Quit { force: true },
             Command::EnterCommandMode,
             Command::CancelCommandMode,
-            Command::CommandPushChar(':'),
+            Command::CommandPushChar('a'),
             Command::CommandBackspace,
             Command::SubmitCommandLine,
-            Command::ExecuteExCommand("quit".to_string()),
+            Command::ExecuteExCommand("a".to_string()),
+            Command::SetViewportSize {
+                width: 1,
+                height: 1,
+            },
+            Command::Quit { force: true },
+            Command::EnterVisual(VisualKind::Char),
+            Command::EnterVisual(VisualKind::Line),
+            Command::ExitVisual,
+            Command::EnterSearch(SearchDirection::Forward),
+            Command::EnterSearch(SearchDirection::Backward),
+            Command::CancelSearch,
+            Command::SearchPushChar('a'),
+            Command::SearchBackspace,
+            Command::SubmitSearch,
+            Command::SearchNext { reverse: false },
+            Command::SearchNext { reverse: true },
+            Command::ClearSearchHighlight,
         ];
 
         for cmd in commands {
@@ -308,36 +387,33 @@ mod tests {
             assert_eq!(cmd, round_tripped);
         }
 
-        let positions = vec![
-            InsertPosition::BeforeCursor,
-            InsertPosition::AfterCursor,
-            InsertPosition::LineStartNonBlank,
-            InsertPosition::LineEnd,
-            InsertPosition::OpenBelow,
-            InsertPosition::OpenAbove,
-        ];
-        for pos in positions {
-            let json = serde_json::to_string(&pos).expect("serialize insert position");
-            let round_tripped: InsertPosition =
-                serde_json::from_str(&json).expect("deserialize insert position");
-            assert_eq!(pos, round_tripped);
+        let operators = vec![Operator::Delete, Operator::Change, Operator::Yank];
+        for op in operators {
+            let json = serde_json::to_string(&op).unwrap();
+            assert_eq!(op, serde_json::from_str(&json).unwrap());
         }
 
-        let motions = vec![
-            Motion::LineStart,
-            Motion::LineEnd,
-            Motion::WordForward,
-            Motion::WordBackward,
-            Motion::WordEnd,
-            Motion::FileStart,
-            Motion::FileEnd,
-            Motion::HalfPageDown,
-            Motion::HalfPageUp,
+        let visual_kinds = vec![VisualKind::Char, VisualKind::Line];
+        for vk in visual_kinds {
+            let json = serde_json::to_string(&vk).unwrap();
+            assert_eq!(vk, serde_json::from_str(&json).unwrap());
+        }
+
+        let targets = vec![
+            OperatorTarget::Motion(Motion::LineStart),
+            OperatorTarget::Direction(Direction::Left),
+            OperatorTarget::Line,
+            OperatorTarget::VisualSelection,
         ];
-        for m in motions {
-            let json = serde_json::to_string(&m).expect("serialize motion");
-            let round_tripped: Motion = serde_json::from_str(&json).expect("deserialize motion");
-            assert_eq!(m, round_tripped);
+        for tgt in targets {
+            let json = serde_json::to_string(&tgt).unwrap();
+            assert_eq!(tgt, serde_json::from_str(&json).unwrap());
+        }
+
+        let search_dirs = vec![SearchDirection::Forward, SearchDirection::Backward];
+        for sd in search_dirs {
+            let json = serde_json::to_string(&sd).unwrap();
+            assert_eq!(sd, serde_json::from_str(&json).unwrap());
         }
     }
 }

@@ -59,6 +59,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Normal => " NORMAL ",
             Mode::Command => " COMMAND ",
             Mode::Insert => " INSERT ",
+            Mode::Visual => " VISUAL ",
+            Mode::VisualLine => " V-LINE ",
+            Mode::Search => " SEARCH ",
         };
         let file_name = if state.buffer.display_name().is_empty() {
             "[No Name]".to_string()
@@ -101,6 +104,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
     if layout.command.height > 0 {
         match state.mode {
+            Mode::Visual | Mode::VisualLine | Mode::Search => {}
             Mode::Command => {
                 let cmd = &state.command_input;
                 frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
@@ -123,6 +127,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let cursor = &state.cursor;
     let viewport = &state.viewport;
     match state.mode {
+        Mode::Visual | Mode::VisualLine | Mode::Search => {}
         Mode::Normal | Mode::Insert => {
             if cursor.line >= viewport.top_line
                 && cursor.line < viewport.top_line + layout.text.height as usize
@@ -142,6 +147,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
         }
+
         Mode::Command => {
             if layout.command.height > 0 {
                 let cmd_width = state.command_input.as_str().width() as u16;
@@ -188,9 +194,18 @@ mod tests {
         let buf = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
-        state.dispatch(Command::Move(Direction::Right));
-        state.dispatch(Command::Move(Direction::Right));
-        state.dispatch(Command::Move(Direction::Right));
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
 
         let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
 
@@ -290,10 +305,22 @@ mod tests {
         let mut state = AppState::new(buf, &config);
 
         // Move to 'c'
-        state.dispatch(Command::Move(Direction::Right));
-        state.dispatch(Command::Move(Direction::Right));
-        state.dispatch(Command::Move(Direction::Right));
-        state.dispatch(Command::Move(Direction::Right));
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
 
         state.viewport.left_col = 3;
 
