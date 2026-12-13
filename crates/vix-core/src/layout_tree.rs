@@ -334,3 +334,136 @@ mod tests {
         assert_eq!(rects[1].1.width, 50);
     }
 }
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_rects_odd_and_tiny_areas() {
+        let mut root = SplitNode::Leaf(PaneId(1));
+        root.split(PaneId(1), SplitAxis::Vertical, PaneId(2));
+        root.split(PaneId(1), SplitAxis::Horizontal, PaneId(3));
+
+        let rects = root.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 81,
+            height: 25,
+        });
+        assert_eq!(rects.len(), 3);
+
+        let sum_width_top = rects
+            .iter()
+            .filter(|(_, r)| r.y == 0)
+            .map(|(_, r)| r.width)
+            .sum::<u16>();
+        assert_eq!(sum_width_top, 81);
+
+        let sum_height_left = rects
+            .iter()
+            .filter(|(_, r)| r.x == 0)
+            .map(|(_, r)| r.height)
+            .sum::<u16>();
+        assert_eq!(sum_height_left, 25);
+
+        let _ = root.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        let _ = root.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+        let _ = root.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        });
+    }
+
+    #[test]
+    fn test_only_and_pane_ids() {
+        let mut root = SplitNode::Leaf(PaneId(1));
+        root.split(PaneId(1), SplitAxis::Vertical, PaneId(2));
+        root.split(PaneId(2), SplitAxis::Horizontal, PaneId(3));
+
+        let ids = root.pane_ids();
+        assert_eq!(ids, vec![PaneId(1), PaneId(2), PaneId(3)]);
+
+        root.only(PaneId(3));
+        assert_eq!(root, SplitNode::Leaf(PaneId(3)));
+    }
+
+    #[test]
+    fn test_neighbor_2x2_and_l_shape() {
+        let mut l_shape = SplitNode::Leaf(PaneId(1));
+        l_shape.split(PaneId(1), SplitAxis::Vertical, PaneId(2));
+        l_shape.split(PaneId(2), SplitAxis::Horizontal, PaneId(3));
+
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+
+        let r1 = l_shape.neighbor(area, PaneId(1), Direction::Right).unwrap();
+        assert!(r1 == PaneId(2) || r1 == PaneId(3));
+        assert_eq!(l_shape.neighbor(area, PaneId(1), Direction::Left), None);
+
+        assert_eq!(
+            l_shape.neighbor(area, PaneId(2), Direction::Left),
+            Some(PaneId(1))
+        );
+        assert_eq!(
+            l_shape.neighbor(area, PaneId(2), Direction::Down),
+            Some(PaneId(3))
+        );
+        assert_eq!(l_shape.neighbor(area, PaneId(2), Direction::Up), None);
+        assert_eq!(l_shape.neighbor(area, PaneId(2), Direction::Right), None);
+
+        assert_eq!(
+            l_shape.neighbor(area, PaneId(3), Direction::Left),
+            Some(PaneId(1))
+        );
+        assert_eq!(
+            l_shape.neighbor(area, PaneId(3), Direction::Up),
+            Some(PaneId(2))
+        );
+        assert_eq!(l_shape.neighbor(area, PaneId(3), Direction::Down), None);
+        assert_eq!(l_shape.neighbor(area, PaneId(3), Direction::Right), None);
+
+        let mut grid2x2 = SplitNode::Leaf(PaneId(1));
+        grid2x2.split(PaneId(1), SplitAxis::Horizontal, PaneId(3));
+        grid2x2.split(PaneId(1), SplitAxis::Vertical, PaneId(2));
+        grid2x2.split(PaneId(3), SplitAxis::Vertical, PaneId(4));
+
+        assert_eq!(
+            grid2x2.neighbor(area, PaneId(1), Direction::Right),
+            Some(PaneId(2))
+        );
+        assert_eq!(
+            grid2x2.neighbor(area, PaneId(1), Direction::Down),
+            Some(PaneId(3))
+        );
+        assert_eq!(grid2x2.neighbor(area, PaneId(1), Direction::Left), None);
+        assert_eq!(grid2x2.neighbor(area, PaneId(1), Direction::Up), None);
+
+        assert_eq!(
+            grid2x2.neighbor(area, PaneId(4), Direction::Left),
+            Some(PaneId(3))
+        );
+        assert_eq!(
+            grid2x2.neighbor(area, PaneId(4), Direction::Up),
+            Some(PaneId(2))
+        );
+        assert_eq!(grid2x2.neighbor(area, PaneId(4), Direction::Right), None);
+        assert_eq!(grid2x2.neighbor(area, PaneId(4), Direction::Down), None);
+    }
+}
