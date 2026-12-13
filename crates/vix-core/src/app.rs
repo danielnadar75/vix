@@ -1,9 +1,12 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
+use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
 use crate::prompt::{PromptState, complete_ex_path};
+use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
     KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
 };
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor {
@@ -108,6 +111,15 @@ pub struct AppState {
     pub block_insert: Option<BlockInsertState>,
     pub jump_list: JumpList,
     pub marks: std::collections::HashMap<char, (usize, usize)>,
+
+    pub active_pane: PaneId,
+    pub active_doc: DocId,
+    pub layout: SplitNode,
+    pub workspace_area: LayoutRect,
+    pub other_docs: BTreeMap<DocId, Document>,
+    pub other_panes: BTreeMap<PaneId, Pane>,
+    pub next_doc_id: usize,
+    pub next_pane_id: usize,
 }
 
 impl AppState {
@@ -142,6 +154,20 @@ impl AppState {
             block_insert: None,
             jump_list: JumpList::default(),
             marks: std::collections::HashMap::new(),
+
+            active_pane: PaneId(1),
+            active_doc: DocId(1),
+            layout: SplitNode::Leaf(PaneId(1)),
+            workspace_area: LayoutRect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 22,
+            },
+            other_docs: BTreeMap::new(),
+            other_panes: BTreeMap::new(),
+            next_doc_id: 2,
+            next_pane_id: 2,
         }
     }
 
@@ -220,6 +246,361 @@ impl AppState {
             Mode::Insert => count,
             _ => count.saturating_sub(1),
         }
+    }
+
+    pub fn doc_count(&self) -> usize {
+        1 + self.other_docs.len()
+    }
+
+    pub fn pane_count(&self) -> usize {
+        1 + self.other_panes.len()
+    }
+
+    pub fn any_doc_dirty(&self) -> bool {
+        self.is_dirty() || self.other_docs.values().any(|d| d.is_dirty())
+    }
+
+    pub fn buffer_summaries(&self) -> Vec<BufferSummary> {
+        let mut summaries = Vec::new();
+        summaries.push(BufferSummary {
+            id: self.active_doc,
+            display_name: self.buffer.display_name(),
+            is_dirty: self.is_dirty(),
+            is_active: true,
+            is_read_only: self.buffer.is_read_only(),
+        });
+        for (id, doc) in &self.other_docs {
+            summaries.push(BufferSummary {
+                id: *id,
+                display_name: doc.buffer.display_name(),
+                is_dirty: doc.is_dirty(),
+                is_active: false,
+                is_read_only: doc.buffer.is_read_only(),
+            });
+        }
+        summaries.sort_by_key(|s| s.id);
+        summaries
+    }
+
+    pub fn buffer_for_doc(&self, id: DocId) -> Option<&Buffer> {
+        if id == self.active_doc {
+            Some(&self.buffer)
+        } else {
+            self.other_docs.get(&id).map(|d| &d.buffer)
+        }
+    }
+
+    pub fn pane_view(&self, id: PaneId) -> Option<PaneView<'_>> {
+        if id == self.active_pane {
+            Some(PaneView {
+                id,
+                doc_id: self.active_doc,
+                buffer: &self.buffer,
+                cursor: &self.cursor,
+                viewport: &self.viewport,
+                is_dirty: self.is_dirty(),
+                is_active: true,
+                show_welcome: self.show_welcome(),
+            })
+        } else {
+            let pane = self.other_panes.get(&id)?;
+            let is_active_doc = pane.doc_id == self.active_doc;
+            let (buffer, is_dirty, show_welcome) = if is_active_doc {
+                (&self.buffer, self.is_dirty(), self.show_welcome())
+            } else {
+                let doc = self.other_docs.get(&pane.doc_id)?;
+                (&doc.buffer, doc.is_dirty(), false)
+            };
+            Some(PaneView {
+                id,
+                doc_id: pane.doc_id,
+                buffer,
+                cursor: &pane.cursor,
+                viewport: &pane.viewport,
+                is_dirty,
+                is_active: false,
+                show_welcome,
+            })
+        }
+    }
+
+    pub fn set_pane_viewport_size(&mut self, id: PaneId, width: u16, height: u16) {
+        if id == self.active_pane {
+            self.viewport.width = width as usize;
+            self.viewport.height = height as usize;
+            self.ensure_cursor_visible();
+        } else if let Some(pane) = self.other_panes.get_mut(&id) {
+            pane.viewport.width = width as usize;
+            pane.viewport.height = height as usize;
+            if pane.cursor.line < pane.viewport.top_line {
+                pane.viewport.top_line = pane.cursor.line;
+            } else if pane.cursor.line >= pane.viewport.top_line + pane.viewport.height {
+                pane.viewport.top_line = pane
+                    .cursor
+                    .line
+                    .saturating_sub(pane.viewport.height.saturating_sub(1));
+            }
+            if pane.cursor.col < pane.viewport.left_col {
+                pane.viewport.left_col = pane.cursor.col;
+            } else if pane.viewport.width > 0
+                && pane.cursor.col >= pane.viewport.left_col + pane.viewport.width
+            {
+                pane.viewport.left_col = pane
+                    .cursor
+                    .col
+                    .saturating_sub(pane.viewport.width.saturating_sub(1));
+            }
+        }
+    }
+
+    pub fn set_workspace_area(&mut self, area: LayoutRect) {
+        self.workspace_area = area;
+    }
+
+    pub fn render_pane_styled_line(
+        &self,
+        pane_id: PaneId,
+        line_idx: usize,
+        left_col: usize,
+        width: usize,
+    ) -> Vec<crate::highlight::StyledSegment> {
+        if pane_id == self.active_pane {
+            return self.render_styled_line(line_idx, left_col, width);
+        }
+
+        let pane = match self.other_panes.get(&pane_id) {
+            Some(p) => p,
+            None => return vec![],
+        };
+        let (buffer, is_active_doc) = if pane.doc_id == self.active_doc {
+            (&self.buffer, true)
+        } else if let Some(doc) = self.other_docs.get(&pane.doc_id) {
+            (&doc.buffer, false)
+        } else {
+            return vec![];
+        };
+
+        use crate::highlight::{HighlightKind, StyledSegment};
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if line_idx >= buffer.line_count() {
+            return Vec::new();
+        }
+
+        let line = buffer.line_str(line_idx);
+
+        if line.is_empty() {
+            return Vec::new();
+        }
+
+        let mut segments: Vec<StyledSegment> = Vec::new();
+        let mut current_col = 0;
+        let right_col = left_col + width;
+
+        let search_matches_on_line: Vec<_> = if is_active_doc && self.search.highlighted {
+            self.search
+                .matches
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.line == line_idx)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for (g_idx, g) in line.graphemes(true).enumerate() {
+            let g_width = Buffer::grapheme_display_width(g);
+            let start = current_col;
+            let end = current_col + g_width;
+            current_col = end;
+
+            if end <= left_col || start >= right_col {
+                continue;
+            }
+
+            let mut highlight = None;
+            if is_active_doc && self.search.highlighted {
+                for &(idx, m) in &search_matches_on_line {
+                    if g_idx >= m.start_col && g_idx < m.end_col {
+                        if Some(idx) == self.search.current_match {
+                            highlight = Some(HighlightKind::SearchCurrent);
+                        } else if highlight.is_none() {
+                            highlight = Some(HighlightKind::SearchMatch);
+                        }
+                    }
+                }
+            }
+
+            let mut text_to_emit = String::new();
+            if start < left_col {
+                let overlap = end - left_col;
+                for _ in 0..overlap {
+                    text_to_emit.push(' ');
+                }
+            } else if end > right_col {
+                let overlap = right_col - start;
+                for _ in 0..overlap {
+                    text_to_emit.push(' ');
+                }
+            } else {
+                if g == "\t" {
+                    for _ in 0..g_width {
+                        text_to_emit.push(' ');
+                    }
+                } else {
+                    text_to_emit.push_str(g);
+                }
+            }
+
+            if let Some(last) = segments.last_mut()
+                && last.highlight == highlight {
+                    last.text.push_str(&text_to_emit);
+                    continue;
+                }
+            segments.push(StyledSegment {
+                text: text_to_emit,
+                highlight,
+            });
+        }
+
+        segments
+    }
+
+    pub fn from_buffers(buffers: Vec<Buffer>, config: &Config) -> Self {
+        if buffers.is_empty() {
+            Self::new(Buffer::empty(), config)
+        } else {
+            let mut it = buffers.into_iter();
+            let first = it.next().unwrap();
+            let mut app = Self::new(first, config);
+            for buf in it {
+                let id = DocId(app.next_doc_id);
+                app.next_doc_id += 1;
+                app.other_docs.insert(id, Document::new(id, buf));
+            }
+            app
+        }
+    }
+
+    fn commit_transient_modes(&mut self) {
+        if self.mode == Mode::Insert {
+            let _ = self.dispatch(Command::ExitInsertMode);
+        } else if self.mode != Mode::Normal {
+            if matches!(
+                self.mode,
+                Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+            ) {
+                let _ = self.dispatch(Command::ExitVisual);
+            }
+            self.mode = Mode::Normal;
+            self.command_prompt.clear_input();
+            self.search_prompt.clear_input();
+        }
+    }
+
+    pub fn focus_pane(&mut self, target: PaneId) {
+        if target == self.active_pane {
+            return;
+        }
+        if !self.other_panes.contains_key(&target) {
+            return;
+        }
+        self.commit_transient_modes();
+
+        let mut old_pane = Pane::new(self.active_pane, self.active_doc);
+        old_pane.cursor = self.cursor.clone();
+        old_pane.viewport = self.viewport.clone();
+        old_pane.jump_list = self.jump_list.clone();
+        old_pane.visual_anchor = self.visual_anchor;
+        old_pane.last_visual = self.last_visual.clone();
+        old_pane.last_visual_lines = self.last_visual_lines;
+        self.other_panes.insert(self.active_pane, old_pane);
+
+        let new_pane = self.other_panes.remove(&target).unwrap();
+        self.active_pane = target;
+
+        if new_pane.doc_id != self.active_doc {
+            let mut old_doc = Document::new(
+                self.active_doc,
+                std::mem::take(&mut self.buffer),
+            );
+            old_doc.history = std::mem::replace(&mut self.history, History::new());
+            old_doc.marks = std::mem::take(&mut self.marks);
+            old_doc.has_ever_edited = self.has_ever_edited;
+            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+            self.other_docs.insert(self.active_doc, old_doc);
+
+            let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
+            self.active_doc = new_doc.id;
+            self.buffer = new_doc.buffer;
+            self.history = new_doc.history;
+            self.marks = new_doc.marks;
+            self.has_ever_edited = new_doc.has_ever_edited;
+            self.search.recompute_confirmed(&self.buffer);
+        }
+
+        self.cursor = new_pane.cursor;
+        self.viewport = new_pane.viewport;
+        self.jump_list = new_pane.jump_list;
+        self.visual_anchor = new_pane.visual_anchor;
+        self.last_visual = new_pane.last_visual;
+        self.last_visual_lines = new_pane.last_visual_lines;
+
+        let line_count = self.buffer.line_count();
+        if self.cursor.line >= line_count {
+            self.cursor.line = line_count.saturating_sub(1);
+        }
+        let line_len = self.buffer.line_grapheme_count(self.cursor.line);
+        if self.cursor.col > line_len || (self.cursor.col == line_len && line_len > 0) {
+            self.cursor.col = line_len.saturating_sub(1);
+        }
+
+        self.ensure_cursor_visible();
+    }
+
+    fn switch_to_doc(&mut self, target_doc: DocId) {
+        if target_doc == self.active_doc {
+            return;
+        }
+        if !self.other_docs.contains_key(&target_doc) {
+            return;
+        }
+
+        let mut old_doc = Document::new(
+            self.active_doc,
+            std::mem::take(&mut self.buffer),
+        );
+        old_doc.history = std::mem::replace(&mut self.history, History::new());
+        old_doc.marks = std::mem::take(&mut self.marks);
+        old_doc.has_ever_edited = self.has_ever_edited;
+        old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+        self.other_docs.insert(self.active_doc, old_doc);
+
+        let new_doc = self.other_docs.remove(&target_doc).unwrap();
+        self.active_doc = new_doc.id;
+        self.buffer = new_doc.buffer;
+        self.history = new_doc.history;
+        self.marks = new_doc.marks;
+        self.has_ever_edited = new_doc.has_ever_edited;
+
+        self.cursor.line = new_doc.last_cursor.0;
+        self.cursor.col = new_doc.last_cursor.1;
+        self.visual_anchor = None;
+        self.last_visual = None;
+        self.last_visual_lines = None;
+        self.jump_list = JumpList::default();
+
+        let line_count = self.buffer.line_count();
+        if self.cursor.line >= line_count {
+            self.cursor.line = line_count.saturating_sub(1);
+        }
+        let line_len = self.buffer.line_grapheme_count(self.cursor.line);
+        if self.cursor.col > line_len || (self.cursor.col == line_len && line_len > 0) {
+            self.cursor.col = line_len.saturating_sub(1);
+        }
+
+        self.search.recompute_confirmed(&self.buffer);
+        self.ensure_cursor_visible();
     }
 
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
@@ -319,15 +700,21 @@ impl AppState {
 
         match command {
             Command::Quit { force } => {
-                if !force && self.is_dirty() {
-                    self.set_message(
-                        MessageKind::Error,
-                        "E37: No write since last change (add ! to override)",
-                    );
+                if self.pane_count() > 1 {
+                    let _ = self.dispatch(Command::ClosePane { force: false });
                     return DispatchOutcome::Continue;
+                } else {
+                    if !force && self.any_doc_dirty() {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E37: No write since last change (add ! to override)",
+                        );
+                        return DispatchOutcome::Continue;
+                    }
+                    return DispatchOutcome::Quit;
                 }
-                return DispatchOutcome::Quit;
             }
+
             Command::Move { dir, count } => {
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
@@ -485,39 +872,109 @@ impl AppState {
                 }
             },
             Command::OpenFile { path, force } => {
-                if !force && self.is_dirty() {
-                    self.set_message(
-                        MessageKind::Error,
-                        "E37: No write since last change (add ! to override)",
-                    );
-                    return DispatchOutcome::Continue;
-                }
-                match Buffer::open_or_new(&path) {
-                    Ok((buf, is_new)) => {
-                        self.buffer = buf;
-                        self.history = History::new();
-                        self.cursor = Cursor::default();
-                        self.viewport.top_line = 0;
-                        self.viewport.left_col = 0;
-                        self.search = SearchState::default();
-                        self.last_visual_lines = None;
-                        self.last_visual = None;
-                        self.block_insert = None;
-                        self.marks.clear();
-                        self.jump_list = JumpList::default();
-                        self.has_ever_edited = true;
-                        if is_new {
-                            self.set_message(
-                                MessageKind::Info,
-                                format!("\"{}\" [New]", self.buffer.display_name()),
-                            );
+                let canon_path = std::fs::canonicalize(&path)
+                    .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&path));
+                let mut existing_id = None;
+                if let Some(_path_str) = canon_path.to_str() {
+                    if self.buffer.path().is_some() && self.buffer.path().unwrap() == canon_path {
+                        existing_id = Some(self.active_doc);
+                    } else {
+                        for (id, doc) in &self.other_docs {
+                            if doc.buffer.path().is_some()
+                                && doc.buffer.path().unwrap() == canon_path
+                            {
+                                existing_id = Some(*id);
+                                break;
+                            }
                         }
                     }
-                    Err(e) => {
-                        self.set_message(MessageKind::Error, format!("{}", e));
+                }
+
+                if let Some(id) = existing_id {
+                    if id == self.active_doc && force {
+                        let _ = self.dispatch(Command::ReloadFile { force });
+                    } else {
+                        self.switch_to_doc(id);
+                    }
+                } else {
+                    match Buffer::open_or_new(&path) {
+                        Ok((buf, is_new)) => {
+                            let mut is_scratch = false;
+                            if self.buffer.path().is_none()
+                                && !self.is_dirty()
+                                && !self.has_ever_edited
+                                && self.buffer.line_count() == 1
+                                && self.buffer.line_str(0).is_empty()
+                            {
+                                let mut used_elsewhere = false;
+                                for pane in self.other_panes.values() {
+                                    if pane.doc_id == self.active_doc {
+                                        used_elsewhere = true;
+                                        break;
+                                    }
+                                }
+                                if !used_elsewhere {
+                                    is_scratch = true;
+                                }
+                            }
+
+                            if is_scratch {
+                                self.buffer = buf;
+                                self.history = History::new();
+                                self.marks.clear();
+                                self.has_ever_edited = true;
+                                self.cursor = Cursor::default();
+                                self.viewport.top_line = 0;
+                                self.viewport.left_col = 0;
+                                self.jump_list = JumpList::default();
+                                self.visual_anchor = None;
+                                self.last_visual = None;
+                                self.last_visual_lines = None;
+                                self.search.recompute_confirmed(&self.buffer);
+                            } else {
+                                let new_id = DocId(self.next_doc_id);
+                                self.next_doc_id += 1;
+
+                                let mut old_doc = Document::new(
+                                    self.active_doc,
+                                    std::mem::take(&mut self.buffer),
+                                );
+                                old_doc.history =
+                                    std::mem::replace(&mut self.history, History::new());
+                                old_doc.marks = std::mem::take(&mut self.marks);
+                                old_doc.has_ever_edited = self.has_ever_edited;
+                                old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+                                self.other_docs.insert(self.active_doc, old_doc);
+
+                                self.active_doc = new_id;
+                                self.buffer = buf;
+                                self.history = History::new();
+                                self.marks = std::collections::HashMap::new();
+                                self.has_ever_edited = true;
+                                self.cursor = Cursor::default();
+                                self.viewport.top_line = 0;
+                                self.viewport.left_col = 0;
+                                self.jump_list = JumpList::default();
+                                self.visual_anchor = None;
+                                self.last_visual = None;
+                                self.last_visual_lines = None;
+                                self.search.recompute_confirmed(&self.buffer);
+                            }
+
+                            if is_new {
+                                self.set_message(
+                                    MessageKind::Info,
+                                    format!("\"{}\" [New]", path.display()),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.set_message(MessageKind::Error, format!("{}", e));
+                        }
                     }
                 }
             }
+
             Command::ReloadFile { force } => {
                 if !force && self.is_dirty() {
                     self.set_message(
@@ -595,18 +1052,29 @@ impl AppState {
                             MessageKind::Info,
                             format!(
                                 "\"{}\" {}L, {}B written",
-                                info.path.display(),
+                                self.buffer.display_name(),
                                 info.lines,
                                 info.bytes
                             ),
                         );
-                        return DispatchOutcome::Quit;
+                        if self.pane_count() > 1 {
+                            let _ = self.dispatch(Command::ClosePane { force: false });
+                            return DispatchOutcome::Continue;
+                        } else {
+                            if self.other_docs.values().any(|d| d.is_dirty()) {
+                                self.set_message(MessageKind::Error, "E37: No write since last change in another buffer (use :wa or :qa!)");
+                                return DispatchOutcome::Continue;
+                            }
+                            return DispatchOutcome::Quit;
+                        }
                     }
                     Err(e) => {
-                        self.set_message(MessageKind::Error, format!("{}", e));
+                        self.set_message(MessageKind::Error, e.to_string());
+                        return DispatchOutcome::Continue;
                     }
                 }
             }
+
             Command::EnterInsertMode(pos) => {
                 self.has_ever_edited = true;
                 self.key_mapper.clear_pending();
@@ -1106,20 +1574,286 @@ impl AppState {
                     self.relative_number = !self.relative_number;
                 }
             }
-            Command::SplitPane { .. }
-            | Command::FocusPane(_)
-            | Command::FocusNextPane
-            | Command::ClosePane { .. }
-            | Command::CloseOtherPanes
-            | Command::NextBuffer
-            | Command::PrevBuffer
-            | Command::SwitchBuffer(_)
-            | Command::DeleteBuffer { .. }
-            | Command::ListBuffers
-            | Command::QuitAll { .. }
-            | Command::WriteAll
-            | Command::WriteQuitAll
-            | Command::OpenPicker(_)
+            Command::SplitPane { axis, path } => {
+                if let Some(p) = path {
+                    let canon_path = std::fs::canonicalize(&p)
+                        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&p));
+                    let mut existing_id = None;
+                    if let Some(_path_str) = canon_path.to_str() {
+                        if self.buffer.path().is_some() && self.buffer.path().unwrap() == canon_path
+                        {
+                            existing_id = Some(self.active_doc);
+                        } else {
+                            for (id, doc) in &self.other_docs {
+                                if doc.buffer.path().is_some()
+                                    && doc.buffer.path().unwrap() == canon_path
+                                {
+                                    existing_id = Some(*id);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let target_doc_id = if let Some(id) = existing_id {
+                        id
+                    } else {
+                        match Buffer::open_or_new(&p) {
+                            Ok((buf, is_new)) => {
+                                let new_id = DocId(self.next_doc_id);
+                                self.next_doc_id += 1;
+                                self.other_docs.insert(new_id, Document::new(new_id, buf));
+                                if is_new {
+                                    self.set_message(
+                                        MessageKind::Info,
+                                        format!("\"{}\" [New]", p.display()),
+                                    );
+                                }
+                                new_id
+                            }
+                            Err(e) => {
+                                self.set_message(MessageKind::Error, format!("{}", e));
+                                return DispatchOutcome::Continue;
+                            }
+                        }
+                    };
+
+                    let new_pane_id = PaneId(self.next_pane_id);
+                    self.next_pane_id += 1;
+                    self.layout.split(self.active_pane, axis, new_pane_id);
+                    self.focus_pane(new_pane_id);
+                    self.switch_to_doc(target_doc_id);
+                } else {
+                    let new_pane_id = PaneId(self.next_pane_id);
+                    self.next_pane_id += 1;
+                    self.layout.split(self.active_pane, axis, new_pane_id);
+                    self.focus_pane(new_pane_id);
+                }
+            }
+            Command::FocusPane(dir) => {
+                let rects = self.layout.compute_rects(self.workspace_area);
+                let current_rect = rects
+                    .iter()
+                    .find(|(id, _)| *id == self.active_pane)
+                    .map(|(_, r)| *r)
+                    .unwrap_or_default();
+                if let Some(target) = self.layout.neighbor(current_rect, self.active_pane, dir) {
+                    self.focus_pane(target);
+                }
+            }
+            Command::FocusNextPane => {
+                let ids = self.layout.pane_ids();
+                if let Some(pos) = ids.iter().position(|id| *id == self.active_pane) {
+                    let target = ids[(pos + 1) % ids.len()];
+                    self.focus_pane(target);
+                }
+            }
+            Command::ClosePane { force } => {
+                if self.pane_count() > 1 {
+                    self.commit_transient_modes();
+                    if let Some(next_pane_id) = self.layout.close(self.active_pane) {
+                        let next_pane = self.other_panes.remove(&next_pane_id).unwrap();
+                        self.active_pane = next_pane_id;
+
+                        if next_pane.doc_id != self.active_doc {
+                            let mut old_doc = Document::new(
+                                self.active_doc,
+                                std::mem::take(&mut self.buffer),
+                            );
+                            old_doc.history = std::mem::replace(&mut self.history, History::new());
+                            old_doc.marks = std::mem::take(&mut self.marks);
+                            old_doc.has_ever_edited = self.has_ever_edited;
+                            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+                            self.other_docs.insert(self.active_doc, old_doc);
+
+                            let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
+                            self.active_doc = new_doc.id;
+                            self.buffer = new_doc.buffer;
+                            self.history = new_doc.history;
+                            self.marks = new_doc.marks;
+                            self.has_ever_edited = new_doc.has_ever_edited;
+                            self.search.recompute_confirmed(&self.buffer);
+                        }
+
+                        self.cursor = next_pane.cursor;
+                        self.viewport = next_pane.viewport;
+                        self.jump_list = next_pane.jump_list;
+                        self.visual_anchor = next_pane.visual_anchor;
+                        self.last_visual = next_pane.last_visual;
+                        self.last_visual_lines = next_pane.last_visual_lines;
+
+                        let line_count = self.buffer.line_count();
+                        if self.cursor.line >= line_count {
+                            self.cursor.line = line_count.saturating_sub(1);
+                        }
+                        let line_len = self.buffer.line_grapheme_count(self.cursor.line);
+                        if self.cursor.col > line_len
+                            || (self.cursor.col == line_len && line_len > 0)
+                        {
+                            self.cursor.col = line_len.saturating_sub(1);
+                        }
+                        self.ensure_cursor_visible();
+                    }
+                } else {
+                    if !force && self.any_doc_dirty() {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E37: No write since last change (add ! to override)",
+                        );
+                        return DispatchOutcome::Continue;
+                    }
+                    return DispatchOutcome::Quit;
+                }
+            }
+            Command::CloseOtherPanes => {
+                self.layout.only(self.active_pane);
+                self.other_panes.clear();
+            }
+            Command::NextBuffer => {
+                let mut all = vec![self.active_doc];
+                all.extend(self.other_docs.keys().copied());
+                all.sort();
+                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
+                    let target = all[(pos + 1) % all.len()];
+                    self.switch_to_doc(target);
+                }
+            }
+            Command::PrevBuffer => {
+                let mut all = vec![self.active_doc];
+                all.extend(self.other_docs.keys().copied());
+                all.sort();
+                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
+                    let target = if pos == 0 {
+                        all.last().unwrap()
+                    } else {
+                        &all[pos - 1]
+                    };
+                    self.switch_to_doc(*target);
+                }
+            }
+            Command::SwitchBuffer(n) => {
+                let target = DocId(n);
+                if target == self.active_doc || self.other_docs.contains_key(&target) {
+                    self.switch_to_doc(target);
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E86: Buffer {} does not exist", n),
+                    );
+                }
+            }
+            Command::DeleteBuffer { force } => {
+                if !force && self.is_dirty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        "E89: No write since last change for buffer (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+
+                let deleted_id = self.active_doc;
+                let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
+                    first_id
+                } else {
+                    let new_id = DocId(self.next_doc_id);
+                    self.next_doc_id += 1;
+                    self.other_docs
+                        .insert(new_id, Document::new(new_id, Buffer::empty()));
+                    new_id
+                };
+
+                for pane in self.other_panes.values_mut() {
+                    if pane.doc_id == deleted_id {
+                        pane.doc_id = fallback_id;
+                        pane.cursor = Cursor::default();
+                        pane.viewport.top_line = 0;
+                        pane.viewport.left_col = 0;
+                        pane.jump_list = JumpList::default();
+                        pane.visual_anchor = None;
+                        pane.last_visual = None;
+                        pane.last_visual_lines = None;
+                    }
+                }
+
+                let new_doc = self.other_docs.remove(&fallback_id).unwrap();
+                self.active_doc = new_doc.id;
+                self.buffer = new_doc.buffer;
+                self.history = new_doc.history;
+                self.marks = new_doc.marks;
+                self.has_ever_edited = new_doc.has_ever_edited;
+                self.cursor = Cursor::default();
+                self.viewport.top_line = 0;
+                self.viewport.left_col = 0;
+                self.jump_list = JumpList::default();
+                self.visual_anchor = None;
+                self.last_visual = None;
+                self.last_visual_lines = None;
+                self.search.recompute_confirmed(&self.buffer);
+                self.ensure_cursor_visible();
+            }
+            Command::ListBuffers => {
+                let summaries = self.buffer_summaries();
+                let text = summaries
+                    .into_iter()
+                    .map(|s| {
+                        let active = if s.is_active { "*" } else { " " };
+                        let dirty = if s.is_dirty { " [+]" } else { "" };
+                        format!("{}: {}{}{}", s.id.0, s.display_name, active, dirty)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                self.set_message(MessageKind::Info, text);
+            }
+            Command::QuitAll { force } => {
+                if !force && self.any_doc_dirty() {
+                    self.set_message(
+                        MessageKind::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                return DispatchOutcome::Quit;
+            }
+            Command::WriteAll => {
+                if self.buffer.path().is_none() && self.is_dirty() {
+                    self.set_message(MessageKind::Error, "E32: No file name");
+                    return DispatchOutcome::Continue;
+                }
+                for doc in self.other_docs.values() {
+                    if doc.is_dirty() && doc.buffer.path().is_none() {
+                        self.set_message(MessageKind::Error, "E32: No file name");
+                        return DispatchOutcome::Continue;
+                    }
+                }
+
+                let mut written = 0;
+                if self.is_dirty()
+                    && let Some(path) = self.buffer.path() {
+                        let content = self.buffer.slice_chars(0, self.buffer.len_chars());
+                        if std::fs::write(path, content).is_ok() {
+                            self.history.mark_saved();
+                            written += 1;
+                        }
+                    }
+                for doc in self.other_docs.values_mut() {
+                    if doc.is_dirty()
+                        && let Some(path) = doc.buffer.path() {
+                            let content = doc.buffer.slice_chars(0, doc.buffer.len_chars());
+                            if std::fs::write(path, content).is_ok() {
+                                doc.history.mark_saved();
+                                written += 1;
+                            }
+                        }
+                }
+                self.set_message(MessageKind::Info, format!("{} buffer(s) written", written));
+            }
+            Command::WriteQuitAll => {
+                let _ = self.dispatch(Command::WriteAll);
+                if !self.any_doc_dirty() {
+                    return DispatchOutcome::Quit;
+                }
+            }
+            Command::OpenPicker(_)
             | Command::ClosePicker
             | Command::PickerPushChar(_)
             | Command::PickerBackspace
@@ -4320,17 +5054,17 @@ mod tests {
             "E37: No write since last change (add ! to override)"
         );
 
-        // :e other -> Continue + E37 error
+        // :e other -> Succeeds and moves dirty buffer to other_docs
         let path = std::env::temp_dir().join("other.txt");
         app.dispatch(Command::OpenFile {
             path: path.clone(),
             force: false,
         });
-        assert_eq!(
-            app.message.as_ref().unwrap().text,
-            "E37: No write since last change (add ! to override)"
-        );
-        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "bc"); // preserved
+        assert_eq!(app.doc_count(), 2);
+
+        // Go back to the dirty buffer for the rest of the test
+        app.dispatch(Command::SwitchBuffer(1));
+        assert!(app.is_dirty());
 
         // :wq on unnamed buffer -> Continue + E32
         let outcome = app.dispatch(Command::SaveAndQuit { path: None });
