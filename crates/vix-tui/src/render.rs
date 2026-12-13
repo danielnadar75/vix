@@ -296,8 +296,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     match state.mode {
         Mode::Command | Mode::Search if areas.command.height > 0 && areas.command.width > 0 => {
             let cx = (1 + state.prompt_cursor_display_width())
-                .min(areas.command.width.saturating_sub(1) as usize)
-                as u16;
+                .min(areas.command.width.saturating_sub(1) as usize) as u16;
             frame.set_cursor_position((areas.command.x + cx, areas.command.y));
         }
         _ => {}
@@ -348,7 +347,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         Rect::new(inner.x, inner.y, inner.width, 1),
                     );
 
-                    let q_len = picker.query().chars().count() as u16;
+                    let q_len =
+                        unicode_width::UnicodeWidthStr::width(picker.query()) as u16;
                     let cx = (inner.x + 2 + q_len).min(inner.right().saturating_sub(1));
                     frame.set_cursor_position((cx, inner.y));
                 }
@@ -986,14 +986,53 @@ mod tests {
 
         state.dispatch(Command::SplitPane {
             axis: SplitAxis::Vertical,
-            path: Some(PathBuf::from("file2.rs")),
+            path: None,
         });
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        // Sync viewport
+        crate::sync_viewport(&mut state, Rect::new(0, 0, 80, 20));
+
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 20);
+
+
+        // left pane border inactive
+        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.gutter_fg);
+        // right pane border active
+        assert_eq!(buffer.cell((40, 0)).unwrap().fg, theme.normal_accent);
+
         let l0 = get_line(&buffer, 0);
+        let l0_chars: Vec<char> = l0.chars().collect();
+        let left_slice: String = l0_chars[0..40].iter().collect();
+        let right_slice: String = l0_chars[40..80].iter().collect();
         assert!(
-            l0.contains(" file1.rs ") || l0.contains(" file2.rs "),
-            "Expected title for file1.rs or file2.rs"
+            left_slice.contains(" file1.rs "),
+            "Expected title for file1.rs in left pane"
+        );
+        assert!(
+            right_slice.contains(" file1.rs "),
+            "Expected title for file1.rs in right pane"
+        );
+
+        // Both panes show the LIVE text because they share the same buffer.
+        // We will make them share the same buffer by passing None for path.
+        
+        state.dispatch(Command::EnterInsertMode(vix_core::InsertPosition::BeforeCursor));
+        for c in "LIVE ".chars() {
+            state.dispatch(Command::InsertChar(c));
+        }
+
+        let (buffer2, _) = render_to_buffer_and_cursor(&state, 80, 20);
+        assert_eq!(buffer2.cell((40, 0)).unwrap().fg, theme.insert_accent);
+
+        let l2 = get_line(&buffer2, 1);
+        let l2_chars: Vec<char> = l2.chars().collect();
+        let left_slice: String = l2_chars[0..40].iter().collect();
+        let right_slice: String = l2_chars[40..80].iter().collect();
+        assert!(left_slice.contains("LIVE "), "Expected LIVE in left slice");
+        assert!(
+            right_slice.contains("LIVE "),
+            "Expected LIVE in right slice"
         );
     }
 
@@ -1012,22 +1051,68 @@ mod tests {
     #[test]
     fn renders_fuzzy_picker_modal_with_query_highlights_and_handles_tiny_terminal() {
         use vix_core::picker::PickerKind;
-        let buf1 = VixBuffer::from_text("file1", Some(PathBuf::from("file1.rs")));
+        let buf1 = VixBuffer::from_text("fn main() {}", Some(PathBuf::from("main.rs")));
         let config = Config::default();
         let mut state = AppState::from_buffers(vec![buf1], &config);
 
         state.dispatch(Command::OpenPicker(PickerKind::Buffers));
-        state.dispatch(Command::PickerPushChar('f'));
+        for c in "main".chars() {
+            state.dispatch(Command::PickerPushChar(c));
+        }
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
-        let mut found = false;
+        let theme = Theme::default();
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 80, 24);
+
+        let mut found_title = false;
+        let mut found_prompt = false;
+        let mut found_item = false;
+
         for i in 0..24 {
-            if get_line(&buffer, i).contains(" Buffers (1/1) ") {
-                found = true;
-                break;
+            let l = get_line(&buffer, i);
+            if l.contains(" Buffers (1/1) ") {
+                found_title = true;
+            }
+            if l.contains("> main") {
+                found_prompt = true;
+            }
+            if l.contains("main.rs") && i == 7 {
+                found_item = true;
+                // find selected row
+                
+                let mut found_selection_bg = false;
+                for col in 10..70 {
+                    if buffer.cell((col, i)).unwrap().bg == theme.selection_bg {
+                        found_selection_bg = true;
+                    }
+                }
+                assert!(found_selection_bg, "Expected selection bg in item line");
+
+                // matched character fg
+                let mut found_match_highlight = false;
+                for col in 10..70 {
+                    let cell = buffer.cell((col, i)).unwrap();
+                    if cell.fg == theme.command_accent && cell.modifier.contains(Modifier::BOLD) {
+                        found_match_highlight = true;
+                        break;
+                    }
+                }
+                assert!(
+                    found_match_highlight,
+                    "Expected highlighted match character"
+                );
             }
         }
-        assert!(found, "Expected Buffers modal title");
+        assert!(found_title, "Expected Buffers modal title");
+        assert!(found_prompt, "Expected prompt line");
+        assert!(found_item, "Expected item line");
+
+        // modal width 60, x 10, inner x 11, prompt "> main" width 6, cursor x 11 + 2 + 4 = 17
+        assert_eq!(cursor, Some((17, 5)));
+
+        // Push wide char
+        state.dispatch(Command::PickerPushChar('界'));
+        let (_, cursor2) = render_to_buffer_and_cursor(&state, 80, 24);
+        assert_eq!(cursor2.unwrap().0, cursor.unwrap().0 + 2); // 17 + 2 = 19
 
         let (tiny_buf, _) = render_to_buffer_and_cursor(&state, 10, 4);
         assert_eq!(tiny_buf.area.width, 10);
