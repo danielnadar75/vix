@@ -1,12 +1,24 @@
 pub const HELP_TOPICS: &[&str] = &[
-    "buffers", "commands", "config", "editing", "modes", "motions", "options", "picker",
-    "registers", "relativenumber", "rnu", "search", "splits", "substitute", "visual", "vixrc",
+    "buffers",
+    "commands",
+    "config",
+    "editing",
+    "modes",
+    "motions",
+    "options",
+    "picker",
+    "registers",
+    "relativenumber",
+    "rnu",
+    "search",
+    "splits",
+    "substitute",
+    "visual",
+    "vixrc",
     "windows",
 ];
 
-pub const HELP_TEXT: &str = r#"
-*vix-help*
-
+pub const HELP_TEXT: &str = r#"*vix-help*
 Welcome to Vix!
 
 *modes*
@@ -54,7 +66,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
             return Some(i);
         }
     }
-    
+
     // Alias resolution
     let alias = match topic.as_str() {
         "set" => "options",
@@ -67,7 +79,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "ff" | "fb" | "fuzzy" => "picker",
         _ => "",
     };
-    
+
     if !alias.is_empty() {
         let alias_target = format!("*{}*", alias);
         for (i, line) in HELP_TEXT.lines().enumerate() {
@@ -76,7 +88,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
             }
         }
     }
-    
+
     // Substring fallback
     for (i, line) in HELP_TEXT.lines().enumerate() {
         if line.to_lowercase().contains(&topic) {
@@ -94,14 +106,45 @@ mod tests {
     #[test]
     fn test_help_topics() {
         assert_eq!(HELP_TOPICS.len(), 17);
-        assert_eq!(HELP_TOPICS[0], "buffers");
+        for topic in HELP_TOPICS {
+            assert!(
+                find_help_topic_line(topic).is_some(),
+                "Topic missing from HELP_TEXT: {}",
+                topic
+            );
+        }
     }
 
     #[test]
     fn test_find_help_topic_line() {
-        assert!(find_help_topic_line("options").is_some());
-        assert!(find_help_topic_line("xyz_nonexistent").is_none());
-        assert!(find_help_topic_line("set").is_some());
-        assert!(find_help_topic_line("vsp").is_some());
+        let aliases = [
+            "set",
+            "relative",
+            "vsp",
+            "sp",
+            "split",
+            "ctrl-w",
+            "block",
+            "ctrl-v",
+            "clipboard",
+            "osc52",
+            "s",
+            "%s",
+            "leader",
+            "ff",
+            "fb",
+            "fuzzy",
+        ];
+        for alias in aliases {
+            assert!(
+                find_help_topic_line(alias).is_some(),
+                "Alias missing: {}",
+                alias
+            );
+        }
+
+        assert!(find_help_topic_line("indent").is_some());
+        assert_eq!(find_help_topic_line(""), Some(0));
+        assert_eq!(find_help_topic_line("zzz_nonexistent_topic"), None);
     }
 }

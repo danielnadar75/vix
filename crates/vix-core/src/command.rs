@@ -1078,7 +1078,13 @@ mod help_tests {
     fn test_help_ex_command_parsing() {
         assert_eq!(parse_ex_command("h"), Ok(ExCommand::Help(None)));
         assert_eq!(parse_ex_command("help"), Ok(ExCommand::Help(None)));
-        assert_eq!(parse_ex_command("h rnu"), Ok(ExCommand::Help(Some("rnu".to_string()))));
-        assert_eq!(parse_ex_command("help   options  "), Ok(ExCommand::Help(Some("options".to_string()))));
+        assert_eq!(
+            parse_ex_command("h rnu"),
+            Ok(ExCommand::Help(Some("rnu".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("help   options  "),
+            Ok(ExCommand::Help(Some("options".to_string())))
+        );
     }
 }

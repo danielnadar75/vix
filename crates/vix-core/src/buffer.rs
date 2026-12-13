@@ -703,9 +703,10 @@ mod virtual_tests {
 
     #[test]
     fn test_virtual_buffer() {
-        let buf = Buffer::from_read_only_virtual("hello", "virt_name");
+        let mut buf = Buffer::from_read_only_virtual("hello", "virt_name");
         assert!(buf.is_virtual());
         assert!(buf.is_read_only());
         assert_eq!(buf.display_name(), "virt_name");
+        assert!(matches!(buf.save(None), Err(BufferError::NoFileName)));
     }
 }
