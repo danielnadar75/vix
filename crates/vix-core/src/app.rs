@@ -644,6 +644,7 @@ impl AppState {
             | Command::DeleteCharForward
             | Command::DeleteCharUnderCursor { .. }
             | Command::Paste { .. }
+            | Command::PasteText(_)
             | Command::ToggleCase { .. }
             | Command::ReplaceChar { .. }
             | Command::JoinLines { .. }
@@ -716,6 +717,7 @@ impl AppState {
                 }
                 Command::DeleteCharUnderCursor { .. }
                 | Command::Paste { .. }
+                | Command::PasteText(_)
                 | Command::ToggleCase { .. }
                 | Command::ReplaceChar { .. }
                 | Command::JoinLines { .. } => {
@@ -746,6 +748,7 @@ impl AppState {
             | Command::DeleteCharUnderCursor { .. }
             | Command::ApplyOperator { .. }
             | Command::Paste { .. }
+            | Command::PasteText(_)
             | Command::ToggleCase { .. }
             | Command::ReplaceChar { .. }
             | Command::JoinLines { .. }
@@ -1484,6 +1487,94 @@ impl AppState {
                 register,
             } => {
                 self.apply_paste(before, count, register);
+            }
+            Command::PasteText(ref text) => {
+                use unicode_segmentation::UnicodeSegmentation;
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                if !normalized.is_empty() {
+                    match self.mode {
+                        Mode::Insert => {
+                            self.block_insert = None;
+                            let char_idx =
+                                self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                            let op = EditOp::Insert {
+                                char_idx,
+                                text: normalized.clone(),
+                            };
+                            let before_cursor = self.cursor.clone();
+                            self.buffer.apply_edit(&op);
+                            self.history.record_op(op, before_cursor, self.cursor.clone());
+                            if let Some(ref mut rec) = self.recording_insert {
+                                rec.insert_ops.push(command.clone());
+                            }
+                            if normalized.contains('\n') {
+                                let newline_count =
+                                    normalized.chars().filter(|&c| c == '\n').count();
+                                let last_segment = normalized.split('\n').next_back().unwrap_or("");
+                                self.cursor.line += newline_count;
+                                self.cursor.col = last_segment.graphemes(true).count();
+                            } else {
+                                self.cursor.col += normalized.graphemes(true).count();
+                            }
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                        }
+                        Mode::Normal => {
+                            self.history.begin_group(self.cursor.clone());
+                            let char_idx =
+                                self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                            let op = EditOp::Insert {
+                                char_idx,
+                                text: normalized.clone(),
+                            };
+                            let before_cursor = self.cursor.clone();
+                            self.buffer.apply_edit(&op);
+                            self.history.record_op(op, before_cursor, self.cursor.clone());
+                            if normalized.contains('\n') {
+                                let newline_count =
+                                    normalized.chars().filter(|&c| c == '\n').count();
+                                let last_segment = normalized.split('\n').next_back().unwrap_or("");
+                                self.cursor.line += newline_count;
+                                self.cursor.col = last_segment.graphemes(true).count();
+                            } else {
+                                self.cursor.col += normalized.graphemes(true).count();
+                            }
+                            self.history.commit_group(self.cursor.clone());
+                            let max_col = self.max_col_for_mode(self.cursor.line);
+                            if self.cursor.col > max_col {
+                                self.cursor.col = max_col;
+                            }
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                        }
+                        Mode::Command => {
+                            self.completion = None;
+                            for c in normalized.split('\n').next().unwrap_or("").chars() {
+                                self.command_prompt.push_char(c);
+                            }
+                        }
+                        Mode::Search => {
+                            for c in normalized.chars() {
+                                if c == '\n' {
+                                    continue;
+                                }
+                                self.search_prompt.push_char(c);
+                            }
+                            self.refresh_search_preview();
+                        }
+                        Mode::Picker => {
+                            if let Some(picker) = &mut self.picker {
+                                for c in normalized.chars() {
+                                    if c == '\n' {
+                                        continue;
+                                    }
+                                    picker.push_char(c);
+                                }
+                            }
+                        }
+                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
+                    }
+                }
             }
             Command::EnterVisual(kind) => {
                 if self.mode == Mode::VisualBlock && matches!(kind, VisualKind::Block) {
@@ -7734,5 +7825,76 @@ mod task4_workspace_tests {
                 || input.contains("relativenumber")
                 || input.contains("rnu")
         );
+    }
+
+    #[test]
+    fn paste_text_handles_all_modes_and_newlines() {
+        let mut app = setup_app("   line1\n   line2");
+        app.cursor.line = 0;
+        app.cursor.col = 3;
+
+        // Mode::Insert
+        app.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        app.dispatch(Command::PasteText(
+            "leader = \" \"\r\nrelative_number = true\r\n".to_string(),
+        ));
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "   leader = \" \"\nrelative_number = true\nline1\n   line2"
+        );
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 0);
+        app.dispatch(Command::ExitInsertMode);
+
+        // One undo reverts entire Insert session
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "   line1\n   line2"
+        );
+
+        // Mode::Normal
+        app.cursor.line = 1;
+        app.cursor.col = 3;
+        app.dispatch(Command::PasteText("a\rb".to_string()));
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "   line1\n   a\nbline2"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "   line1\n   line2"
+        );
+
+        // Read-only guard
+        let mut help_app = setup_app("");
+        help_app.dispatch(Command::ExecuteExCommand("help".to_string()));
+        help_app.dispatch(Command::PasteText("foo".to_string()));
+        assert_eq!(
+            help_app.message.as_ref().unwrap().text,
+            "E21: Cannot make changes, buffer is read-only"
+        );
+
+        // Mode::Command
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::PasteText("foo\nbar".to_string()));
+        assert_eq!(app.command_prompt.input(), "foo");
+        app.dispatch(Command::CancelCommandMode);
+
+        // Mode::Search
+        app.dispatch(Command::EnterSearch(
+            crate::search::SearchDirection::Forward,
+        ));
+        app.dispatch(Command::PasteText("foo\nbar".to_string()));
+        assert_eq!(app.search_prompt.input(), "foobar");
+        app.dispatch(Command::CancelSearch);
+
+        // Mode::Picker
+        app.open_file_picker_in(std::path::Path::new("."));
+        app.dispatch(Command::PasteText("foo\nbar".to_string()));
+        assert_eq!(app.picker.as_ref().unwrap().query(), "foobar");
     }
 }
