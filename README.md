@@ -2,7 +2,26 @@
 
 A scratch-built Rust Vim-native TUI for the AI era. `vix` leverages the native Ghostty/Kitty Keyboard Protocol, features zero plugin sprawl, and uses a decoupled `vix-core` `serde` `Command` bus designed for future human–AI parity.
 
-## Quick Start
+## Quick Start / Installation
+
+```bash
+# Install directly from GitHub via Cargo (macOS & Linux)
+cargo install --git https://github.com/danielnadar75/vix.git vix
+```
+
+### Build from Source & Install Man Page
+
+```bash
+git clone https://github.com/danielnadar75/vix.git
+cd vix
+cargo install --path crates/vix
+
+# Optional: install man page (macOS & Linux)
+sudo mkdir -p /usr/local/share/man/man1
+sudo cp man/vix.1 /usr/local/share/man/man1/vix.1
+```
+
+### Local Development
 
 ```bash
 cargo build --release

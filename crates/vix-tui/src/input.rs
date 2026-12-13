@@ -4,6 +4,7 @@ use vix_core::{KeyCode, KeyEvent, Modifiers};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiInput {
     Key(KeyEvent),
+    Paste(String),
     Resize { width: u16, height: u16 },
 }
 
@@ -49,6 +50,7 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
             Some(TuiInput::Key(KeyEvent::new(code, modifiers)))
         }
         Event::Resize(width, height) => Some(TuiInput::Resize { width, height }),
+        Event::Paste(text) => Some(TuiInput::Paste(text)),
         _ => None,
     }
 }
@@ -133,6 +135,15 @@ mod tests {
                 KeyModifiers::empty()
             ))),
             Some(TuiInput::Key(KeyEvent::plain(KeyCode::BackTab)))
+        );
+    }
+
+    #[test]
+    fn input_adapter_accepts_paste_event() {
+        let paste_text = "leader = \" \"\r\nrelative_number = true".to_string();
+        assert_eq!(
+            map_crossterm_event(Event::Paste(paste_text.clone())),
+            Some(TuiInput::Paste(paste_text))
         );
     }
 }

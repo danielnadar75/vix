@@ -1,6 +1,9 @@
 use crossterm::{
     cursor::{SetCursorStyle, Show},
-    event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags},
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    },
     execute, queue,
     terminal::{
         BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
@@ -28,6 +31,7 @@ fn restore_terminal() {
     }
     let _ = execute!(
         stdout,
+        DisableBracketedPaste,
         SetCursorStyle::DefaultUserShape,
         Show,
         LeaveAlternateScreen
@@ -45,7 +49,7 @@ impl TerminalGuard {
         GUARD_ACTIVE.store(true, Ordering::SeqCst);
         let mut stdout = io::stdout();
         enable_raw_mode()?;
-        execute!(stdout, EnterAlternateScreen)?;
+        execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
 
         let kitty_enabled = supports_keyboard_enhancement().unwrap_or(false);
         if kitty_enabled {
