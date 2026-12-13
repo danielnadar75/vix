@@ -2611,6 +2611,9 @@ impl AppState {
             return;
         }
         if let Some(reg) = self.registers.read(register).cloned() {
+            if reg.text.is_empty() {
+                return;
+            }
             if reg.blockwise {
                 let before_cursor = self.cursor.clone();
                 self.history.begin_group(before_cursor.clone());
@@ -2660,6 +2663,10 @@ impl AppState {
                     let target_line = self.cursor.line + i;
                     let line_len = self.buffer.line_grapheme_count(target_line);
                     let row = &multiplied_rows[i];
+
+                    if row.is_empty() {
+                        continue;
+                    }
 
                     let mut text_to_insert = String::new();
 
@@ -6200,5 +6207,68 @@ mod task4_prompt_tests {
             count: 1,
         });
         assert!(app.block_insert.is_none());
+    }
+
+    #[test]
+    fn test_ragged_blockwise_paste_no_trailing_spaces() {
+        let mut app = setup_app("123\n1\n123");
+        // yank blockwise cols 1-2 on lines 0-1
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+
+        // Go to line 2, col 3
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Right,
+            count: 2,
+        }); // now at col 3, end of "123"
+
+        // Paste after cursor
+        app.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: None,
+        });
+
+        let content = app.buffer.slice_chars(0, app.buffer.len_chars());
+        // line 2 was "123", we pasted after col 2 (so at col 3).
+        // block is "23" and "" (since line 1 was just "1", col 1-2 is out of bounds/empty).
+        // Paste blockwise on line 2 (and 3 which is out of bounds, so it gets appended).
+        // Wait, line 2 gets "23" appended -> "12323".
+        // Line 3 gets "" appended -> it should NOT have trailing spaces!
+
+        // Let's just assert that there are no trailing spaces on the newly created line.
+        assert!(!content.contains("   "));
+
+        let mut app2 = setup_app("123\n123\n\n123");
+        app2.registers.write_blockwise(None, "abc\n");
+        app2.cursor.line = 2; // empty line
+        app2.cursor.col = 0;
+        app2.apply_paste(false, 1, None);
+
+        let content2 = app2.buffer.slice_chars(0, app2.buffer.len_chars());
+        let lines: Vec<&str> = content2.split('\n').collect();
+        assert_eq!(lines[2], "abc");
+        assert_eq!(lines[3], "123"); // empty row pasted does not inject spaces or modify the next line unnecessarilly
     }
 }
