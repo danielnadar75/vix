@@ -1,9 +1,9 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::unnecessary_map_or)]
+use crate::layout_tree::DocId;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use crate::layout_tree::DocId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PickerKind {
@@ -61,7 +61,7 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
         let mut score = -(cand_len as i32);
         let mut prev_ci = None;
         for (ci, &c) in cand_chars.iter().enumerate() {
-            if qi < query_len && c.to_lowercase().next() == query_chars[qi].to_lowercase().next() {
+            if qi < query_len && c.to_lowercase().eq(query_chars[qi].to_lowercase()) {
                 indices.push(ci);
                 score += char_bonus(&cand_chars, ci);
                 if prev_ci.map_or(false, |p| p + 1 == ci) {
@@ -69,6 +69,9 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
                 }
                 prev_ci = Some(ci);
                 qi += 1;
+                if qi == query_len {
+                    break;
+                }
             }
         }
         if qi == query_len {
@@ -81,15 +84,20 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let mut dp = vec![vec![None; cand_len]; query_len];
 
     for ci in 0..cand_len {
-        if cand_chars[ci].to_lowercase().next() == query_chars[0].to_lowercase().next() {
+        if cand_chars[ci]
+            .to_lowercase()
+            .eq(query_chars[0].to_lowercase())
+        {
             dp[0][ci] = Some((char_bonus(&cand_chars, ci), None));
         }
     }
 
     for qi in 1..query_len {
-        let q_char = query_chars[qi].to_lowercase().next();
         for ci in qi..cand_len {
-            if cand_chars[ci].to_lowercase().next() == q_char {
+            if cand_chars[ci]
+                .to_lowercase()
+                .eq(query_chars[qi].to_lowercase())
+            {
                 let mut best_score = i32::MIN;
                 let mut best_prev = None;
 
@@ -119,7 +127,10 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
 
     let mut best_final_score = i32::MIN;
     let mut best_final_ci = None;
-    for (idx, &item) in dp[query_len - 1][(query_len - 1)..cand_len].iter().enumerate() {
+    for (idx, &item) in dp[query_len - 1][(query_len - 1)..cand_len]
+        .iter()
+        .enumerate()
+    {
         let ci = idx + (query_len - 1);
         if let Some((score, _)) = item {
             if score > best_final_score {
@@ -159,7 +170,12 @@ pub fn collect_project_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
         }
 
         if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
+            let mut valid_entries: Vec<_> = entries.flatten().collect();
+            valid_entries.sort_by_key(|a| a.file_name());
+
+            let mut dirs_to_push = Vec::new();
+
+            for entry in valid_entries {
                 if files.len() >= max_files {
                     break;
                 }
@@ -180,13 +196,17 @@ pub fn collect_project_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
                         {
                             continue;
                         }
-                        stack.push(path);
+                        dirs_to_push.push(path);
                     } else if ft.is_file() {
                         if let Ok(rel) = path.strip_prefix(root) {
                             files.push(rel.to_path_buf());
                         }
                     }
                 }
+            }
+
+            for d in dirs_to_push.into_iter().rev() {
+                stack.push(d);
             }
         }
     }
