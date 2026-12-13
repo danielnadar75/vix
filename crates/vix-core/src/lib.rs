@@ -21,6 +21,9 @@ pub use command::{
 pub use config::{Config, ConfigError};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
+pub use motion::{
+    line_last_non_blank_col, paragraph_backward, paragraph_forward, word_under_cursor,
+};
 pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;

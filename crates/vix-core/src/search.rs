@@ -35,14 +35,26 @@ pub struct SearchState {
     pub current_match: Option<usize>,
     pub highlighted: bool,
     pub pre_search_cursor: Cursor,
+    pub whole_word: bool,
 }
 
 impl SearchState {
     #[must_use]
     pub fn find_all(buffer: &Buffer, pattern: &str) -> Vec<SearchMatch> {
+        Self::find_all_with_options(buffer, pattern, false)
+    }
+
+    #[must_use]
+    pub fn find_all_with_options(
+        buffer: &Buffer,
+        pattern: &str,
+        whole_word: bool,
+    ) -> Vec<SearchMatch> {
         if pattern.is_empty() {
             return Vec::new();
         }
+
+        let is_word_grapheme = |g: &str| g.chars().any(|c| c.is_alphanumeric() || c == '_');
 
         let mut matches = Vec::new();
         for line_idx in 0..buffer.line_count() {
@@ -51,6 +63,7 @@ impl SearchState {
                 continue;
             }
 
+            let line_graphemes: Vec<&str> = line.graphemes(true).collect();
             let mut grapheme_offsets: Vec<usize> =
                 line.grapheme_indices(true).map(|(idx, _)| idx).collect();
             grapheme_offsets.push(line.len());
@@ -66,6 +79,22 @@ impl SearchState {
                     Err(c) => c,
                 };
                 let end_col = end_col.max(start_col + 1);
+
+                if whole_word {
+                    if start_col > 0
+                        && line_graphemes
+                            .get(start_col - 1)
+                            .is_some_and(|g| is_word_grapheme(g))
+                    {
+                        continue;
+                    }
+                    if line_graphemes
+                        .get(end_col)
+                        .is_some_and(|g| is_word_grapheme(g))
+                    {
+                        continue;
+                    }
+                }
 
                 matches.push(SearchMatch {
                     line: line_idx,
@@ -90,7 +119,17 @@ impl SearchState {
     }
 
     pub fn update_matches(&mut self, buffer: &Buffer, pattern: &str) {
-        self.matches = Self::find_all(buffer, pattern);
+        self.update_matches_with_options(buffer, pattern, false);
+    }
+
+    pub fn update_matches_with_options(
+        &mut self,
+        buffer: &Buffer,
+        pattern: &str,
+        whole_word: bool,
+    ) {
+        self.whole_word = whole_word;
+        self.matches = Self::find_all_with_options(buffer, pattern, whole_word);
         self.clamp_current_match();
     }
 
@@ -100,7 +139,7 @@ impl SearchState {
             self.current_match = None;
             return;
         }
-        self.matches = Self::find_all(buffer, &self.query);
+        self.matches = Self::find_all_with_options(buffer, &self.query, self.whole_word);
         self.clamp_current_match();
     }
 
@@ -374,5 +413,54 @@ mod tests {
         search.recompute_confirmed(&buffer);
         assert!(search.matches.is_empty());
         assert_eq!(search.current_match, None);
+    }
+
+    #[test]
+    fn find_all_with_options_whole_word_matches_and_excludes_subwords() {
+        let buffer = Buffer::from_text("id next_id valid id, (id) id_end id", None);
+        // Substring finds 7 occurrences:
+        // "id" at 0..2, "next_id" at 8..10, "valid" at 14..16, "id," at 17..19, "(id)" at 23..25, "id_end" at 26..28, "id" at 33..35
+        // Wait, let's verify indices:
+        // "id " (0..2)
+        // "next_id " (8..10)
+        // "valid " (14..16)
+        // "id, " (17..19)
+        // "(id) " (23..25)
+        // "id_end " (26..28)
+        // "id" (33..35)
+        let substring_matches = SearchState::find_all_with_options(&buffer, "id", false);
+        assert_eq!(substring_matches.len(), 7);
+
+        // Whole-word matches:
+        // "id", "id,", "(id)", and trailing "id".
+        // Excludes: "next_id" (preceded by '_'), "valid" (preceded by 'l'), "id_end" (followed by '_')
+        let whole_matches = SearchState::find_all_with_options(&buffer, "id", true);
+        assert_eq!(whole_matches.len(), 4);
+        assert_eq!(whole_matches[0].start_col, 0);
+        assert_eq!(whole_matches[0].end_col, 2);
+        assert_eq!(whole_matches[1].start_col, 17);
+        assert_eq!(whole_matches[1].end_col, 19);
+        assert_eq!(whole_matches[2].start_col, 22);
+        assert_eq!(whole_matches[2].end_col, 24);
+        assert_eq!(whole_matches[3].start_col, 33);
+        assert_eq!(whole_matches[3].end_col, 35);
+    }
+
+    #[test]
+    fn update_matches_with_options_and_recompute_confirmed_track_whole_word() {
+        let buffer = Buffer::from_text("id next_id id", None);
+        let mut search = SearchState::default();
+        search.update_matches_with_options(&buffer, "id", true);
+        assert!(search.whole_word);
+        assert_eq!(search.matches.len(), 2);
+
+        search.highlighted = true;
+        search.query = "id".to_string();
+        search.recompute_confirmed(&buffer);
+        assert_eq!(search.matches.len(), 2);
+
+        search.update_matches(&buffer, "id");
+        assert!(!search.whole_word);
+        assert_eq!(search.matches.len(), 3);
     }
 }

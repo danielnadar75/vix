@@ -585,6 +585,109 @@ pub fn resolve_text_object(
     }
 }
 
+pub fn paragraph_backward(buffer: &Buffer, line: usize, count: usize) -> (usize, usize) {
+    if buffer.line_count() == 0 {
+        return (0, 0);
+    }
+    let mut current_line = line.min(buffer.line_count() - 1);
+    let is_blank = |l: usize| buffer.line_str(l).trim().is_empty();
+
+    for _ in 0..count.max(1) {
+        if current_line == 0 {
+            break;
+        }
+        // Step upward skipping any blank lines
+        while current_line > 0 && is_blank(current_line) {
+            current_line -= 1;
+        }
+        // Then skip non-blank lines until landing on a blank line (or line 0)
+        while current_line > 0 && !is_blank(current_line) {
+            current_line -= 1;
+        }
+    }
+    (current_line, 0)
+}
+
+pub fn paragraph_forward(buffer: &Buffer, line: usize, count: usize) -> (usize, usize) {
+    let line_count = buffer.line_count();
+    if line_count == 0 {
+        return (0, 0);
+    }
+    let last_line = line_count - 1;
+    let mut current_line = line.min(last_line);
+    let is_blank = |l: usize| buffer.line_str(l).trim().is_empty();
+
+    for _ in 0..count.max(1) {
+        if current_line >= last_line {
+            break;
+        }
+        // Step downward skipping any blank lines
+        while current_line < last_line && is_blank(current_line) {
+            current_line += 1;
+        }
+        // Then skip non-blank lines until landing on a blank line (or last_line)
+        while current_line < last_line && !is_blank(current_line) {
+            current_line += 1;
+        }
+    }
+    (current_line, 0)
+}
+
+pub fn line_last_non_blank_col(buffer: &Buffer, line: usize) -> usize {
+    if line >= buffer.line_count() {
+        return 0;
+    }
+    let line_str = buffer.line_str(line);
+    let mut last_non_blank = None;
+    for (idx, g) in line_str.graphemes(true).enumerate() {
+        if !g.chars().all(|c| c.is_whitespace()) {
+            last_non_blank = Some(idx);
+        }
+    }
+    last_non_blank.unwrap_or(0)
+}
+
+pub fn word_under_cursor(buffer: &Buffer, line: usize, col: usize) -> Option<String> {
+    if line >= buffer.line_count() {
+        return None;
+    }
+    let line_str = buffer.line_str(line);
+    let graphemes: Vec<&str> = line_str.graphemes(true).collect();
+    if graphemes.is_empty() {
+        return None;
+    }
+
+    let is_word_g = |g: &str| {
+        g.chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+
+    if col < graphemes.len() && is_word_g(graphemes[col]) {
+        let mut start = col;
+        while start > 0 && is_word_g(graphemes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < graphemes.len() && is_word_g(graphemes[end]) {
+            end += 1;
+        }
+        return Some(graphemes[start..end].concat());
+    }
+
+    let scan_start = col.min(graphemes.len());
+    let first_word_idx = graphemes[scan_start..]
+        .iter()
+        .position(|g| is_word_g(g))
+        .map(|rel| scan_start + rel)?;
+
+    let mut end = first_word_idx + 1;
+    while end < graphemes.len() && is_word_g(graphemes[end]) {
+        end += 1;
+    }
+    Some(graphemes[first_word_idx..end].concat())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +887,89 @@ mod tests {
             resolve_text_object(&buf4, 0, 0, TextObjectScope::Inner, TextObjectKind::Paren),
             None
         );
+    }
+
+    #[test]
+    fn paragraph_backward_and_forward_handle_blank_lines_counts_and_clamping() {
+        let text = "\
+line 0
+line 1
+
+line 3
+line 4
+
+
+line 7
+line 8";
+        let buf = make_buffer(text);
+
+        // Forward {}:
+        // From line 4, count 1 -> blank line 5
+        assert_eq!(paragraph_forward(&buf, 4, 1), (5, 0));
+        // From line 4, count 2 -> skips blank line 6, goes through lines 7, 8 to EOF
+        assert_eq!(paragraph_forward(&buf, 4, 2), (8, 0));
+        // From blank line 5, count 1 -> skips blank line 6, goes through lines 7, 8 to EOF
+        assert_eq!(paragraph_forward(&buf, 5, 1), (8, 0));
+        // From EOF line 8, count 1 -> clamped to line 8
+        assert_eq!(paragraph_forward(&buf, 8, 1), (8, 0));
+        // From line 0, count 1 -> blank line 2
+        assert_eq!(paragraph_forward(&buf, 0, 1), (2, 0));
+        // From line 1, count 2 -> blank line 2, then blank line 5
+        assert_eq!(paragraph_forward(&buf, 1, 2), (5, 0));
+
+        // Backward {}:
+        // From line 4, count 1 -> blank line 2
+        assert_eq!(paragraph_backward(&buf, 4, 1), (2, 0));
+        // From line 4, count 2 -> goes through lines 1, 0 to BOF
+        assert_eq!(paragraph_backward(&buf, 4, 2), (0, 0));
+        // From blank line 6, count 1 -> skips blank line 5, goes through 4, 3, lands at blank line 2
+        assert_eq!(paragraph_backward(&buf, 6, 1), (2, 0));
+        // From BOF line 0, count 1 -> clamped to line 0
+        assert_eq!(paragraph_backward(&buf, 0, 1), (0, 0));
+
+        // Buffer with only blank lines
+        let blank_buf = make_buffer("\n\n\n");
+        assert_eq!(paragraph_forward(&blank_buf, 0, 1), (2, 0));
+        assert_eq!(paragraph_backward(&blank_buf, 2, 1), (0, 0));
+    }
+
+    #[test]
+    fn line_last_non_blank_col_handles_trailing_whitespace_and_blank_lines() {
+        let text = "hello world   \n   \n\tabc  def  \n\n";
+        let buf = make_buffer(text);
+
+        // Line 0: "hello world   " -> last non-blank 'd' at col 10
+        assert_eq!(line_last_non_blank_col(&buf, 0), 10);
+        // Line 1: "   " -> blank line returns 0
+        assert_eq!(line_last_non_blank_col(&buf, 1), 0);
+        // Line 2: "\tabc  def  " -> last non-blank 'f' at col 8
+        assert_eq!(line_last_non_blank_col(&buf, 2), 8);
+        // Line 3: "" -> 0
+        assert_eq!(line_last_non_blank_col(&buf, 3), 0);
+        // Line out of bounds
+        assert_eq!(line_last_non_blank_col(&buf, 99), 0);
+    }
+
+    #[test]
+    fn word_under_cursor_on_word_scanning_forward_and_none() {
+        let buf = make_buffer("  let my_var = 42;\n   (foo_bar)\n   \n");
+
+        // Cursor on word
+        assert_eq!(word_under_cursor(&buf, 0, 6), Some("my_var".to_string()));
+        assert_eq!(word_under_cursor(&buf, 0, 2), Some("let".to_string()));
+        assert_eq!(word_under_cursor(&buf, 0, 15), Some("42".to_string()));
+
+        // Cursor before word scanning forward
+        // Col 0 is ' ' -> scans forward to 'let'
+        assert_eq!(word_under_cursor(&buf, 0, 0), Some("let".to_string()));
+        // Col 5 is ' ' -> scans forward to 'my_var'
+        assert_eq!(word_under_cursor(&buf, 0, 5), Some("my_var".to_string()));
+        // Col 3 on line 1 is '(' -> scans forward to 'foo_bar'
+        assert_eq!(word_under_cursor(&buf, 1, 3), Some("foo_bar".to_string()));
+
+        // No word forward on line
+        assert_eq!(word_under_cursor(&buf, 0, 17), None); // at ';'
+        assert_eq!(word_under_cursor(&buf, 2, 0), None); // blank line
+        assert_eq!(word_under_cursor(&buf, 99, 0), None); // out of bounds line
     }
 }
