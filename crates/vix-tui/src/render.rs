@@ -5,7 +5,6 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
-use unicode_width::UnicodeWidthStr;
 use vix_core::{AppState, MessageKind, Mode};
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
@@ -29,11 +28,27 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             if layout.gutter.width > 0 {
                 let gutter_rect = Rect::new(layout.gutter.x, y, layout.gutter.width, 1);
                 if line_idx < line_count {
-                    let gutter_text = format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
-                    frame.render_widget(
-                        Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
-                        gutter_rect,
-                    );
+                    if state.relative_number {
+                        if line_idx == state.cursor.line {
+                            let gutter_text = format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
+                            frame.render_widget(
+                                Paragraph::new(gutter_text).style(Style::default().fg(theme.normal_accent).add_modifier(Modifier::BOLD)),
+                                gutter_rect,
+                            );
+                        } else {
+                            let gutter_text = format!(" {:>w$} │ ", line_idx.abs_diff(state.cursor.line), w = layout.gutter_digits);
+                            frame.render_widget(
+                                Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
+                                gutter_rect,
+                            );
+                        }
+                    } else {
+                        let gutter_text = format!(" {:>w$} │ ", line_idx + 1, w = layout.gutter_digits);
+                        frame.render_widget(
+                            Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
+                            gutter_rect,
+                        );
+                    }
                 } else {
                     frame.render_widget(
                         Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)),
@@ -55,6 +70,54 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
             }
         }
+    }
+
+
+    if state.show_welcome() && layout.text.width >= 28 && layout.text.height >= 7 {
+        let welcome_lines = vec![
+            Line::from(vec![Span::styled(format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")), Style::default().fg(theme.normal_accent).add_modifier(Modifier::BOLD))]),
+            Line::from(vec![Span::styled("A modern Vim-native editor built in Rust", Style::default().fg(theme.gutter_fg))]),
+            Line::from(vec![]),
+            Line::from(vec![
+                Span::styled("i          ", Style::default().fg(theme.normal_accent)),
+                Span::raw("Enter insert mode"),
+            ]),
+            Line::from(vec![
+                Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
+                Span::raw("Open or create a file"),
+            ]),
+            Line::from(vec![
+                Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
+                Span::raw("Toggle relative line numbers"),
+            ]),
+            Line::from(vec![
+                Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
+                Span::raw("Quit vix"),
+            ]),
+        ];
+        let h = welcome_lines.len() as u16;
+        let start_y = layout.text.y + (layout.text.height.saturating_sub(h)) / 2;
+        let start_x = layout.text.x + (layout.text.width.saturating_sub(40)) / 2;
+        
+        let welcome_rect = Rect::new(start_x, start_y, 40, h);
+        
+        frame.render_widget(
+            Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
+            Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1)
+        );
+        frame.render_widget(
+            Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
+            Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1)
+        );
+        
+        let hints = vec![
+            welcome_lines[3].clone(),
+            welcome_lines[4].clone(),
+            welcome_lines[5].clone(),
+            welcome_lines[6].clone(),
+        ];
+        let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 4);
+        frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
     }
 
     if layout.status.height > 0 {
@@ -164,17 +227,18 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
 
         Mode::Command => {
-            if layout.command.height > 0 {
-                let cmd_width = state.prompt_cursor_display_width() as u16;
-                let max_x = layout.command.width.saturating_sub(1);
-                let cx = (1 + cmd_width).min(max_x);
+            if layout.command.height > 0 && layout.command.width > 0 {
+                let cx = (1 + state.prompt_cursor_display_width())
+                    .min(layout.command.width.saturating_sub(1) as usize) as u16;
                 frame.set_cursor_position((layout.command.x + cx, layout.command.y));
             }
         }
         Mode::Search => {
-            let cx = (1 + UnicodeWidthStr::width(state.search.input.as_str()))
-                .min(layout.command.width.saturating_sub(1) as usize) as u16;
-            frame.set_cursor_position((layout.command.x + cx, layout.command.y));
+            if layout.command.height > 0 && layout.command.width > 0 {
+                let cx = (1 + state.prompt_cursor_display_width())
+                    .min(layout.command.width.saturating_sub(1) as usize) as u16;
+                frame.set_cursor_position((layout.command.x + cx, layout.command.y));
+            }
         }
     }
 }
@@ -521,5 +585,121 @@ mod tests {
         let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains("\"+y"));
+    }
+
+
+    #[test]
+    fn renders_visual_block_blue_border_pill_and_rectangular_highlight() {
+        let buf = VixBuffer::from_text("abcde\n12345\nVWXYZ", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.dispatch(Command::Move { dir: Direction::Right, count: 1 });
+        state.dispatch(Command::EnterVisual(vix_core::command::VisualKind::Block));
+        state.dispatch(Command::Move { dir: Direction::Right, count: 2 });
+        state.dispatch(Command::Move { dir: Direction::Down, count: 1 });
+
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+
+        // Check border and pill
+        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
+        let status_line = get_line(&buffer, 6);
+        assert!(status_line.contains(" V-BLOCK "));
+
+        let layout = compute_layout(
+            ratatui::layout::Rect::new(0, 0, 40, 8),
+            state.buffer.line_count(),
+        );
+
+        // highlight should be on col 1 to 3 for line 0 and 1.
+        for line in 0..2 {
+            assert_ne!(buffer.cell((layout.text.x, layout.text.y + line)).unwrap().bg, theme.selection_bg);
+            assert_eq!(buffer.cell((layout.text.x + 1, layout.text.y + line)).unwrap().bg, theme.selection_bg);
+            assert_eq!(buffer.cell((layout.text.x + 3, layout.text.y + line)).unwrap().bg, theme.selection_bg);
+            assert_ne!(buffer.cell((layout.text.x + 4, layout.text.y + line)).unwrap().bg, theme.selection_bg);
+        }
+        // Line 2 should have no highlight
+        assert_ne!(buffer.cell((layout.text.x + 1, layout.text.y + 2)).unwrap().bg, theme.selection_bg);
+    }
+
+    #[test]
+    fn renders_hybrid_relative_line_numbers_and_highlights_current_line() {
+        let buf = VixBuffer::from_text("L1\nL2\nL3\nL4\nL5", Some(PathBuf::from("test.rs")));
+        let mut config = Config::default();
+        config.relative_number = true;
+        let mut state = AppState::new(buf, &config);
+        state.dispatch(Command::Move { dir: Direction::Down, count: 2 }); // line 3 (index 2)
+
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 10);
+
+        let l1 = get_line(&buffer, 1);
+        let l2 = get_line(&buffer, 2);
+        let l3 = get_line(&buffer, 3);
+        let l4 = get_line(&buffer, 4);
+        let l5 = get_line(&buffer, 5);
+
+        assert!(l1.starts_with("│  2 │ L1"));
+        assert!(l2.starts_with("│  1 │ L2"));
+        assert!(l3.starts_with("│  3 │ L3"));
+        assert!(l4.starts_with("│  1 │ L4"));
+        assert!(l5.starts_with("│  2 │ L5"));
+    }
+
+    #[test]
+    fn renders_mid_line_prompt_cursor_for_command_and_search_with_unicode() {
+        let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.dispatch(Command::EnterCommandMode);
+        for c in "e 界b".chars() { state.dispatch(Command::CommandPushChar(c)); }
+        state.dispatch(Command::PromptMoveLeft);
+
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let layout = compute_layout(ratatui::layout::Rect::new(0, 0, 40, 8), state.buffer.line_count());
+        // "e 界" -> 1 + 2 + 2 = 5 -> x + 5
+        assert_eq!(cursor, Some((layout.command.x + 5, layout.command.y)));
+
+        state.dispatch(Command::SubmitCommandLine);
+        state.dispatch(Command::EnterSearch(vix_core::search::SearchDirection::Forward));
+        for c in "a界b".chars() { state.dispatch(Command::SearchPushChar(c)); }
+        state.dispatch(Command::PromptMoveLeft);
+        let (_, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        // "a界" -> 1 + 2 = 3 -> x + 1 (prompt '/') + 3 = x + 4
+        assert_eq!(cursor, Some((layout.command.x + 4, layout.command.y)));
+    }
+
+    #[test]
+    fn renders_vi_express_welcome_screen_on_empty_unnamed_startup_and_hides_on_edit_or_tiny_terminal() {
+        let buf = VixBuffer::empty();
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let screen = (0..16).map(|i| get_line(&buffer, i as u16)).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("Vi eXpress"));
+        assert!(screen.contains(":e <file>"));
+
+        let (small_buffer, _) = render_to_buffer_and_cursor(&state, 10, 5);
+        let small_screen = (0..5).map(|i| get_line(&small_buffer, i as u16)).collect::<Vec<_>>().join("\n");
+        assert!(!small_screen.contains("Vi eXpress"));
+
+        state.dispatch(Command::EnterInsertMode(vix_core::command::InsertPosition::BeforeCursor));
+        let (buffer_ins, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let screen_ins = (0..16).map(|i| get_line(&buffer_ins, i as u16)).collect::<Vec<_>>().join("\n");
+        assert!(!screen_ins.contains("Vi eXpress"));
+
+        state.dispatch(Command::ExitInsertMode);
+        let (buffer_norm, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let screen_norm = (0..16).map(|i| get_line(&buffer_norm, i as u16)).collect::<Vec<_>>().join("\n");
+        assert!(!screen_norm.contains("Vi eXpress"));
+
+        let buf2 = VixBuffer::from_text("", Some(PathBuf::from("empty.rs")));
+        let state2 = AppState::new(buf2, &config);
+        let (buffer_file, _) = render_to_buffer_and_cursor(&state2, 60, 16);
+        let screen_file = (0..16).map(|i| get_line(&buffer_file, i as u16)).collect::<Vec<_>>().join("\n");
+        assert!(!screen_file.contains("Vi eXpress"));
     }
 }
