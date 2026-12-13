@@ -1,0 +1,97 @@
+use crate::app::{Cursor, JumpList, LastVisual, Viewport};
+use crate::buffer::Buffer;
+use crate::history::History;
+use crate::layout_tree::{DocId, PaneId};
+use std::collections::HashMap;
+
+#[derive(Debug)]
+pub struct Document {
+    pub id: DocId,
+    pub buffer: Buffer,
+    pub history: History,
+    pub marks: HashMap<char, (usize, usize)>,
+    pub has_ever_edited: bool,
+    pub last_cursor: (usize, usize),
+}
+
+impl Document {
+    pub fn new(id: DocId, buffer: Buffer) -> Self {
+        Self {
+            id,
+            buffer,
+            history: History::new(),
+            marks: HashMap::new(),
+            has_ever_edited: false,
+            last_cursor: (0, 0),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Pane {
+    pub id: PaneId,
+    pub doc_id: DocId,
+    pub cursor: Cursor,
+    pub viewport: Viewport,
+    pub jump_list: JumpList,
+    pub visual_anchor: Option<(usize, usize)>,
+    pub last_visual: Option<LastVisual>,
+    pub last_visual_lines: Option<(usize, usize)>,
+}
+
+impl Pane {
+    pub fn new(id: PaneId, doc_id: DocId) -> Self {
+        Self {
+            id,
+            doc_id,
+            cursor: Cursor::default(),
+            viewport: Viewport::default(),
+            jump_list: JumpList::default(),
+            visual_anchor: None,
+            last_visual: None,
+            last_visual_lines: None,
+        }
+    }
+}
+
+pub struct BufferSummary {
+    pub id: DocId,
+    pub display_name: String,
+    pub is_dirty: bool,
+    pub is_active: bool,
+    pub is_read_only: bool,
+}
+
+pub struct PaneView<'a> {
+    pub id: PaneId,
+    pub doc_id: DocId,
+    pub buffer: &'a Buffer,
+    pub cursor: &'a Cursor,
+    pub viewport: &'a Viewport,
+    pub is_dirty: bool,
+    pub is_active: bool,
+    pub show_welcome: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_document_new() {
+        let buffer = Buffer::empty();
+        let doc = Document::new(DocId(1), buffer);
+        assert_eq!(doc.id, DocId(1));
+    }
+
+    #[test]
+    fn test_pane_new() {
+        let pane = Pane::new(PaneId(1), DocId(1));
+        assert_eq!(pane.id, PaneId(1));
+        assert_eq!(pane.doc_id, DocId(1));
+    }
+}
