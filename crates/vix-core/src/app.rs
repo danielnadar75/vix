@@ -815,13 +815,7 @@ impl AppState {
                         let mut current_col = self.cursor.col;
                         for _ in 0..actual_count {
                             let ch_idx = self.buffer.char_idx_at(self.cursor.line, current_col);
-                            let c_str = self
-                                .buffer
-                                .line_str(self.cursor.line)
-                                .chars()
-                                .nth(ch_idx)
-                                .unwrap()
-                                .to_string();
+                            let c_str = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
                             let c = c_str.chars().next().unwrap();
                             let replacement = if c.is_lowercase() {
                                 c.to_uppercase().to_string()
@@ -916,13 +910,7 @@ impl AppState {
                         );
                     }
                     for &ch_idx in char_idxs.iter().rev() {
-                        let old_c = self
-                            .buffer
-                            .line_str(self.cursor.line)
-                            .chars()
-                            .nth(ch_idx)
-                            .unwrap()
-                            .to_string();
+                        let old_c = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
                         let op_del = EditOp::Delete {
                             char_idx: ch_idx,
                             text: old_c,
@@ -3555,6 +3543,36 @@ mod tests {
             app.buffer.slice_chars(0, app.buffer.len_chars()),
             "l0\nl0\n"
         );
+    }
+
+    #[test]
+    fn quick_edits_refresh_active_search_highlights() {
+        let mut app = AppState::new(test_buffer("foo\nfoo\nfoo\n"), &Config::default());
+
+        app.dispatch(Command::EnterSearch(
+            crate::search::SearchDirection::Forward,
+        ));
+        for c in "foo".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        app.dispatch(Command::SubmitSearch);
+        assert_eq!(app.search.matches.len(), 3);
+
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::ToggleCase { count: 1 });
+        assert_eq!(app.search.matches.len(), 2);
+
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+        app.dispatch(Command::ReplaceChar { ch: 'b', count: 1 });
+        assert_eq!(app.search.matches.len(), 1);
+
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+        app.dispatch(Command::JoinLines { count: 1 });
+        assert_eq!(app.search.matches.len(), 1);
+        assert_eq!(app.search.matches[0].line, 1);
     }
 }
 
