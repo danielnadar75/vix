@@ -26,11 +26,11 @@ fn prev_pos(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> 
     } else if line > 0 {
         let count = buffer.line_str(line - 1).chars().count();
         let _c = if count > 0 && buffer.line_str(line - 1).ends_with('\n') {
-            count.saturating_sub(2) // wait, line_str includes \n?
+            count.saturating_sub(2)
         } else {
             count.saturating_sub(1)
         };
-        // wait, let's just use char count
+
         Some((line - 1, count.saturating_sub(1)))
     } else {
         None

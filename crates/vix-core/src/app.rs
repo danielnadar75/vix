@@ -812,25 +812,34 @@ impl AppState {
                     let actual_count = count.min(len.saturating_sub(self.cursor.col));
                     if actual_count > 0 {
                         let mut ops = Vec::new();
-                        let mut current_col = self.cursor.col;
-                        for _ in 0..actual_count {
-                            let ch_idx = self.buffer.char_idx_at(self.cursor.line, current_col);
-                            let c_str = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
-                            let c = c_str.chars().next().unwrap();
-                            let replacement = if c.is_lowercase() {
-                                c.to_uppercase().to_string()
-                            } else {
-                                c.to_lowercase().to_string()
-                            };
-                            ops.push(EditOp::Delete {
-                                char_idx: ch_idx,
-                                text: c_str,
-                            });
-                            ops.push(EditOp::Insert {
-                                char_idx: ch_idx,
-                                text: replacement,
-                            });
-                            current_col += 1;
+                        let start_col = self.cursor.col;
+                        let end_col = start_col + actual_count;
+                        for current_col in (start_col..end_col).rev() {
+                            if let Some((start_char, end_char)) = self
+                                .buffer
+                                .grapheme_char_range(self.cursor.line, current_col)
+                            {
+                                let c_str =
+                                    self.buffer.slice_chars(start_char, end_char).to_string();
+                                let mut replacement = String::new();
+                                for c in c_str.chars() {
+                                    if c.is_lowercase() {
+                                        replacement.push_str(&c.to_uppercase().to_string());
+                                    } else {
+                                        replacement.push_str(&c.to_lowercase().to_string());
+                                    }
+                                }
+                                if c_str != replacement {
+                                    ops.push(EditOp::Delete {
+                                        char_idx: start_char,
+                                        text: c_str.clone(),
+                                    });
+                                    ops.push(EditOp::Insert {
+                                        char_idx: start_char,
+                                        text: replacement,
+                                    });
+                                }
+                            }
                         }
                         self.history.begin_group(self.cursor.clone());
                         for op in ops {
@@ -839,34 +848,37 @@ impl AppState {
                                 .record_op(op, self.cursor.clone(), self.cursor.clone());
                         }
                         self.history.commit_group(self.cursor.clone());
-                        self.cursor.col = current_col.min(self.max_col_for_mode(self.cursor.line));
+                        self.cursor.col = end_col.min(self.max_col_for_mode(self.cursor.line));
                         self.update_desired_display_col();
                     }
                 } else if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
                     let mut ops = Vec::new();
                     let before_cursor = self.cursor.clone();
-                    for line_idx in 0..self.buffer.line_count() {
+                    for line_idx in (0..self.buffer.line_count()).rev() {
                         if let Some((start_col, end_col)) =
                             self.visual_selection_line_range(line_idx)
                         {
-                            for current_col in start_col..end_col {
-                                let ch_idx = self.buffer.char_idx_at(line_idx, current_col);
-                                if let Some(c_char) =
-                                    self.buffer.line_str(line_idx).chars().nth(ch_idx)
+                            for current_col in (start_col..end_col).rev() {
+                                if let Some((start_char, end_char)) =
+                                    self.buffer.grapheme_char_range(line_idx, current_col)
                                 {
-                                    let c_str = c_char.to_string();
-                                    let replacement = if c_char.is_lowercase() {
-                                        c_char.to_uppercase().to_string()
-                                    } else {
-                                        c_char.to_lowercase().to_string()
-                                    };
+                                    let c_str =
+                                        self.buffer.slice_chars(start_char, end_char).to_string();
+                                    let mut replacement = String::new();
+                                    for c in c_str.chars() {
+                                        if c.is_lowercase() {
+                                            replacement.push_str(&c.to_uppercase().to_string());
+                                        } else {
+                                            replacement.push_str(&c.to_lowercase().to_string());
+                                        }
+                                    }
                                     if c_str != replacement {
                                         ops.push(EditOp::Delete {
-                                            char_idx: ch_idx,
-                                            text: c_str,
+                                            char_idx: start_char,
+                                            text: c_str.clone(),
                                         });
                                         ops.push(EditOp::Insert {
-                                            char_idx: ch_idx,
+                                            char_idx: start_char,
                                             text: replacement,
                                         });
                                     }
@@ -874,19 +886,6 @@ impl AppState {
                             }
                         }
                     }
-                    ops.sort_by(|a, b| {
-                        let (idx_a, _) = match a {
-                            EditOp::Delete { char_idx, .. } | EditOp::Insert { char_idx, .. } => {
-                                (*char_idx, 0)
-                            }
-                        };
-                        let (idx_b, _) = match b {
-                            EditOp::Delete { char_idx, .. } | EditOp::Insert { char_idx, .. } => {
-                                (*char_idx, 0)
-                            }
-                        };
-                        idx_b.cmp(&idx_a)
-                    });
                     self.history.begin_group(before_cursor.clone());
                     for op in ops {
                         self.buffer.apply_edit(&op);
@@ -1070,8 +1069,6 @@ impl AppState {
                         };
 
                         self.dispatch(edit.initial.clone());
-                        println!("buffer after initial: '{}'", self.buffer.line_str(0));
-                        println!("cursor after initial: col {}", self.cursor.col);
                         if self.mode == Mode::Insert {
                             for op in edit.insert_ops {
                                 self.dispatch(op);
@@ -1794,7 +1791,6 @@ impl AppState {
                 let end_line = self.cursor.line;
                 let end_col = self.cursor.col;
                 let end_char = self.buffer.char_idx_at(end_line, end_col);
-                // println!("Direction: count={}, sl={}, el={}, line_count={}", count, start_line, end_line, self.buffer.line_count());
 
                 self.cursor = orig_cursor;
 
@@ -1957,10 +1953,6 @@ impl AppState {
                 .slice_chars(selection.start_char, selection.end_char)
                 .to_string()
         };
-        println!(
-            "ApplyOperator selection: start_char={}, end_char={}",
-            selection.start_char, selection.end_char
-        );
         if let Some(osc52) = self.registers.write(register, yanked, selection.linewise) {
             self.pending_clipboard_write = Some(osc52);
         }
@@ -2333,14 +2325,12 @@ mod tests {
         );
 
         let mut app4 = AppState::new(test_buffer("a\nb\nc"), &Config::default());
-        // println!("BEFORE: app4.cursor.line = {}, line_count = {}", app4.cursor.line, app4.buffer.line_count());
         app4.dispatch(Command::ApplyOperator {
             op: Operator::Delete,
             target: OperatorTarget::Direction(Direction::Down),
             count: 1,
             register: None,
         });
-        // println!("AFTER: text = {:?}", app4.buffer.slice_chars(0, app4.buffer.len_chars()));
         assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "c");
         assert_eq!(app4.registers.unnamed().unwrap().text, "a\nb");
         assert!(app4.registers.unnamed().unwrap().linewise);
@@ -2402,10 +2392,6 @@ mod tests {
         assert!(app2.registers.unnamed().unwrap().linewise);
 
         app2.dispatch(Command::Undo);
-        println!(
-            "Buffer after Undo: {:?}",
-            app2.buffer.slice_chars(0, app2.buffer.len_chars())
-        );
         app2.cursor.line = 2;
         app2.dispatch(Command::EnterVisual(VisualKind::Line));
         app2.dispatch(Command::Move {
@@ -2418,11 +2404,6 @@ mod tests {
             count: 1,
             register: None,
         });
-        println!(
-            "Buffer before X: {:?}",
-            app2.buffer.slice_chars(0, app2.buffer.len_chars())
-        );
-        println!("Cursor before X: {:?}", app2.cursor);
         app2.dispatch(Command::InsertChar('X'));
         app2.dispatch(Command::ExitInsertMode);
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "l1\nX");
@@ -3873,7 +3854,6 @@ mod task4_tests {
             dir: Direction::Right,
             count: 1,
         });
-        println!("cursor after moves: col {}", app.cursor.col);
         app.dispatch(Command::RepeatLastEdit { count: Some(1) });
         assert_eq!(app.buffer.line_str(0), "X X");
 
@@ -4047,5 +4027,55 @@ impl AppState {
         }
 
         segments
+    }
+
+}
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use crate::command::{Command, Direction, VisualKind};
+
+    #[test]
+    fn test_toggle_case_normal_unicode_length_change() {
+        let mut app = AppState::new(Buffer::from_text("ßa", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.mode = Mode::Normal;
+
+        app.dispatch(Command::ToggleCase { count: 2 });
+        assert_eq!(app.buffer.line_str(0), "SSA");
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "ßa");
+    }
+
+    #[test]
+    fn test_toggle_case_visual_multiline_and_line_1() {
+        let mut app = AppState::new(Buffer::from_text("first line\nhello world", None), &Config::default());
+        app.mode = Mode::Normal;
+
+        // Go to line 1, col 0
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+
+        // Enter visual mode
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+
+        // Move to end of "hello", which is col 4
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 4,
+        });
+
+        // Toggle case
+        app.dispatch(Command::ToggleCase { count: 1 });
+
+        assert_eq!(app.buffer.line_str(0), "first line");
+        assert_eq!(app.buffer.line_str(1), "HELLO world");
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "first line");
+        assert_eq!(app.buffer.line_str(1), "hello world");
     }
 }

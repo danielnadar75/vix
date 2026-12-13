@@ -32,6 +32,7 @@ pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
                     let outcome = state.handle_key(k);
                     if let Some(clip) = state.take_pending_clipboard_write() {
                         let mut stdout = std::io::stdout();
+                        // We intentionally ignore clipboard IO errors so a failed clipboard write doesn't crash the TUI loop.
                         let _ = clipboard::write_osc52(&mut stdout, &clip);
                     }
                     if outcome == DispatchOutcome::Quit {
