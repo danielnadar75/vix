@@ -144,7 +144,8 @@ impl AppState {
                 | Command::InsertTab
                 | Command::Backspace
                 | Command::DeleteCharForward => {
-                    if self.mode == Mode::Insert && self.recording_insert.is_some() {
+                    if self.mode == Mode::Insert {
+                        #[allow(clippy::collapsible_if)]
                         if let Some(ref mut rec) = self.recording_insert {
                             rec.insert_ops.push(command.clone());
                         }
@@ -185,8 +186,12 @@ impl AppState {
             | Command::Backspace
             | Command::DeleteCharForward
             | Command::DeleteCharUnderCursor { .. }
-            | Command::ApplyOperator { register: None, .. }
-            | Command::Paste { register: None, .. }
+            | Command::ApplyOperator { .. }
+            | Command::Paste { .. }
+            | Command::ToggleCase { .. }
+            | Command::ReplaceChar { .. }
+            | Command::JoinLines { .. }
+            | Command::SubstituteChar { .. }
             | Command::Undo
             | Command::Redo => {
                 buffer_changed = true;
@@ -1008,7 +1013,8 @@ impl AppState {
                 }
             }
             Command::RepeatLastEdit { count } => {
-                if !self.replaying_dot && self.last_edit.is_some() {
+                if !self.replaying_dot {
+                    #[allow(clippy::collapsible_if)]
                     if let Some(mut edit) = self.last_edit.clone() {
                         self.replaying_dot = true;
 
