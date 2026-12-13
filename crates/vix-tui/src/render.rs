@@ -110,7 +110,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         match state.mode {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
             Mode::Command => {
-                let cmd = &state.command_input;
+                let cmd = state.command_prompt.input();
                 frame.render_widget(Paragraph::new(format!(":{}", cmd)), layout.command);
             }
             Mode::Search => {
@@ -165,7 +165,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
         Mode::Command => {
             if layout.command.height > 0 {
-                let cmd_width = state.command_input.as_str().width() as u16;
+                let cmd_width = state.prompt_cursor_display_width() as u16;
                 let max_x = layout.command.width.saturating_sub(1);
                 let cx = (1 + cmd_width).min(max_x);
                 frame.set_cursor_position((layout.command.x + cx, layout.command.y));

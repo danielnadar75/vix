@@ -1,4 +1,5 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
+use crate::prompt::{PromptState, complete_ex_path};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
     KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
@@ -75,12 +76,22 @@ pub struct BlockInsertState {
     pub typed: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionState {
+    pub candidates: Vec<String>,
+    pub index: usize,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
     pub viewport: Viewport,
     pub mode: Mode,
-    pub command_input: String,
+    pub command_prompt: PromptState,
+    pub search_prompt: PromptState,
+    pub completion: Option<CompletionState>,
+    pub relative_number: bool,
+    pub has_ever_edited: bool,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -110,7 +121,11 @@ impl AppState {
             cursor: Cursor::default(),
             viewport: Viewport::default(),
             mode: Mode::Normal,
-            command_input: String::new(),
+            command_prompt: PromptState::new(),
+            search_prompt: PromptState::new(),
+            completion: None,
+            relative_number: config.relative_number,
+            has_ever_edited: false,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -140,6 +155,22 @@ impl AppState {
             self.jump_list.entries.remove(0);
         }
         self.jump_list.index = self.jump_list.entries.len();
+    }
+
+    pub fn prompt_cursor_display_width(&self) -> usize {
+        match self.mode {
+            Mode::Command => self.command_prompt.cursor_display_width(),
+            Mode::Search => self.search_prompt.cursor_display_width(),
+            _ => 0,
+        }
+    }
+
+    pub fn show_welcome(&self) -> bool {
+        self.mode == Mode::Normal
+            && !self.has_ever_edited
+            && self.buffer.path().is_none()
+            && self.buffer.line_count() == 1
+            && self.buffer.line_str(0).is_empty()
     }
 
     pub fn set_message(&mut self, kind: MessageKind, text: impl Into<String>) {
@@ -176,6 +207,7 @@ impl AppState {
                     });
                 }
                 Command::Move { .. } if self.mode == Mode::Insert => {
+                    self.block_insert = None;
                     if let Some(ref mut rec) = self.recording_insert {
                         // reset to a fresh burst
                         *rec = RecordedEdit {
@@ -247,6 +279,7 @@ impl AppState {
             | Command::Undo
             | Command::Redo => {
                 buffer_changed = true;
+                self.has_ever_edited = true;
             }
             _ => {}
         }
@@ -315,35 +348,44 @@ impl AppState {
                             std::mem::swap(&mut start, &mut end);
                         }
                         self.last_visual_lines = Some((start, end));
-                        self.command_input = "'<,'>".to_string();
+                        self.command_prompt.open("'<,'>");
                     }
                     self.dispatch(Command::ExitVisual);
                     self.mode = Mode::Command;
+                    self.completion = None;
                 } else {
-                    self.command_input.clear();
+                    self.command_prompt.open("");
                     self.mode = Mode::Command;
+                    self.completion = None;
                 }
             }
             Command::CancelCommandMode => {
                 self.mode = Mode::Normal;
-                self.command_input.clear();
+                self.command_prompt.clear_input();
+                self.completion = None;
             }
             Command::CommandPushChar(c) => {
-                self.command_input.push(c);
+                self.command_prompt.push_char(c);
+                self.completion = None;
             }
             Command::CommandBackspace => {
-                if self.command_input.is_empty() {
+                if !self.command_prompt.backspace() {
                     self.mode = Mode::Normal;
-                } else {
-                    self.command_input.pop();
                 }
+                self.completion = None;
             }
             Command::SubmitCommandLine => {
-                let input = std::mem::take(&mut self.command_input);
+                let input = self.command_prompt.submit();
                 self.mode = Mode::Normal;
+                self.completion = None;
                 return self.dispatch(Command::ExecuteExCommand(input));
             }
-            Command::ExecuteExCommand(line) => match parse_ex_command(&line) {
+            Command::ExecuteExCommand(line) => {
+                if line.is_empty() { return DispatchOutcome::Continue; }
+                match parse_ex_command(&line) {
+                Ok(ExCommand::SetRelativeNumber(val)) => {
+                    return self.dispatch(Command::SetRelativeNumber(val));
+                }
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
                 }
@@ -380,10 +422,10 @@ impl AppState {
                 Ok(ExCommand::Reload { force }) => {
                     return self.dispatch(Command::ReloadFile { force });
                 }
-                Ok(ExCommand::SetRelativeNumber(_)) => {}
                 Err(e) => {
                     self.set_message(MessageKind::Error, e.to_string());
                 }
+            }
             },
             Command::OpenFile { path, force } => {
                 if !force && self.is_dirty() {
@@ -508,6 +550,7 @@ impl AppState {
                 }
             }
             Command::EnterInsertMode(pos) => {
+                self.has_ever_edited = true;
                 self.key_mapper.clear_pending();
                 let before = self.cursor.clone();
                 self.history.begin_group(before.clone());
@@ -826,7 +869,8 @@ impl AppState {
                 self.mode = Mode::Search;
             }
             Command::SearchPushChar(c) => {
-                self.search.input.push(c);
+                self.search_prompt.push_char(c);
+                self.search.input = self.search_prompt.input().to_string();
                 let q = self.search.input.clone();
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.matches.is_empty() {
@@ -849,11 +893,11 @@ impl AppState {
                 }
             }
             Command::SearchBackspace => {
-                if self.search.input.is_empty() {
+                if !self.search_prompt.backspace() {
                     // Route through exact same cancellation logic
                     return self.dispatch(Command::CancelSearch);
                 } else {
-                    self.search.input.pop();
+                    self.search.input = self.search_prompt.input().to_string();
                     let q = self.search.input.clone();
                     self.search.update_matches(&self.buffer, &q);
                     if !self.search.matches.is_empty() {
@@ -878,6 +922,8 @@ impl AppState {
                 }
             }
             Command::CancelSearch => {
+                self.search_prompt.clear_input();
+                self.search.input.clear();
                 self.mode = Mode::Normal;
                 self.cursor = self.search.pre_search_cursor.clone();
                 // Restore the matches for the confirmed query
@@ -905,11 +951,13 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::SubmitSearch => {
+                let query = self.search_prompt.submit();
+                self.search.input.clear();
                 self.mode = Mode::Normal;
-                if self.search.input.is_empty() {
+                if query.is_empty() {
                     // reuse query
                 } else {
-                    self.search.query = self.search.input.clone();
+                    self.search.query = query;
                 }
 
                 let q = self.search.query.clone();
@@ -989,6 +1037,140 @@ impl AppState {
                                     );
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            Command::SetRelativeNumber(val) => {
+                if let Some(b) = val {
+                    self.relative_number = b;
+                } else {
+                    self.relative_number = !self.relative_number;
+                }
+            }
+            Command::PromptMoveLeft => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_left();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_left();
+                }
+            }
+            Command::PromptMoveRight => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_right();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_right();
+                }
+            }
+            Command::PromptMoveHome => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_home();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_home();
+                }
+            }
+            Command::PromptMoveEnd => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.move_end();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.move_end();
+                }
+            }
+            Command::PromptDelete => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.delete();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.delete();
+                    self.search.input = self.search_prompt.input().to_string();
+                    let q = self.search.input.clone();
+                    self.search.update_matches(&self.buffer, &q);
+                    if !self.search.matches.is_empty() {
+                        if let Some(jump) = self.search.find_from(
+                            self.search.pre_search_cursor.line,
+                            self.search.pre_search_cursor.col,
+                            self.search.direction,
+                            true,
+                        ) {
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                        }
+                    } else {
+                        self.cursor.line = self.search.pre_search_cursor.line;
+                        self.cursor.col = self.search.pre_search_cursor.col;
+                    }
+                }
+            }
+            Command::PromptHistoryPrev => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.history_prev();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.history_prev();
+                    self.search.input = self.search_prompt.input().to_string();
+                    let q = self.search.input.clone();
+                    self.search.update_matches(&self.buffer, &q);
+                    if !self.search.matches.is_empty() {
+                        if let Some(jump) = self.search.find_from(
+                            self.search.pre_search_cursor.line,
+                            self.search.pre_search_cursor.col,
+                            self.search.direction,
+                            true,
+                        ) {
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                        }
+                    } else {
+                        self.cursor.line = self.search.pre_search_cursor.line;
+                        self.cursor.col = self.search.pre_search_cursor.col;
+                    }
+                }
+            }
+            Command::PromptHistoryNext => {
+                self.completion = None;
+                if self.mode == Mode::Command {
+                    self.command_prompt.history_next();
+                } else if self.mode == Mode::Search {
+                    self.search_prompt.history_next();
+                    self.search.input = self.search_prompt.input().to_string();
+                    let q = self.search.input.clone();
+                    self.search.update_matches(&self.buffer, &q);
+                    if !self.search.matches.is_empty() {
+                        if let Some(jump) = self.search.find_from(
+                            self.search.pre_search_cursor.line,
+                            self.search.pre_search_cursor.col,
+                            self.search.direction,
+                            true,
+                        ) {
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                        }
+                    } else {
+                        self.cursor.line = self.search.pre_search_cursor.line;
+                        self.cursor.col = self.search.pre_search_cursor.col;
+                    }
+                }
+            }
+            Command::PromptComplete { reverse } => {
+                if self.mode == Mode::Command {
+                    if let Some(ref mut comp) = self.completion {
+                        if !comp.candidates.is_empty() {
+                            if reverse {
+                                comp.index = (comp.index + comp.candidates.len() - 1) % comp.candidates.len();
+                            } else {
+                                comp.index = (comp.index + 1) % comp.candidates.len();
+                            }
+                            self.command_prompt.set_input_end(&comp.candidates[comp.index].clone());
+                        }
+                    } else if let Some(candidates) = complete_ex_path(self.command_prompt.input()) {
+                        if !candidates.is_empty() {
+                            let idx = if reverse { candidates.len() - 1 } else { 0 };
+                            self.command_prompt.set_input_end(&candidates[idx].clone());
+                            self.completion = Some(CompletionState { candidates, index: idx });
                         }
                     }
                 }
@@ -1869,6 +2051,7 @@ impl AppState {
                 }
             }
             Command::VisualBlockInsert { append } => {
+                self.has_ever_edited = true;
                 if self.mode == Mode::VisualBlock
                     && let Some((min_line, max_line, min_col, max_col)) = self.visual_block_bounds()
                 {
@@ -1900,17 +2083,6 @@ impl AppState {
                         typed: String::new(),
                     });
                 }
-            }
-            Command::PromptMoveLeft
-            | Command::PromptMoveRight
-            | Command::PromptMoveHome
-            | Command::PromptMoveEnd
-            | Command::PromptDelete
-            | Command::PromptHistoryPrev
-            | Command::PromptHistoryNext
-            | Command::PromptComplete { .. }
-            | Command::SetRelativeNumber(..) => {
-                // Task 2: minimal exhaustive arms
             }
         }
         if buffer_changed {
@@ -3712,7 +3884,7 @@ mod tests {
         app.dispatch(Command::CommandPushChar('x'));
         app.dispatch(Command::CancelCommandMode);
         assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.command_input, "");
+        assert_eq!(app.command_prompt.input(), "");
     }
 
     #[test]
@@ -5439,8 +5611,8 @@ mod task3_fix_tests {
             count: 1,
         });
         app.dispatch(Command::EnterCommandMode);
-        assert_eq!(app.command_input, "'<,'>");
-        app.command_input.push_str("s/bar/baz/g");
+        assert_eq!(app.command_prompt.input(), "'<,'>");
+        app.command_prompt.set_input_end("'<,'>s/bar/baz/g");
         app.dispatch(Command::SubmitCommandLine);
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -5742,7 +5914,7 @@ mod task3_fix2_tests {
     #[test]
     fn test_visual_block_toggle_case_ragged_unicode() {
         let mut app = setup_app("aßc\nx\nDEF");
-        app.cursor.line = 0; app.cursor.col = 1;
+        app.cursor.line = 0; app.cursor.col = 1; app.cursor.desired_display_col = 1;
         app.cursor.desired_display_col = 1;
         app.dispatch(Command::EnterVisual(VisualKind::Block));
         app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
@@ -5762,7 +5934,7 @@ mod task3_fix2_tests {
     #[test]
     fn test_visual_block_replace_char_ragged() {
         let mut app = setup_app("1234\n5\n6789");
-        app.cursor.line = 0; app.cursor.col = 1;
+        app.cursor.line = 0; app.cursor.col = 1; app.cursor.desired_display_col = 1;
         app.cursor.desired_display_col = 1;
         app.dispatch(Command::EnterVisual(VisualKind::Block));
         app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
@@ -5782,7 +5954,7 @@ mod task3_fix2_tests {
     #[test]
     fn test_visual_block_insert_newline_cancels() {
         let mut app = setup_app("foo\nbar\nbaz");
-        app.cursor.line = 0; app.cursor.col = 1;
+        app.cursor.line = 0; app.cursor.col = 1; app.cursor.desired_display_col = 1;
         app.dispatch(Command::EnterVisual(VisualKind::Block));
         app.dispatch(Command::Move { dir: Direction::Down, count: 2 });
         app.dispatch(Command::VisualBlockInsert { append: false });
@@ -5794,5 +5966,103 @@ mod task3_fix2_tests {
         
         // ONLY line 0 got X\nY, line 1 and 2 did not get X
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "fX\nYoo\nbar\nbaz");
+    }
+}
+#[cfg(test)]
+mod task4_prompt_tests {
+    use super::*;
+    use crate::{Buffer, Config, command::{VisualKind, Operator, OperatorTarget}, search::SearchDirection};
+
+    fn setup_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn test_task4_prompt_state_sync() {
+        let mut app = setup_app("foo");
+        app.dispatch(Command::EnterCommandMode);
+        assert_eq!(app.command_prompt.input(), "");
+        app.dispatch(Command::CommandPushChar('a'));
+        assert_eq!(app.command_prompt.input(), "a");
+        assert_eq!(app.prompt_cursor_display_width(), 1);
+        app.dispatch(Command::CancelCommandMode);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.command_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_search_sync() {
+        let mut app = setup_app("foo\nbar");
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        app.dispatch(Command::SearchPushChar('a'));
+        assert_eq!(app.search_prompt.input(), "a");
+        assert_eq!(app.search.input, "a"); // Synced!
+        app.dispatch(Command::CancelSearch);
+        assert_eq!(app.search_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_prompt_history() {
+        let mut app = setup_app("foo");
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::CommandPushChar('a'));
+        app.dispatch(Command::SubmitCommandLine);
+
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::PromptHistoryPrev);
+        assert_eq!(app.command_prompt.input(), "a");
+        app.dispatch(Command::PromptHistoryNext);
+        assert_eq!(app.command_prompt.input(), "");
+    }
+
+    #[test]
+    fn test_task4_prompt_completion() {
+        let mut app = setup_app("");
+        app.dispatch(Command::EnterCommandMode);
+        app.dispatch(Command::CommandPushChar('e'));
+        app.dispatch(Command::CommandPushChar(' '));
+        app.dispatch(Command::CommandPushChar('C'));
+        app.dispatch(Command::PromptComplete { reverse: false });
+        // Should complete Cargo.toml or Cargo.lock since this is vix-core dir
+        assert!(app.command_prompt.input().starts_with("e Cargo."));
+        app.dispatch(Command::PromptComplete { reverse: true });
+        // Should cycle through
+        app.dispatch(Command::CancelCommandMode);
+    }
+
+    #[test]
+    fn test_task4_relative_number() {
+        let mut app = setup_app("foo\nbar\nbaz");
+        assert!(!app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu".to_string()));
+        assert!(app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set nornu".to_string()));
+        assert!(!app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu!".to_string()));
+        assert!(app.relative_number);
+        app.dispatch(Command::ExecuteExCommand("set rnu!".to_string()));
+        assert!(!app.relative_number);
+    }
+
+    #[test]
+    fn test_task4_welcome_screen() {
+        let mut app = setup_app("");
+        assert!(app.show_welcome());
+        
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::BeforeCursor));
+        app.dispatch(Command::ExitInsertMode);
+        
+        assert!(!app.show_welcome()); // has_ever_edited is true
+    }
+
+    #[test]
+    fn test_task4_block_insert_cancel_on_move() {
+        let mut app = setup_app("foo\nbar");
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move { dir: crate::Direction::Down, count: 1 });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::Move { dir: crate::Direction::Right, count: 1 });
+        assert!(app.block_insert.is_none());
     }
 }
