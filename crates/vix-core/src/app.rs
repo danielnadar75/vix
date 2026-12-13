@@ -105,8 +105,8 @@ impl AppState {
             | Command::Backspace
             | Command::DeleteCharForward
             | Command::DeleteCharUnderCursor { .. }
-            | Command::ApplyOperator { .. }
-            | Command::Paste { .. }
+            | Command::ApplyOperator { register: None, .. }
+            | Command::Paste { register: None, .. }
             | Command::Undo
             | Command::Redo => {
                 buffer_changed = true;
@@ -482,7 +482,7 @@ impl AppState {
             }
             Command::DeleteCharForward | Command::DeleteCharUnderCursor { .. } => {
                 let c = match command {
-                    Command::DeleteCharUnderCursor { count } => count.max(1),
+                    Command::DeleteCharUnderCursor { count, register: _ } => count.max(1),
                     _ => 1,
                 };
                 let line = self.cursor.line;
@@ -504,7 +504,12 @@ impl AppState {
                     self.clamp_cursor_col_and_restore_display_col();
                 }
             }
-            Command::ApplyOperator { op, target, count } => {
+            Command::ApplyOperator {
+                op,
+                target,
+                count,
+                register: _,
+            } => {
                 self.apply_operator(op, target, count);
             }
             Command::Undo => match self.history.undo(&mut self.buffer) {
@@ -519,7 +524,11 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at oldest change");
                 }
             },
-            Command::Paste { before, count } => {
+            Command::Paste {
+                before,
+                count,
+                register: _,
+            } => {
                 self.apply_paste(before, count);
             }
             Command::EnterVisual(kind) => {
@@ -709,6 +718,13 @@ impl AppState {
                 self.search.highlighted = false;
                 self.search.recompute_confirmed(&self.buffer);
             }
+            Command::SelectTextObject { .. }
+            | Command::ToggleCase { .. }
+            | Command::ReplaceChar { .. }
+            | Command::JoinLines { .. }
+            | Command::SubstituteChar { .. }
+            | Command::AlignViewport(..)
+            | Command::RepeatLastEdit { .. } => {}
             Command::Redo => match self.history.redo(&mut self.buffer) {
                 Some(cur) => {
                     self.cursor = cur;
@@ -1065,6 +1081,7 @@ impl AppState {
                     self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
                     self.update_desired_display_col();
                 }
+                _ => {}
             }
         }
         self.ensure_cursor_visible();
@@ -1208,6 +1225,7 @@ impl AppState {
                     end_line,
                 }
             }
+            OperatorTarget::TextObject { .. } => return,
             OperatorTarget::Line => {
                 let start_line = self.cursor.line;
                 let end_line =
@@ -1502,7 +1520,10 @@ mod tests {
 
         let mut app2 = AppState::new(test_buffer("abcdef"), &Config::default());
         app2.cursor.col = 1;
-        app2.dispatch(Command::DeleteCharUnderCursor { count: 3 });
+        app2.dispatch(Command::DeleteCharUnderCursor {
+            count: 3,
+            register: None,
+        });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "aef");
         assert_eq!(app2.registers.unnamed().unwrap().text, "bcd");
         assert!(!app2.registers.unnamed().unwrap().linewise);
@@ -1518,6 +1539,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::Line,
             count: 2,
+            register: None,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -1534,6 +1556,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::Motion(crate::Motion::WordForward),
             count: 1,
+            register: None,
         });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "bar baz");
         assert_eq!(app.registers.unnamed().unwrap().text, "foo ");
@@ -1548,6 +1571,7 @@ mod tests {
             op: Operator::Change,
             target: OperatorTarget::Motion(crate::Motion::WordForward),
             count: 1,
+            register: None,
         });
         app.dispatch(Command::InsertChar('q'));
         app.dispatch(Command::InsertChar('u'));
@@ -1569,6 +1593,7 @@ mod tests {
             op: Operator::Change,
             target: OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         app2.dispatch(Command::InsertChar('w'));
         app2.dispatch(Command::InsertChar('o'));
@@ -1592,6 +1617,7 @@ mod tests {
             op: Operator::Change,
             target: OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         app_last_nl.dispatch(Command::InsertChar('z'));
         app_last_nl.dispatch(Command::ExitInsertMode);
@@ -1615,6 +1641,7 @@ mod tests {
             op: Operator::Change,
             target: OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         app_single_nl.dispatch(Command::InsertChar('w'));
         app_single_nl.dispatch(Command::ExitInsertMode);
@@ -1637,6 +1664,7 @@ mod tests {
             op: Operator::Yank,
             target: OperatorTarget::Motion(crate::Motion::WordForward),
             count: 1,
+            register: None,
         });
         assert_eq!(app3.registers.unnamed().unwrap().text, "foo ");
         assert!(!app3.registers.unnamed().unwrap().linewise);
@@ -1650,6 +1678,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::Motion(crate::Motion::LineEnd),
             count: 1,
+            register: None,
         });
         assert_eq!(app3.registers.unnamed().unwrap().text, "bar baz");
         assert!(!app3.registers.unnamed().unwrap().linewise);
@@ -1661,6 +1690,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::Motion(crate::Motion::WordEnd),
             count: 1,
+            register: None,
         });
         assert_eq!(app3.registers.unnamed().unwrap().text, "foo");
         assert!(!app3.registers.unnamed().unwrap().linewise);
@@ -1674,6 +1704,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::Direction(Direction::Down),
             count: 1,
+            register: None,
         });
         assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "c");
         assert_eq!(app4.registers.unnamed().unwrap().text, "a\nb");
@@ -1693,6 +1724,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::VisualSelection,
             count: 1,
+            register: None,
         });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "ab");
         assert_eq!(app.registers.unnamed().unwrap().text, "界👍");
@@ -1711,6 +1743,7 @@ mod tests {
             op: Operator::Yank,
             target: OperatorTarget::VisualSelection,
             count: 1,
+            register: None,
         });
         assert_eq!(app.registers.unnamed().unwrap().text, "界👍");
         assert!(!app.registers.unnamed().unwrap().linewise);
@@ -1727,6 +1760,7 @@ mod tests {
             op: Operator::Delete,
             target: OperatorTarget::VisualSelection,
             count: 1,
+            register: None,
         });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "l1");
         assert_eq!(app2.registers.unnamed().unwrap().text, "l2\nl3");
@@ -1747,6 +1781,7 @@ mod tests {
             op: Operator::Change,
             target: OperatorTarget::VisualSelection,
             count: 1,
+            register: None,
         });
         println!(
             "Buffer before X: {:?}",
@@ -1770,6 +1805,7 @@ mod tests {
         app.dispatch(Command::Paste {
             before: false,
             count: 1,
+            register: None,
         });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abcd");
         assert_eq!(app.cursor.col, 2);
@@ -1779,6 +1815,7 @@ mod tests {
         app2.dispatch(Command::Paste {
             before: true,
             count: 1,
+            register: None,
         });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "bccd");
 
@@ -1786,6 +1823,7 @@ mod tests {
         app2.dispatch(Command::Paste {
             before: true,
             count: 2,
+            register: None,
         });
         assert_eq!(
             app2.buffer.slice_chars(0, app2.buffer.len_chars()),
@@ -1800,12 +1838,14 @@ mod tests {
             op: Operator::Yank,
             target: OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         assert_eq!(app3.registers.unnamed().unwrap().text, "b");
         assert!(app3.registers.unnamed().unwrap().linewise);
         app3.dispatch(Command::Paste {
             before: false,
             count: 1,
+            register: None,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -1820,6 +1860,7 @@ mod tests {
         app3.dispatch(Command::Paste {
             before: true,
             count: 1,
+            register: None,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -2180,7 +2221,10 @@ mod tests {
     fn x_and_dd_handle_middle_last_line_and_single_line_buffers_with_undo() {
         let mut app = AppState::new(test_buffer("abc"), &Config::default());
         app.cursor.col = 1;
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "ac");
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abc");
@@ -2192,6 +2236,7 @@ mod tests {
             op: crate::command::Operator::Delete,
             target: crate::command::OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "a\n");
         app2.dispatch(Command::Undo);
@@ -2207,6 +2252,7 @@ mod tests {
             op: crate::command::Operator::Delete,
             target: crate::command::OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         assert_eq!(app3.buffer.slice_chars(0, app3.buffer.len_chars()), "a");
         app3.dispatch(Command::Undo);
@@ -2218,6 +2264,7 @@ mod tests {
             op: crate::command::Operator::Delete,
             target: crate::command::OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         assert_eq!(app4.buffer.slice_chars(0, app4.buffer.len_chars()), "");
         app4.dispatch(Command::Undo);
@@ -2373,7 +2420,10 @@ mod tests {
     #[test]
     fn dirty_protection_save_wq_force_quit_and_force_reload() {
         let mut app = AppState::new(test_buffer("abc"), &Config::default());
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert!(app.is_dirty());
 
         // :q -> Continue + error
@@ -2409,7 +2459,10 @@ mod tests {
         assert!(app.message.as_ref().unwrap().text.contains("written"));
 
         // Edit again -> u -> is_dirty() == false -> :q returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert!(app.is_dirty());
         app.dispatch(Command::Undo);
         assert!(!app.is_dirty());
@@ -2419,7 +2472,10 @@ mod tests {
         );
 
         // Edit -> :wq <temp_path> -> writes new content and returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert_eq!(
             app.dispatch(Command::SaveAndQuit {
                 path: Some(path.clone())
@@ -2428,11 +2484,17 @@ mod tests {
         );
 
         // Edit -> :e! reloads disk content, clears dirty; Edit -> :q! returns Quit!
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert!(app.is_dirty());
         app.dispatch(Command::ReloadFile { force: true });
         assert!(!app.is_dirty());
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert_eq!(
             app.dispatch(Command::Quit { force: true }),
             DispatchOutcome::Quit
@@ -2456,7 +2518,10 @@ mod tests {
         let mut app = AppState::new(test_buffer("a\u{0301}b"), &Config::default());
 
         app.cursor.col = 0;
-        app.dispatch(Command::DeleteCharUnderCursor { count: 1 });
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "b");
 
         app.dispatch(Command::Undo);
@@ -2643,6 +2708,7 @@ mod task4_tests {
             op: Operator::Delete,
             target: OperatorTarget::Line,
             count: 1,
+            register: None,
         });
         assert_eq!(app.search.matches.len(), 1); // should refresh immediately
 

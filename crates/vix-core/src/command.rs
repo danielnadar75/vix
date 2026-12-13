@@ -23,6 +23,10 @@ pub enum OperatorTarget {
     Direction(Direction),
     Line,
     VisualSelection,
+    TextObject {
+        scope: TextObjectScope,
+        kind: TextObjectKind,
+    },
 }
 
 use std::path::PathBuf;
@@ -92,6 +96,16 @@ pub enum Motion {
     FileEnd,
     HalfPageDown,
     HalfPageUp,
+    LineFirstNonBlank,
+    BigWordForward,
+    BigWordBackward,
+    BigWordEnd,
+    WordEndBackward,
+    MatchBracket,
+    CharFind { kind: CharFindKind, target: char },
+    RepeatCharFind { reverse: bool },
+    PageDown,
+    PageUp,
 }
 
 /// Canonical serializable command bus representing all state mutations.
@@ -114,17 +128,42 @@ pub enum Command {
     DeleteCharForward,
     DeleteCharUnderCursor {
         count: usize,
+        register: Option<char>,
     },
     ApplyOperator {
         op: Operator,
         target: OperatorTarget,
         count: usize,
+        register: Option<char>,
     },
     Undo,
     Redo,
     Paste {
         before: bool,
         count: usize,
+        register: Option<char>,
+    },
+    SelectTextObject {
+        scope: TextObjectScope,
+        kind: TextObjectKind,
+    },
+    ToggleCase {
+        count: usize,
+    },
+    ReplaceChar {
+        ch: char,
+        count: usize,
+    },
+    JoinLines {
+        count: usize,
+    },
+    SubstituteChar {
+        count: usize,
+        register: Option<char>,
+    },
+    AlignViewport(ViewportAlign),
+    RepeatLastEdit {
+        count: Option<usize>,
     },
     OpenFile {
         path: PathBuf,
@@ -351,36 +390,69 @@ mod tests {
             Command::InsertTab,
             Command::Backspace,
             Command::DeleteCharForward,
-            Command::DeleteCharUnderCursor { count: 2 },
+            Command::DeleteCharUnderCursor {
+                count: 2,
+                register: None,
+            },
+            Command::DeleteCharUnderCursor {
+                count: 1,
+                register: Some('a'),
+            },
             Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::Line,
                 count: 3,
+                register: None,
             },
             Command::ApplyOperator {
                 op: Operator::Change,
                 target: OperatorTarget::Motion(Motion::WordEnd),
                 count: 1,
+                register: None,
             },
             Command::ApplyOperator {
                 op: Operator::Yank,
                 target: OperatorTarget::VisualSelection,
                 count: 1,
+                register: Some('+'),
             },
             Command::ApplyOperator {
                 op: Operator::Yank,
                 target: OperatorTarget::Direction(Direction::Left),
                 count: 1,
+                register: None,
             },
             Command::Undo,
             Command::Redo,
             Command::Paste {
                 before: true,
                 count: 4,
+                register: None,
             },
             Command::Paste {
                 before: false,
                 count: 1,
+                register: Some('"'),
+            },
+            Command::SelectTextObject {
+                scope: TextObjectScope::Inner,
+                kind: TextObjectKind::Word,
+            },
+            Command::ToggleCase { count: 1 },
+            Command::ReplaceChar { ch: 'x', count: 2 },
+            Command::JoinLines { count: 3 },
+            Command::SubstituteChar {
+                count: 1,
+                register: None,
+            },
+            Command::AlignViewport(ViewportAlign::Center),
+            Command::RepeatLastEdit { count: None },
+            Command::Motion {
+                motion: Motion::CharFind {
+                    kind: CharFindKind::FindForward,
+                    target: 'a',
+                },
+                count: None,
             },
             Command::OpenFile {
                 path: PathBuf::from("a"),

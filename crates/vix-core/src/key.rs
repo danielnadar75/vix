@@ -99,12 +99,24 @@ impl KeyEvent {
 
 /// Translates modal key events into canonical commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingState {
+    None,
+    AwaitingRegister,
+    AwaitingReplace,
+    AwaitingCharFind(crate::command::CharFindKind),
+    AwaitingTextObject(crate::command::TextObjectScope),
+    PrefixG,
+    PrefixZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyMapper {
     leader: char,
     pre_count: Option<usize>,
     pending_op: Option<crate::command::Operator>,
     post_count: Option<usize>,
-    pending_prefix: Option<char>,
+    pending_register: Option<char>,
+    pending_state: PendingState,
     pending_display: String,
 }
 
@@ -115,7 +127,8 @@ impl KeyMapper {
             pre_count: None,
             pending_op: None,
             post_count: None,
-            pending_prefix: None,
+            pending_register: None,
+            pending_state: PendingState::None,
             pending_display: String::new(),
         }
     }
@@ -136,16 +149,23 @@ impl KeyMapper {
         self.pre_count = None;
         self.pending_op = None;
         self.post_count = None;
-        self.pending_prefix = None;
+        self.pending_register = None;
+        self.pending_state = PendingState::None;
         self.refresh_display();
     }
 
     fn refresh_display(&mut self) {
         use std::fmt::Write;
         self.pending_display.clear();
+
+        if let Some(r) = self.pending_register {
+            write!(&mut self.pending_display, "\"{}", r).unwrap();
+        }
+
         if let Some(c) = self.pre_count {
             write!(&mut self.pending_display, "{}", c).unwrap();
         }
+
         if let Some(op) = self.pending_op {
             let ch = match op {
                 crate::command::Operator::Delete => 'd',
@@ -154,11 +174,35 @@ impl KeyMapper {
             };
             self.pending_display.push(ch);
         }
+
         if let Some(c) = self.post_count {
             write!(&mut self.pending_display, "{}", c).unwrap();
         }
-        if let Some(p) = self.pending_prefix {
-            self.pending_display.push(p);
+
+        match self.pending_state {
+            PendingState::PrefixG => self.pending_display.push('g'),
+            PendingState::PrefixZ => self.pending_display.push('z'),
+            PendingState::AwaitingRegister => self.pending_display.push('"'),
+            PendingState::AwaitingReplace => self.pending_display.push('r'),
+            PendingState::AwaitingCharFind(crate::command::CharFindKind::FindForward) => {
+                self.pending_display.push('f')
+            }
+            PendingState::AwaitingCharFind(crate::command::CharFindKind::FindBackward) => {
+                self.pending_display.push('F')
+            }
+            PendingState::AwaitingCharFind(crate::command::CharFindKind::TillForward) => {
+                self.pending_display.push('t')
+            }
+            PendingState::AwaitingCharFind(crate::command::CharFindKind::TillBackward) => {
+                self.pending_display.push('T')
+            }
+            PendingState::AwaitingTextObject(crate::command::TextObjectScope::Inner) => {
+                self.pending_display.push('i')
+            }
+            PendingState::AwaitingTextObject(crate::command::TextObjectScope::Around) => {
+                self.pending_display.push('a')
+            }
+            PendingState::None => {}
         }
     }
 
@@ -193,9 +237,103 @@ impl KeyMapper {
         self.total_count().unwrap_or(1)
     }
 
+    fn handle_action(
+        &mut self,
+        mode: Mode,
+        motion: Option<crate::command::Motion>,
+        op: Option<crate::command::Operator>,
+        other: Option<crate::command::Command>,
+    ) -> Option<crate::command::Command> {
+        use crate::command::{Command, OperatorTarget};
+        let cnt = self.take_count();
+        let actual_count = self.total_count();
+        let reg = self.pending_register;
+        let pending_op = self.pending_op;
+        self.clear_pending();
+
+        if let Some(cmd) = other {
+            return Some(cmd);
+        }
+
+        if let Some(m) = motion {
+            if let Some(pop) = pending_op {
+                return Some(Command::ApplyOperator {
+                    op: pop,
+                    target: OperatorTarget::Motion(m),
+                    count: cnt,
+                    register: reg,
+                });
+            } else {
+                return Some(Command::Motion {
+                    motion: m,
+                    count: actual_count,
+                });
+            }
+        }
+
+        if let Some(new_op) = op {
+            if mode == Mode::Visual || mode == Mode::VisualLine {
+                return Some(Command::ApplyOperator {
+                    op: new_op,
+                    target: OperatorTarget::VisualSelection,
+                    count: cnt,
+                    register: reg,
+                });
+            } else if let Some(pop) = pending_op {
+                if pop == new_op {
+                    return Some(Command::ApplyOperator {
+                        op: pop,
+                        target: OperatorTarget::Line,
+                        count: cnt,
+                        register: reg,
+                    });
+                }
+            } else {
+                self.pending_op = Some(new_op);
+                if cnt > 1 {
+                    self.pre_count = Some(cnt);
+                }
+                self.pending_register = reg;
+                self.refresh_display();
+                return None;
+            }
+        }
+
+        None
+    }
+
+    fn handle_text_object(
+        &mut self,
+        mode: Mode,
+        kind: crate::command::TextObjectKind,
+    ) -> Option<crate::command::Command> {
+        use crate::command::{Command, OperatorTarget, TextObjectScope};
+        let cnt = self.take_count();
+        let reg = self.pending_register;
+        let pending_op = self.pending_op;
+        let scope = match self.pending_state {
+            PendingState::AwaitingTextObject(s) => s,
+            _ => TextObjectScope::Inner,
+        };
+        self.clear_pending();
+
+        if let Some(pop) = pending_op {
+            return Some(Command::ApplyOperator {
+                op: pop,
+                target: OperatorTarget::TextObject { scope, kind },
+                count: cnt,
+                register: reg,
+            });
+        } else if mode == Mode::Visual || mode == Mode::VisualLine {
+            return Some(Command::SelectTextObject { scope, kind });
+        }
+        None
+    }
+
     pub fn map(&mut self, mode: Mode, event: KeyEvent) -> Option<crate::command::Command> {
         use crate::command::{
-            Command, Direction, InsertPosition, Motion, Operator, OperatorTarget, VisualKind,
+            CharFindKind, Command, Direction, InsertPosition, Motion, Operator, OperatorTarget,
+            TextObjectKind, TextObjectScope, ViewportAlign, VisualKind,
         };
         use crate::search::SearchDirection;
 
@@ -263,37 +401,66 @@ impl KeyMapper {
             }
             Mode::Normal | Mode::Visual | Mode::VisualLine => {
                 if event.modifiers.has_non_shift() && !event.modifiers.ctrl {
+                    self.clear_pending();
+                    return None;
+                }
+                if event.modifiers.ctrl {
+                    // fallthrough to ctrl match block
+                } else if event.modifiers.has_non_shift() {
+                    self.clear_pending();
                     return None;
                 }
 
                 if event.modifiers.ctrl {
-                    if event.code == KeyCode::Char('r') || event.code == KeyCode::Char('R') {
-                        self.clear_pending();
-                        return Some(Command::Redo);
+                    match event.code {
+                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                            self.clear_pending();
+                            return Some(Command::Redo);
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') => {
+                            let cnt = self.total_count();
+                            self.clear_pending();
+                            return Some(Command::Motion {
+                                motion: Motion::HalfPageDown,
+                                count: cnt,
+                            });
+                        }
+                        KeyCode::Char('u') | KeyCode::Char('U') => {
+                            let cnt = self.total_count();
+                            self.clear_pending();
+                            return Some(Command::Motion {
+                                motion: Motion::HalfPageUp,
+                                count: cnt,
+                            });
+                        }
+                        KeyCode::Char('f') | KeyCode::Char('F') => {
+                            let cnt = self.total_count();
+                            self.clear_pending();
+                            return Some(Command::Motion {
+                                motion: Motion::PageDown,
+                                count: cnt,
+                            });
+                        }
+                        KeyCode::Char('b') | KeyCode::Char('B') => {
+                            let cnt = self.total_count();
+                            self.clear_pending();
+                            return Some(Command::Motion {
+                                motion: Motion::PageUp,
+                                count: cnt,
+                            });
+                        }
+                        _ => {
+                            self.clear_pending();
+                            return None;
+                        }
                     }
-                    if event.code == KeyCode::Char('d') || event.code == KeyCode::Char('D') {
-                        self.clear_pending();
-                        return Some(Command::Motion {
-                            motion: Motion::HalfPageDown,
-                            count: self.total_count(),
-                        });
-                    }
-                    if event.code == KeyCode::Char('u') || event.code == KeyCode::Char('U') {
-                        self.clear_pending();
-                        return Some(Command::Motion {
-                            motion: Motion::HalfPageUp,
-                            count: self.total_count(),
-                        });
-                    }
-                    return None;
                 }
 
                 if event.code == KeyCode::Esc {
                     self.clear_pending();
-                    if mode != Mode::Normal {
+                    if mode == Mode::Visual || mode == Mode::VisualLine {
                         return Some(Command::ExitVisual);
                     }
-                    return None;
                 }
 
                 let c = match event.code {
@@ -304,271 +471,860 @@ impl KeyMapper {
                             c
                         }
                     }
-                    _ => return None,
+
+                    _ => {
+                        self.clear_pending();
+                        return None;
+                    }
                 };
 
-                // Prefix handling (e.g. 'g')
-                if let Some(prefix) = self.pending_prefix {
-                    let cmd = match (prefix, c) {
-                        ('g', 'g') => {
-                            if let Some(op) = self.pending_op {
-                                Some(Command::ApplyOperator {
-                                    op,
-                                    target: OperatorTarget::Motion(Motion::FileStart),
-                                    count: self.take_count(),
-                                })
-                            } else {
-                                Some(Command::Motion {
-                                    motion: Motion::FileStart,
-                                    count: self.total_count(),
-                                })
-                            }
-                        }
-                        _ => None,
-                    };
-                    self.clear_pending();
-                    return cmd;
-                }
-
-                // Digits
-                if ('1'..='9').contains(&c) {
-                    self.push_digit((c as u8 - b'0') as usize);
-                    return None;
-                }
-                if c == '0' {
-                    if (self.pending_op.is_none() && self.pre_count.is_some())
-                        || (self.pending_op.is_some() && self.post_count.is_some())
-                    {
-                        self.push_digit(0);
+                match self.pending_state {
+                    PendingState::AwaitingRegister => {
+                        self.pending_register = Some(c);
+                        self.pending_state = PendingState::None;
+                        self.refresh_display();
                         return None;
-                    } else {
-                        // standalone 0 is motion
-                        let cmd = if let Some(op) = self.pending_op {
-                            Some(Command::ApplyOperator {
-                                op,
-                                target: OperatorTarget::Motion(Motion::LineStart),
-                                count: self.take_count(),
-                            })
-                        } else {
-                            Some(Command::Motion {
-                                motion: Motion::LineStart,
-                                count: None,
-                            })
+                    }
+                    PendingState::AwaitingReplace => {
+                        let cnt = self.take_count();
+                        self.clear_pending();
+                        return Some(Command::ReplaceChar { ch: c, count: cnt });
+                    }
+                    PendingState::AwaitingCharFind(kind) => {
+                        return self.handle_action(
+                            mode,
+                            Some(Motion::CharFind { kind, target: c }),
+                            None,
+                            None,
+                        );
+                    }
+                    PendingState::AwaitingTextObject(_) => {
+                        let kind = match c {
+                            'w' => TextObjectKind::Word,
+                            'W' => TextObjectKind::BigWord,
+                            '"' => TextObjectKind::DoubleQuote,
+                            '\'' => TextObjectKind::SingleQuote,
+                            '`' => TextObjectKind::Backtick,
+                            '(' | ')' | 'b' => TextObjectKind::Paren,
+                            '[' | ']' => TextObjectKind::Bracket,
+                            '{' | '}' | 'B' => TextObjectKind::Brace,
+                            _ => {
+                                self.clear_pending();
+                                return None;
+                            }
+                        };
+                        return self.handle_text_object(mode, kind);
+                    }
+                    PendingState::PrefixG => match c {
+                        'g' => {
+                            return self.handle_action(mode, Some(Motion::FileStart), None, None);
+                        }
+                        'e' => {
+                            return self.handle_action(
+                                mode,
+                                Some(Motion::WordEndBackward),
+                                None,
+                                None,
+                            );
+                        }
+                        _ => {
+                            self.clear_pending();
+                            return None;
+                        }
+                    },
+                    PendingState::PrefixZ => {
+                        let cmd = match c {
+                            'z' => Some(Command::AlignViewport(ViewportAlign::Center)),
+                            't' => Some(Command::AlignViewport(ViewportAlign::Top)),
+                            'b' => Some(Command::AlignViewport(ViewportAlign::Bottom)),
+                            _ => None,
                         };
                         self.clear_pending();
                         return cmd;
                     }
+                    PendingState::None => {}
                 }
 
-                let motion = match c {
-                    'h' => {
-                        return {
-                            let cnt = self.take_count();
+                if c.is_ascii_digit() {
+                    let d = c.to_digit(10).unwrap() as usize;
+                    if d == 0 && self.pre_count.is_none() && self.post_count.is_none() {
+                        return self.handle_action(mode, Some(Motion::LineStart), None, None);
+                    } else {
+                        self.push_digit(d);
+                        return None;
+                    }
+                }
+
+                match c {
+                    '"' => {
+                        self.pending_state = PendingState::AwaitingRegister;
+                        self.refresh_display();
+                        None
+                    }
+                    'r' => {
+                        self.pending_state = PendingState::AwaitingReplace;
+                        self.refresh_display();
+                        None
+                    }
+                    'f' => {
+                        self.pending_state =
+                            PendingState::AwaitingCharFind(CharFindKind::FindForward);
+                        self.refresh_display();
+                        None
+                    }
+                    'F' => {
+                        self.pending_state =
+                            PendingState::AwaitingCharFind(CharFindKind::FindBackward);
+                        self.refresh_display();
+                        None
+                    }
+                    't' => {
+                        self.pending_state =
+                            PendingState::AwaitingCharFind(CharFindKind::TillForward);
+                        self.refresh_display();
+                        None
+                    }
+                    'T' => {
+                        self.pending_state =
+                            PendingState::AwaitingCharFind(CharFindKind::TillBackward);
+                        self.refresh_display();
+                        None
+                    }
+                    'i' if self.pending_op.is_some()
+                        || mode == Mode::Visual
+                        || mode == Mode::VisualLine =>
+                    {
+                        self.pending_state =
+                            PendingState::AwaitingTextObject(TextObjectScope::Inner);
+                        self.refresh_display();
+                        None
+                    }
+                    'a' if self.pending_op.is_some()
+                        || mode == Mode::Visual
+                        || mode == Mode::VisualLine =>
+                    {
+                        self.pending_state =
+                            PendingState::AwaitingTextObject(TextObjectScope::Around);
+                        self.refresh_display();
+                        None
+                    }
+                    'g' => {
+                        self.pending_state = PendingState::PrefixG;
+                        self.refresh_display();
+                        None
+                    }
+                    'z' => {
+                        if self.pending_op.is_some() {
                             self.clear_pending();
+                            return None;
+                        }
+                        self.pending_state = PendingState::PrefixZ;
+                        self.refresh_display();
+                        None
+                    }
+                    'w' => self.handle_action(mode, Some(Motion::WordForward), None, None),
+                    'b' => self.handle_action(mode, Some(Motion::WordBackward), None, None),
+                    'e' => self.handle_action(mode, Some(Motion::WordEnd), None, None),
+                    'W' => self.handle_action(mode, Some(Motion::BigWordForward), None, None),
+                    'B' => self.handle_action(mode, Some(Motion::BigWordBackward), None, None),
+                    'E' => self.handle_action(mode, Some(Motion::BigWordEnd), None, None),
+                    '^' => self.handle_action(mode, Some(Motion::LineFirstNonBlank), None, None),
+                    '$' => self.handle_action(mode, Some(Motion::LineEnd), None, None),
+                    '%' => self.handle_action(mode, Some(Motion::MatchBracket), None, None),
+                    ';' => self.handle_action(
+                        mode,
+                        Some(Motion::RepeatCharFind { reverse: false }),
+                        None,
+                        None,
+                    ),
+                    ',' => self.handle_action(
+                        mode,
+                        Some(Motion::RepeatCharFind { reverse: true }),
+                        None,
+                        None,
+                    ),
+                    'G' => self.handle_action(mode, Some(Motion::FileEnd), None, None),
+                    'd' => self.handle_action(mode, None, Some(Operator::Delete), None),
+                    'c' => self.handle_action(mode, None, Some(Operator::Change), None),
+                    'y' => self.handle_action(mode, None, Some(Operator::Yank), None),
+                    'h' => {
+                        let cnt = self.take_count();
+                        self.handle_action(
+                            mode,
+                            None,
+                            None,
                             Some(Command::Move {
                                 dir: Direction::Left,
                                 count: cnt,
-                            })
-                        };
+                            }),
+                        )
                     }
                     'j' => {
-                        return {
-                            let cnt = self.take_count();
-                            self.clear_pending();
+                        let cnt = self.take_count();
+                        self.handle_action(
+                            mode,
+                            None,
+                            None,
                             Some(Command::Move {
                                 dir: Direction::Down,
                                 count: cnt,
-                            })
-                        };
+                            }),
+                        )
                     }
                     'k' => {
-                        return {
-                            let cnt = self.take_count();
-                            self.clear_pending();
+                        let cnt = self.take_count();
+                        self.handle_action(
+                            mode,
+                            None,
+                            None,
                             Some(Command::Move {
                                 dir: Direction::Up,
                                 count: cnt,
-                            })
-                        };
+                            }),
+                        )
                     }
                     'l' => {
-                        return {
-                            let cnt = self.take_count();
-                            self.clear_pending();
+                        let cnt = self.take_count();
+                        self.handle_action(
+                            mode,
+                            None,
+                            None,
                             Some(Command::Move {
                                 dir: Direction::Right,
                                 count: cnt,
-                            })
-                        };
+                            }),
+                        )
                     }
-                    'w' => Some(Motion::WordForward),
-                    'b' => Some(Motion::WordBackward),
-                    'e' => Some(Motion::WordEnd),
-                    '$' => Some(Motion::LineEnd),
-                    'G' => Some(Motion::FileEnd),
-                    _ => None,
-                };
-
-                // If the user typed a motion
-                if let Some(m) = motion {
-                    let cmd = if let Some(op) = self.pending_op {
+                    'x' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
+                        self.clear_pending();
+                        if mode == Mode::Visual || mode == Mode::VisualLine {
+                            return Some(Command::ApplyOperator {
+                                op: Operator::Delete,
+                                target: OperatorTarget::VisualSelection,
+                                count: cnt,
+                                register: reg,
+                            });
+                        }
+                        Some(Command::DeleteCharUnderCursor {
+                            count: cnt,
+                            register: reg,
+                        })
+                    }
+                    'D' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
+                        self.clear_pending();
                         Some(Command::ApplyOperator {
-                            op,
-                            target: OperatorTarget::Motion(m),
-                            count: self.take_count(),
+                            op: Operator::Delete,
+                            target: OperatorTarget::Motion(Motion::LineEnd),
+                            count: cnt,
+                            register: reg,
                         })
-                    } else {
-                        Some(Command::Motion {
-                            motion: m,
-                            count: self.total_count(),
+                    }
+                    'C' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
+                        self.clear_pending();
+                        Some(Command::ApplyOperator {
+                            op: Operator::Change,
+                            target: OperatorTarget::Motion(Motion::LineEnd),
+                            count: cnt,
+                            register: reg,
                         })
-                    };
-                    self.clear_pending();
-                    return cmd;
-                }
-
-                // Normal / Visual mode commands
-                match c {
-                    'i' if mode == Mode::Normal => {
-                        self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::BeforeCursor));
                     }
-                    'a' if mode == Mode::Normal => {
+                    'Y' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
                         self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::AfterCursor));
+                        Some(Command::ApplyOperator {
+                            op: Operator::Yank,
+                            target: OperatorTarget::Line,
+                            count: cnt,
+                            register: reg,
+                        })
                     }
-                    'I' if mode == Mode::Normal => {
+                    's' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
                         self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::LineStartNonBlank));
+                        Some(Command::SubstituteChar {
+                            count: cnt,
+                            register: reg,
+                        })
                     }
-                    'A' if mode == Mode::Normal => {
+                    'S' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
                         self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::LineEnd));
+                        Some(Command::ApplyOperator {
+                            op: Operator::Change,
+                            target: OperatorTarget::Line,
+                            count: cnt,
+                            register: reg,
+                        })
                     }
-                    'o' if mode == Mode::Normal => {
-                        self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::OpenBelow));
-                    }
-                    'O' if mode == Mode::Normal => {
-                        self.clear_pending();
-                        return Some(Command::EnterInsertMode(InsertPosition::OpenAbove));
-                    }
-                    'u' if mode == Mode::Normal => {
-                        self.clear_pending();
-                        return Some(Command::Undo);
-                    }
-                    'p' | 'P' if mode == Mode::Normal => {
+                    '~' => {
                         let cnt = self.take_count();
                         self.clear_pending();
-                        return Some(Command::Paste {
-                            before: c == 'P',
-                            count: cnt,
-                        });
+                        Some(Command::ToggleCase { count: cnt })
                     }
-                    ':' if mode == Mode::Normal => {
+                    'J' => {
+                        let cnt = self.take_count();
                         self.clear_pending();
-                        return Some(Command::EnterCommandMode);
+                        Some(Command::JoinLines { count: cnt })
+                    }
+                    '.' => {
+                        let cnt = self.total_count();
+                        self.clear_pending();
+                        Some(Command::RepeatLastEdit { count: cnt })
+                    }
+                    'p' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
+                        self.clear_pending();
+                        Some(Command::Paste {
+                            before: false,
+                            count: cnt,
+                            register: reg,
+                        })
+                    }
+                    'P' => {
+                        let cnt = self.take_count();
+                        let reg = self.pending_register;
+                        self.clear_pending();
+                        Some(Command::Paste {
+                            before: true,
+                            count: cnt,
+                            register: reg,
+                        })
+                    }
+                    'u' => {
+                        self.clear_pending();
+                        Some(Command::Undo)
+                    }
+                    'i' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::BeforeCursor))
+                    }
+                    'I' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::LineStartNonBlank))
+                    }
+                    'a' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::AfterCursor))
+                    }
+                    'A' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::LineEnd))
+                    }
+                    'o' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::OpenBelow))
+                    }
+                    'O' => {
+                        self.clear_pending();
+                        Some(Command::EnterInsertMode(InsertPosition::OpenAbove))
                     }
                     'v' => {
                         self.clear_pending();
-                        if mode == Mode::Normal || mode == Mode::VisualLine {
-                            return Some(Command::EnterVisual(VisualKind::Char));
-                        } else if mode == Mode::Visual {
+                        if mode == Mode::Visual {
                             return Some(Command::ExitVisual);
                         }
+                        Some(Command::EnterVisual(VisualKind::Char))
                     }
                     'V' => {
                         self.clear_pending();
-                        if mode == Mode::Normal || mode == Mode::Visual {
-                            return Some(Command::EnterVisual(VisualKind::Line));
-                        } else if mode == Mode::VisualLine {
+                        if mode == Mode::VisualLine {
                             return Some(Command::ExitVisual);
                         }
+                        Some(Command::EnterVisual(VisualKind::Line))
                     }
-                    '/' if mode == Mode::Normal => {
+                    ':' => {
                         self.clear_pending();
-                        return Some(Command::EnterSearch(SearchDirection::Forward));
+                        Some(Command::EnterCommandMode)
                     }
-                    '?' if mode == Mode::Normal => {
+                    '/' => {
                         self.clear_pending();
-                        return Some(Command::EnterSearch(SearchDirection::Backward));
+                        Some(Command::EnterSearch(SearchDirection::Forward))
                     }
-                    'n' | 'N' if mode == Mode::Normal => {
+                    '?' => {
                         self.clear_pending();
-                        return Some(Command::SearchNext { reverse: c == 'N' });
+                        Some(Command::EnterSearch(SearchDirection::Backward))
                     }
-                    'g' => {
-                        self.pending_prefix = Some('g');
-                        self.refresh_display();
-                        return None;
-                    }
-                    _ => {}
-                }
-
-                // Operators
-                let is_op = matches!(c, 'd' | 'c' | 'y');
-
-                if is_op {
-                    let op = match c {
-                        'd' => Operator::Delete,
-                        'c' => Operator::Change,
-                        'y' => Operator::Yank,
-                        _ => unreachable!(),
-                    };
-                    if mode == Mode::Visual || mode == Mode::VisualLine {
-                        let cnt = self.take_count();
+                    'n' => {
                         self.clear_pending();
-                        return Some(Command::ApplyOperator {
-                            op,
-                            target: OperatorTarget::VisualSelection,
-                            count: cnt,
-                        });
+                        Some(Command::SearchNext { reverse: false })
                     }
-
-                    if let Some(pending_op) = self.pending_op {
-                        if pending_op == op {
-                            let cnt = self.take_count();
-                            self.clear_pending();
-                            return Some(Command::ApplyOperator {
-                                op,
-                                target: OperatorTarget::Line,
-                                count: cnt,
-                            });
-                        } else {
-                            self.clear_pending();
-                            return None; // invalid doubled operator
-                        }
-                    } else {
-                        self.pending_op = Some(op);
-                        self.refresh_display();
-                        return None;
+                    'N' => {
+                        self.clear_pending();
+                        Some(Command::SearchNext { reverse: true })
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
                     }
                 }
-
-                // Also 'x' in Normal/Visual mode
-                if c == 'x' {
-                    let cnt = self.take_count();
-                    self.clear_pending();
-                    if mode == Mode::Normal {
-                        return Some(Command::DeleteCharUnderCursor { count: cnt });
-                    } else {
-                        return Some(Command::ApplyOperator {
-                            op: Operator::Delete,
-                            target: OperatorTarget::VisualSelection,
-                            count: cnt,
-                        });
-                    }
-                }
-
-                // anything else clears pending
-                self.clear_pending();
-                None
             }
         }
     }
 }
 #[cfg(test)]
 mod tests {
+    use crate::command::{CharFindKind, TextObjectKind, TextObjectScope, ViewportAlign};
+    #[test]
+    fn maps_m4_motions_char_find_viewport_and_quick_edits() {
+        let mut km = KeyMapper::new(' ');
+
+        // W/B/E/^/%/;/,/Ctrl+f/Ctrl+b -> Motion(...)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('W'))),
+            Some(Command::Motion {
+                motion: Motion::BigWordForward,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('B'))),
+            Some(Command::Motion {
+                motion: Motion::BigWordBackward,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('E'))),
+            Some(Command::Motion {
+                motion: Motion::BigWordEnd,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('^'))),
+            Some(Command::Motion {
+                motion: Motion::LineFirstNonBlank,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('%'))),
+            Some(Command::Motion {
+                motion: Motion::MatchBracket,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(';'))),
+            Some(Command::Motion {
+                motion: Motion::RepeatCharFind { reverse: false },
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(','))),
+            Some(Command::Motion {
+                motion: Motion::RepeatCharFind { reverse: true },
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('f'), Modifiers::CTRL)
+            ),
+            Some(Command::Motion {
+                motion: Motion::PageDown,
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Normal,
+                KeyEvent::new(KeyCode::Char('b'), Modifiers::CTRL)
+            ),
+            Some(Command::Motion {
+                motion: Motion::PageUp,
+                count: None
+            })
+        );
+
+        // g+e -> Motion(WordEndBackward); z+z/z+t/z+b -> AlignViewport(...)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('e'))),
+            Some(Command::Motion {
+                motion: Motion::WordEndBackward,
+                count: None
+            })
+        );
+
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('z'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('z'))),
+            Some(Command::AlignViewport(ViewportAlign::Center))
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('z'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('t'))),
+            Some(Command::AlignViewport(ViewportAlign::Top))
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('z'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('b'))),
+            Some(Command::AlignViewport(ViewportAlign::Bottom))
+        );
+
+        // f+')' -> Motion(CharFind(FindForward, ')')); 2+f+',' -> count Some(2)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(')'))),
+            Some(Command::Motion {
+                motion: Motion::CharFind {
+                    kind: CharFindKind::FindForward,
+                    target: ')'
+                },
+                count: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('2'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(','))),
+            Some(Command::Motion {
+                motion: Motion::CharFind {
+                    kind: CharFindKind::FindForward,
+                    target: ','
+                },
+                count: Some(2)
+            })
+        );
+
+        // d+f+')' -> ApplyOperator(Delete, Motion(CharFind(FindForward, ')')), count: 1, register: None)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('d'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('f'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(')'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Motion(Motion::CharFind {
+                    kind: CharFindKind::FindForward,
+                    target: ')'
+                }),
+                count: 1,
+                register: None
+            })
+        );
+
+        // ~ / 3~ -> ToggleCase { count }; r+'X' / 2r'X' -> ReplaceChar { ch: 'X', count }; J / 3J -> JoinLines
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('~'))),
+            Some(Command::ToggleCase { count: 1 })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('~'))),
+            Some(Command::ToggleCase { count: 3 })
+        );
+
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('r'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('X'))),
+            Some(Command::ReplaceChar { ch: 'X', count: 1 })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('2'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('r'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('X'))),
+            Some(Command::ReplaceChar { ch: 'X', count: 2 })
+        );
+
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('J'))),
+            Some(Command::JoinLines { count: 1 })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('J'))),
+            Some(Command::JoinLines { count: 3 })
+        );
+
+        // . / 3. -> RepeatLastEdit { count: None / Some(3) }
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('.'))),
+            Some(Command::RepeatLastEdit { count: None })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('.'))),
+            Some(Command::RepeatLastEdit { count: Some(3) })
+        );
+
+        // D -> d$, C -> c$, Y -> yy, s -> SubstituteChar, S -> cc
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('D'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Motion(Motion::LineEnd),
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('C'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::Motion(Motion::LineEnd),
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('Y'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::Line,
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('s'))),
+            Some(Command::SubstituteChar {
+                count: 1,
+                register: None
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('S'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::Line,
+                count: 1,
+                register: None
+            })
+        );
+    }
+
+    #[test]
+    fn maps_text_objects_and_named_or_clipboard_registers() {
+        let mut km = KeyMapper::new(' ');
+
+        // c+i+w -> ApplyOperator(Change, TextObject(Inner, Word), 1, None)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('c'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('i'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('w'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::TextObject {
+                    scope: TextObjectScope::Inner,
+                    kind: TextObjectKind::Word
+                },
+                count: 1,
+                register: None
+            })
+        );
+
+        // d+a+'"' -> ApplyOperator(Delete, TextObject(Around, DoubleQuote), 1, None)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('d'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('a'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('"'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::TextObject {
+                    scope: TextObjectScope::Around,
+                    kind: TextObjectKind::DoubleQuote
+                },
+                count: 1,
+                register: None
+            })
+        );
+
+        // y+i+'{' / y+i+'B' -> ApplyOperator(Yank, TextObject(Inner, Brace), 1, None)
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('y'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('i'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('{'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::TextObject {
+                    scope: TextObjectScope::Inner,
+                    kind: TextObjectKind::Brace
+                },
+                count: 1,
+                register: None
+            })
+        );
+
+        // Visual: v then i+w -> SelectTextObject(Inner, Word); ~ -> ToggleCase { count: 1 }
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::EnterVisual(VisualKind::Char))
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('i'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('w'))),
+            Some(Command::SelectTextObject {
+                scope: TextObjectScope::Inner,
+                kind: TextObjectKind::Word
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('~'))),
+            Some(Command::ToggleCase { count: 1 })
+        );
+
+        // "+yy -> ApplyOperator(Yank, Line, 1, Some('+')); "ap -> Paste { before: false, count: 1, register: Some('a') }
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('"'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('+'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('y'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('y'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::Line,
+                count: 1,
+                register: Some('+')
+            })
+        );
+
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('"'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('a'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('p'))),
+            Some(Command::Paste {
+                before: false,
+                count: 1,
+                register: Some('a')
+            })
+        );
+
+        // "Adw -> ApplyOperator(Delete, Motion(WordForward), 1, Some('A'))
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('"'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('A'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('d'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('w'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Motion(Motion::WordForward),
+                count: 1,
+                register: Some('A')
+            })
+        );
+
+        // Visual "+y -> ApplyOperator(Yank, VisualSelection, 1, Some('+'))
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('"'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('+'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('y'))),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+                register: Some('+')
+            })
+        );
+    }
+
     use super::*;
     use crate::command::{InsertPosition, Motion};
 
@@ -625,7 +1381,10 @@ mod tests {
         // x -> DeleteCharUnderCursor, u -> Undo, Ctrl+r -> Redo
         assert_eq!(
             mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('x'))),
-            Some(Command::DeleteCharUnderCursor { count: 1 })
+            Some(Command::DeleteCharUnderCursor {
+                count: 1,
+                register: None
+            })
         );
         assert_eq!(
             mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('u'))),
@@ -750,7 +1509,8 @@ mod tests {
             Some(Command::ApplyOperator {
                 op: crate::command::Operator::Delete,
                 target: crate::command::OperatorTarget::Line,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(mapper.pending_keys(), None);
@@ -1072,7 +1832,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::Motion(Motion::WordForward),
-                count: 6
+                count: 6,
+                register: None
             })
         );
 
@@ -1106,7 +1867,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::Line,
-                count: 1
+                count: 1,
+                register: None
             })
         );
 
@@ -1118,7 +1880,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::Line,
-                count: 3
+                count: 3,
+                register: None
             })
         );
 
@@ -1129,7 +1892,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Change,
                 target: OperatorTarget::Motion(Motion::WordForward),
-                count: 1
+                count: 1,
+                register: None
             })
         );
 
@@ -1171,7 +1935,8 @@ mod new_tests {
             mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('p'))),
             Some(Command::Paste {
                 before: false,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('2')));
@@ -1179,7 +1944,8 @@ mod new_tests {
             mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('p'))),
             Some(Command::Paste {
                 before: false,
-                count: 2
+                count: 2,
+                register: None
             })
         );
         assert_eq!(
@@ -1189,7 +1955,8 @@ mod new_tests {
             ),
             Some(Command::Paste {
                 before: true,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(
@@ -1226,7 +1993,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::VisualSelection,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(
@@ -1234,7 +2002,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Delete,
                 target: OperatorTarget::VisualSelection,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(
@@ -1242,7 +2011,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Yank,
                 target: OperatorTarget::VisualSelection,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(
@@ -1250,7 +2020,8 @@ mod new_tests {
             Some(Command::ApplyOperator {
                 op: Operator::Change,
                 target: OperatorTarget::VisualSelection,
-                count: 1
+                count: 1,
+                register: None
             })
         );
         assert_eq!(
