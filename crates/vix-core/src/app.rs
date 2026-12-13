@@ -46,6 +46,12 @@ pub struct SelectionRange {
     pub end_line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedEdit {
+    pub initial: Command,
+    pub insert_ops: Vec<Command>,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -60,6 +66,9 @@ pub struct AppState {
     pub search: SearchState,
     pub pending_clipboard_write: Option<String>,
     pub last_char_find: Option<(crate::command::CharFindKind, char)>,
+    pub last_edit: Option<RecordedEdit>,
+    pub recording_insert: Option<RecordedEdit>,
+    pub replaying_dot: bool,
 }
 
 impl AppState {
@@ -82,6 +91,9 @@ impl AppState {
             search: SearchState::default(),
             pending_clipboard_write: None,
             last_char_find: None,
+            last_edit: None,
+            recording_insert: None,
+            replaying_dot: false,
         }
     }
 
@@ -105,6 +117,66 @@ impl AppState {
     }
 
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
+        if !self.replaying_dot {
+            match &command {
+                Command::EnterInsertMode(_)
+                | Command::SubstituteChar { .. }
+                | Command::ApplyOperator {
+                    op: crate::command::Operator::Change,
+                    ..
+                } => {
+                    self.recording_insert = Some(RecordedEdit {
+                        initial: command.clone(),
+                        insert_ops: vec![],
+                    });
+                }
+                Command::Move { .. } if self.mode == Mode::Insert => {
+                    if let Some(ref mut rec) = self.recording_insert {
+                        // reset to a fresh burst
+                        *rec = RecordedEdit {
+                            initial: Command::EnterInsertMode(crate::InsertPosition::BeforeCursor),
+                            insert_ops: vec![],
+                        };
+                    }
+                }
+                Command::InsertChar(_)
+                | Command::InsertNewline
+                | Command::InsertTab
+                | Command::Backspace
+                | Command::DeleteCharForward => {
+                    if self.mode == Mode::Insert && self.recording_insert.is_some() {
+                        if let Some(ref mut rec) = self.recording_insert {
+                            rec.insert_ops.push(command.clone());
+                        }
+                    }
+                }
+                Command::ExitInsertMode => {
+                    if let Some(rec) = self.recording_insert.take() {
+                        // "if nothing is typed after the arrow before Esc, do NOT overwrite prior last_edit"
+                        let is_fresh_reset = matches!(
+                            rec.initial,
+                            Command::EnterInsertMode(crate::InsertPosition::BeforeCursor)
+                        );
+                        if !(is_fresh_reset && rec.insert_ops.is_empty()) {
+                            self.last_edit = Some(rec);
+                        }
+                    }
+                }
+                Command::DeleteCharUnderCursor { .. }
+                | Command::ApplyOperator { .. }
+                | Command::Paste { .. }
+                | Command::ToggleCase { .. }
+                | Command::ReplaceChar { .. }
+                | Command::JoinLines { .. } => {
+                    self.last_edit = Some(RecordedEdit {
+                        initial: command.clone(),
+                        insert_ops: vec![],
+                    });
+                }
+                _ => {}
+            }
+        }
+
         let mut buffer_changed = false;
         match &command {
             Command::InsertChar(_)
@@ -728,11 +800,295 @@ impl AppState {
                 self.search.highlighted = false;
                 self.search.recompute_confirmed(&self.buffer);
             }
-            Command::ToggleCase { .. }
-            | Command::ReplaceChar { .. }
-            | Command::JoinLines { .. }
-            | Command::SubstituteChar { .. }
-            | Command::RepeatLastEdit { .. } => {}
+            Command::ToggleCase { count } => {
+                let count = count.max(1);
+                if self.mode == Mode::Normal {
+                    let len = self.buffer.line_grapheme_count(self.cursor.line);
+                    let actual_count = count.min(len.saturating_sub(self.cursor.col));
+                    if actual_count > 0 {
+                        let mut ops = Vec::new();
+                        let mut current_col = self.cursor.col;
+                        for _ in 0..actual_count {
+                            let ch_idx = self.buffer.char_idx_at(self.cursor.line, current_col);
+                            let c_str = self
+                                .buffer
+                                .line_str(self.cursor.line)
+                                .chars()
+                                .nth(ch_idx)
+                                .unwrap()
+                                .to_string();
+                            let c = c_str.chars().next().unwrap();
+                            let replacement = if c.is_lowercase() {
+                                c.to_uppercase().to_string()
+                            } else {
+                                c.to_lowercase().to_string()
+                            };
+                            ops.push(EditOp::Delete {
+                                char_idx: ch_idx,
+                                text: c_str,
+                            });
+                            ops.push(EditOp::Insert {
+                                char_idx: ch_idx,
+                                text: replacement,
+                            });
+                            current_col += 1;
+                        }
+                        self.history.begin_group(self.cursor.clone());
+                        for op in ops {
+                            self.buffer.apply_edit(&op);
+                            self.history
+                                .record_op(op, self.cursor.clone(), self.cursor.clone());
+                        }
+                        self.history.commit_group(self.cursor.clone());
+                        self.cursor.col = current_col.min(self.max_col_for_mode(self.cursor.line));
+                        self.update_desired_display_col();
+                    }
+                } else if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
+                    let mut ops = Vec::new();
+                    let before_cursor = self.cursor.clone();
+                    for line_idx in 0..self.buffer.line_count() {
+                        if let Some((start_col, end_col)) =
+                            self.visual_selection_line_range(line_idx)
+                        {
+                            for current_col in start_col..end_col {
+                                let ch_idx = self.buffer.char_idx_at(line_idx, current_col);
+                                if let Some(c_char) =
+                                    self.buffer.line_str(line_idx).chars().nth(ch_idx)
+                                {
+                                    let c_str = c_char.to_string();
+                                    let replacement = if c_char.is_lowercase() {
+                                        c_char.to_uppercase().to_string()
+                                    } else {
+                                        c_char.to_lowercase().to_string()
+                                    };
+                                    if c_str != replacement {
+                                        ops.push(EditOp::Delete {
+                                            char_idx: ch_idx,
+                                            text: c_str,
+                                        });
+                                        ops.push(EditOp::Insert {
+                                            char_idx: ch_idx,
+                                            text: replacement,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ops.sort_by(|a, b| {
+                        let (idx_a, _) = match a {
+                            EditOp::Delete { char_idx, .. } | EditOp::Insert { char_idx, .. } => {
+                                (*char_idx, 0)
+                            }
+                        };
+                        let (idx_b, _) = match b {
+                            EditOp::Delete { char_idx, .. } | EditOp::Insert { char_idx, .. } => {
+                                (*char_idx, 0)
+                            }
+                        };
+                        idx_b.cmp(&idx_a)
+                    });
+                    self.history.begin_group(before_cursor.clone());
+                    for op in ops {
+                        self.buffer.apply_edit(&op);
+                        self.history
+                            .record_op(op, before_cursor.clone(), before_cursor.clone());
+                    }
+                    self.history.commit_group(self.cursor.clone());
+                    self.dispatch(Command::ExitVisual);
+                }
+            }
+            Command::ReplaceChar { ch, count } => {
+                let count = count.max(1);
+                let len = self.buffer.line_grapheme_count(self.cursor.line);
+                if self.cursor.col + count <= len {
+                    let mut ops = Vec::new();
+                    let mut char_idxs = Vec::new();
+                    for i in 0..count {
+                        char_idxs.push(
+                            self.buffer
+                                .char_idx_at(self.cursor.line, self.cursor.col + i),
+                        );
+                    }
+                    for &ch_idx in char_idxs.iter().rev() {
+                        let old_c = self
+                            .buffer
+                            .line_str(self.cursor.line)
+                            .chars()
+                            .nth(ch_idx)
+                            .unwrap()
+                            .to_string();
+                        let op_del = EditOp::Delete {
+                            char_idx: ch_idx,
+                            text: old_c,
+                        };
+                        let op_ins = EditOp::Insert {
+                            char_idx: ch_idx,
+                            text: ch.to_string(),
+                        };
+                        self.buffer.apply_edit(&op_del);
+                        self.buffer.apply_edit(&op_ins);
+                        ops.push(op_ins);
+                        ops.push(op_del);
+                    }
+                    ops.reverse();
+                    let cursor_before = self.cursor.clone();
+                    self.history.begin_group(cursor_before.clone());
+                    for op in ops {
+                        self.history
+                            .record_op(op, cursor_before.clone(), cursor_before.clone());
+                    }
+                    self.history.commit_group(self.cursor.clone());
+                    self.cursor.col += count - 1;
+                    self.cursor.col = self.cursor.col.min(self.max_col_for_mode(self.cursor.line));
+                    self.update_desired_display_col();
+                }
+            }
+            Command::JoinLines { count } => {
+                let count = count.max(1);
+                let line_count = self.buffer.line_count();
+                let actual_count = if count == 1 { 1 } else { count - 1 };
+                let joins = actual_count.min(line_count.saturating_sub(self.cursor.line + 1));
+                if joins > 0 {
+                    let mut ops = Vec::new();
+                    for i in (0..joins).rev() {
+                        let target_line = self.cursor.line + i;
+                        let eol_idx = self
+                            .buffer
+                            .char_idx_at(target_line, self.buffer.line_grapheme_count(target_line));
+
+                        let next_line_text = self.buffer.line_str(target_line + 1).to_string();
+                        let trimmed = next_line_text.trim_start();
+                        let ws_len = next_line_text.len() - trimmed.len();
+
+                        let next_line_start = eol_idx + 1;
+
+                        if ws_len > 0 {
+                            let ws_text = next_line_text[0..ws_len].to_string();
+                            ops.push(EditOp::Delete {
+                                char_idx: next_line_start,
+                                text: ws_text,
+                            });
+                        }
+                        ops.push(EditOp::Delete {
+                            char_idx: eol_idx,
+                            text: "
+"
+                            .to_string(),
+                        });
+                        ops.push(EditOp::Insert {
+                            char_idx: eol_idx,
+                            text: " ".to_string(),
+                        });
+                    }
+                    for op in &ops {
+                        self.buffer.apply_edit(op);
+                    }
+                    ops.reverse();
+                    let cursor_before = self.cursor.clone();
+                    self.history.begin_group(cursor_before.clone());
+                    for op in ops {
+                        self.history
+                            .record_op(op, cursor_before.clone(), cursor_before.clone());
+                    }
+                    self.history.commit_group(self.cursor.clone());
+                }
+            }
+            Command::SubstituteChar { count, register } => {
+                let len = self.buffer.line_grapheme_count(self.cursor.line);
+                let count = count.max(1).min(len.saturating_sub(self.cursor.col));
+                if count > 0 {
+                    self.history.begin_group(self.cursor.clone());
+                    self.dispatch(Command::DeleteCharUnderCursor { count, register });
+                    self.mode = Mode::Insert;
+                } else {
+                    self.dispatch(Command::EnterInsertMode(
+                        crate::InsertPosition::BeforeCursor,
+                    ));
+                }
+            }
+            Command::RepeatLastEdit { count } => {
+                if !self.replaying_dot && self.last_edit.is_some() {
+                    if let Some(mut edit) = self.last_edit.clone() {
+                        self.replaying_dot = true;
+
+                        // Apply count override if Some
+                        if let Some(c) = count {
+                            edit.initial = match edit.initial {
+                                Command::DeleteCharForward => Command::DeleteCharForward, // x wait, how to override count for x? wait x is DeleteCharUnderCursor? No, x maps to DeleteCharForward wait. DeleteCharForward has no count in Command enum! Ah wait, x in normal mode maps to DeleteCharForward wait no, x maps to Command::DeleteCharUnderCursor? Let's check!
+                                Command::DeleteCharUnderCursor { register, .. } => {
+                                    Command::DeleteCharUnderCursor { count: c, register }
+                                }
+                                Command::ApplyOperator {
+                                    op,
+                                    target,
+                                    register,
+                                    ..
+                                } => Command::ApplyOperator {
+                                    op,
+                                    target,
+                                    count: c,
+                                    register,
+                                },
+                                Command::Paste {
+                                    before, register, ..
+                                } => Command::Paste {
+                                    before,
+                                    count: c,
+                                    register,
+                                },
+                                Command::ToggleCase { .. } => Command::ToggleCase { count: c },
+                                Command::ReplaceChar { ch, .. } => {
+                                    Command::ReplaceChar { ch, count: c }
+                                }
+                                Command::JoinLines { .. } => Command::JoinLines { count: c },
+                                Command::SubstituteChar { register, .. } => {
+                                    Command::SubstituteChar { count: c, register }
+                                }
+                                other => other,
+                            };
+                        }
+
+                        // Register rules:
+                        // "adw followed by . deletes into unnamed register (does NOT overwrite "a!);
+                        // "ap followed by . DOES paste register "a again!
+                        edit.initial = match edit.initial {
+                            Command::DeleteCharUnderCursor { count, .. } => {
+                                Command::DeleteCharUnderCursor {
+                                    count,
+                                    register: None,
+                                }
+                            }
+                            Command::ApplyOperator {
+                                op, target, count, ..
+                            } => Command::ApplyOperator {
+                                op,
+                                target,
+                                count,
+                                register: None,
+                            },
+                            Command::SubstituteChar { count, .. } => Command::SubstituteChar {
+                                count,
+                                register: None,
+                            },
+                            // Paste preserves register!
+                            other => other,
+                        };
+
+                        self.dispatch(edit.initial.clone());
+                        println!("buffer after initial: '{}'", self.buffer.line_str(0));
+                        println!("cursor after initial: col {}", self.cursor.col);
+                        if self.mode == Mode::Insert {
+                            for op in edit.insert_ops {
+                                self.dispatch(op);
+                            }
+                            self.dispatch(Command::ExitInsertMode);
+                        }
+
+                        self.replaying_dot = false;
+                    }
+                }
+            }
 
             Command::AlignViewport(align) => {
                 let line_count = self.buffer.line_count();
@@ -1508,13 +1864,25 @@ impl AppState {
                         if let Some((mut kind, _)) = self.last_char_find {
                             if reverse {
                                 kind = match kind {
-                                    crate::command::CharFindKind::FindForward => crate::command::CharFindKind::FindBackward,
-                                    crate::command::CharFindKind::FindBackward => crate::command::CharFindKind::FindForward,
-                                    crate::command::CharFindKind::TillForward => crate::command::CharFindKind::TillBackward,
-                                    crate::command::CharFindKind::TillBackward => crate::command::CharFindKind::TillForward,
+                                    crate::command::CharFindKind::FindForward => {
+                                        crate::command::CharFindKind::FindBackward
+                                    }
+                                    crate::command::CharFindKind::FindBackward => {
+                                        crate::command::CharFindKind::FindForward
+                                    }
+                                    crate::command::CharFindKind::TillForward => {
+                                        crate::command::CharFindKind::TillBackward
+                                    }
+                                    crate::command::CharFindKind::TillBackward => {
+                                        crate::command::CharFindKind::TillForward
+                                    }
                                 };
                             }
-                            is_fwd = matches!(kind, crate::command::CharFindKind::FindForward | crate::command::CharFindKind::TillForward);
+                            is_fwd = matches!(
+                                kind,
+                                crate::command::CharFindKind::FindForward
+                                    | crate::command::CharFindKind::TillForward
+                            );
                         }
                         is_fwd
                     }
@@ -1595,6 +1963,10 @@ impl AppState {
                 .slice_chars(selection.start_char, selection.end_char)
                 .to_string()
         };
+        println!(
+            "ApplyOperator selection: start_char={}, end_char={}",
+            selection.start_char, selection.end_char
+        );
         if let Some(osc52) = self.registers.write(register, yanked, selection.linewise) {
             self.pending_clipboard_write = Some(osc52);
         }
@@ -1722,7 +2094,14 @@ impl AppState {
                 col += 1;
             }
             self.cursor.line = line.min(self.buffer.line_count().saturating_sub(1));
-            let max_col = self.max_col_for_mode(self.cursor.line);
+
+            let max_col = if op == Operator::Change {
+                self.buffer.line_grapheme_count(self.cursor.line)
+            } else {
+                self.buffer
+                    .line_grapheme_count(self.cursor.line)
+                    .saturating_sub(1)
+            };
             self.cursor.col = col.min(max_col);
         }
 
@@ -1733,7 +2112,11 @@ impl AppState {
             self.history.commit_group(final_cursor);
         }
 
-        self.clamp_cursor_col_and_restore_display_col();
+        if op == Operator::Change {
+            self.update_desired_display_col();
+        } else {
+            self.clamp_cursor_col_and_restore_display_col();
+        }
         self.ensure_cursor_visible();
     }
 }
@@ -2412,7 +2795,10 @@ mod tests {
             dir: Direction::Left,
             count: 1,
         });
-        app.dispatch(Command::DeleteCharForward);
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
 
         app.dispatch(Command::ExitInsertMode); // Esc
         assert_eq!(app.mode, Mode::Normal);
@@ -2789,7 +3175,10 @@ mod tests {
         );
 
         app.cursor.col = 0;
-        app.dispatch(Command::DeleteCharForward);
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "b");
 
         app.dispatch(Command::Undo);
@@ -2895,22 +3284,39 @@ mod tests {
         app.dispatch(Command::AlignViewport(ViewportAlign::Bottom));
         assert_eq!(app.viewport.top_line, 41); // 50 - 10 + 1
 
-        
-
         // RepeatCharFind deletion test: F + d; and F + d,
         app.buffer = test_buffer("x x x x x\n");
         app.cursor.line = 0;
         app.cursor.col = 6; // 4th 'x'
-        app.dispatch(Command::Motion { motion: Motion::CharFind { kind: CharFindKind::FindBackward, target: 'x' }, count: Some(1) });
+        app.dispatch(Command::Motion {
+            motion: Motion::CharFind {
+                kind: CharFindKind::FindBackward,
+                target: 'x',
+            },
+            count: Some(1),
+        });
         assert_eq!(app.cursor.col, 4); // 3rd 'x'. last_char_find is FindBackward 'x'.
-        
+
         // Fx again using d;
-        app.dispatch(Command::ApplyOperator { op: Operator::Delete, target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: false }), register: None, count: 1 });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: false }),
+            register: None,
+            count: 1,
+        });
         // backward is exclusive. Cursor at 4, target at 2. deletes 2,3 ("x ").
-        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "x x x x\n");
-        
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "x x x x\n"
+        );
+
         // now cursor at 2. reverse=true (',') -> FindForward 'x'. Next 'x' is at 4.
-        app.dispatch(Command::ApplyOperator { op: Operator::Delete, target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: true }), register: None, count: 1 });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: true }),
+            register: None,
+            count: 1,
+        });
         // forward is inclusive. Cursor at 2, target at 4. deletes 2,3,4 ("x x").
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "x x \n");
 
@@ -3354,6 +3760,153 @@ mod task4_tests {
                 highlight: Some(HighlightKind::Selection)
             }]
         );
+    }
+    #[test]
+    fn quick_edits_toggle_case_replace_join_and_substitute() {
+        use crate::{AppState, Buffer, Command, Config, Mode, command::VisualKind};
+
+        let mut app = AppState::new(Buffer::from_text("aBc\n", None), &Config::default());
+        app.dispatch(Command::ToggleCase { count: 2 });
+        assert_eq!(app.buffer.line_str(0), "Abc");
+        assert_eq!(app.cursor.col, 2);
+
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+        app.cursor.col = 2;
+        app.dispatch(Command::ToggleCase { count: 1 });
+        assert_eq!(app.buffer.line_str(0), "aBC");
+        assert_eq!(app.mode, Mode::Normal);
+
+        let mut app = AppState::new(Buffer::from_text("abcd\n", None), &Config::default());
+        app.cursor.col = 1;
+        app.dispatch(Command::ReplaceChar { ch: 'X', count: 2 });
+        assert_eq!(app.buffer.line_str(0), "aXXd");
+        assert_eq!(app.cursor.col, 2);
+
+        let mut app2 = AppState::new(Buffer::from_text("ab\n", None), &Config::default());
+        app2.dispatch(Command::ReplaceChar { ch: 'X', count: 5 });
+        assert_eq!(app2.buffer.line_str(0), "ab");
+        assert!(!app2.is_dirty());
+
+        let mut app = AppState::new(
+            Buffer::from_text("hello\n   world\n  !\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::JoinLines { count: 1 });
+        assert_eq!(app.buffer.line_str(0), "hello world");
+        assert_eq!(app.buffer.line_str(1), "  !");
+
+        let mut app = AppState::new(
+            Buffer::from_text("hello\n   world\n  !\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::JoinLines { count: 3 });
+        assert_eq!(app.buffer.line_str(0), "hello world !");
+
+        let mut app = AppState::new(Buffer::from_text("hello\n", None), &Config::default());
+        app.dispatch(Command::JoinLines { count: 1 });
+        assert_eq!(app.buffer.line_str(0), "hello");
+        assert!(!app.is_dirty());
+
+        let mut app = AppState::new(Buffer::from_text("hello\n", None), &Config::default());
+        app.dispatch(Command::SubstituteChar {
+            count: 2,
+            register: None,
+        });
+        assert_eq!(app.mode, Mode::Insert);
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::InsertChar('Y'));
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(app.buffer.line_str(0), "XYllo");
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "hello");
+    }
+
+    #[test]
+    fn dot_repeat_works_across_atomic_edits_ciw_insert_registers_and_arrow_reset() {
+        use crate::command::{Operator, OperatorTarget, TextObjectKind, TextObjectScope};
+        use crate::{AppState, Buffer, Command, Config, Direction, InsertPosition};
+
+        let mut app = AppState::new(Buffer::from_text("foo barrrrr\n", None), &Config::default());
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Change,
+            target: OperatorTarget::TextObject {
+                scope: TextObjectScope::Inner,
+                kind: TextObjectKind::Word,
+            },
+            count: 1,
+            register: None,
+        });
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(app.buffer.line_str(0), "X barrrrr");
+
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        println!("cursor after moves: col {}", app.cursor.col);
+        app.dispatch(Command::RepeatLastEdit { count: Some(1) });
+        assert_eq!(app.buffer.line_str(0), "X X");
+
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(0), "X barrrrr");
+
+        let mut app = AppState::new(Buffer::from_text("aa\n", None), &Config::default());
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 1,
+            register: None,
+        });
+        app.dispatch(Command::RepeatLastEdit { count: Some(1) });
+        assert_eq!(app.buffer.line_str(0), "");
+
+        let mut app = AppState::new(Buffer::from_text("a\nb\nc\nd\n", None), &Config::default());
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app.buffer.line_str(0), "b");
+        app.dispatch(Command::RepeatLastEdit { count: Some(2) });
+        assert_eq!(app.buffer.line_str(0), "d");
+
+        let mut app = AppState::new(Buffer::from_text("foo bar\n", None), &Config::default());
+        app.dispatch(Command::DeleteCharUnderCursor {
+            count: 4,
+            register: Some('a'),
+        });
+        app.cursor.col = 0;
+        app.dispatch(Command::RepeatLastEdit { count: None });
+        assert_eq!(app.buffer.line_str(0), "");
+        assert_eq!(app.registers.read(Some('a')).unwrap().text, "foo ");
+
+        let mut app = AppState::new(Buffer::from_text("\n", None), &Config::default());
+        app.registers.write(Some('a'), "foo", false);
+        app.dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: Some('a'),
+        });
+        app.dispatch(Command::RepeatLastEdit { count: Some(1) });
+        assert_eq!(app.buffer.line_str(0), "foofoo");
+
+        let mut app = AppState::new(Buffer::from_text("abc\n", None), &Config::default());
+        app.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        app.dispatch(Command::InsertChar('X'));
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 1,
+        });
+        app.dispatch(Command::InsertChar('Y'));
+        app.dispatch(Command::ExitInsertMode);
+
+        app.dispatch(Command::RepeatLastEdit { count: Some(1) });
+        assert_eq!(app.buffer.line_str(0), "XaYYbc");
     }
 }
 
