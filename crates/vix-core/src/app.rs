@@ -543,8 +543,7 @@ impl AppState {
             }
             Command::SearchPushChar(c) => {
                 self.search.input.push(c);
-                self.search.query = self.search.input.clone();
-                let q = self.search.query.clone();
+                let q = self.search.input.clone();
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.matches.is_empty() {
                     if let Some(jump) = self.search.find_from(
@@ -567,14 +566,11 @@ impl AppState {
             }
             Command::SearchBackspace => {
                 if self.search.input.is_empty() {
-                    self.mode = Mode::Normal;
-                    self.cursor = self.search.pre_search_cursor.clone();
-                    self.update_desired_display_col();
-                    self.ensure_cursor_visible();
+                    // Route through exact same cancellation logic
+                    return self.dispatch(Command::CancelSearch);
                 } else {
                     self.search.input.pop();
-                    self.search.query = self.search.input.clone();
-                    let q = self.search.query.clone();
+                    let q = self.search.input.clone();
                     self.search.update_matches(&self.buffer, &q);
                     if !self.search.matches.is_empty() {
                         if let Some(jump) = self.search.find_from(
@@ -599,8 +595,27 @@ impl AppState {
             Command::CancelSearch => {
                 self.mode = Mode::Normal;
                 self.cursor = self.search.pre_search_cursor.clone();
-                let q = self.search.query.clone();
-                self.search.update_matches(&self.buffer, &q);
+                // Restore the matches for the confirmed query
+                if self.search.query.is_empty() || !self.search.highlighted {
+                    self.search.matches.clear();
+                    self.search.current_match = None;
+                } else {
+                    let q = self.search.query.clone();
+                    self.search.update_matches(&self.buffer, &q);
+                    // CancelSearch doesn't move the cursor to matches, it just restores the matches list
+                    // If we had a highlighted confirmed search, we recompute its matches
+                    if !self.search.matches.is_empty() {
+                        // find_from to restore current_match based on cursor
+                        if let Some(jump) = self.search.find_from(
+                            self.cursor.line,
+                            self.cursor.col,
+                            crate::search::SearchDirection::Forward,
+                            true,
+                        ) {
+                            self.search.current_match = Some(jump.match_idx);
+                        }
+                    }
+                }
                 self.update_desired_display_col();
                 self.ensure_cursor_visible();
             }
