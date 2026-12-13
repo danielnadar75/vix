@@ -10,6 +10,7 @@ pub mod history;
 pub mod key;
 pub mod layout_tree;
 pub mod motion;
+pub mod picker;
 pub mod prompt;
 pub mod register;
 pub mod search;
@@ -34,4 +35,7 @@ pub mod highlight;
 pub use highlight::{HighlightKind, StyledSegment};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
+pub use picker::{
+    FilteredItem, PickerItem, PickerKind, PickerState, collect_project_files, fuzzy_match,
+};
 pub use workspace::{BufferSummary, Document, Pane, PaneView};
