@@ -644,7 +644,6 @@ impl AppState {
             | Command::DeleteCharForward
             | Command::DeleteCharUnderCursor { .. }
             | Command::Paste { .. }
-            | Command::PasteText(_)
             | Command::ToggleCase { .. }
             | Command::ReplaceChar { .. }
             | Command::JoinLines { .. }
@@ -717,7 +716,6 @@ impl AppState {
                 }
                 Command::DeleteCharUnderCursor { .. }
                 | Command::Paste { .. }
-                | Command::PasteText(_)
                 | Command::ToggleCase { .. }
                 | Command::ReplaceChar { .. }
                 | Command::JoinLines { .. } => {
@@ -748,7 +746,6 @@ impl AppState {
             | Command::DeleteCharUnderCursor { .. }
             | Command::ApplyOperator { .. }
             | Command::Paste { .. }
-            | Command::PasteText(_)
             | Command::ToggleCase { .. }
             | Command::ReplaceChar { .. }
             | Command::JoinLines { .. }
@@ -1494,6 +1491,11 @@ impl AppState {
                 if !normalized.is_empty() {
                     match self.mode {
                         Mode::Insert => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
                             self.block_insert = None;
                             let char_idx =
                                 self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
@@ -1503,7 +1505,8 @@ impl AppState {
                             };
                             let before_cursor = self.cursor.clone();
                             self.buffer.apply_edit(&op);
-                            self.history.record_op(op, before_cursor, self.cursor.clone());
+                            self.history
+                                .record_op(op, before_cursor, self.cursor.clone());
                             if let Some(ref mut rec) = self.recording_insert {
                                 rec.insert_ops.push(command.clone());
                             }
@@ -1520,6 +1523,15 @@ impl AppState {
                             self.ensure_cursor_visible();
                         }
                         Mode::Normal => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
+                            self.last_edit = Some(RecordedEdit {
+                                initial: command.clone(),
+                                insert_ops: vec![],
+                            });
                             self.history.begin_group(self.cursor.clone());
                             let char_idx =
                                 self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
@@ -1529,7 +1541,8 @@ impl AppState {
                             };
                             let before_cursor = self.cursor.clone();
                             self.buffer.apply_edit(&op);
-                            self.history.record_op(op, before_cursor, self.cursor.clone());
+                            self.history
+                                .record_op(op, before_cursor, self.cursor.clone());
                             if normalized.contains('\n') {
                                 let newline_count =
                                     normalized.chars().filter(|&c| c == '\n').count();
@@ -1549,7 +1562,7 @@ impl AppState {
                         }
                         Mode::Command => {
                             self.completion = None;
-                            for c in normalized.split('\n').next().unwrap_or("").chars() {
+                            for c in normalized.chars().filter(|&c| c != '\n') {
                                 self.command_prompt.push_char(c);
                             }
                         }
@@ -7877,11 +7890,21 @@ mod task4_workspace_tests {
             help_app.message.as_ref().unwrap().text,
             "E21: Cannot make changes, buffer is read-only"
         );
+        help_app.message = None;
+
+        // Pasting in Search mode on read-only buffer should NOT block
+        help_app.dispatch(Command::EnterSearch(
+            crate::search::SearchDirection::Forward,
+        ));
+        help_app.dispatch(Command::PasteText("rnu\n".to_string()));
+        assert_eq!(help_app.search_prompt.input(), "rnu");
+        assert!(help_app.message.is_none());
+        help_app.dispatch(Command::CancelSearch);
 
         // Mode::Command
         app.dispatch(Command::EnterCommandMode);
         app.dispatch(Command::PasteText("foo\nbar".to_string()));
-        assert_eq!(app.command_prompt.input(), "foo");
+        assert_eq!(app.command_prompt.input(), "foobar");
         app.dispatch(Command::CancelCommandMode);
 
         // Mode::Search
