@@ -762,6 +762,9 @@ impl AppState {
         }
 
         match command {
+            Command::OpenPerf => {
+                // Placeholder for Task 2
+            }
             Command::OpenHelp(topic) => {
                 let target_line = match topic {
                     Some(ref t) => {
@@ -981,6 +984,9 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::Perf) => {
+                    return self.dispatch(Command::OpenPerf);
+                }
                 Ok(ExCommand::Help(topic)) => {
                     return self.dispatch(Command::OpenHelp(topic));
                 }

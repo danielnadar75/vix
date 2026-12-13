@@ -41,3 +41,6 @@ pub use picker::{
     FilteredItem, PickerItem, PickerKind, PickerState, collect_project_files, fuzzy_match,
 };
 pub use workspace::{BufferSummary, Document, Pane, PaneView};
+
+pub mod telemetry;
+pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};

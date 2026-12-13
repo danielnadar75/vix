@@ -294,6 +294,7 @@ pub enum Command {
     PickerSelect {
         split: Option<SplitAxis>,
     },
+    OpenPerf,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -339,6 +340,7 @@ pub enum ExCommand {
     },
     WriteAll,
     WriteQuitAll,
+    Perf,
 }
 
 /// Errors arising during ex-command line parsing.
@@ -463,6 +465,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Some(rest.to_string())
             };
             Ok(ExCommand::Help(topic))
+        }
+        "perf" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Perf)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
         }
         "q" | "quit" | "q!" | "quit!" => {
             if rest.is_empty() {
@@ -693,6 +702,7 @@ mod tests {
     #[test]
     fn command_serde_round_trip() {
         let commands = vec![
+            Command::OpenPerf,
             Command::OpenHelp(None),
             Command::OpenHelp(Some("rnu".to_string())),
             Command::Move {
@@ -1088,5 +1098,7 @@ mod help_tests {
             parse_ex_command("help   options  "),
             Ok(ExCommand::Help(Some("options".to_string())))
         );
+        assert_eq!(parse_ex_command("perf"), Ok(ExCommand::Perf));
+        assert!(parse_ex_command("perf extra").is_err());
     }
 }
