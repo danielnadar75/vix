@@ -42,6 +42,12 @@ pub fn run(mut state: vix_core::AppState) -> std::io::Result<()> {
                         break;
                     }
                 }
+                TuiInput::Paste(text) => {
+                    let outcome = state.dispatch(vix_core::Command::PasteText(text));
+                    if outcome == DispatchOutcome::Quit {
+                        break;
+                    }
+                }
                 TuiInput::Resize { .. } => {
                     // loop immediately so step 1 syncs the new size and redraws.
                     continue;

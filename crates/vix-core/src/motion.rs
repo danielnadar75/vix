@@ -306,6 +306,7 @@ pub fn find_matching_bracket(buffer: &Buffer, line: usize, col: usize) -> Option
     None
 }
 
+#[allow(clippy::needless_range_loop)]
 pub fn find_char_on_line(
     buffer: &Buffer,
     line: usize,
@@ -314,35 +315,35 @@ pub fn find_char_on_line(
     target: char,
     count: usize,
 ) -> Option<usize> {
-    let mut current_col = col;
+    let line_s = buffer.line_str(line);
+    let graphemes: Vec<&str> = line_s.graphemes(true).collect();
+    let target_str = target.to_string();
     let mut found = 0;
 
     match kind {
         CharFindKind::FindForward | CharFindKind::TillForward => {
-            while let Some((_, c)) = next_pos(buffer, line, current_col) {
-                current_col = c;
-                if get_char(buffer, line, current_col) == Some(target) {
+            for idx in (col + 1)..graphemes.len() {
+                if graphemes[idx] == target_str {
                     found += 1;
                     if found == count {
                         return if kind == CharFindKind::TillForward {
-                            Some(current_col - 1)
+                            Some(idx - 1)
                         } else {
-                            Some(current_col)
+                            Some(idx)
                         };
                     }
                 }
             }
         }
         CharFindKind::FindBackward | CharFindKind::TillBackward => {
-            while current_col > 0 {
-                current_col -= 1;
-                if get_char(buffer, line, current_col) == Some(target) {
+            for idx in (0..col.min(graphemes.len())).rev() {
+                if graphemes[idx] == target_str {
                     found += 1;
                     if found == count {
                         return if kind == CharFindKind::TillBackward {
-                            Some(current_col + 1)
+                            Some(idx + 1)
                         } else {
-                            Some(current_col)
+                            Some(idx)
                         };
                     }
                 }
@@ -732,6 +733,27 @@ mod tests {
 
         let buf2 = make_buffer("no brackets");
         assert_eq!(find_matching_bracket(&buf2, 0, 0), None);
+    }
+
+    #[test]
+    fn char_find_multiline_missing_returns_none() {
+        let buf = make_buffer("first line\nsecond line\nthird line");
+        assert_eq!(
+            find_char_on_line(&buf, 0, 0, CharFindKind::FindForward, 'z', 1),
+            None
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 1, 0, CharFindKind::TillForward, 'z', 1),
+            None
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 0, 8, CharFindKind::FindBackward, 'z', 1),
+            None
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 1, 8, CharFindKind::TillBackward, 'z', 1),
+            None
+        );
     }
 
     #[test]

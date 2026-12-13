@@ -160,6 +160,7 @@ pub enum Command {
         count: usize,
         register: Option<char>,
     },
+    PasteText(String),
     SelectTextObject {
         scope: TextObjectScope,
         kind: TextObjectKind,
@@ -826,6 +827,7 @@ mod tests {
                 count: 1,
                 register: Some('"'),
             },
+            Command::PasteText("leader = \" \"\nrelative_number = true\n".to_string()),
             Command::SelectTextObject {
                 scope: TextObjectScope::Inner,
                 kind: TextObjectKind::Word,
