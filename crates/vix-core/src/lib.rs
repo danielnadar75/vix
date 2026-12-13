@@ -4,18 +4,20 @@ pub mod command;
 pub mod config;
 pub mod history;
 pub mod key;
+pub mod motion;
 pub mod register;
 pub mod search;
 
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
-    Command, Direction, ExCommand, ExParseError, InsertPosition, Motion, parse_ex_command,
+    CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,
+    TextObjectKind, TextObjectScope, ViewportAlign, parse_ex_command,
 };
 pub use config::{Config, ConfigError};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
-pub use register::{RegisterContent, Registers};
+pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;
 pub use highlight::{HighlightKind, StyledSegment};

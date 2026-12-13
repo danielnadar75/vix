@@ -27,6 +27,39 @@ pub enum OperatorTarget {
 
 use std::path::PathBuf;
 
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum CharFindKind {
+    FindForward,
+    FindBackward,
+    TillForward,
+    TillBackward,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TextObjectScope {
+    Inner,
+    Around,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TextObjectKind {
+    Word,
+    BigWord,
+    DoubleQuote,
+    SingleQuote,
+    Backtick,
+    Paren,
+    Bracket,
+    Brace,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ViewportAlign {
+    Center,
+    Top,
+    Bottom,
+}
+
 /// Movement directions supported by cursor and viewport navigation.
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Direction {

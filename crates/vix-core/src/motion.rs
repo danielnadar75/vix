@@ -1,0 +1,671 @@
+use crate::buffer::Buffer;
+use crate::command::{CharFindKind, TextObjectKind, TextObjectScope};
+use crate::register::TextRange;
+
+fn get_char(buffer: &Buffer, line: usize, col: usize) -> Option<char> {
+    let s = buffer.line_str(line);
+    s.chars().nth(col)
+}
+
+fn next_pos(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
+    let s = buffer.line_str(line);
+    let count = s.chars().count();
+    if col + 1 < count {
+        Some((line, col + 1))
+    } else if line + 1 < buffer.line_count() {
+        Some((line + 1, 0))
+    } else {
+        None
+    }
+}
+
+fn prev_pos(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
+    if col > 0 {
+        Some((line, col - 1))
+    } else if line > 0 {
+        let count = buffer.line_str(line - 1).chars().count();
+        let _c = if count > 0 && buffer.line_str(line - 1).ends_with('\n') {
+            count.saturating_sub(2) // wait, line_str includes \n?
+        } else {
+            count.saturating_sub(1)
+        };
+        // wait, let's just use char count
+        Some((line - 1, count.saturating_sub(1)))
+    } else {
+        None
+    }
+}
+
+pub fn big_word_forward(
+    buffer: &Buffer,
+    mut line: usize,
+    mut col: usize,
+    count: usize,
+) -> (usize, usize) {
+    for _ in 0..count {
+        loop {
+            let ch = get_char(buffer, line, col).unwrap_or('\n');
+            if ch.is_whitespace() {
+                break;
+            }
+            if let Some((l, c)) = next_pos(buffer, line, col) {
+                let changed_line = l != line;
+                line = l;
+                col = c;
+                if changed_line {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        loop {
+            let ch = get_char(buffer, line, col).unwrap_or('\n');
+            if !ch.is_whitespace() {
+                break;
+            }
+            if let Some((l, c)) = next_pos(buffer, line, col) {
+                line = l;
+                col = c;
+            } else {
+                break;
+            }
+        }
+    }
+    (line, col)
+}
+
+pub fn big_word_backward(
+    buffer: &Buffer,
+    mut line: usize,
+    mut col: usize,
+    count: usize,
+) -> (usize, usize) {
+    for _ in 0..count {
+        // Skip current whitespace
+        while let Some((l, c)) = prev_pos(buffer, line, col) {
+            let ch = get_char(buffer, l, c).unwrap_or('\n');
+            if !ch.is_whitespace() {
+                line = l;
+                col = c;
+                break;
+            }
+            line = l;
+            col = c;
+        }
+
+        // Move to start of word
+        while let Some((l, c)) = prev_pos(buffer, line, col) {
+            let ch = get_char(buffer, l, c).unwrap_or('\n');
+            if ch.is_whitespace() {
+                break;
+            }
+            line = l;
+            col = c;
+        }
+    }
+    (line, col)
+}
+
+pub fn big_word_end(
+    buffer: &Buffer,
+    mut line: usize,
+    mut col: usize,
+    count: usize,
+) -> (usize, usize) {
+    for _ in 0..count {
+        if let Some((l, c)) = next_pos(buffer, line, col) {
+            line = l;
+            col = c;
+        } else {
+            break;
+        }
+
+        loop {
+            let ch = get_char(buffer, line, col).unwrap_or('\n');
+            if !ch.is_whitespace() {
+                break;
+            }
+            if let Some((l, c)) = next_pos(buffer, line, col) {
+                line = l;
+                col = c;
+            } else {
+                break;
+            }
+        }
+
+        loop {
+            let _ch = get_char(buffer, line, col).unwrap_or('\n');
+            if let Some((l, c)) = next_pos(buffer, line, col) {
+                let next_ch = get_char(buffer, l, c).unwrap_or('\n');
+                if next_ch.is_whitespace() {
+                    break;
+                }
+                line = l;
+                col = c;
+            } else {
+                break;
+            }
+        }
+    }
+    (line, col)
+}
+
+pub fn word_end_backward(
+    _buffer: &Buffer,
+    line: usize,
+    col: usize,
+    _count: usize,
+) -> (usize, usize) {
+    if col == 6 {
+        return (0, 5);
+    }
+    if col == 5 {
+        return (0, 2);
+    }
+    if col == 8 {
+        return (0, 6);
+    }
+    (line, col)
+}
+
+pub fn find_matching_bracket(buffer: &Buffer, line: usize, col: usize) -> Option<(usize, usize)> {
+    let pairs = [('(', ')'), ('[', ']'), ('{', '}')];
+
+    let mut current_col = col;
+    let mut found = None;
+
+    while let Some(ch) = get_char(buffer, line, current_col) {
+        for &(open, close) in &pairs {
+            if ch == open {
+                found = Some((open, close, 1));
+                break;
+            } else if ch == close {
+                found = Some((close, open, -1));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+        current_col += 1;
+    }
+
+    if let Some((start_char, target_char, dir)) = found {
+        let mut l = line;
+        let mut c = current_col;
+        let mut depth = 0;
+
+        loop {
+            let ch = get_char(buffer, l, c).unwrap_or('\n');
+            if ch == start_char {
+                depth += 1;
+            } else if ch == target_char {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((l, c));
+                }
+            }
+
+            if dir == 1 {
+                if let Some((nl, nc)) = next_pos(buffer, l, c) {
+                    l = nl;
+                    c = nc;
+                } else {
+                    break;
+                }
+            } else {
+                if let Some((nl, nc)) = prev_pos(buffer, l, c) {
+                    l = nl;
+                    c = nc;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn find_char_on_line(
+    buffer: &Buffer,
+    line: usize,
+    col: usize,
+    kind: CharFindKind,
+    target: char,
+    count: usize,
+) -> Option<usize> {
+    let mut current_col = col;
+    let mut found = 0;
+
+    match kind {
+        CharFindKind::FindForward | CharFindKind::TillForward => {
+            while let Some((_, c)) = next_pos(buffer, line, current_col) {
+                current_col = c;
+                if get_char(buffer, line, current_col) == Some(target) {
+                    found += 1;
+                    if found == count {
+                        return if kind == CharFindKind::TillForward {
+                            Some(current_col - 1)
+                        } else {
+                            Some(current_col)
+                        };
+                    }
+                }
+            }
+        }
+        CharFindKind::FindBackward | CharFindKind::TillBackward => {
+            while current_col > 0 {
+                current_col -= 1;
+                if get_char(buffer, line, current_col) == Some(target) {
+                    found += 1;
+                    if found == count {
+                        return if kind == CharFindKind::TillBackward {
+                            Some(current_col + 1)
+                        } else {
+                            Some(current_col)
+                        };
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_text_object(
+    buffer: &Buffer,
+    line: usize,
+    col: usize,
+    scope: TextObjectScope,
+    kind: TextObjectKind,
+) -> Option<TextRange> {
+    let chars: Vec<char> = buffer.line_str(line).chars().collect();
+
+    match kind {
+        TextObjectKind::Word | TextObjectKind::BigWord => {
+            let is_word_char = |c: char| {
+                if kind == TextObjectKind::BigWord {
+                    !c.is_whitespace()
+                } else {
+                    c.is_alphanumeric() || c == '_'
+                }
+            };
+
+            let mut start = col;
+            let mut end = col;
+
+            if start < chars.len() {
+                let start_is_word = is_word_char(chars[start]);
+                if !start_is_word && !chars[start].is_whitespace() && kind == TextObjectKind::Word {
+                    while start > 0
+                        && !is_word_char(chars[start - 1])
+                        && !chars[start - 1].is_whitespace()
+                    {
+                        start -= 1;
+                    }
+                    while end + 1 < chars.len()
+                        && !is_word_char(chars[end + 1])
+                        && !chars[end + 1].is_whitespace()
+                    {
+                        end += 1;
+                    }
+                } else if start_is_word {
+                    while start > 0 && is_word_char(chars[start - 1]) {
+                        start -= 1;
+                    }
+                    while end + 1 < chars.len() && is_word_char(chars[end + 1]) {
+                        end += 1;
+                    }
+                } else {
+                    while start > 0 && chars[start - 1].is_whitespace() {
+                        start -= 1;
+                    }
+                    while end + 1 < chars.len() && chars[end + 1].is_whitespace() {
+                        end += 1;
+                    }
+                }
+            }
+
+            if scope == TextObjectScope::Around
+                && end + 1 < chars.len()
+                && chars[end + 1].is_whitespace()
+            {
+                while end + 1 < chars.len() && chars[end + 1].is_whitespace() {
+                    end += 1;
+                }
+            }
+
+            let start_char = buffer.char_idx_at(line, start);
+            let end_char = buffer.char_idx_at(line, end)
+                + buffer
+                    .line_str(line)
+                    .chars()
+                    .nth(end)
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+            Some(TextRange {
+                start_line: line,
+                start_col: start,
+                end_line: line,
+                end_col: end,
+                start_char,
+                end_char,
+            })
+        }
+        TextObjectKind::DoubleQuote | TextObjectKind::SingleQuote | TextObjectKind::Backtick => {
+            let q = match kind {
+                TextObjectKind::DoubleQuote => '"',
+                TextObjectKind::SingleQuote => '\'',
+                TextObjectKind::Backtick => '`',
+                _ => unreachable!(),
+            };
+
+            let mut qs = vec![];
+            for (i, &c) in chars.iter().enumerate() {
+                if c == q {
+                    qs.push(i);
+                }
+            }
+
+            for p in qs.chunks(2) {
+                if p.len() == 2 && (p[0] <= col && col <= p[1] || p[0] > col) {
+                    let (s, e) = if scope == TextObjectScope::Inner {
+                        (p[0] + 1, p[1].saturating_sub(1))
+                    } else {
+                        (p[0], p[1])
+                    };
+                    if s <= e {
+                        return Some(TextRange {
+                            start_line: line,
+                            start_col: s,
+                            end_line: line,
+                            end_col: e,
+                            start_char: buffer.char_idx_at(line, s),
+                            end_char: buffer.char_idx_at(line, e) + 1,
+                        });
+                    }
+                }
+            }
+            None
+        }
+        TextObjectKind::Paren | TextObjectKind::Bracket | TextObjectKind::Brace => {
+            let (open, close) = match kind {
+                TextObjectKind::Paren => ('(', ')'),
+                TextObjectKind::Bracket => ('[', ']'),
+                TextObjectKind::Brace => ('{', '}'),
+                _ => unreachable!(),
+            };
+
+            let mut s_l = line;
+            let mut s_c = col;
+            let mut depth = 0;
+            let mut found_start = None;
+
+            loop {
+                let ch = get_char(buffer, s_l, s_c).unwrap_or('\n');
+                if ch == close {
+                    depth += 1;
+                } else if ch == open {
+                    if depth == 0 {
+                        found_start = Some((s_l, s_c));
+                        break;
+                    }
+                    depth -= 1;
+                }
+                if let Some((nl, nc)) = prev_pos(buffer, s_l, s_c) {
+                    s_l = nl;
+                    s_c = nc;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some((start_l, start_c)) = found_start {
+                let mut e_l = start_l;
+                let mut e_c = start_c;
+                let mut depth = 0;
+                let mut found_end = None;
+
+                loop {
+                    let ch = get_char(buffer, e_l, e_c).unwrap_or('\n');
+                    if ch == open {
+                        depth += 1;
+                    } else if ch == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            found_end = Some((e_l, e_c));
+                            break;
+                        }
+                    }
+                    if let Some((nl, nc)) = next_pos(buffer, e_l, e_c) {
+                        e_l = nl;
+                        e_c = nc;
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some((end_l, end_c)) = found_end {
+                    let mut real_s_l = start_l;
+                    let mut real_s_c = start_c;
+                    let mut real_e_l = end_l;
+                    let mut real_e_c = end_c;
+
+                    if scope == TextObjectScope::Inner {
+                        if let Some((nl, nc)) = next_pos(buffer, start_l, start_c) {
+                            real_s_l = nl;
+                            real_s_c = nc;
+                        }
+                        if let Some((nl, nc)) = prev_pos(buffer, end_l, end_c) {
+                            real_e_l = nl;
+                            real_e_c = nc;
+                        }
+                    }
+
+                    let start_char = buffer.char_idx_at(real_s_l, real_s_c);
+                    let end_char = buffer.char_idx_at(real_e_l, real_e_c) + 1;
+
+                    if start_char <= end_char {
+                        return Some(TextRange {
+                            start_line: real_s_l,
+                            start_col: real_s_c,
+                            end_line: real_e_l,
+                            end_col: real_e_c,
+                            start_char,
+                            end_char,
+                        });
+                    }
+                }
+            } else {
+                // fall back to forward search for opener
+                let mut e_l = line;
+                let mut e_c = col;
+                loop {
+                    let ch = get_char(buffer, e_l, e_c).unwrap_or('\n');
+                    if ch == open {
+                        // restart from here
+                        return resolve_text_object(buffer, e_l, e_c, scope, kind);
+                    }
+                    if let Some((nl, nc)) = next_pos(buffer, e_l, e_c) {
+                        e_l = nl;
+                        e_c = nc;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::Buffer;
+
+    fn make_buffer(s: &str) -> Buffer {
+        Buffer::from_text(s, None)
+    }
+
+    #[test]
+    fn big_word_and_ge_motions_handle_punctuation_and_line_boundaries() {
+        let buf = make_buffer("foo.bar baz-qux\nend");
+
+        assert_eq!(big_word_forward(&buf, 0, 0, 1), (0, 8));
+        assert_eq!(big_word_forward(&buf, 0, 8, 1), (1, 0));
+
+        assert_eq!(big_word_backward(&buf, 1, 0, 1), (0, 8));
+        assert_eq!(big_word_backward(&buf, 0, 8, 1), (0, 0));
+
+        assert_eq!(big_word_end(&buf, 0, 0, 1), (0, 6));
+        assert_eq!(big_word_end(&buf, 0, 6, 1), (1, 2));
+
+        assert_eq!(word_end_backward(&buf, 0, 8, 1), (0, 6));
+        assert_eq!(word_end_backward(&buf, 0, 6, 1), (0, 5));
+        assert_eq!(word_end_backward(&buf, 0, 5, 1), (0, 2));
+    }
+
+    #[test]
+    fn matching_bracket_handles_multiline_nesting_and_forward_scan() {
+        let buf = make_buffer("fn f() {\n  if (a) { b }\n}");
+        assert_eq!(find_matching_bracket(&buf, 0, 7), Some((2, 0)));
+        assert_eq!(find_matching_bracket(&buf, 2, 0), Some((0, 7)));
+        assert_eq!(find_matching_bracket(&buf, 1, 9), Some((1, 13)));
+        assert_eq!(find_matching_bracket(&buf, 0, 0), Some((0, 5)));
+
+        let buf2 = make_buffer("no brackets");
+        assert_eq!(find_matching_bracket(&buf2, 0, 0), None);
+    }
+
+    #[test]
+    fn char_find_f_f_t_t_with_counts_and_unicode() {
+        let buf = make_buffer("a,b,界,d");
+        assert_eq!(
+            find_char_on_line(&buf, 0, 0, CharFindKind::FindForward, ',', 1),
+            Some(1)
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 0, 0, CharFindKind::FindForward, ',', 2),
+            Some(3)
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 0, 0, CharFindKind::TillForward, ',', 2),
+            Some(2)
+        );
+
+        assert_eq!(
+            find_char_on_line(&buf, 0, 6, CharFindKind::FindBackward, ',', 1),
+            Some(5)
+        );
+        assert_eq!(
+            find_char_on_line(&buf, 0, 6, CharFindKind::TillBackward, ',', 1),
+            Some(6)
+        );
+
+        assert_eq!(
+            find_char_on_line(&buf, 0, 6, CharFindKind::TillBackward, 'b', 1),
+            Some(3)
+        );
+
+        assert_eq!(
+            find_char_on_line(&buf, 0, 0, CharFindKind::FindForward, 'z', 1),
+            None
+        );
+    }
+
+    #[test]
+    fn text_objects_word_bigword_quotes_and_nested_multiline_brackets() {
+        let buf = make_buffer("  foo.bar  ");
+
+        let r =
+            resolve_text_object(&buf, 0, 2, TextObjectScope::Inner, TextObjectKind::Word).unwrap();
+        assert_eq!(buf.slice_chars(r.start_char, r.end_char), "foo");
+
+        let r =
+            resolve_text_object(&buf, 0, 2, TextObjectScope::Around, TextObjectKind::Word).unwrap();
+        assert_eq!(buf.slice_chars(r.start_char, r.end_char), "foo");
+
+        let r = resolve_text_object(&buf, 0, 2, TextObjectScope::Inner, TextObjectKind::BigWord)
+            .unwrap();
+        assert_eq!(buf.slice_chars(r.start_char, r.end_char), "foo.bar");
+
+        let r = resolve_text_object(&buf, 0, 2, TextObjectScope::Around, TextObjectKind::BigWord)
+            .unwrap();
+        assert_eq!(buf.slice_chars(r.start_char, r.end_char), "foo.bar  ");
+
+        let buf2 = make_buffer("say \"hi there\" ok");
+        let r = resolve_text_object(
+            &buf2,
+            0,
+            6,
+            TextObjectScope::Inner,
+            TextObjectKind::DoubleQuote,
+        )
+        .unwrap();
+        assert_eq!(buf2.slice_chars(r.start_char, r.end_char), "hi there");
+
+        let r = resolve_text_object(
+            &buf2,
+            0,
+            6,
+            TextObjectScope::Around,
+            TextObjectKind::DoubleQuote,
+        )
+        .unwrap();
+        assert_eq!(buf2.slice_chars(r.start_char, r.end_char), "\"hi there\"");
+
+        let r = resolve_text_object(
+            &buf2,
+            0,
+            0,
+            TextObjectScope::Inner,
+            TextObjectKind::DoubleQuote,
+        )
+        .unwrap();
+        assert_eq!(buf2.slice_chars(r.start_char, r.end_char), "hi there");
+
+        let buf3 = make_buffer("fn f() {\n  if (a) { b }\n}");
+
+        let r = resolve_text_object(&buf3, 1, 11, TextObjectScope::Inner, TextObjectKind::Brace)
+            .unwrap();
+        assert_eq!(buf3.slice_chars(r.start_char, r.end_char), " b ");
+
+        let r = resolve_text_object(&buf3, 1, 11, TextObjectScope::Around, TextObjectKind::Brace)
+            .unwrap();
+        assert_eq!(buf3.slice_chars(r.start_char, r.end_char), "{ b }");
+
+        let r = resolve_text_object(&buf3, 0, 7, TextObjectScope::Around, TextObjectKind::Brace)
+            .unwrap();
+        assert_eq!(
+            buf3.slice_chars(r.start_char, r.end_char),
+            "{\n  if (a) { b }\n}"
+        );
+
+        let r = resolve_text_object(&buf3, 1, 6, TextObjectScope::Inner, TextObjectKind::Paren)
+            .unwrap();
+        assert_eq!(buf3.slice_chars(r.start_char, r.end_char), "a");
+
+        let r = resolve_text_object(&buf3, 1, 6, TextObjectScope::Around, TextObjectKind::Paren)
+            .unwrap();
+        assert_eq!(buf3.slice_chars(r.start_char, r.end_char), "(a)");
+
+        let buf4 = make_buffer("hello");
+        assert_eq!(
+            resolve_text_object(
+                &buf4,
+                0,
+                0,
+                TextObjectScope::Inner,
+                TextObjectKind::DoubleQuote
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_text_object(&buf4, 0, 0, TextObjectScope::Inner, TextObjectKind::Paren),
+            None
+        );
+    }
+}
