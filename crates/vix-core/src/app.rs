@@ -1503,7 +1503,21 @@ impl AppState {
                         kind: crate::command::CharFindKind::TillForward,
                         ..
                     } => true,
-                    Motion::RepeatCharFind { reverse } => !reverse,
+                    Motion::RepeatCharFind { reverse } => {
+                        let mut is_fwd = false;
+                        if let Some((mut kind, _)) = self.last_char_find {
+                            if reverse {
+                                kind = match kind {
+                                    crate::command::CharFindKind::FindForward => crate::command::CharFindKind::FindBackward,
+                                    crate::command::CharFindKind::FindBackward => crate::command::CharFindKind::FindForward,
+                                    crate::command::CharFindKind::TillForward => crate::command::CharFindKind::TillBackward,
+                                    crate::command::CharFindKind::TillBackward => crate::command::CharFindKind::TillForward,
+                                };
+                            }
+                            is_fwd = matches!(kind, crate::command::CharFindKind::FindForward | crate::command::CharFindKind::TillForward);
+                        }
+                        is_fwd
+                    }
                     _ => {
                         op == Operator::Change
                             && matches!(motion, Motion::WordForward | Motion::BigWordForward)
@@ -2880,6 +2894,25 @@ mod tests {
         assert_eq!(app.viewport.top_line, 50);
         app.dispatch(Command::AlignViewport(ViewportAlign::Bottom));
         assert_eq!(app.viewport.top_line, 41); // 50 - 10 + 1
+
+        
+
+        // RepeatCharFind deletion test: F + d; and F + d,
+        app.buffer = test_buffer("x x x x x\n");
+        app.cursor.line = 0;
+        app.cursor.col = 6; // 4th 'x'
+        app.dispatch(Command::Motion { motion: Motion::CharFind { kind: CharFindKind::FindBackward, target: 'x' }, count: Some(1) });
+        assert_eq!(app.cursor.col, 4); // 3rd 'x'. last_char_find is FindBackward 'x'.
+        
+        // Fx again using d;
+        app.dispatch(Command::ApplyOperator { op: Operator::Delete, target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: false }), register: None, count: 1 });
+        // backward is exclusive. Cursor at 4, target at 2. deletes 2,3 ("x ").
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "x x x x\n");
+        
+        // now cursor at 2. reverse=true (',') -> FindForward 'x'. Next 'x' is at 4.
+        app.dispatch(Command::ApplyOperator { op: Operator::Delete, target: OperatorTarget::Motion(Motion::RepeatCharFind { reverse: true }), register: None, count: 1 });
+        // forward is inclusive. Cursor at 2, target at 4. deletes 2,3,4 ("x x").
+        assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "x x \n");
 
         // operator+motion: df), dt), d% across nested braces!
         app.buffer = test_buffer("a (b (c) d) e\n");
