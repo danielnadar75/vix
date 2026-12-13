@@ -1,6 +1,7 @@
 /target
 .superpowers/
 .worktrees/
+.dan/
 *.swp
 *.swo
 *~
