@@ -4028,7 +4028,6 @@ impl AppState {
 
         segments
     }
-
 }
 
 #[cfg(test)]
@@ -4052,7 +4051,10 @@ mod extra_tests {
 
     #[test]
     fn test_toggle_case_visual_multiline_and_line_1() {
-        let mut app = AppState::new(Buffer::from_text("first line\nhello world", None), &Config::default());
+        let mut app = AppState::new(
+            Buffer::from_text("first line\nhello world", None),
+            &Config::default(),
+        );
         app.mode = Mode::Normal;
 
         // Go to line 1, col 0
