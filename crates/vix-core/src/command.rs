@@ -574,6 +574,30 @@ mod tests {
                 motion: Motion::HalfPageUp,
                 count: None,
             },
+            Command::Motion {
+                motion: Motion::ParagraphBackward,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ParagraphForward,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenTop,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenMiddle,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenBottom,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::LineLastNonBlank,
+                count: None,
+            },
             Command::EnterInsertMode(InsertPosition::BeforeCursor),
             Command::EnterInsertMode(InsertPosition::AfterCursor),
             Command::EnterInsertMode(InsertPosition::LineStartNonBlank),
@@ -681,14 +705,28 @@ mod tests {
             Command::SearchNext { reverse: true },
             Command::ClearSearchHighlight,
             Command::SearchWordUnderCursor { backward: false },
-            Command::Substitute { range: SubstituteRange::AllLines, pattern: "a".to_string(), replacement: "b".to_string(), global: true },
-            Command::IndentLines { outdent: true, count: 2, visual: false },
+            Command::Substitute {
+                range: SubstituteRange::AllLines,
+                pattern: "a".to_string(),
+                replacement: "b".to_string(),
+                global: true,
+            },
+            Command::IndentLines {
+                outdent: true,
+                count: 2,
+                visual: false,
+            },
             Command::SetMark('a'),
-            Command::JumpToMark { mark: 'a', exact_col: true },
+            Command::JumpToMark {
+                mark: 'a',
+                exact_col: true,
+            },
             Command::JumpListStep { forward: false },
             Command::JumpToLine(42),
-            Command::AdjustNumber { delta: -1, count: 2 },
-
+            Command::AdjustNumber {
+                delta: -1,
+                count: 2,
+            },
         ];
 
         for cmd in commands {
@@ -703,8 +741,11 @@ mod tests {
             assert_eq!(op, serde_json::from_str(&json).unwrap());
         }
 
-        
-        let ranges = vec![SubstituteRange::CurrentLine, SubstituteRange::AllLines, SubstituteRange::VisualRange];
+        let ranges = vec![
+            SubstituteRange::CurrentLine,
+            SubstituteRange::AllLines,
+            SubstituteRange::VisualRange,
+        ];
         for r in ranges {
             let json = serde_json::to_string(&r).unwrap();
             assert_eq!(r, serde_json::from_str(&json).unwrap());

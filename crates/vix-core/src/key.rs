@@ -208,7 +208,13 @@ impl KeyMapper {
 
             PendingState::None => {}
             PendingState::AwaitingMarkSet => self.pending_display.push('m'),
-            PendingState::AwaitingMarkJump { .. } => self.pending_display.push('\''),
+            PendingState::AwaitingMarkJump { exact_col } => {
+                if exact_col {
+                    self.pending_display.push('`');
+                } else {
+                    self.pending_display.push('\'');
+                }
+            }
             PendingState::PendingIndent { outdent: false } => self.pending_display.push('>'),
             PendingState::PendingIndent { outdent: true } => self.pending_display.push('<'),
         }
@@ -511,7 +517,7 @@ impl KeyMapper {
                 };
 
                 match self.pending_state {
-                                        PendingState::AwaitingMarkSet => {
+                    PendingState::AwaitingMarkSet => {
                         self.clear_pending();
                         if c.is_ascii_lowercase() {
                             return Some(Command::SetMark(c));
@@ -1130,6 +1136,15 @@ mod tests {
                 exact_col: true
             })
         );
+
+        // Test pending display for mark jumps
+        mapper.map(Mode::Normal, plain('\''));
+        assert_eq!(mapper.pending_display, "'");
+        mapper.clear_pending();
+
+        mapper.map(Mode::Normal, plain('`'));
+        assert_eq!(mapper.pending_display, "`");
+        mapper.clear_pending();
 
         // Indents
         mapper.map(Mode::Normal, plain('>'));
