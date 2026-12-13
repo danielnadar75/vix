@@ -52,6 +52,12 @@ pub struct RecordedEdit {
     pub insert_ops: Vec<Command>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JumpList {
+    pub entries: Vec<(usize, usize)>,
+    pub index: usize,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -69,6 +75,9 @@ pub struct AppState {
     pub last_edit: Option<RecordedEdit>,
     pub recording_insert: Option<RecordedEdit>,
     pub replaying_dot: bool,
+    pub last_visual_lines: Option<(usize, usize)>,
+    pub jump_list: JumpList,
+    pub marks: std::collections::HashMap<char, (usize, usize)>,
 }
 
 impl AppState {
@@ -94,7 +103,22 @@ impl AppState {
             last_edit: None,
             recording_insert: None,
             replaying_dot: false,
+            last_visual_lines: None,
+            jump_list: JumpList::default(),
+            marks: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn record_jump(&mut self) {
+        let entry = (self.cursor.line, self.cursor.col);
+        self.jump_list.entries.truncate(self.jump_list.index);
+        if self.jump_list.entries.last() != Some(&entry) {
+            self.jump_list.entries.push(entry);
+        }
+        if self.jump_list.entries.len() > 100 {
+            self.jump_list.entries.remove(0);
+        }
+        self.jump_list.index = self.jump_list.entries.len();
     }
 
     pub fn set_message(&mut self, kind: MessageKind, text: impl Into<String>) {
@@ -252,8 +276,21 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::EnterCommandMode => {
+                if self.mode == Mode::Visual || self.mode == Mode::VisualLine {
+                    if let Some(anchor) = self.visual_anchor {
+                        let mut start = anchor.0;
+                        let mut end = self.cursor.line;
+                        if start > end {
+                            std::mem::swap(&mut start, &mut end);
+                        }
+                        self.last_visual_lines = Some((start, end));
+                        self.command_input = "'<,'>".to_string();
+                        self.visual_anchor = None;
+                    }
+                } else {
+                    self.command_input.clear();
+                }
                 self.mode = Mode::Command;
-                self.command_input.clear();
             }
             Command::CancelCommandMode => {
                 self.mode = Mode::Normal;
@@ -282,6 +319,23 @@ impl AppState {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
                 Ok(ExCommand::Empty) => {}
+                Ok(ExCommand::GotoLine(line)) => {
+                    return self.dispatch(Command::JumpToLine(line));
+                }
+                Ok(ExCommand::Substitute {
+                    range,
+                    pattern,
+                    replacement,
+                    global,
+                }) => {
+                    return self.dispatch(Command::Substitute {
+                        range,
+                        pattern,
+                        replacement,
+                        global,
+                    });
+                }
+
                 Ok(ExCommand::Edit { path, force }) => {
                     return self.dispatch(Command::OpenFile { path, force });
                 }
@@ -314,6 +368,9 @@ impl AppState {
                         self.viewport.top_line = 0;
                         self.viewport.left_col = 0;
                         self.search = SearchState::default();
+                        self.last_visual_lines = None;
+                        self.marks.clear();
+                        self.jump_list = JumpList::default();
                         if is_new {
                             self.set_message(
                                 MessageKind::Info,
@@ -349,6 +406,9 @@ impl AppState {
                         self.viewport.top_line = 0;
                         self.viewport.left_col = 0;
                         self.search = SearchState::default();
+                        self.last_visual_lines = None;
+                        self.marks.clear();
+                        self.jump_list = JumpList::default();
                         if is_new {
                             self.set_message(
                                 MessageKind::Info,
@@ -429,28 +489,36 @@ impl AppState {
                         self.cursor.col = line_len;
                     }
                     InsertPosition::OpenBelow => {
+                        let line_str = self.buffer.line_str(self.cursor.line);
+                        let indent: String = line_str
+                            .chars()
+                            .take_while(|c| *c == ' ' || *c == '\t')
+                            .collect();
+
                         let char_idx = self.buffer.char_idx_at(self.cursor.line, line_len);
-                        self.buffer.insert_chars(char_idx, "\n");
+                        let text = format!("\n{}", indent);
+                        self.buffer.insert_chars(char_idx, &text);
                         self.cursor.line += 1;
-                        self.cursor.col = 0;
+                        self.cursor.col = indent.chars().count();
                         self.history.record_op(
-                            EditOp::Insert {
-                                char_idx,
-                                text: "\n".into(),
-                            },
+                            crate::history::EditOp::Insert { char_idx, text },
                             before,
                             self.cursor.clone(),
                         );
                     }
                     InsertPosition::OpenAbove => {
+                        let line_str = self.buffer.line_str(self.cursor.line);
+                        let indent: String = line_str
+                            .chars()
+                            .take_while(|c| *c == ' ' || *c == '\t')
+                            .collect();
+
                         let char_idx = self.buffer.char_idx_at(self.cursor.line, 0);
-                        self.buffer.insert_chars(char_idx, "\n");
-                        self.cursor.col = 0;
+                        let text = format!("{}\n", indent);
+                        self.buffer.insert_chars(char_idx, &text);
+                        self.cursor.col = indent.chars().count();
                         self.history.record_op(
-                            EditOp::Insert {
-                                char_idx,
-                                text: "\n".into(),
-                            },
+                            crate::history::EditOp::Insert { char_idx, text },
                             before,
                             self.cursor.clone(),
                         );
@@ -488,13 +556,21 @@ impl AppState {
             }
             Command::InsertNewline => {
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                let text = "\n".to_string();
+
+                let line_str = self.buffer.line_str(self.cursor.line);
+                let prefix_chars: String = line_str.chars().take(self.cursor.col).collect();
+                let indent: String = prefix_chars
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+
+                let text = format!("\n{}", indent);
                 let before = self.cursor.clone();
                 self.buffer.insert_chars(char_idx, &text);
                 self.cursor.line += 1;
-                self.cursor.col = 0;
+                self.cursor.col = indent.chars().count();
                 self.history.record_op(
-                    EditOp::Insert { char_idx, text },
+                    crate::history::EditOp::Insert { char_idx, text },
                     before,
                     self.cursor.clone(),
                 );
@@ -630,6 +706,7 @@ impl AppState {
                 self.visual_anchor = None;
             }
             Command::EnterSearch(dir) => {
+                self.search.whole_word = false;
                 self.search.direction = dir;
                 self.search.active_direction = dir;
                 self.search.input.clear();
@@ -675,6 +752,7 @@ impl AppState {
                             true,
                         ) {
                             self.search.current_match = Some(jump.match_idx);
+                            self.record_jump();
                             self.cursor.line = jump.line;
                             self.cursor.col = jump.col;
                             self.update_desired_display_col();
@@ -742,6 +820,7 @@ impl AppState {
                             true,
                         ) {
                             self.search.current_match = Some(jump.match_idx);
+                            self.record_jump();
                             self.cursor.line = jump.line;
                             self.cursor.col = jump.col;
                             self.update_desired_display_col();
@@ -777,6 +856,7 @@ impl AppState {
                             .find_from(self.cursor.line, self.cursor.col, dir, false)
                     {
                         self.search.current_match = Some(jump.match_idx);
+                        self.record_jump();
                         self.cursor.line = jump.line;
                         self.cursor.col = jump.col;
                         self.update_desired_display_col();
@@ -1132,6 +1212,438 @@ impl AppState {
                     self.set_message(MessageKind::Info, "Already at newest change");
                 }
             },
+
+            Command::SearchWordUnderCursor { backward } => {
+                let word = crate::motion::word_under_cursor(
+                    &self.buffer,
+                    self.cursor.line,
+                    self.cursor.col,
+                );
+                if let Some(w) = word {
+                    self.search.query = w.clone();
+                    self.search.direction = if backward {
+                        crate::search::SearchDirection::Backward
+                    } else {
+                        crate::search::SearchDirection::Forward
+                    };
+                    self.search.active_direction = self.search.direction;
+                    self.search.highlighted = true;
+                    // Note: update_matches_with_options calls find_all_with_options(..., true) and sets whole_word=true
+                    self.search
+                        .update_matches_with_options(&self.buffer, &w, true);
+
+                    if !self.search.matches.is_empty() {
+                        if let Some(jump) = self.search.find_from(
+                            self.cursor.line,
+                            self.cursor.col,
+                            self.search.direction,
+                            false,
+                        ) {
+                            self.search.current_match = Some(jump.match_idx);
+                            self.record_jump();
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                        } else {
+                            let jump = self
+                                .search
+                                .find_from(
+                                    if backward {
+                                        self.buffer.line_count()
+                                    } else {
+                                        0
+                                    },
+                                    if backward { usize::MAX } else { 0 },
+                                    self.search.direction,
+                                    true,
+                                )
+                                .unwrap();
+                            self.search.current_match = Some(jump.match_idx);
+                            self.cursor.line = jump.line;
+                            self.cursor.col = jump.col;
+                            self.update_desired_display_col();
+                            self.ensure_cursor_visible();
+                            self.set_message(
+                                MessageKind::Info,
+                                "search hit BOTTOM, continuing at TOP",
+                            );
+                        }
+                    }
+                } else {
+                    self.set_message(MessageKind::Error, "E348: No string under cursor");
+                }
+            }
+            Command::Substitute {
+                range,
+                pattern,
+                replacement,
+                global,
+            } => {
+                if pattern.is_empty() {
+                    self.set_message(MessageKind::Error, "E486: Pattern not found: ");
+                    return DispatchOutcome::Continue;
+                }
+                let mut target_lines = Vec::new();
+                match range {
+                    crate::command::SubstituteRange::CurrentLine => {
+                        target_lines.push(self.cursor.line);
+                    }
+                    crate::command::SubstituteRange::AllLines => {
+                        target_lines.extend(0..self.buffer.line_count());
+                    }
+                    crate::command::SubstituteRange::VisualRange => {
+                        if let Some((start, end)) = self.last_visual_lines {
+                            target_lines.extend(start..=end);
+                        } else {
+                            self.set_message(MessageKind::Error, "E20: Mark not set");
+                            return DispatchOutcome::Continue;
+                        }
+                    }
+                }
+
+                let mut substitutions = 0;
+                let mut lines_changed = 0;
+                let mut last_sub_line = None;
+
+                self.history.begin_group(self.cursor.clone());
+                buffer_changed = true;
+
+                for &line_idx in target_lines.iter().rev() {
+                    let mut char_indices = Vec::new();
+                    {
+                        let line_str = self.buffer.line_str(line_idx);
+                        if global {
+                            let mut start = 0;
+                            while let Some(idx) = line_str[start..].find(&pattern) {
+                                let byte_idx = start + idx;
+                                let char_col = line_str[..byte_idx].chars().count();
+                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
+                                start = byte_idx + pattern.len();
+                                if pattern.is_empty() {
+                                    if start < line_str.len() {
+                                        start +=
+                                            line_str[start..].chars().next().unwrap().len_utf8();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(idx) = line_str.find(&pattern) {
+                                let char_col = line_str[..idx].chars().count();
+                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
+                            }
+                        }
+                    }
+
+                    if !char_indices.is_empty() {
+                        lines_changed += 1;
+                        if last_sub_line.is_none() {
+                            last_sub_line = Some(line_idx);
+                        }
+                        for &start_char in char_indices.iter().rev() {
+                            substitutions += 1;
+
+                            let op_del = crate::history::EditOp::Delete {
+                                char_idx: start_char,
+                                text: pattern.clone(),
+                            };
+                            self.buffer.apply_edit(&op_del);
+                            self.history.record_op(
+                                op_del,
+                                self.cursor.clone(),
+                                self.cursor.clone(),
+                            );
+
+                            let op_ins = crate::history::EditOp::Insert {
+                                char_idx: start_char,
+                                text: replacement.clone(),
+                            };
+                            self.buffer.apply_edit(&op_ins);
+                            self.history.record_op(
+                                op_ins,
+                                self.cursor.clone(),
+                                self.cursor.clone(),
+                            );
+                        }
+                    }
+                }
+
+                self.history.commit_group(self.cursor.clone());
+
+                if substitutions > 0 {
+                    self.set_message(
+                        MessageKind::Info,
+                        format!("{} substitutions on {} lines", substitutions, lines_changed),
+                    );
+                    if let Some(l) = last_sub_line {
+                        self.cursor.line = l;
+                        self.cursor.col = self.buffer.line_first_non_blank_col(l);
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
+                    }
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E486: Pattern not found: {}", pattern),
+                    );
+                }
+            }
+            Command::IndentLines {
+                outdent,
+                count,
+                visual,
+            } => {
+                let (start_line, end_line) = if visual {
+                    if let Some(anchor) = self.visual_anchor {
+                        let mut sl = anchor.0;
+                        let mut el = self.cursor.line;
+                        if sl > el {
+                            std::mem::swap(&mut sl, &mut el);
+                        }
+                        (sl, el)
+                    } else {
+                        (self.cursor.line, self.cursor.line)
+                    }
+                } else {
+                    let end = (self.cursor.line + count.saturating_sub(1))
+                        .min(self.buffer.line_count().saturating_sub(1));
+                    (self.cursor.line, end)
+                };
+
+                self.history.begin_group(self.cursor.clone());
+                buffer_changed = true;
+
+                for line_idx in (start_line..=end_line).rev() {
+                    let line_str = self.buffer.line_str(line_idx);
+                    if line_str.trim().is_empty() && !outdent {
+                        continue; // don't indent empty lines
+                    }
+
+                    let start_char = self.buffer.char_idx_at(line_idx, 0);
+                    if outdent {
+                        let mut spaces = 0;
+                        let mut tabs = 0;
+                        for c in line_str.chars() {
+                            if c == ' ' && spaces < 4 && tabs == 0 {
+                                spaces += 1;
+                            } else if c == '\t' && spaces == 0 && tabs == 0 {
+                                tabs += 1;
+                            } else {
+                                break;
+                            }
+                        }
+
+                        if spaces > 0 || tabs > 0 {
+                            let text = if tabs > 0 {
+                                "\t".to_string()
+                            } else {
+                                " ".repeat(spaces)
+                            };
+                            let op = crate::history::EditOp::Delete {
+                                char_idx: start_char,
+                                text,
+                            };
+                            self.buffer.apply_edit(&op);
+                            self.history
+                                .record_op(op, self.cursor.clone(), self.cursor.clone());
+                        }
+                    } else {
+                        let text = "    ".to_string(); // 4 spaces
+                        let op = crate::history::EditOp::Insert {
+                            char_idx: start_char,
+                            text,
+                        };
+                        self.buffer.apply_edit(&op);
+                        self.history
+                            .record_op(op, self.cursor.clone(), self.cursor.clone());
+                    }
+                }
+
+                self.history.commit_group(self.cursor.clone());
+
+                self.cursor.line = start_line;
+                self.cursor.col = self.buffer.line_first_non_blank_col(start_line);
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
+
+                if visual {
+                    self.dispatch(Command::ExitVisual);
+                    self.last_edit = Some(RecordedEdit {
+                        initial: Command::IndentLines {
+                            outdent,
+                            count: end_line.saturating_sub(start_line) + 1,
+                            visual: false,
+                        },
+                        insert_ops: vec![],
+                    });
+                } else {
+                    self.last_edit = Some(RecordedEdit {
+                        initial: Command::IndentLines {
+                            outdent,
+                            count,
+                            visual: false,
+                        },
+                        insert_ops: vec![],
+                    });
+                }
+            }
+            Command::SetMark(mark) => {
+                if mark.is_ascii_lowercase() {
+                    self.marks.insert(mark, (self.cursor.line, self.cursor.col));
+                }
+            }
+            Command::JumpToMark { mark, exact_col } => {
+                if let Some(&(line, col)) = self.marks.get(&mark) {
+                    self.record_jump();
+                    let line_count = self.buffer.line_count();
+                    let clamped_line = line.min(line_count.saturating_sub(1));
+                    self.cursor.line = clamped_line;
+                    if exact_col {
+                        self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                    } else {
+                        self.cursor.col = self.buffer.line_first_non_blank_col(clamped_line);
+                    }
+                } else {
+                    self.set_message(MessageKind::Error, "E20: Mark not set");
+                }
+            }
+            Command::JumpListStep { forward } => {
+                if !forward {
+                    if self.jump_list.index == self.jump_list.entries.len() {
+                        self.jump_list
+                            .entries
+                            .push((self.cursor.line, self.cursor.col));
+                        if self.jump_list.entries.len() > 100 {
+                            self.jump_list.entries.remove(0);
+                            self.jump_list.index -= 1;
+                        }
+                    }
+                    if self.jump_list.index > 0 {
+                        self.jump_list.index -= 1;
+                        let (line, col) = self.jump_list.entries[self.jump_list.index];
+                        let line_count = self.buffer.line_count();
+                        let clamped_line = line.min(line_count.saturating_sub(1));
+                        self.cursor.line = clamped_line;
+                        self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                    }
+                } else {
+                    if self.jump_list.index + 1 < self.jump_list.entries.len() {
+                        self.jump_list.index += 1;
+                        let (line, col) = self.jump_list.entries[self.jump_list.index];
+                        let line_count = self.buffer.line_count();
+                        let clamped_line = line.min(line_count.saturating_sub(1));
+                        self.cursor.line = clamped_line;
+                        self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                    }
+                }
+            }
+            Command::JumpToLine(line) => {
+                self.record_jump();
+                let line_count = self.buffer.line_count();
+                let target_line = if line == 0 { 0 } else { line - 1 };
+                self.cursor.line = target_line.min(line_count.saturating_sub(1));
+                self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+            }
+            Command::AdjustNumber { delta, count } => {
+                use unicode_segmentation::UnicodeSegmentation;
+                let current_line = self.buffer.line_str(self.cursor.line).to_string();
+                let chars: Vec<char> = current_line.chars().collect();
+                let mut found_num = None;
+
+                let cursor_char_idx = {
+                    let mut sum = 0;
+                    for (g_idx, g) in current_line.graphemes(true).enumerate() {
+                        if g_idx == self.cursor.col {
+                            break;
+                        }
+                        sum += g.chars().count();
+                    }
+                    sum
+                };
+
+                let mut i = 0;
+                while i < chars.len() {
+                    let c = chars[i];
+                    let mut is_num = false;
+
+                    if (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+                        || c.is_ascii_digit()
+                    {
+                        is_num = true;
+                    }
+
+                    if is_num {
+                        let start_char = i;
+                        let mut num_str = String::new();
+                        num_str.push(c);
+                        i += 1;
+                        while i < chars.len() && chars[i].is_ascii_digit() {
+                            num_str.push(chars[i]);
+                            i += 1;
+                        }
+                        let end_char = i;
+
+                        #[allow(clippy::collapsible_if)]
+                        if cursor_char_idx < end_char {
+                            if let Ok(val) = num_str.parse::<i128>() {
+                                found_num = Some((start_char, end_char, val));
+                                break;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+
+                if let Some((start_char, end_char, val)) = found_num {
+                    let new_val = val.saturating_add((delta * count as isize) as i128);
+                    let new_str = new_val.to_string();
+                    let line_start_char = self.buffer.char_idx_at(self.cursor.line, 0);
+                    let global_start = line_start_char + start_char;
+                    let old_str: String = chars[start_char..end_char].iter().collect();
+
+                    self.history.begin_group(self.cursor.clone());
+
+                    let op_del = crate::history::EditOp::Delete {
+                        char_idx: global_start,
+                        text: old_str,
+                    };
+                    self.buffer.apply_edit(&op_del);
+                    self.history
+                        .record_op(op_del, self.cursor.clone(), self.cursor.clone());
+
+                    let op_ins = crate::history::EditOp::Insert {
+                        char_idx: global_start,
+                        text: new_str.clone(),
+                    };
+                    self.buffer.apply_edit(&op_ins);
+                    self.history
+                        .record_op(op_ins, self.cursor.clone(), self.cursor.clone());
+
+                    let target_char_idx = start_char + new_str.chars().count().saturating_sub(1);
+                    let mut current_char_idx = 0;
+                    let mut target_g_idx = 0;
+                    let new_line = self.buffer.line_str(self.cursor.line).to_string();
+                    for g in new_line.graphemes(true) {
+                        if current_char_idx >= target_char_idx {
+                            break;
+                        }
+                        current_char_idx += g.chars().count();
+                        target_g_idx += 1;
+                    }
+                    self.cursor.col = target_g_idx;
+                    self.history.commit_group(self.cursor.clone());
+
+                    self.last_edit = Some(RecordedEdit {
+                        initial: Command::AdjustNumber { delta, count },
+                        insert_ops: vec![],
+                    });
+
+                    buffer_changed = true;
+                }
+            }
             Command::Motion { motion, count } => {
                 self.apply_motion(motion, count);
             }
@@ -1236,6 +1748,7 @@ impl AppState {
 
         match motion {
             Motion::FileStart | Motion::FileEnd => {
+                self.record_jump();
                 let target_line = if let Some(n) = count {
                     n.saturating_sub(1).min(line_count.saturating_sub(1))
                 } else if motion == Motion::FileStart {
@@ -1351,6 +1864,7 @@ impl AppState {
                     self.update_desired_display_col();
                 }
                 Motion::MatchBracket => {
+                    self.record_jump();
                     if let Some((nl, nc)) = crate::motion::find_matching_bracket(
                         &self.buffer,
                         self.cursor.line,
@@ -1415,6 +1929,54 @@ impl AppState {
                     let step = self.viewport.height.saturating_sub(2).max(1);
                     self.cursor.line = self.cursor.line.saturating_sub(step);
                     self.clamp_cursor_col_and_restore_display_col();
+                }
+                Motion::ParagraphBackward => {
+                    self.record_jump();
+                    let (l, c) =
+                        crate::motion::paragraph_backward(&self.buffer, self.cursor.line, c);
+                    self.cursor.line = l;
+                    self.cursor.col = c;
+                    self.update_desired_display_col();
+                }
+                Motion::ParagraphForward => {
+                    self.record_jump();
+                    let (l, c) =
+                        crate::motion::paragraph_forward(&self.buffer, self.cursor.line, c);
+                    self.cursor.line = l;
+                    self.cursor.col = c;
+                    self.update_desired_display_col();
+                }
+                Motion::ScreenTop => {
+                    let last_vis = self.viewport.top_line + self.viewport.height.saturating_sub(1);
+                    let actual_last = last_vis.min(self.buffer.line_count().saturating_sub(1));
+                    self.cursor.line =
+                        (self.viewport.top_line + c.saturating_sub(1)).min(actual_last);
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    self.update_desired_display_col();
+                }
+                Motion::ScreenMiddle => {
+                    let visible_lines = self.viewport.height.min(
+                        self.buffer
+                            .line_count()
+                            .saturating_sub(self.viewport.top_line),
+                    );
+                    self.cursor.line = self.viewport.top_line + (visible_lines / 2);
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    self.update_desired_display_col();
+                }
+                Motion::ScreenBottom => {
+                    let last_vis = self.viewport.top_line + self.viewport.height.saturating_sub(1);
+                    let actual_last = last_vis.min(self.buffer.line_count().saturating_sub(1));
+                    self.cursor.line = actual_last
+                        .saturating_sub(c.saturating_sub(1))
+                        .max(self.viewport.top_line);
+                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    self.update_desired_display_col();
+                }
+                Motion::LineLastNonBlank => {
+                    self.cursor.col =
+                        crate::motion::line_last_non_blank_col(&self.buffer, self.cursor.line);
+                    self.update_desired_display_col();
                 }
 
                 Motion::WordForward | Motion::WordBackward | Motion::WordEnd => {
@@ -1840,6 +2402,7 @@ impl AppState {
                     Motion::WordEnd
                     | Motion::BigWordEnd
                     | Motion::LineEnd
+                    | Motion::LineLastNonBlank
                     | Motion::MatchBracket => true,
                     Motion::CharFind {
                         kind: crate::command::CharFindKind::FindForward,
@@ -1911,10 +2474,19 @@ impl AppState {
                     (end_line, start_line)
                 };
 
+                let linewise = matches!(
+                    motion,
+                    Motion::ParagraphBackward
+                        | Motion::ParagraphForward
+                        | Motion::ScreenTop
+                        | Motion::ScreenMiddle
+                        | Motion::ScreenBottom
+                );
+
                 Some(SelectionRange {
                     start_char: sc,
                     end_char: ec,
-                    linewise: false,
+                    linewise,
                     start_line: sl,
                     end_line: el,
                 })
@@ -4079,5 +4651,378 @@ mod extra_tests {
         app.dispatch(Command::Undo);
         assert_eq!(app.buffer.line_str(0), "first line");
         assert_eq!(app.buffer.line_str(1), "hello world");
+    }
+}
+
+#[cfg(test)]
+mod task3_tests {
+    use super::*;
+    use crate::command::Command;
+
+    #[test]
+    fn test_word_search_star_hash() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("id next_id valid id, (id) id_end id", None),
+            &Config::default(),
+        );
+        app.cursor.col = 0;
+        app.dispatch(Command::SearchWordUnderCursor { backward: false });
+        assert!(app.search.whole_word);
+        assert_eq!(app.search.query, "id");
+        assert_eq!(app.search.matches.len(), 4);
+
+        assert_eq!(app.cursor.col, 17);
+
+        app.dispatch(Command::SearchWordUnderCursor { backward: true });
+        assert_eq!(app.cursor.col, 0); // back to first
+
+        // n/N should respect whole_word
+        app.dispatch(Command::SearchNext { reverse: false });
+        assert_eq!(app.cursor.col, 33);
+    }
+
+    #[test]
+    fn test_substitute() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("hello world\nhello world", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::Substitute {
+            range: crate::command::SubstituteRange::AllLines,
+            pattern: "world".to_string(),
+            replacement: "rust".to_string(),
+            global: true,
+        });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "hello rust\nhello rust"
+        );
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "hello world\nhello world"
+        );
+    }
+
+    #[test]
+    fn test_indent_autoindent() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("fn main() {\n}", None),
+            &Config::default(),
+        );
+        app.cursor.line = 0;
+        app.dispatch(Command::IndentLines {
+            outdent: false,
+            count: 2,
+            visual: false,
+        });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "    fn main() {\n    }"
+        );
+
+        app.dispatch(Command::Undo);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "fn main() {\n}"
+        );
+
+        // Auto indent on Enter
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::IndentLines {
+            outdent: false,
+            count: 1,
+            visual: false,
+        });
+        app.cursor.col = 15; // after "{"
+        app.dispatch(Command::EnterInsertMode(crate::InsertPosition::LineEnd));
+        app.dispatch(Command::InsertNewline);
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 4); // preserved indent
+    }
+}
+
+#[cfg(test)]
+mod task3_fix_tests {
+    use super::*;
+    use crate::command::{Command, VisualKind};
+    use crate::search::SearchDirection;
+
+    #[test]
+    fn test_substitute_utf8_empty_pattern() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("héllo 🦀", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::Substitute {
+            range: crate::command::SubstituteRange::CurrentLine,
+            pattern: "".to_string(),
+            replacement: "x".to_string(),
+            global: true,
+        });
+        // Error E486 is set, buffer remains the same, NO PANIC
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "héllo 🦀"
+        );
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+        assert!(app.message.as_ref().unwrap().text.contains("E486"));
+
+        app.dispatch(Command::Substitute {
+            range: crate::command::SubstituteRange::CurrentLine,
+            pattern: "🦀".to_string(),
+            replacement: "foo 🦀 foo".to_string(),
+            global: true,
+        });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "héllo foo 🦀 foo"
+        );
+    }
+
+    #[test]
+    fn test_slash_resets_whole_word() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("id next_id id", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::SearchWordUnderCursor { backward: false });
+        assert_eq!(app.search.matches.len(), 2);
+        assert!(app.search.whole_word);
+
+        // Enter search mode for /
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        assert!(!app.search.whole_word);
+
+        app.dispatch(Command::SearchPushChar('i'));
+        app.dispatch(Command::SearchPushChar('d'));
+        app.dispatch(Command::SubmitSearch);
+
+        assert_eq!(app.search.query, "id");
+        assert_eq!(app.search.matches.len(), 3);
+        assert!(!app.search.whole_word);
+    }
+
+    #[test]
+    fn test_visual_indent_repeat() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("line1\nline2\nline3", None),
+            &Config::default(),
+        );
+        app.cursor.line = 0;
+        app.dispatch(Command::EnterVisual(VisualKind::Line));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+
+        // Visual indent >
+        app.dispatch(Command::IndentLines {
+            outdent: false,
+            count: 1,
+            visual: true,
+        });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "    line1\n    line2\nline3"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Repeat .
+        app.dispatch(Command::RepeatLastEdit { count: None });
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "        line1\n        line2\nline3"
+        );
+    }
+
+    #[test]
+    fn test_jump_list() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text(
+                "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10",
+                None,
+            ),
+            &Config::default(),
+        );
+
+        // gg -> G -> :5 -> Ctrl+o -> Ctrl+o -> Ctrl+i
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileStart,
+            count: None,
+        });
+        assert_eq!(app.cursor.line, 0);
+
+        app.dispatch(Command::Motion {
+            motion: crate::Motion::FileEnd,
+            count: None,
+        });
+        assert_eq!(app.cursor.line, 9);
+
+        app.dispatch(Command::JumpToLine(5));
+        assert_eq!(app.cursor.line, 4);
+
+        app.dispatch(Command::JumpListStep { forward: false }); // Ctrl+o
+        assert_eq!(app.cursor.line, 9);
+
+        app.dispatch(Command::JumpListStep { forward: false }); // Ctrl+o
+        assert_eq!(app.cursor.line, 0);
+
+        app.dispatch(Command::JumpListStep { forward: true }); // Ctrl+i
+        assert_eq!(app.cursor.line, 9);
+
+        // Deleting lines and pressing Ctrl+o clamping safely without panic
+        app.dispatch(Command::JumpToLine(10));
+        assert_eq!(app.cursor.line, 9);
+
+        app.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            target: crate::command::OperatorTarget::Motion(crate::Motion::FileStart),
+            count: 1,
+            register: None,
+        });
+
+        assert_eq!(
+            app.buffer.line_count(),
+            1,
+            "Buffer should have 1 line after deletion"
+        );
+
+        app.dispatch(Command::JumpListStep { forward: false }); // Ctrl+o
+        assert_eq!(app.cursor.line, 0); // Clamped to 0
+    }
+
+    #[test]
+    fn test_marks() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("line1\nline2\n  line3\nline4", None),
+            &Config::default(),
+        );
+
+        app.cursor.line = 2;
+        app.cursor.col = 4;
+        app.dispatch(Command::SetMark('a'));
+
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+
+        app.dispatch(Command::JumpToMark {
+            mark: 'a',
+            exact_col: false,
+        }); // 'a
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 2); // first_non_blank
+
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+
+        app.dispatch(Command::JumpToMark {
+            mark: 'a',
+            exact_col: true,
+        }); // `a
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 4);
+
+        app.dispatch(Command::JumpToMark {
+            mark: 'z',
+            exact_col: false,
+        });
+        assert_eq!(app.message.as_ref().unwrap().text, "E20: Mark not set");
+
+        // :e clears marks & jump list
+        app.dispatch(Command::ExecuteExCommand("e foo.txt".to_string()));
+        app.dispatch(Command::JumpToMark {
+            mark: 'a',
+            exact_col: false,
+        });
+        assert_eq!(app.message.as_ref().unwrap().text, "E20: Mark not set");
+    }
+
+    #[test]
+    fn test_execute_ex_goto_line_and_substitute() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("foo bar\nfoo bar\nfoo bar", None),
+            &Config::default(),
+        );
+
+        app.dispatch(Command::ExecuteExCommand("2".to_string()));
+        assert_eq!(app.cursor.line, 1);
+
+        app.dispatch(Command::ExecuteExCommand("%s/foo/bar/g".to_string()));
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "bar bar\nbar bar\nbar bar"
+        );
+
+        // Visual `:` -> push `"s/bar/baz/g"` -> `SubmitCommandLine`
+        app.cursor.line = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Line));
+        app.dispatch(Command::Move {
+            dir: crate::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::EnterCommandMode);
+        assert_eq!(app.command_input, "'<,'>");
+        app.command_input.push_str("s/bar/baz/g");
+        app.dispatch(Command::SubmitCommandLine);
+        assert_eq!(
+            app.buffer.slice_chars(0, app.buffer.len_chars()),
+            "baz baz\nbaz baz\nbar bar"
+        );
+    }
+
+    #[test]
+    fn test_jump_to_line() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("line1\nline2\nline3", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::JumpToLine(42));
+        assert_eq!(app.cursor.line, 2); // clamped to line_count
+
+        app.dispatch(Command::JumpToLine(0));
+        assert_eq!(app.cursor.line, 0); // clamped to 1-based
+    }
+
+    #[test]
+    fn test_adjust_number() {
+        let mut app = AppState::new(
+            crate::Buffer::from_text("x = 99\n-1\n0\n5", None),
+            &Config::default(),
+        );
+
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::AdjustNumber { delta: 1, count: 1 }); // Ctrl+a
+        assert_eq!(app.buffer.line_str(0), "x = 100");
+        assert_eq!(app.cursor.col, 6); // cursor on '0'
+
+        app.cursor.line = 1;
+        app.cursor.col = 0;
+        app.dispatch(Command::AdjustNumber { delta: 1, count: 1 }); // Ctrl+a
+        assert_eq!(app.buffer.line_str(1), "0");
+
+        app.cursor.line = 2;
+        app.cursor.col = 0;
+        app.dispatch(Command::AdjustNumber {
+            delta: -1,
+            count: 1,
+        }); // Ctrl+x
+        assert_eq!(app.buffer.line_str(2), "-1");
+
+        app.cursor.line = 3;
+        app.cursor.col = 0;
+        app.dispatch(Command::AdjustNumber { delta: 1, count: 1 }); // Ctrl+a
+        assert_eq!(app.buffer.line_str(3), "6"); // 5 + 1 = 6
+
+        // Repeatable via .
+        app.dispatch(Command::RepeatLastEdit { count: None });
+        assert_eq!(app.buffer.line_str(3), "7");
+
+        // Single Undo
+        app.dispatch(Command::Undo);
+        assert_eq!(app.buffer.line_str(3), "6");
     }
 }

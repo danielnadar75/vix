@@ -106,6 +106,19 @@ pub enum Motion {
     RepeatCharFind { reverse: bool },
     PageDown,
     PageUp,
+    ParagraphBackward,
+    ParagraphForward,
+    ScreenTop,
+    ScreenMiddle,
+    ScreenBottom,
+    LineLastNonBlank,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SubstituteRange {
+    CurrentLine,
+    AllLines,
+    VisualRange,
 }
 
 /// Canonical serializable command bus representing all state mutations.
@@ -202,18 +215,59 @@ pub enum Command {
         reverse: bool,
     },
     ClearSearchHighlight,
+    SearchWordUnderCursor {
+        backward: bool,
+    },
+    Substitute {
+        range: SubstituteRange,
+        pattern: String,
+        replacement: String,
+        global: bool,
+    },
+    IndentLines {
+        outdent: bool,
+        count: usize,
+        visual: bool,
+    },
+    SetMark(char),
+    JumpToMark {
+        mark: char,
+        exact_col: bool,
+    },
+    JumpListStep {
+        forward: bool,
+    },
+    JumpToLine(usize),
+    AdjustNumber {
+        delta: isize,
+        count: usize,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    Quit { force: bool },
+    Quit {
+        force: bool,
+    },
     Write(Option<PathBuf>),
     WriteQuit(Option<PathBuf>),
-    Edit { path: PathBuf, force: bool },
-    Reload { force: bool },
+    Edit {
+        path: PathBuf,
+        force: bool,
+    },
+    Reload {
+        force: bool,
+    },
     NoHighlight,
     Empty,
+    GotoLine(usize),
+    Substitute {
+        range: SubstituteRange,
+        pattern: String,
+        replacement: String,
+        global: bool,
+    },
 }
 
 /// Errors arising during ex-command line parsing.
@@ -221,12 +275,16 @@ pub enum ExCommand {
 pub enum ExParseError {
     MissingArgument { command: String },
     UnknownCommand(String),
+    InvalidLineNumber(String),
+    InvalidSubstitute(String),
 }
 
 impl std::fmt::Display for ExParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownCommand(cmd) => write!(f, "E492: Not a vix command: {cmd}"),
+            Self::InvalidLineNumber(l) => write!(f, "Invalid line number: {}", l),
+            Self::InvalidSubstitute(s) => write!(f, "Invalid substitute command: {}", s),
             Self::MissingArgument { command } => {
                 write!(f, "E471: Argument required: :{command} <path>")
             }
@@ -237,10 +295,85 @@ impl std::fmt::Display for ExParseError {
 impl std::error::Error for ExParseError {}
 
 /// Parses an ex-command line input into a typed `ExCommand`.
+#[allow(clippy::manual_strip)]
 pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok(ExCommand::Empty);
+    }
+
+    if let Ok(line_num) = trimmed.parse::<usize>() {
+        if line_num == 0 {
+            return Err(ExParseError::InvalidLineNumber(trimmed.to_string()));
+        }
+        return Ok(ExCommand::GotoLine(line_num));
+    }
+
+    let mut sub_range = SubstituteRange::CurrentLine;
+    let mut cmd_start = trimmed;
+
+    if trimmed.starts_with("'<,'>") {
+        sub_range = SubstituteRange::VisualRange;
+        cmd_start = &trimmed["'<,'>".len()..];
+    } else if trimmed.starts_with('%') {
+        sub_range = SubstituteRange::AllLines;
+        cmd_start = &trimmed[1..];
+    }
+
+    if cmd_start.starts_with('s') {
+        let is_substitute_word = cmd_start.starts_with("substitute");
+        let after_s = if is_substitute_word {
+            &cmd_start["substitute".len()..]
+        } else {
+            &cmd_start[1..]
+        };
+
+        if after_s.is_empty() || after_s.chars().next().unwrap().is_alphanumeric() {
+            if after_s.is_empty() {
+                return Err(ExParseError::InvalidSubstitute(trimmed.to_string()));
+            }
+        } else {
+            let delim = after_s.chars().next().unwrap();
+            let rest = &after_s[delim.len_utf8()..];
+            let mut parts = Vec::new();
+            let mut current = String::new();
+            let mut escaped = false;
+
+            for c in rest.chars() {
+                if escaped {
+                    current.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == delim {
+                    parts.push(current.clone());
+                    current.clear();
+                } else {
+                    current.push(c);
+                }
+            }
+            parts.push(current);
+
+            if parts.len() < 2 {
+                return Err(ExParseError::InvalidSubstitute(trimmed.to_string()));
+            }
+
+            let pattern = parts[0].clone();
+            let replacement = parts[1].clone();
+            let flags_str = if parts.len() > 2 {
+                parts[2].clone()
+            } else {
+                String::new()
+            };
+            let global = flags_str.contains('g');
+
+            return Ok(ExCommand::Substitute {
+                range: sub_range,
+                pattern,
+                replacement,
+                global,
+            });
+        }
     }
 
     let (cmd, rest) = match trimmed.find(|c: char| c.is_ascii_whitespace()) {
@@ -306,11 +439,74 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn parse_ex_command_milestone_4_1() {
+        assert_eq!(parse_ex_command("42"), Ok(ExCommand::GotoLine(42)));
+        assert_eq!(
+            parse_ex_command("0"),
+            Err(ExParseError::InvalidLineNumber("0".to_string()))
+        );
+
+        assert_eq!(
+            parse_ex_command("s/foo/bar/"),
+            Ok(ExCommand::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".to_string(),
+                replacement: "bar".to_string(),
+                global: false,
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("%s/foo/bar/g"),
+            Ok(ExCommand::Substitute {
+                range: SubstituteRange::AllLines,
+                pattern: "foo".to_string(),
+                replacement: "bar".to_string(),
+                global: true,
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("'<,'>s|a/b|c/d|g"),
+            Ok(ExCommand::Substitute {
+                range: SubstituteRange::VisualRange,
+                pattern: "a/b".to_string(),
+                replacement: "c/d".to_string(),
+                global: true,
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("%s//new/g"),
+            Ok(ExCommand::Substitute {
+                range: SubstituteRange::AllLines,
+                pattern: "".to_string(),
+                replacement: "new".to_string(),
+                global: true,
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("s/foo/bar"),
+            Ok(ExCommand::Substitute {
+                range: SubstituteRange::CurrentLine,
+                pattern: "foo".to_string(),
+                replacement: "bar".to_string(),
+                global: false,
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("s/foo"),
+            Err(ExParseError::InvalidSubstitute("s/foo".to_string()))
+        );
+    }
 
     #[test]
     fn parse_ex_command_supports_write_wq_x_force_quit_and_force_edit() {
@@ -376,6 +572,30 @@ mod tests {
             },
             Command::Motion {
                 motion: Motion::HalfPageUp,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ParagraphBackward,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ParagraphForward,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenTop,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenMiddle,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::ScreenBottom,
+                count: None,
+            },
+            Command::Motion {
+                motion: Motion::LineLastNonBlank,
                 count: None,
             },
             Command::EnterInsertMode(InsertPosition::BeforeCursor),
@@ -484,6 +704,29 @@ mod tests {
             Command::SearchNext { reverse: false },
             Command::SearchNext { reverse: true },
             Command::ClearSearchHighlight,
+            Command::SearchWordUnderCursor { backward: false },
+            Command::Substitute {
+                range: SubstituteRange::AllLines,
+                pattern: "a".to_string(),
+                replacement: "b".to_string(),
+                global: true,
+            },
+            Command::IndentLines {
+                outdent: true,
+                count: 2,
+                visual: false,
+            },
+            Command::SetMark('a'),
+            Command::JumpToMark {
+                mark: 'a',
+                exact_col: true,
+            },
+            Command::JumpListStep { forward: false },
+            Command::JumpToLine(42),
+            Command::AdjustNumber {
+                delta: -1,
+                count: 2,
+            },
         ];
 
         for cmd in commands {
@@ -496,6 +739,16 @@ mod tests {
         for op in operators {
             let json = serde_json::to_string(&op).unwrap();
             assert_eq!(op, serde_json::from_str(&json).unwrap());
+        }
+
+        let ranges = vec![
+            SubstituteRange::CurrentLine,
+            SubstituteRange::AllLines,
+            SubstituteRange::VisualRange,
+        ];
+        for r in ranges {
+            let json = serde_json::to_string(&r).unwrap();
+            assert_eq!(r, serde_json::from_str(&json).unwrap());
         }
 
         let visual_kinds = vec![VisualKind::Char, VisualKind::Line];
