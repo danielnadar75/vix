@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 /// Editor interaction modes.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
+    GitSidebar,
+    GitDiff,
     Normal,
     Insert,
     Visual,
@@ -106,6 +108,8 @@ impl KeyEvent {
 /// Translates modal key events into canonical commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingState {
+    BracketOpen,
+    BracketClose,
     None,
     AwaitingRegister,
     AwaitingReplace,
@@ -221,7 +225,7 @@ impl KeyMapper {
                 self.pending_display.push('a')
             }
 
-            PendingState::None => {}
+            PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {}
             PendingState::Window => self.pending_display.push_str("^W"),
             PendingState::Leader => {
                 if self.leader == ' ' {
@@ -447,6 +451,330 @@ impl KeyMapper {
                     _ => None,
                 }
             }
+
+            Mode::GitSidebar => {
+                if let KeyCode::Char(c) = event.code
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
+                    }
+                }
+                let count = self.pre_count.unwrap_or(1).max(1);
+
+                match self.pending_state {
+                    PendingState::PrefixG => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::GitJumpTop);
+                        }
+                        return None;
+                    }
+                    PendingState::Leader => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::CloseGit);
+                        }
+                        if event.code == KeyCode::Char('e') {
+                            return Some(Command::ToggleExplorer);
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::PrefixG;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.clear_pending();
+                        Some(Command::GitMove { down: true, count })
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.clear_pending();
+                        Some(Command::GitMove { down: false, count })
+                    }
+                    KeyCode::Char('G') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitJumpBottom)
+                    }
+                    KeyCode::Char('d') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitHalfPage { down: true })
+                    }
+                    KeyCode::Char('u') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitHalfPage { down: false })
+                    }
+                    KeyCode::Char('s') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStage)
+                    }
+                    KeyCode::Char('u') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitUnstage)
+                    }
+                    KeyCode::Char('S') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStageAll)
+                    }
+                    KeyCode::Char('U') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitUnstageAll)
+                    }
+                    KeyCode::Char('x') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartDiscard)
+                    }
+                    KeyCode::Char('c') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartCommit)
+                    }
+                    KeyCode::Char('R') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitRefresh)
+                    }
+                    KeyCode::Enter | KeyCode::Char('o') => {
+                        self.clear_pending();
+                        Some(Command::GitOpenSelected)
+                    }
+                    KeyCode::Char('l') => {
+                        if event.modifiers.ctrl || !event.modifiers.has_non_shift() {
+                            self.clear_pending();
+                            return Some(Command::FocusGitDiff);
+                        }
+                        self.clear_pending();
+                        None
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CloseGit)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
+            Mode::GitDiff => {
+                if let KeyCode::Char(c) = event.code
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
+                    }
+                }
+                let count = self.pre_count.unwrap_or(1).max(1);
+
+                match self.pending_state {
+                    PendingState::PrefixG => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::GitJumpTop);
+                        }
+                        return None;
+                    }
+                    PendingState::PrefixZ => {
+                        self.clear_pending();
+                        match event.code {
+                            KeyCode::Char('z') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Center));
+                            }
+                            KeyCode::Char('t') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Top));
+                            }
+                            KeyCode::Char('b') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Bottom));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    PendingState::BracketOpen => {
+                        self.clear_pending();
+                        match event.code {
+                            KeyCode::Char('h') | KeyCode::Char('c') => {
+                                return Some(Command::GitJumpHunk { next: false });
+                            }
+                            KeyCode::Char('f') => {
+                                return Some(Command::GitJumpFile { next: false });
+                            }
+                            _ => return None,
+                        }
+                    }
+                    PendingState::BracketClose => {
+                        self.clear_pending();
+                        match event.code {
+                            KeyCode::Char('h') | KeyCode::Char('c') => {
+                                return Some(Command::GitJumpHunk { next: true });
+                            }
+                            KeyCode::Char('f') => return Some(Command::GitJumpFile { next: true }),
+                            _ => return None,
+                        }
+                    }
+                    PendingState::Leader => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::CloseGit);
+                        }
+                        if event.code == KeyCode::Char('e') {
+                            return Some(Command::ToggleExplorer);
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::PrefixG;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('z') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::PrefixZ;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('[') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::BracketOpen;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char(']') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::BracketClose;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.clear_pending();
+                        Some(Command::GitMove { down: true, count })
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.clear_pending();
+                        Some(Command::GitMove { down: false, count })
+                    }
+                    KeyCode::Char('G') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitJumpBottom)
+                    }
+                    KeyCode::Char('d') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitHalfPage { down: true })
+                    }
+                    KeyCode::Char('u') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitHalfPage { down: false })
+                    }
+                    KeyCode::Char('f') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitPage { down: true })
+                    }
+                    KeyCode::Char('b') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::GitPage { down: false })
+                    }
+                    KeyCode::Char('H') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitScreenPos(ViewportAlign::Top))
+                    }
+                    KeyCode::Char('M') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitScreenPos(ViewportAlign::Center))
+                    }
+                    KeyCode::Char('L') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitScreenPos(ViewportAlign::Bottom))
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        if event.modifiers.ctrl {
+                            self.clear_pending();
+                            Some(Command::FocusGitSidebar)
+                        } else {
+                            self.clear_pending();
+                            Some(Command::GitHorizontalScroll(-4))
+                        }
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        self.clear_pending();
+                        Some(Command::GitHorizontalScroll(4))
+                    }
+                    KeyCode::Char('0') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitLineStart)
+                    }
+                    KeyCode::Char('$') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitLineEnd)
+                    }
+                    KeyCode::Char('y') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitYankLine)
+                    }
+                    KeyCode::Char('s') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStage)
+                    }
+                    KeyCode::Char('u') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitUnstage)
+                    }
+                    KeyCode::Char('S') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStageAll)
+                    }
+                    KeyCode::Char('U') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitUnstageAll)
+                    }
+                    KeyCode::Char('x') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartDiscard)
+                    }
+                    KeyCode::Char('c') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartCommit)
+                    }
+                    KeyCode::Char('R') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitRefresh)
+                    }
+                    KeyCode::Enter => {
+                        self.clear_pending();
+                        Some(Command::GitOpenSelected)
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CloseGit)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
             Mode::Explorer => {
                 if let KeyCode::Char(c) = event.code
                     && c.is_ascii_digit()
@@ -475,6 +803,9 @@ impl KeyMapper {
                         self.clear_pending();
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::CloseExplorer);
+                        }
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::ToggleGit);
                         }
                         return None;
                     }
@@ -785,6 +1116,10 @@ impl KeyMapper {
                             self.clear_pending();
                             return Some(Command::ToggleExplorer);
                         }
+                        'g' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleGit);
+                        }
                         'v' => {
                             self.clear_pending();
                             return Some(Command::SplitPane {
@@ -943,7 +1278,8 @@ impl KeyMapper {
                         return cmd;
                     }
 
-                    PendingState::None => {}
+                    PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {
+                    }
                 }
 
                 if c.is_ascii_digit() {
@@ -3493,6 +3829,158 @@ mod new_tests {
                 down: false,
                 count: 2
             })
+        );
+    }
+
+    #[test]
+    fn test_git_modes() {
+        use crate::command::ViewportAlign;
+        let mut k = KeyMapper::new(' ');
+
+        // GitSidebar
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('j'), Modifiers::NONE)
+            ),
+            Some(Command::GitMove {
+                down: true,
+                count: 1
+            })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('2'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('k'), Modifiers::NONE)
+            ),
+            Some(Command::GitMove {
+                down: false,
+                count: 2
+            })
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpTop)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('G'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpBottom)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('s'), Modifiers::NONE)
+            ),
+            Some(Command::GitStage)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)
+            ),
+            Some(Command::GitStartCommit)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('e'), Modifiers::NONE)
+            ),
+            Some(Command::ToggleExplorer)
+        );
+
+        // GitDiff
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(
+                    KeyCode::Char('d'),
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    }
+                )
+            ),
+            Some(Command::GitHalfPage { down: true })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('H'), Modifiers::NONE)
+            ),
+            Some(Command::GitScreenPos(ViewportAlign::Top))
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('z'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('t'), Modifiers::NONE)
+            ),
+            Some(Command::GitAlignViewport(ViewportAlign::Top))
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('['), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('h'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpHunk { next: false })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char(']'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpHunk { next: true })
         );
     }
 }

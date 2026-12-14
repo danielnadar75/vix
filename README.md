@@ -254,6 +254,15 @@ Format: `[count][register][operator][motion|text-object]`
 | `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate results |
 | `Esc` | Close picker |
 
+
+### Git Paired Workbench
+
+Vix includes a built-in Git Paired Workbench for seamless version control:
+- **Git Sidebar (`<leader>g` or `:Git`)**: Browse modified files and hunks.
+- **Continuous Diff**: Press `Enter` on any file in the sidebar to open a continuous diff view, showing all hunks as an editable stream. Use standard Vim motions to navigate and edit.
+- **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view.
+- **Commit Popup**: Press `c` to open a quick commit message popup.
+
 ### File Explorer Sidebar
 
 `vix` includes a built-in file explorer sidebar docked to the left of the workspace with support for navigation, split-opening, and floating modal CRUD operations:

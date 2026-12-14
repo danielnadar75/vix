@@ -36,6 +36,7 @@ BUFFERS, SPLITS & PICKER:
                      Split shortcuts and Fuzzy Picker
     <leader>e, :Ex, vix <dir>
                      Open file explorer
+    <leader>g, :Git  Open Git Paired Workbench
 
 OPTIONS & HELP:
     :set rnu         Enable relative line numbers

@@ -5,6 +5,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "config",
     "editing",
     "explorer",
+    "git",
     "modes",
     "motions",
     "options",
@@ -122,6 +123,46 @@ Commands:
 Configuration (~/.vixrc):
   syntax = true     (default: false)
   log_path = "..."  Set a custom path for the debug log file (e.g. "~/.vix.log")
+
+==============================================================================
+*git*           Git Paired Workbench and Continuous Diff
+
+Vix features a built-in Git Paired Workbench to manage version control directly
+from your editor. It consists of the Git Sidebar for staging and committing,
+and Continuous Diff mode for inline hunk-by-hunk review and editing.
+
+Opening Git Mode:
+    <leader>g     Open the Git Sidebar.
+    :Git or :G    Open the Git Sidebar via ex command.
+
+Git Sidebar Keybindings:
+    j / k         Navigate up and down the file/hunk tree.
+    s             Stage the selected file or hunk.
+    u             Unstage the selected file or hunk.
+    S             Stage all changes in the repository.
+    U             Unstage all changes in the repository.
+    x             Discard (revert) the selected file or hunk.
+    c             Open the Commit popup to write a commit message.
+    Enter         Open the selected file or hunk in Continuous Diff mode.
+    Ctrl+l        Focus the editor (Continuous Diff) pane.
+    R             Refresh Git status.
+    q             Close the Git Sidebar and Continuous Diff pane.
+
+Continuous Diff Vim Motions (Editor Pane):
+    Normal Vim motions and operators work as usual, but the file is presented
+    as a continuous stream of modified hunks. You can edit the working tree
+    directly.
+
+    ]h / [h       Jump to the next / previous hunk.
+    ]f / [f       Jump to the next / previous file.
+    s             Stage the current hunk.
+    u             Unstage the current hunk.
+    x             Discard (revert) the current hunk.
+    c             Jump to the Commit popup.
+    y             Yank the current hunk's text.
+    Enter         Go to the corresponding line in the real file buffer.
+    Ctrl+h        Focus the Git Sidebar pane.
+    q             Close the Git Sidebar and Continuous Diff pane.
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -150,6 +191,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "nowrap" => "wrap",
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
+        "diff" | "g" => "git",
         _ => "",
     };
 
@@ -178,7 +220,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 24);
+        assert_eq!(HELP_TOPICS.len(), 25);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -217,6 +259,8 @@ mod tests {
             "so",
             "ex",
             "filetree",
+            "diff",
+            "g",
         ];
         for alias in aliases {
             assert!(
@@ -227,6 +271,7 @@ mod tests {
         }
 
         assert!(find_help_topic_line("explorer").is_some());
+        assert!(find_help_topic_line("git").is_some());
 
         assert!(find_help_topic_line("indent").is_some());
         assert!(find_help_topic_line("perf").is_some());

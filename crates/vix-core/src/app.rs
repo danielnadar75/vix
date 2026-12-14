@@ -88,6 +88,13 @@ pub struct CompletionState {
     pub index: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarKind {
+    None,
+    Files,
+    Git,
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -102,6 +109,8 @@ pub struct AppState {
     pub wrap: bool,
     pub theme_name: String,
     pub icon_style: String,
+    pub sidebar: SidebarKind,
+    pub git: crate::git::GitState,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
@@ -142,6 +151,8 @@ impl AppState {
 
     pub fn open_explorer_at(&mut self, dir: std::path::PathBuf) {
         self.explorer = crate::explorer::ExplorerState::new(dir);
+        self.sidebar = SidebarKind::Files;
+        self.git.active = false;
         self.explorer.visible = true;
         self.explorer.refresh();
         self.mode = Mode::Explorer;
@@ -209,6 +220,8 @@ impl AppState {
             wrap: config.wrap,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
+            sidebar: SidebarKind::None,
+            git: crate::git::GitState::default(),
             syntax: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
@@ -1055,20 +1068,405 @@ impl AppState {
                 }
             }
             Command::ToggleExplorer => {
-                if !self.explorer.visible {
+                if self.sidebar == SidebarKind::Git {
+                    self.git.active = false;
+                }
+                if self.sidebar != SidebarKind::Files {
+                    self.sidebar = SidebarKind::Files;
                     self.explorer.visible = true;
+                    self.git.active = false;
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
                 } else if self.mode != Mode::Explorer {
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
                 } else {
+                    self.sidebar = SidebarKind::None;
                     self.explorer.visible = false;
                     self.explorer.prompt = None;
                     self.mode = Mode::Normal;
                 }
             }
+            Command::ToggleGit => {
+                if self.sidebar != SidebarKind::Git {
+                    let mut start_dir =
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    if let Some(p) = self.buffer.path().as_ref() {
+                        if let Some(parent) = p.parent() {
+                            start_dir = parent.to_path_buf();
+                        }
+                    } else {
+                        start_dir = self.explorer.root.clone();
+                    }
+                    if let Err(_msg) = self.git.open_from(&start_dir) {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: "Not inside a git repository".to_string(),
+                        });
+                    } else {
+                        self.sidebar = SidebarKind::Git;
+                        self.explorer.visible = false;
+                        self.git.active = true;
+                        if !self.git.diff_rows.is_empty() {
+                            self.mode = Mode::GitDiff;
+                        } else {
+                            self.mode = Mode::GitSidebar;
+                        }
+                    }
+                } else if self.mode != Mode::GitSidebar && self.mode != Mode::GitDiff {
+                    if !self.git.diff_rows.is_empty() {
+                        self.mode = Mode::GitDiff;
+                    } else {
+                        self.mode = Mode::GitSidebar;
+                    }
+                } else {
+                    self.git.active = false;
+                    self.git.prompt = None;
+                    self.sidebar = SidebarKind::None;
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::CloseGit => {
+                self.git.active = false;
+                self.git.prompt = None;
+                self.sidebar = SidebarKind::None;
+                if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff) {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::FocusGitSidebar => {
+                if self.sidebar == SidebarKind::Git {
+                    self.mode = Mode::GitSidebar;
+                }
+            }
+            Command::FocusGitDiff => {
+                if self.sidebar == SidebarKind::Git {
+                    self.mode = Mode::GitDiff;
+                }
+            }
+            Command::GitMove { down, count } => {
+                if self.mode == Mode::GitSidebar {
+                    self.git.sidebar_move(down, count);
+                    self.git.sync_diff_to_selected_file();
+                } else if self.mode == Mode::GitDiff {
+                    self.git.diff_move(down, count);
+                }
+            }
+            Command::GitJumpTop => {
+                if self.mode == Mode::GitSidebar {
+                    self.git.sidebar_jump_top();
+                    self.git.sync_diff_to_selected_file();
+                } else if self.mode == Mode::GitDiff {
+                    self.git.diff_jump_top();
+                }
+            }
+            Command::GitJumpBottom => {
+                if self.mode == Mode::GitSidebar {
+                    self.git.sidebar_jump_bottom();
+                    self.git.sync_diff_to_selected_file();
+                } else if self.mode == Mode::GitDiff {
+                    self.git.diff_jump_bottom();
+                }
+            }
+            Command::GitHalfPage { down } => {
+                if self.mode == Mode::GitSidebar {
+                    self.git.sidebar_half_page(down);
+                    self.git.sync_diff_to_selected_file();
+                } else if self.mode == Mode::GitDiff {
+                    self.git.diff_half_page(down);
+                }
+            }
+            Command::GitPage { down } => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_page(down);
+                }
+            }
+            Command::GitScreenPos(align) => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_screen_pos(align);
+                }
+            }
+            Command::GitAlignViewport(align) => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_align_viewport(align);
+                }
+            }
+            Command::GitHorizontalScroll(d) => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_scroll_horizontal(d);
+                }
+            }
+            Command::GitLineStart => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_scroll_x_start();
+                }
+            }
+            Command::GitLineEnd => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_scroll_x_end();
+                }
+            }
+            Command::GitJumpHunk { next } => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_jump_hunk(next);
+                }
+            }
+            Command::GitJumpFile { next } => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_jump_file(next);
+                }
+            }
+            Command::GitStage => {
+                if self.mode == Mode::GitSidebar {
+                    if let Some(file) = self.git.selected_sidebar_file() {
+                        let path = file.path.clone();
+                        match self.git.stage_file(&path) {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
+                        }
+                        let _ = self.git.refresh();
+                    }
+                } else if self.mode == Mode::GitDiff {
+                    match self.git.stage_current_hunk() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
+                    }
+                    let _ = self.git.refresh();
+                }
+            }
+            Command::GitUnstage => {
+                if self.mode == Mode::GitSidebar {
+                    if let Some(file) = self.git.selected_sidebar_file() {
+                        let path = file.path.clone();
+                        match self.git.unstage_file(&path) {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
+                        }
+                        let _ = self.git.refresh();
+                    }
+                } else if self.mode == Mode::GitDiff {
+                    match self.git.unstage_current_hunk() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
+                    }
+                    let _ = self.git.refresh();
+                }
+            }
+            Command::GitStageAll => {
+                match self.git.stage_all() {
+                    Ok(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: msg,
+                        })
+                    }
+                    Err(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: msg,
+                        })
+                    }
+                }
+                let _ = self.git.refresh();
+            }
+            Command::GitUnstageAll => {
+                match self.git.unstage_all() {
+                    Ok(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: msg,
+                        })
+                    }
+                    Err(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: msg,
+                        })
+                    }
+                }
+                let _ = self.git.refresh();
+            }
+            Command::GitStartDiscard => {
+                if self.mode == Mode::GitSidebar {
+                    if self.git.prepare_discard_sidebar() {
+                        self.mode = Mode::GitSidebar;
+                    }
+                } else if self.mode == Mode::GitDiff && self.git.prepare_discard_hunk() {
+                    self.mode = Mode::GitDiff;
+                }
+            }
+            Command::GitStartCommit => {
+                self.git.open_commit_prompt();
+            }
+            Command::GitRefresh => match self.git.refresh() {
+                Ok(_) => {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Git refresh OK".to_string(),
+                    })
+                }
+                Err(msg) => {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: msg,
+                    })
+                }
+            },
+            Command::GitOpenSelected => {
+                let mut target_loc = None;
+                if self.mode == Mode::GitSidebar {
+                    if let Some(file) = self.git.selected_sidebar_file() {
+                        target_loc =
+                            Some((self.git.repo_root.as_ref().unwrap().join(&file.path), 1));
+                    }
+                } else if self.mode == Mode::GitDiff {
+                    target_loc = self.git.current_diff_location();
+                }
+                if let Some((path, line)) = target_loc {
+                    self.git.active = false;
+                    self.sidebar = SidebarKind::None;
+                    self.mode = Mode::Normal;
+                    let _ = self.dispatch(Command::OpenFile { path, force: false });
+                    let tgt = line
+                        .saturating_sub(1)
+                        .min(self.buffer.line_count().saturating_sub(1));
+                    self.cursor.line = tgt;
+                    self.cursor.col = 0;
+                    self.ensure_cursor_visible();
+                }
+            }
+            Command::GitYankLine => {
+                if let Some(text) = self.git.current_diff_line_text() {
+                    self.registers.write(Some('"'), text.clone() + "\n", true);
+                    self.pending_clipboard_write = Some(text);
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Yanked diff line".to_string(),
+                    });
+                }
+            }
+            Command::GitPromptChar(c) => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.push_char(c);
+                }
+            }
+            Command::GitPromptBackspace => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.backspace();
+                }
+            }
+            Command::GitPromptDelete => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.delete();
+                }
+            }
+            Command::GitPromptMoveLeft => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.move_left();
+                }
+            }
+            Command::GitPromptMoveRight => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.move_right();
+                }
+            }
+            Command::GitPromptHome => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.move_home();
+                }
+            }
+            Command::GitPromptEnd => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    p.prompt.move_end();
+                }
+            }
+            Command::GitPromptConfirm => {
+                if let Some(p) = self.git.prompt.as_mut() {
+                    match p.kind {
+                        crate::git::GitPromptKind::Commit => {
+                            match self.git.confirm_commit() {
+                                Ok(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Info,
+                                        text: msg,
+                                    })
+                                }
+                                Err(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Error,
+                                        text: msg,
+                                    })
+                                }
+                            }
+                            let _ = self.git.refresh();
+                        }
+                        crate::git::GitPromptKind::Discard(_) => {
+                            match self.git.confirm_discard() {
+                                Ok(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Info,
+                                        text: msg,
+                                    })
+                                }
+                                Err(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Error,
+                                        text: msg,
+                                    })
+                                }
+                            }
+                            let _ = self.git.refresh();
+                        }
+                    }
+                }
+            }
+            Command::GitPromptCancel => {
+                self.git.cancel_prompt();
+            }
             Command::CloseExplorer => {
+                if self.sidebar == SidebarKind::Files {
+                    self.sidebar = SidebarKind::None;
+                }
                 self.explorer.visible = false;
                 self.explorer.prompt = None;
                 if self.mode == Mode::Explorer {
@@ -1758,6 +2156,9 @@ impl AppState {
                 Ok(ExCommand::Explorer) => {
                     return self.dispatch(Command::ToggleExplorer);
                 }
+                Ok(ExCommand::Git) => {
+                    return self.dispatch(Command::ToggleGit);
+                }
                 Ok(ExCommand::NoHighlight) => {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
@@ -2410,6 +2811,17 @@ impl AppState {
                                         continue;
                                     }
                                     picker.push_char(c);
+                                }
+                            }
+                        }
+                        Mode::GitSidebar | Mode::GitDiff => {
+                            if let Some(p) = self.git.prompt.as_mut()
+                                && matches!(p.kind, crate::git::GitPromptKind::Commit)
+                            {
+                                for c in normalized.chars() {
+                                    if c != '\n' {
+                                        p.prompt.push_char(c);
+                                    }
                                 }
                             }
                         }
@@ -4277,6 +4689,41 @@ impl AppState {
             }
         }
 
+        if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff) && self.git.prompt.is_some() {
+            let is_discard = matches!(
+                self.git.prompt.as_ref().unwrap().kind,
+                crate::git::GitPromptKind::Discard(_)
+            );
+            if is_discard {
+                if let crate::key::KeyCode::Char(c) = key.code
+                    && (c == 'y' || c == 'Y')
+                    && !key.modifiers.has_non_shift()
+                {
+                    return self.dispatch(Command::GitPromptConfirm);
+                }
+                return self.dispatch(Command::GitPromptCancel);
+            } else {
+                let cmd = match key.code {
+                    crate::key::KeyCode::Enter => Some(Command::GitPromptConfirm),
+                    crate::key::KeyCode::Esc => Some(Command::GitPromptCancel),
+                    crate::key::KeyCode::Backspace => Some(Command::GitPromptBackspace),
+                    crate::key::KeyCode::Delete => Some(Command::GitPromptDelete),
+                    crate::key::KeyCode::Left => Some(Command::GitPromptMoveLeft),
+                    crate::key::KeyCode::Right => Some(Command::GitPromptMoveRight),
+                    crate::key::KeyCode::Home => Some(Command::GitPromptHome),
+                    crate::key::KeyCode::End => Some(Command::GitPromptEnd),
+                    crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                        Some(Command::GitPromptChar(c))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = cmd {
+                    return self.dispatch(c);
+                }
+                return DispatchOutcome::Continue;
+            }
+        }
+
         let mode = self.mode;
         if let Some(cmd) = self.key_mapper.map(mode, key) {
             self.dispatch(cmd)
@@ -4852,8 +5299,10 @@ impl AppState {
                     let line_str = self.buffer.line_str(found_line);
                     let mut grapheme_idx = 0;
                     let mut char_count = 0;
-                    use unicode_segmentation::UnicodeSegmentation;
-                    for g in line_str.graphemes(true) {
+                    for g in unicode_segmentation::UnicodeSegmentation::graphemes(
+                        line_str.as_ref(),
+                        true,
+                    ) {
                         if char_count >= c_idx {
                             break;
                         }
@@ -5176,11 +5625,149 @@ impl AppState {
                 let start_line = self.cursor.line;
                 let start_col = self.cursor.col;
                 let start_char = self.buffer.char_idx_at(start_line, start_col);
-
                 let orig_cursor = self.cursor.clone();
+
+                if op == Operator::Change
+                    && matches!(motion, Motion::WordForward | Motion::BigWordForward)
+                {
+                    let is_big = matches!(motion, Motion::BigWordForward);
+                    let line_str = self.buffer.line_str(start_line);
+                    let line_len = self.buffer.line_grapheme_count(start_line);
+
+                    let mut end_line = start_line;
+                    let mut end_col = start_col;
+                    let mut is_inclusive = false;
+
+                    if line_len == 0 {
+                        end_col = 0;
+                    } else {
+                        let g = unicode_segmentation::UnicodeSegmentation::graphemes(
+                            line_str.as_ref(),
+                            true,
+                        )
+                        .nth(start_col)
+                        .unwrap_or("");
+                        let is_whitespace = g.chars().all(|c| c.is_whitespace());
+
+                        if is_whitespace {
+                            while end_col < line_len {
+                                let next_g = unicode_segmentation::UnicodeSegmentation::graphemes(
+                                    line_str.as_ref(),
+                                    true,
+                                )
+                                .nth(end_col)
+                                .unwrap_or("");
+                                if !next_g.chars().all(|c| c.is_whitespace()) {
+                                    break;
+                                }
+                                end_col += 1;
+                            }
+                            if count == 1 {
+                                is_inclusive = false;
+                            } else {
+                                self.cursor.col = end_col;
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
+                                self.apply_motion(end_motion, Some(count - 1));
+                                end_line = self.cursor.line;
+                                end_col = self.cursor.col;
+                                is_inclusive = true;
+                            }
+                        } else {
+                            if count == 1 {
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
+                                self.apply_motion(end_motion, Some(1));
+                                if self.cursor.line > start_line {
+                                    end_line = start_line;
+                                    end_col = line_len.saturating_sub(1);
+                                } else {
+                                    end_line = self.cursor.line;
+                                    end_col = self.cursor.col;
+                                }
+                                is_inclusive = true;
+                            } else {
+                                self.apply_motion(motion, Some(count - 1));
+                                let tmp_line = self.cursor.line;
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
+                                self.apply_motion(end_motion, Some(1));
+                                if self.cursor.line > tmp_line {
+                                    end_line = tmp_line;
+                                    end_col =
+                                        self.buffer.line_grapheme_count(tmp_line).saturating_sub(1);
+                                } else {
+                                    end_line = self.cursor.line;
+                                    end_col = self.cursor.col;
+                                }
+                                is_inclusive = true;
+                            }
+                        }
+                    }
+
+                    self.cursor = orig_cursor;
+
+                    let end_char = self.buffer.char_idx_at(end_line, end_col);
+                    let (sc, ec) = if start_char <= end_char {
+                        let mut ec = end_char;
+                        if is_inclusive {
+                            ec = self
+                                .buffer
+                                .char_idx_at(end_line, end_col + 1)
+                                .min(self.buffer.len_chars());
+                        }
+                        (start_char, ec)
+                    } else {
+                        (end_char, start_char)
+                    };
+
+                    return Some(SelectionRange {
+                        start_char: sc,
+                        end_char: ec,
+                        linewise: false,
+                        start_line,
+                        end_line,
+                    });
+                }
+
                 self.apply_motion(motion, Some(count));
-                let end_line = self.cursor.line;
-                let end_col = self.cursor.col;
+                let mut end_line = self.cursor.line;
+                let mut end_col = self.cursor.col;
+
+                if end_line > start_line
+                    && matches!(motion, Motion::WordForward | Motion::BigWordForward)
+                    && op != Operator::Change
+                {
+                    let is_first_non_blank = {
+                        let line_str = self.buffer.line_str(end_line);
+                        let mut fnb = 0;
+                        for (i, g) in unicode_segmentation::UnicodeSegmentation::graphemes(
+                            line_str.as_ref(),
+                            true,
+                        )
+                        .enumerate()
+                        {
+                            if !g.chars().all(|c| c.is_whitespace()) {
+                                fnb = i;
+                                break;
+                            }
+                        }
+                        end_col == 0 || end_col == fnb
+                    };
+                    if is_first_non_blank {
+                        end_line -= 1;
+                        end_col = self.buffer.line_grapheme_count(end_line);
+                    }
+                }
 
                 if start_line == end_line
                     && start_col == end_col
@@ -5400,19 +5987,13 @@ impl AppState {
         register: Option<char>,
     ) {
         let count = count.max(1);
-        let mut actual_target = target;
+        let actual_target = target;
 
         if self.mode == Mode::VisualBlock
             && matches!(actual_target, OperatorTarget::VisualSelection)
         {
             self.apply_operator_visual_block(op, register);
             return;
-        }
-
-        if op == Operator::Change
-            && let OperatorTarget::Motion(Motion::WordForward) = target
-        {
-            actual_target = OperatorTarget::Motion(Motion::WordEnd);
         }
 
         let selection = match self.resolve_operator_range(actual_target, op, count) {
@@ -9564,6 +10145,7 @@ mod explorer_app_tests {
         let mut app = setup_app("auto_refresh");
         app.explorer.visible = false;
         app.mode = Mode::Normal;
+        app.sidebar = SidebarKind::None;
 
         // closed -> open+focused
         app.dispatch(Command::ToggleExplorer);
@@ -9720,5 +10302,267 @@ mod explorer_app_tests {
         app.dispatch(Command::SaveFile { path: Some(path) });
 
         assert!(app.explorer.entries.len() > start_len);
+    }
+}
+
+#[cfg(test)]
+mod task2_git_tests {
+    use super::*;
+    use crate::{Buffer, Config, command::Command};
+
+    fn setup_app(text: &str) -> AppState {
+        let buf = Buffer::from_text(text, None);
+        AppState::new(buf, &Config::default())
+    }
+
+    #[test]
+    fn end_to_end_git_workbench() {
+        let repo_dir = std::env::temp_dir().join("vix_test_git_workbench");
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let mut app = setup_app("");
+        app.explorer.root = repo_dir.to_path_buf();
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        assert_eq!(app.other_panes.len(), 1); // pane_count == 2
+
+        // Non-git dir ToggleGit
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+        assert!(!app.git.active);
+
+        // initialize a dummy git repo
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\n").unwrap();
+        std::process::Command::new("git")
+            .arg("add")
+            .arg("test.txt")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\nmod\n").unwrap();
+
+        std::fs::write(repo_dir.join("test2.txt"), "a\nb\nc\nd\n").unwrap();
+        std::process::Command::new("git")
+            .arg("add")
+            .arg("test2.txt")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init2"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("test2.txt"), "a2\nb\nc\nd2\n").unwrap();
+
+        // <leader>g (ToggleGit) opens Paired Workbench
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        assert!(app.git.active);
+
+        // Ctrl+h hops from Mode::GitDiff to Mode::GitSidebar
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('h'),
+            crate::key::Modifiers {
+                ctrl: true,
+                ..crate::key::Modifiers::NONE
+            },
+        ));
+        assert_eq!(app.mode, Mode::GitSidebar);
+
+        // j in sidebar updates sidebar_selected and syncs diff_cursor
+        let initial_cursor = app.git.diff_cursor;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('j')));
+        assert_ne!(app.git.diff_cursor, initial_cursor);
+
+        // Ctrl+l hops back to Mode::GitDiff
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('l'),
+            crate::key::Modifiers {
+                ctrl: true,
+                ..crate::key::Modifiers::NONE
+            },
+        ));
+        assert_eq!(app.mode, Mode::GitDiff);
+
+        // ]h and [h advance/retreat diff_cursor across hunks!
+        let before_hunk_jump = app.git.diff_cursor;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('h')));
+        assert_ne!(app.git.diff_cursor, before_hunk_jump);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('[')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('h')));
+        // diff_cursor might not equal before_hunk_jump depending on hunks, but we verified it moved.
+
+        // Discard popup test via 'x'
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(app.git.prompt.is_some());
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('n'))); // cancel
+        assert!(app.git.prompt.is_none());
+
+        // s stages a hunk cleanly
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('s')));
+
+        // c opens Commit popup
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
+        assert!(app.git.prompt.is_some());
+
+        // typing "feat: quick jump commit" + Enter via handle_key
+        for c in "feat: quick jump commit".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+
+        // Enter on a diff line jumps out of Git
+        let (expected_path, expected_line) = app.git.current_diff_location().unwrap();
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(!app.git.active);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.buffer.path().unwrap(), expected_path);
+        assert_eq!(app.cursor.line, expected_line.saturating_sub(1));
+
+        // Re-opening Git and pressing q (CloseGit) restores the user's untouched split panes
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('q')));
+        assert_eq!(app.other_panes.len(), 1); // pane_count == 2
+
+        // <leader>e while in Git switches cleanly to SidebarKind::Files
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
+        assert_eq!(app.sidebar, SidebarKind::Files);
+        assert!(!app.git.active);
+        assert!(app.explorer.visible);
+        assert_eq!(app.mode, Mode::Explorer);
+    }
+}
+
+#[cfg(test)]
+mod cw_dw_newline_tests {
+    use super::*;
+    use crate::Config;
+    use crate::{KeyCode, KeyEvent, Modifiers};
+
+    fn run_keys(app: &mut AppState, keys: &str) {
+        for c in keys.chars() {
+            let key = KeyEvent::new(
+                if c == '\x1b' {
+                    KeyCode::Esc
+                } else if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(if c == '\n' { '\n' } else { c })
+                },
+                Modifiers::NONE,
+            );
+            if let Some(cmd) = app.key_mapper.map(app.mode, key) {
+                app.dispatch(cmd);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cw_start_of_word() {
+        let mut app = AppState::new(Buffer::from_text("hello world", None), &Config::default());
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), " world");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_last_word_of_line() {
+        let mut app = AppState::new(Buffer::from_text("foo bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 4;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "foo ");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_single_char_last_word() {
+        let mut app = AppState::new(Buffer::from_text("a b\nc", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 2;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "a ");
+        assert_eq!(app.buffer.line_str(1), "c");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_last_word_big() {
+        let mut app = AppState::new(Buffer::from_text("foo.bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        run_keys(&mut app, "cW");
+        assert_eq!(app.buffer.line_str(0), "");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_on_spaces_before_eol() {
+        let mut app = AppState::new(Buffer::from_text("foo   \nbar", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 3;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "foo");
+        assert_eq!(app.buffer.line_str(1), "bar");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_d3e_multiline() {
+        let mut app = AppState::new(
+            Buffer::from_text("one two\nthree four", None),
+            &Config::default(),
+        );
+        run_keys(&mut app, "d3e");
+        assert_eq!(app.buffer.line_str(0), " four");
+        assert_eq!(app.buffer.line_count(), 1);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn test_c2w_multiline() {
+        let mut app = AppState::new(
+            Buffer::from_text("one\ntwo three", None),
+            &Config::default(),
+        );
+        run_keys(&mut app, "c2w");
+        assert_eq!(app.buffer.line_str(0), " three");
+        assert_eq!(app.buffer.line_count(), 1);
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_dw_last_word_of_line() {
+        let mut app = AppState::new(Buffer::from_text("foo bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 4;
+        run_keys(&mut app, "dw");
+        assert_eq!(app.buffer.line_str(0), "foo ");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Normal);
     }
 }
