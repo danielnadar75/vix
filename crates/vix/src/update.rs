@@ -1,9 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 pub fn current_target() -> Option<&'static str> {
     if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
@@ -57,6 +57,34 @@ pub fn extract_checksum_line<'a>(sha256sums: &'a str, tarball: &str) -> Option<&
     None
 }
 
+fn normalize_sha256_digest(token: &str) -> Option<String> {
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn extract_expected_digest(sha256sums: &str, tarball: &str) -> Option<String> {
+    let line = extract_checksum_line(sha256sums, tarball)?;
+    let token = line.split_whitespace().next()?;
+    normalize_sha256_digest(token)
+}
+
+pub fn parse_computed_digest(tool_stdout: &str) -> Option<String> {
+    let token = tool_stdout.split_whitespace().next()?;
+    normalize_sha256_digest(token)
+}
+
+fn format_cmd_failure(context: &str, stderr: &[u8]) -> String {
+    let err_text = String::from_utf8_lossy(stderr).trim().to_string();
+    if err_text.is_empty() {
+        context.to_string()
+    } else {
+        format!("{}: {}", context, err_text)
+    }
+}
+
 pub fn is_already_up_to_date(current_version: &str, target_tag: &str) -> bool {
     normalize_tag(current_version) == target_tag
 }
@@ -95,9 +123,14 @@ pub fn run_update(requested_version: Option<&str>) -> Result<String, String> {
     let target_tag = match requested_version {
         Some(v) => normalize_tag(v),
         None => {
+            eprintln!("Checking latest vix release...");
             let out = Command::new("curl")
                 .args([
                     "-fsSLI",
+                    "--connect-timeout",
+                    "15",
+                    "--max-time",
+                    "30",
                     "-o",
                     "/dev/null",
                     "-w",
@@ -108,7 +141,10 @@ pub fn run_update(requested_version: Option<&str>) -> Result<String, String> {
                 .map_err(|e| format!("Failed to run curl: {}", e))?;
 
             if !out.status.success() {
-                return Err("Failed to fetch latest release from GitHub".to_string());
+                return Err(format_cmd_failure(
+                    "Failed to fetch latest release from GitHub",
+                    &out.stderr,
+                ));
             }
 
             let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -137,65 +173,97 @@ pub fn run_update(requested_version: Option<&str>) -> Result<String, String> {
         target_tag, tarball
     );
 
+    eprintln!("Downloading checksums for {}...", target_tag);
     let checksums_out = Command::new("curl")
-        .args(["-fsSL", &checksums_url])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "30",
+            &checksums_url,
+        ])
         .output()
         .map_err(|e| format!("curl error for SHA256SUMS: {}", e))?;
 
     if !checksums_out.status.success() {
-        return Err("Failed to download SHA256SUMS.txt".to_string());
+        return Err(format_cmd_failure(
+            "Failed to download SHA256SUMS.txt",
+            &checksums_out.stderr,
+        ));
     }
 
     let sha256sums = String::from_utf8_lossy(&checksums_out.stdout);
-    let checksum_line = extract_checksum_line(&sha256sums, &tarball)
-        .ok_or_else(|| "Could not find checksum for the specified tarball".to_string())?;
+    let expected_digest = extract_expected_digest(&sha256sums, &tarball)
+        .ok_or_else(|| format!("Could not find valid SHA256 checksum for {}", tarball))?;
 
+    eprintln!("Downloading {}...", tarball);
     let tarball_out = Command::new("curl")
-        .args(["-fsSL", &tarball_url, "-o", tarball.as_str()])
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            &tarball_url,
+            "-o",
+            tarball.as_str(),
+        ])
         .current_dir(&tmp_dir)
         .output()
         .map_err(|e| format!("curl error for tarball: {}", e))?;
 
     if !tarball_out.status.success() {
-        return Err("Failed to download tarball".to_string());
+        return Err(format_cmd_failure(
+            "Failed to download tarball",
+            &tarball_out.stderr,
+        ));
     }
 
-    let check_status = if let Ok(mut child) = Command::new("sha256sum")
-        .args(["-c", "-"])
+    eprintln!("Verifying SHA256 checksum...");
+    let checksum_out = match Command::new("sha256sum")
+        .arg(&tarball)
         .current_dir(&tmp_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
     {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(format!("{}\n", checksum_line).as_bytes());
-        }
-        child
-            .wait()
-            .map_err(|e| format!("Failed to wait for sha256sum: {}", e))?
-    } else if let Ok(mut child) = Command::new("shasum")
-        .args(["-a", "256", "-c", "-"])
-        .current_dir(&tmp_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(format!("{}\n", checksum_line).as_bytes());
-        }
-        child
-            .wait()
-            .map_err(|e| format!("Failed to wait for shasum: {}", e))?
-    } else {
-        return Err("Neither sha256sum nor shasum is available".to_string());
+        Ok(out) => out,
+        Err(e) if e.kind() == ErrorKind::NotFound => match Command::new("shasum")
+            .args(["-a", "256", &tarball])
+            .current_dir(&tmp_dir)
+            .output()
+        {
+            Ok(out) => out,
+            Err(shasum_err) if shasum_err.kind() == ErrorKind::NotFound => {
+                return Err("Neither sha256sum nor shasum is available".to_string());
+            }
+            Err(shasum_err) => return Err(format!("Failed to run shasum: {}", shasum_err)),
+        },
+        Err(e) => return Err(format!("Failed to run sha256sum: {}", e)),
     };
 
-    if !check_status.success() {
-        return Err("Checksum verification failed".to_string());
+    if !checksum_out.status.success() {
+        return Err(format_cmd_failure(
+            "Failed to compute SHA256 checksum",
+            &checksum_out.stderr,
+        ));
     }
 
+    let checksum_stdout = String::from_utf8_lossy(&checksum_out.stdout);
+    let computed_digest = parse_computed_digest(&checksum_stdout).ok_or_else(|| {
+        format!(
+            "Could not parse computed SHA256 digest: {:?}",
+            checksum_stdout.trim()
+        )
+    })?;
+
+    if computed_digest != expected_digest {
+        return Err(format!(
+            "Checksum verification failed for {}: expected {}, got {}",
+            tarball, expected_digest, computed_digest
+        ));
+    }
+
+    eprintln!("Extracting and installing vix {}...", target_tag);
     let extract_out = Command::new("tar")
         .args(["-xzf", &tarball])
         .current_dir(&tmp_dir)
@@ -203,7 +271,10 @@ pub fn run_update(requested_version: Option<&str>) -> Result<String, String> {
         .map_err(|e| format!("Failed to run tar: {}", e))?;
 
     if !extract_out.status.success() {
-        return Err("Failed to extract tarball".to_string());
+        return Err(format_cmd_failure(
+            "Failed to extract tarball",
+            &extract_out.stderr,
+        ));
     }
 
     let extracted_vix = tmp_dir.join("vix");
@@ -307,5 +378,74 @@ mod tests {
         assert!(is_already_up_to_date("1.2.3", "v1.2.3"));
         assert!(is_already_up_to_date("v1.2.3", "v1.2.3"));
         assert!(!is_already_up_to_date("1.2.2", "v1.2.3"));
+    }
+
+    #[test]
+    fn test_extract_expected_digest() {
+        let lower_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let upper_hex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let short_hex = "0123456789abcdef";
+        let non_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+        let sums = format!(
+            "{lower_hex}  vix-v0.2.4-x86_64-unknown-linux-gnu.tar.gz\n\
+             {upper_hex} *vix-v0.2.4-aarch64-apple-darwin.tar.gz\n\
+             {short_hex}  vix-v0.2.4-short.tar.gz\n\
+             {non_hex}  vix-v0.2.4-nonhex.tar.gz\n"
+        );
+
+        assert_eq!(
+            extract_expected_digest(&sums, "vix-v0.2.4-x86_64-unknown-linux-gnu.tar.gz"),
+            Some(lower_hex.to_string())
+        );
+        assert_eq!(
+            extract_expected_digest(&sums, "vix-v0.2.4-aarch64-apple-darwin.tar.gz"),
+            Some(upper_hex.to_ascii_lowercase())
+        );
+        assert_eq!(
+            extract_expected_digest(&sums, "vix-v0.2.4-short.tar.gz"),
+            None
+        );
+        assert_eq!(
+            extract_expected_digest(&sums, "vix-v0.2.4-nonhex.tar.gz"),
+            None
+        );
+        assert_eq!(extract_expected_digest(&sums, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn test_parse_computed_digest() {
+        let digest = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let upper_digest = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
+
+        // sha256sum output format (two spaces)
+        let sha256sum_out = format!("{digest}  vix-v0.2.4-x86_64-unknown-linux-gnu.tar.gz\n");
+        assert_eq!(
+            parse_computed_digest(&sha256sum_out),
+            Some(digest.to_string())
+        );
+
+        // shasum -a 256 output format (with uppercase hex and binary star)
+        let shasum_out = format!("{upper_digest} *vix-v0.2.4-aarch64-apple-darwin.tar.gz\n");
+        assert_eq!(parse_computed_digest(&shasum_out), Some(digest.to_string()));
+
+        // shasum -a 256 text format
+        let shasum_text_out = format!("{digest}  vix-v0.2.4-aarch64-apple-darwin.tar.gz\n");
+        assert_eq!(
+            parse_computed_digest(&shasum_text_out),
+            Some(digest.to_string())
+        );
+
+        // Invalid outputs
+        assert_eq!(parse_computed_digest(""), None);
+        assert_eq!(parse_computed_digest("shorthex  file.tar.gz\n"), None);
+        assert_eq!(
+            parse_computed_digest(&format!("{digest}0  file.tar.gz\n")),
+            None
+        );
+        assert_eq!(
+            parse_computed_digest("sha256sum: file.tar.gz: No such file or directory\n"),
+            None
+        );
     }
 }
