@@ -15,6 +15,7 @@ pub mod picker;
 pub mod prompt;
 pub mod register;
 pub mod search;
+pub mod syntax;
 pub mod workspace;
 
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
@@ -35,6 +36,8 @@ pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;
 pub use highlight::{HighlightKind, StyledSegment, SyntaxKind};
+
+pub use syntax::{LanguageId, SyntaxState};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
 pub use picker::{
