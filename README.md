@@ -4,9 +4,17 @@ A scratch-built Rust Vim-native TUI for the AI era. `vix` leverages the native G
 
 ## Quick Start / Installation
 
+**Prebuilt Binary Installer (macOS & Linux — no Rust required)**
 ```bash
-# Install directly from GitHub via Cargo (macOS & Linux)
+curl -fsSL https://raw.githubusercontent.com/danielnadar75/vix/main/install.sh | sh
+```
+
+**Build from Source (Cargo)**
+```bash
 cargo install --git https://github.com/danielnadar75/vix.git vix
+
+# Pure-Rust zero-C-grammar build option (no syntax highlighting, faster build)
+cargo install --git https://github.com/danielnadar75/vix.git --no-default-features vix
 ```
 
 ### Build from Source & Install Man Page
@@ -40,7 +48,14 @@ leader = "<space>"
 
 # Toggle relative line numbers (default is false)
 relative_number = true
+
+# Enable Tree-sitter syntax highlighting (default is false)
+syntax = true
+
+# Path for flight recorder telemetry/performance log
+log_path = "/tmp/vix_telemetry.jsonl"
 ```
+*(See `vixrc.example` for a complete template).*
 
 ## CLI Usage & Manual
 
@@ -93,6 +108,17 @@ The workspace is organized into three decoupled crates:
 | **Search/Find** | `f` / `F` / `t` / `T` + `;` / `,` |
 | **Brackets** | `%` |
 | **Lists & Marks** | `Ctrl+o` / `Ctrl+i` (jump list), `m<a-z>` / `'<a-z>` / `` `<a-z> `` (marks) |
+
+### Syntax Highlighting
+Tree-sitter based syntax highlighting is supported for:
+- Rust
+- TypeScript / TSX
+- JavaScript / JSX
+- Go
+- JSON
+- Markdown
+
+Toggle at runtime with `:syntax toggle` or `:set syntax`.
 
 ### Text Objects
 | Object | Keys |
@@ -161,6 +187,8 @@ Format: `[count][register][operator][motion|text-object]`
 | `:<line>` | Jump to line |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
 | `:perf` | Open performance telemetry buffer |
+| `:syntax on|off|toggle` | Enable, disable, or toggle syntax highlighting |
+| `:set syntax|nosyntax` | Alias for `:syntax on|off` |
 | `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
@@ -197,6 +225,5 @@ Format: `[count][register][operator][motion|text-object]`
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
 - Macros (`q` / `@`), folding, soft word wrap, mouse support
-- Lightweight opt-in Tree-sitter syntax highlighting — **Milestone 6**
 - Built-in file tree, Git diff review & agent panels — **Milestone 7**
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

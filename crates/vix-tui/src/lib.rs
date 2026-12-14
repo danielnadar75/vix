@@ -49,6 +49,7 @@ pub fn run_with_log(
         sync_viewport(&mut state, Rect::new(0, 0, sz.width, sz.height));
 
         let t0 = Instant::now();
+        state.ensure_syntax_ready();
         guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
         let render_us = t0.elapsed().as_micros() as u64;
         state.record_render_us(render_us);
