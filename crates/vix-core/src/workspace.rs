@@ -2,6 +2,7 @@ use crate::app::{Cursor, JumpList, LastVisual, Viewport};
 use crate::buffer::Buffer;
 use crate::history::History;
 use crate::layout_tree::{DocId, PaneId};
+use crate::syntax::SyntaxState;
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -12,6 +13,7 @@ pub struct Document {
     pub marks: HashMap<char, (usize, usize)>,
     pub has_ever_edited: bool,
     pub last_cursor: (usize, usize),
+    pub syntax: Option<SyntaxState>,
 }
 
 impl Document {
@@ -23,6 +25,7 @@ impl Document {
             marks: HashMap::new(),
             has_ever_edited: false,
             last_cursor: (0, 0),
+            syntax: None,
         }
     }
 

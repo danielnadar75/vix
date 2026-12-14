@@ -14,6 +14,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "search",
     "splits",
     "substitute",
+    "syntax",
     "telemetry",
     "visual",
     "vixrc",
@@ -58,6 +59,23 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference
 
 *perf* *telemetry*
 :perf (performance stats), --log <path> / VIX_LOG=<path> (Flight Recorder), >2s Hang Watchdog
+*syntax*
+
+Tree-sitter syntax highlighting is supported for:
+Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, and Markdown.
+
+Commands:
+  :syntax on        Enable syntax highlighting
+  :syntax off       Disable syntax highlighting
+  :syntax toggle    Toggle syntax highlighting
+  :syntax!          Alias for :syntax toggle
+  :set syntax       Alias for :syntax on
+  :set nosyntax     Alias for :syntax off
+
+Configuration (~/.vixrc):
+  syntax = true     (default: true)
+  log_path = "..."  Set a custom path for the debug log file (e.g. "~/.vix.log")
+
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -110,7 +128,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 19);
+        assert_eq!(HELP_TOPICS.len(), 20);
         for topic in HELP_TOPICS {
             assert!(
                 find_help_topic_line(topic).is_some(),

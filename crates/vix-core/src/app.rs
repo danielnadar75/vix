@@ -97,6 +97,8 @@ pub struct AppState {
     pub completion: Option<CompletionState>,
     pub relative_number: bool,
     pub has_ever_edited: bool,
+    pub syntax_enabled: bool,
+    pub syntax: Option<crate::syntax::SyntaxState>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -163,6 +165,8 @@ impl AppState {
             completion: None,
             relative_number: config.relative_number,
             has_ever_edited: false,
+            syntax_enabled: config.syntax,
+            syntax: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -274,6 +278,49 @@ impl AppState {
             true
         } else {
             false
+        }
+    }
+
+    pub fn syntax_for_doc(&self, id: DocId) -> Option<&crate::syntax::SyntaxState> {
+        if id == self.active_doc {
+            self.syntax.as_ref()
+        } else {
+            self.other_docs.get(&id).and_then(|d| d.syntax.as_ref())
+        }
+    }
+
+    pub fn ensure_syntax_ready(&mut self) {
+        if !self.syntax_enabled {
+            return;
+        }
+
+        if self.syntax.is_none()
+            && let Some(lang) = self.buffer.path().and_then(crate::syntax::LanguageId::from_path)
+        {
+            self.syntax = Some(crate::syntax::SyntaxState::new(lang));
+        }
+        if let Some(ref mut syn) = self.syntax {
+            syn.ensure_parsed(&self.buffer);
+        }
+
+        let mut visible_doc_ids = std::collections::HashSet::new();
+        for pane in self.other_panes.values() {
+            if pane.doc_id != self.active_doc {
+                visible_doc_ids.insert(pane.doc_id);
+            }
+        }
+
+        for doc_id in visible_doc_ids {
+            if let Some(doc) = self.other_docs.get_mut(&doc_id) {
+                if doc.syntax.is_none()
+                    && let Some(lang) = doc.buffer.path().and_then(crate::syntax::LanguageId::from_path)
+                {
+                    doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
+                }
+                if let Some(ref mut syn) = doc.syntax {
+                    syn.ensure_parsed(&doc.buffer);
+                }
+            }
         }
     }
 
@@ -449,6 +496,13 @@ impl AppState {
             Vec::new()
         };
 
+        let syntax_cols = if self.syntax_enabled {
+            self.syntax_for_doc(pane.doc_id)
+                .map(|s| s.line_syntax_cols(buffer, line_idx))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         for (g_idx, g) in line.graphemes(true).enumerate() {
             let g_width = Buffer::grapheme_display_width(g);
             let start = current_col;
@@ -473,6 +527,7 @@ impl AppState {
             }
 
             let mut text_to_emit = String::new();
+            let syntax = syntax_cols.get(g_idx).copied().flatten();
             if start < left_col {
                 let overlap = end - left_col;
                 for _ in 0..overlap {
@@ -495,6 +550,7 @@ impl AppState {
 
             if let Some(last) = segments.last_mut()
                 && last.highlight == highlight
+                && last.syntax == syntax
             {
                 last.text.push_str(&text_to_emit);
                 continue;
@@ -502,7 +558,7 @@ impl AppState {
             segments.push(StyledSegment {
                 text: text_to_emit,
                 highlight,
-                syntax: None,
+                syntax,
             });
         }
 
@@ -568,6 +624,7 @@ impl AppState {
             old_doc.marks = std::mem::take(&mut self.marks);
             old_doc.has_ever_edited = self.has_ever_edited;
             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+            old_doc.syntax = self.syntax.take();
             self.other_docs.insert(self.active_doc, old_doc);
 
             let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
@@ -576,6 +633,7 @@ impl AppState {
             self.history = new_doc.history;
             self.marks = new_doc.marks;
             self.has_ever_edited = new_doc.has_ever_edited;
+            self.syntax = new_doc.syntax;
             self.search.recompute_confirmed(&self.buffer);
         }
 
@@ -611,6 +669,7 @@ impl AppState {
         old_doc.marks = std::mem::take(&mut self.marks);
         old_doc.has_ever_edited = self.has_ever_edited;
         old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+        old_doc.syntax = self.syntax.take();
         self.other_docs.insert(self.active_doc, old_doc);
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
@@ -619,6 +678,7 @@ impl AppState {
         self.history = new_doc.history;
         self.marks = new_doc.marks;
         self.has_ever_edited = new_doc.has_ever_edited;
+        self.syntax = new_doc.syntax;
 
         self.cursor.line = new_doc.last_cursor.0;
         self.cursor.col = new_doc.last_cursor.1;
@@ -823,6 +883,7 @@ impl AppState {
                     let is_active = self.active_doc == doc_id;
                     if is_active {
                         self.buffer = perf_buf;
+                        self.syntax = None;
                         self.cursor = Cursor::default();
                         self.viewport.top_line = 0;
                         self.viewport.left_col = 0;
@@ -875,7 +936,6 @@ impl AppState {
                 }
                 return DispatchOutcome::Continue;
             }
-            Command::SetSyntax(_) => {}
 
             Command::OpenHelp(topic) => {
                 let target_line = match topic {
@@ -1095,7 +1155,9 @@ impl AppState {
                 Ok(ExCommand::NoHighlight) => {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
-                Ok(ExCommand::SetSyntax(_)) => {}
+                Ok(ExCommand::SetSyntax(opt)) => {
+                    return self.dispatch(Command::SetSyntax(opt));
+                }
 
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -1186,6 +1248,7 @@ impl AppState {
 
                             if is_scratch {
                                 self.buffer = buf;
+                                self.syntax = None;
                                 self.history = History::new();
                                 self.marks.clear();
                                 self.has_ever_edited = true;
@@ -1210,10 +1273,12 @@ impl AppState {
                                 old_doc.marks = std::mem::take(&mut self.marks);
                                 old_doc.has_ever_edited = self.has_ever_edited;
                                 old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+                                old_doc.syntax = self.syntax.take();
                                 self.other_docs.insert(self.active_doc, old_doc);
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
+                                self.syntax = None;
                                 self.history = History::new();
                                 self.marks = std::collections::HashMap::new();
                                 self.has_ever_edited = true;
@@ -1259,6 +1324,7 @@ impl AppState {
                 match Buffer::open_or_new(&path) {
                     Ok((buf, is_new)) => {
                         self.buffer = buf;
+                        self.syntax = None;
                         self.history = History::new();
                         self.cursor = Cursor::default();
                         self.viewport.top_line = 0;
@@ -1289,6 +1355,9 @@ impl AppState {
                 }
                 match self.buffer.save(save_path) {
                     Ok(info) => {
+                        if save_path.is_some() {
+                            self.syntax = None;
+                        }
                         self.history.mark_saved();
                         self.set_message(
                             MessageKind::Info,
@@ -1313,6 +1382,9 @@ impl AppState {
                 }
                 match self.buffer.save(save_path) {
                     Ok(info) => {
+                        if save_path.is_some() {
+                            self.syntax = None;
+                        }
                         self.history.mark_saved();
                         self.set_message(
                             MessageKind::Info,
@@ -2050,6 +2122,7 @@ impl AppState {
                             old_doc.marks = std::mem::take(&mut self.marks);
                             old_doc.has_ever_edited = self.has_ever_edited;
                             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+                            old_doc.syntax = self.syntax.take();
                             self.other_docs.insert(self.active_doc, old_doc);
 
                             let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
@@ -2058,6 +2131,7 @@ impl AppState {
                             self.history = new_doc.history;
                             self.marks = new_doc.marks;
                             self.has_ever_edited = new_doc.has_ever_edited;
+                            self.syntax = new_doc.syntax;
                             self.search.recompute_confirmed(&self.buffer);
                         }
 
@@ -2167,6 +2241,7 @@ impl AppState {
                 self.history = new_doc.history;
                 self.marks = new_doc.marks;
                 self.has_ever_edited = new_doc.has_ever_edited;
+                self.syntax = new_doc.syntax;
                 self.cursor = Cursor::default();
                 self.viewport.top_line = 0;
                 self.viewport.left_col = 0;
@@ -2432,6 +2507,30 @@ impl AppState {
                         });
                     }
                 }
+            }
+            Command::SetSyntax(opt) => {
+                #[cfg(feature = "syntax")]
+                {
+                    match opt {
+                        Some(b) => self.syntax_enabled = b,
+                        None => self.syntax_enabled = !self.syntax_enabled,
+                    }
+                    if self.syntax_enabled {
+                        self.ensure_syntax_ready();
+                        self.set_message(MessageKind::Info, "Syntax highlighting: on");
+                    } else {
+                        self.set_message(MessageKind::Info, "Syntax highlighting: off");
+                    }
+                }
+                #[cfg(not(feature = "syntax"))]
+                {
+                    self.syntax_enabled = false;
+                    self.set_message(
+                        MessageKind::Info,
+                        "Syntax highlighting not compiled in (built without syntax feature)",
+                    );
+                }
+                return DispatchOutcome::Continue;
             }
             Command::ClearSearchHighlight => {
                 self.search.highlighted = false;
@@ -6451,6 +6550,14 @@ impl AppState {
             Vec::new()
         };
 
+        let syntax_cols = if self.syntax_enabled {
+            self.syntax
+                .as_ref()
+                .map(|s| s.line_syntax_cols(&self.buffer, line_idx))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         for (g_idx, g) in line.graphemes(true).enumerate() {
             let g_width = Buffer::grapheme_display_width(g);
             let start = current_col;
@@ -6486,6 +6593,7 @@ impl AppState {
             }
 
             let mut text_to_emit = String::new();
+            let syntax = syntax_cols.get(g_idx).copied().flatten();
             if start < left_col {
                 let visible_width = end - left_col;
                 for _ in 0..visible_width.min(width) {
@@ -6506,14 +6614,16 @@ impl AppState {
                 }
             }
 
-            if segments.last().map(|s| s.highlight) == Some(highlight) {
+            if segments.last().map(|s| s.highlight) == Some(highlight)
+                && segments.last().map(|s| s.syntax) == Some(syntax)
+            {
                 segments.last_mut().unwrap().text.push_str(&text_to_emit);
                 continue;
             }
             segments.push(StyledSegment {
                 text: text_to_emit,
                 highlight,
-                syntax: None,
+                syntax,
             });
         }
 
@@ -8096,5 +8206,121 @@ mod task2_perf_tests {
         app.dispatch(Command::ExecuteExCommand("q".to_string()));
         assert_eq!(app.pane_count(), 1);
         assert_eq!(app.perf.stats().total_dispatches, 5);
+    }
+}
+
+#[cfg(test)]
+mod task3_final_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::highlight::{HighlightKind, SyntaxKind};
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_toggle() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}", Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
+        app.ensure_syntax_ready();
+
+        let segments = app.render_styled_line(0, 0, 100);
+        let has_keyword = segments
+            .iter()
+            .any(|s| s.syntax == Some(SyntaxKind::Keyword) && s.text.trim() == "fn");
+        assert!(
+            has_keyword,
+            "Expected fn to be highlighted as Keyword: {:?}",
+            segments
+        );
+
+        app.dispatch(Command::SetSyntax(Some(false)));
+        let segments_off = app.render_styled_line(0, 0, 100);
+        assert!(
+            segments_off.iter().all(|s| s.syntax.is_none()),
+            "Syntax should be None when off"
+        );
+
+        app.dispatch(Command::SetSyntax(Some(true)));
+        let segments_on = app.render_styled_line(0, 0, 100);
+        assert!(
+            segments_on
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword)),
+            "Syntax restored"
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_composition() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}", Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
+        app.ensure_syntax_ready();
+
+        app.mode = Mode::Visual;
+        app.visual_anchor = Some((0, 0));
+        app.cursor.line = 0;
+        app.cursor.col = 1;
+
+        let segments = app.render_styled_line(0, 0, 100);
+        let sel_f = segments.iter().find(|s| s.text.trim() == "fn").unwrap();
+        assert_eq!(sel_f.highlight, Some(HighlightKind::Selection));
+        assert_eq!(sel_f.syntax, Some(SyntaxKind::Keyword));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_multi_pane_syntax() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}", Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        app.ensure_syntax_ready();
+
+        let pane2_id = *app.other_panes.keys().next().unwrap();
+
+        let pane1_segs = app.render_pane_styled_line(app.active_pane, 0, 0, 100);
+        let pane2_segs = app.render_pane_styled_line(pane2_id, 0, 0, 100);
+
+        assert!(
+            pane1_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword))
+        );
+        assert!(
+            pane2_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword))
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_multi_buffer_swap() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}", Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
+        app.ensure_syntax_ready();
+        assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
+
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("test.json"),
+            force: false,
+        });
+        assert!(app.syntax.is_none());
+
+        app.ensure_syntax_ready();
+        assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Json);
+
+        app.dispatch(Command::SwitchBuffer(1));
+        assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
     }
 }
