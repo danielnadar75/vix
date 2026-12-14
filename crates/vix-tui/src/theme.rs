@@ -103,30 +103,30 @@ impl Theme {
 
     pub fn catppuccin_latte() -> Self {
         Self {
-            normal_accent: Color::Rgb(114, 135, 253),     // Lavender
-            command_accent: Color::Rgb(223, 142, 29),     // Yellow
-            insert_accent: Color::Rgb(210, 15, 57),       // Red
-            visual_accent: Color::Rgb(30, 102, 245),      // Blue
-            gutter_fg: Color::Rgb(156, 160, 176),         // Overlay0
-            error_fg: Color::Rgb(210, 15, 57),            // Red
-            pill_fg: Color::Rgb(255, 255, 255),           // Clean white for high contrast on dark/vibrant accents
-            selection_bg: Color::Rgb(204, 208, 218),      // Surface1
-            search_match_bg: Color::Rgb(188, 192, 204),   // Surface2
-            search_current_bg: Color::Rgb(223, 142, 29),  // Yellow
-            search_current_fg: Color::Black,              // Black text on yellow background
-            syntax_keyword: Color::Rgb(136, 57, 239),     // Mauve
-            syntax_type: Color::Rgb(223, 142, 29),        // Yellow
-            syntax_function: Color::Rgb(30, 102, 245),    // Blue
-            syntax_string: Color::Rgb(64, 160, 43),       // Green
-            syntax_number: Color::Rgb(254, 100, 11),      // Peach
-            syntax_comment: Color::Rgb(124, 127, 147),    // Overlay2
-            syntax_operator: Color::Rgb(4, 165, 229),     // Sky
-            syntax_property: Color::Rgb(23, 146, 153),    // Teal
-            syntax_constant: Color::Rgb(254, 100, 11),    // Peach
-            syntax_punctuation: Color::Rgb(92, 95, 119),  // Subtext1
-            syntax_heading: Color::Rgb(30, 102, 245),     // Blue
-            syntax_code: Color::Rgb(64, 160, 43),         // Green
-            syntax_link: Color::Rgb(220, 138, 120),       // Rosewater
+            normal_accent: Color::Rgb(114, 135, 253),    // Lavender
+            command_accent: Color::Rgb(223, 142, 29),    // Yellow
+            insert_accent: Color::Rgb(210, 15, 57),      // Red
+            visual_accent: Color::Rgb(30, 102, 245),     // Blue
+            gutter_fg: Color::Rgb(156, 160, 176),        // Overlay0
+            error_fg: Color::Rgb(210, 15, 57),           // Red
+            pill_fg: Color::Rgb(255, 255, 255), // Clean white for high contrast on dark/vibrant accents
+            selection_bg: Color::Rgb(204, 208, 218), // Surface1
+            search_match_bg: Color::Rgb(188, 192, 204), // Surface2
+            search_current_bg: Color::Rgb(223, 142, 29), // Yellow
+            search_current_fg: Color::Black,    // Black text on yellow background
+            syntax_keyword: Color::Rgb(136, 57, 239), // Mauve
+            syntax_type: Color::Rgb(223, 142, 29), // Yellow
+            syntax_function: Color::Rgb(30, 102, 245), // Blue
+            syntax_string: Color::Rgb(64, 160, 43), // Green
+            syntax_number: Color::Rgb(254, 100, 11), // Peach
+            syntax_comment: Color::Rgb(124, 127, 147), // Overlay2
+            syntax_operator: Color::Rgb(4, 165, 229), // Sky
+            syntax_property: Color::Rgb(23, 146, 153), // Teal
+            syntax_constant: Color::Rgb(254, 100, 11), // Peach
+            syntax_punctuation: Color::Rgb(92, 95, 119), // Subtext1
+            syntax_heading: Color::Rgb(30, 102, 245), // Blue
+            syntax_code: Color::Rgb(64, 160, 43), // Green
+            syntax_link: Color::Rgb(220, 138, 120), // Rosewater
         }
     }
 

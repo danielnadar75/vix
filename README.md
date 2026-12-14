@@ -49,6 +49,13 @@ leader = "<space>"
 # Toggle relative line numbers (default is false)
 relative_number = true
 
+# Toggle soft line wrapping (default is true)
+wrap = true
+
+# Set color theme (default is "default")
+# Available: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
+theme = "default"
+
 # Enable Tree-sitter syntax highlighting (default is false)
 syntax = true
 
@@ -95,11 +102,14 @@ The workspace is organized into three decoupled crates:
 | **Visual / V-Line / V-Block** | Blue status, blue selection bounds |
 | **Command / Search** | Amber status, bar cursor |
 
+`vix` supports 5 built-in color themes: `default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Switch themes at runtime with `:colorscheme <name>` or `:colo <name>`, or configure `theme = "<name>"` in `~/.vixrc`.
+
 ### Motions
 | Category | Keys |
 |---|---|
 | **Basic** | `h` / `j` / `k` / `l` / arrows |
 | **Line Jumps** | `0` / `$` / `^` / `g_` |
+| **Visual Line Jumps** | `gj` (down visual row) / `gk` (up visual row) |
 | **Words** | `w` / `b` / `e` / `ge` (and `W` / `B` / `E` for big words) |
 | **Paragraphs** | `{` / `}` |
 | **Viewport Align** | `H` (top) / `M` (mid) / `L` (bottom) / `zz` / `zt` / `zb` |
@@ -110,13 +120,15 @@ The workspace is organized into three decoupled crates:
 | **Lists & Marks** | `Ctrl+o` / `Ctrl+i` (jump list), `m<a-z>` / `'<a-z>` / `` `<a-z> `` (marks) |
 
 ### Syntax Highlighting
-Tree-sitter based syntax highlighting is supported for:
+Tree-sitter based syntax highlighting is supported for 8 built-in languages:
 - Rust
 - TypeScript / TSX
 - JavaScript / JSX
 - Go
 - JSON
 - Markdown
+- YAML
+- TOML
 
 Toggle at runtime with `:syntax toggle` or `:set syntax`.
 
@@ -158,6 +170,7 @@ Format: `[count][register][operator][motion|text-object]`
 | `V` | Visual Line |
 | `Ctrl+v` | Visual Block |
 | *Inside Visual* | `d` / `x` / `y` / `c` / `I` / `A` / `~` / `r` / `>` / `<` / `:` |
+| `p` / `P` | Paste (replaces visual selection) |
 | `o` | Swap anchor / cursor |
 | `gv` | Reselect previous visual selection |
 
@@ -185,7 +198,10 @@ Format: `[count][register][operator][motion|text-object]`
 | Command | Action |
 |---|---|
 | `:<line>` | Jump to line |
+| `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
+| `:colorscheme <name>` | Change color theme (`:colo` alias) |
+| `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
 | `:syntax on|off|toggle` | Enable, disable, or toggle syntax highlighting |
 | `:set syntax|nosyntax` | Alias for `:syntax on|off` |
@@ -224,6 +240,6 @@ Format: `[count][register][operator][motion|text-object]`
 
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
-- Macros (`q` / `@`), folding, soft word wrap, mouse support
+- Macros (`q` / `@`), folding, mouse support
 - Built-in file tree, Git diff review & agent panels — **Milestone 7**
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

@@ -6,6 +6,13 @@
 # Enable hybrid relative line numbers (default is false)
 # relative_number = true
 
+# Enable soft line wrapping (default is true)
+# wrap = true
+
+# Set color theme (default is "default")
+# Available themes: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
+# theme = "default"
+
 # Enable Tree-sitter syntax highlighting (default is false)
 # syntax = true
 

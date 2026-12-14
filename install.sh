@@ -25,10 +25,10 @@ if [ -n "${VIX_VERSION:-}" ]; then
   TAG="$VIX_VERSION"
 else
   echo "Resolving latest version..."
-  LATEST_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  TAG=$(curl -sSL "$LATEST_URL" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+  LATEST_URL=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" || true)
+  TAG=$(printf '%s' "$LATEST_URL" | sed -n 's|.*/releases/tag/\([^/?#]*\).*|\1|p')
   if [ -z "$TAG" ]; then
-    echo "Error: Failed to resolve latest version"
+    echo "Error: Failed to resolve latest version (no published GitHub release found, or set VIX_VERSION=v0.1.1)"
     exit 1
   fi
 fi
