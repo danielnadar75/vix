@@ -2530,6 +2530,7 @@ impl AppState {
                 }
                 #[cfg(not(feature = "syntax"))]
                 {
+                    let _ = opt;
                     self.syntax_enabled = false;
                     self.set_message(
                         MessageKind::Info,
@@ -8215,7 +8216,7 @@ mod task2_perf_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "syntax"))]
 mod task3_final_tests {
     use super::*;
     use crate::config::Config;

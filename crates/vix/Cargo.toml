@@ -9,7 +9,7 @@ default = ["syntax"]
 syntax = ["vix-core/syntax", "vix-tui/syntax"]
 
 [dependencies]
-vix-core = { path = "../vix-core" }
-vix-tui = { path = "../vix-tui" }
+vix-core = { path = "../vix-core", default-features = false }
+vix-tui = { path = "../vix-tui", default-features = false }
 crossterm.workspace = true
 ratatui.workspace = true

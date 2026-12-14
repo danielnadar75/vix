@@ -8,7 +8,7 @@ default = ["syntax"]
 syntax = ["vix-core/syntax"]
 
 [dependencies]
-vix-core = { path = "../vix-core" }
+vix-core = { path = "../vix-core", default-features = false }
 ratatui.workspace = true
 crossterm.workspace = true
 unicode-width.workspace = true
