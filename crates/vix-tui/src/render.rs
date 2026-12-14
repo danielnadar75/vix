@@ -616,13 +616,16 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Picker => " PICKER ",
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
-            Mode::GitDiff => " DIFF ",
+            Mode::GitDiff => " GIT DIFF ",
         };
-        let file_name = if state.buffer.display_name().is_empty() {
-            "[No Name]".to_string()
-        } else {
-            state.buffer.display_name()
-        };
+        let file_name =
+            if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
+                format!(" {}", state.git.branch)
+            } else if state.buffer.display_name().is_empty() {
+                "[No Name]".to_string()
+            } else {
+                state.buffer.display_name()
+            };
         let ro = if state.buffer.is_read_only() {
             " [RO]"
         } else {
@@ -2431,6 +2434,8 @@ mod tests {
         let mut found_hunk = false;
         let mut found_old = false;
         let mut found_new = false;
+        let mut found_status_pill = false;
+        let mut found_status_branch = false;
 
         for y in 0..24 {
             let row = (0..80)
@@ -2460,6 +2465,12 @@ mod tests {
             if row.contains("        1 │ ++new") {
                 found_new = true;
             }
+            if row.contains(" GIT ") || row.contains(" GIT DIFF ") {
+                found_status_pill = true;
+            }
+            if row.contains(" main ") {
+                found_status_branch = true;
+            }
         }
 
         assert!(found_sidebar_title);
@@ -2470,6 +2481,8 @@ mod tests {
         assert!(found_hunk);
         assert!(found_old);
         assert!(found_new);
+        assert!(found_status_pill);
+        assert!(found_status_branch);
     }
 
     #[test]
