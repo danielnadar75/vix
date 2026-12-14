@@ -9,6 +9,7 @@ pub struct Config {
     pub wrap: bool,
     pub theme: String,
     pub icons: String,
+    pub tabline: bool,
 }
 
 pub const VALID_ICON_STYLES: &[&str] = &["nerd", "ascii"];
@@ -43,6 +44,7 @@ impl Default for Config {
             wrap: true,
             theme: "default".to_string(),
             icons: "nerd".to_string(),
+            tabline: false,
         }
     }
 }
@@ -56,6 +58,7 @@ struct RawConfig {
     wrap: Option<bool>,
     theme: Option<String>,
     icons: Option<String>,
+    tabline: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -192,6 +195,7 @@ impl Config {
         let relative_number = raw.relative_number.unwrap_or(false);
         let syntax = raw.syntax.unwrap_or(true);
         let wrap = raw.wrap.unwrap_or(true);
+        let tabline = raw.tabline.unwrap_or(false);
         let theme = raw.theme.unwrap_or_else(|| "default".to_string());
 
         let theme_normalized = theme.trim().to_lowercase();
@@ -222,6 +226,7 @@ impl Config {
             wrap,
             theme: theme_normalized,
             icons: icons_normalized,
+            tabline,
         })
     }
 
@@ -355,6 +360,21 @@ log_path = " ~/.vix.log ""#,
         assert!(matches!(err, ConfigError::InvalidIconStyle(_)));
     }
 
+    #[test]
+    fn test_config_tabline() {
+        let cfg = Config::default();
+        assert!(!cfg.tabline);
+
+        let cfg_empty = Config::parse_toml("").unwrap();
+        assert!(!cfg_empty.tabline);
+
+        let cfg_true = Config::parse_toml("tabline = true").unwrap();
+        assert!(cfg_true.tabline);
+
+        let cfg_false = Config::parse_toml("tabline = false").unwrap();
+        assert!(!cfg_false.tabline);
+    }
+
     use super::*;
 
     #[test]
@@ -434,6 +454,7 @@ relative_number = true"#,
                 wrap: true,
                 theme: "default".to_string(),
                 icons: "nerd".to_string(),
+                tabline: false,
             })
         );
     }

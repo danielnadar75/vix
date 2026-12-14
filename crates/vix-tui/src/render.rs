@@ -1,5 +1,5 @@
 #![allow(clippy::collapsible_if)]
-use crate::layout::{compute_pane_layout, compute_workspace_areas_with_explorer};
+use crate::layout::{compute_pane_layout, compute_workspace_areas_full};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -8,10 +8,107 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use vix_core::{AppState, MessageKind, Mode};
 
+fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
+    if tab_rect.width == 0 || tab_rect.height == 0 {
+        return;
+    }
+
+    let active_style = Style::default()
+        .bg(theme.normal_accent)
+        .fg(theme.pill_fg)
+        .add_modifier(Modifier::BOLD);
+    let inactive_style = Style::default().fg(theme.gutter_fg);
+    let sep_style = Style::default().fg(theme.gutter_fg);
+
+    let mut segments: Vec<(String, Style)> = Vec::new();
+    for (idx, summary) in state.buffer_summaries().into_iter().enumerate() {
+        if idx > 0 {
+            segments.push(("│".to_string(), sep_style));
+        }
+
+        let basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
+            "[No Name]".to_string()
+        } else {
+            std::path::Path::new(&summary.display_name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&summary.display_name)
+                .to_string()
+        };
+
+        let icon_prefix = if state.icon_style != "ascii" {
+            let icon = crate::icons::entry_icon(false, false, &basename, &state.icon_style, theme);
+            let glyph = icon.glyph.trim();
+            if glyph.is_empty() {
+                String::new()
+            } else {
+                format!("{glyph} ")
+            }
+        } else {
+            String::new()
+        };
+
+        let dirty = if summary.is_dirty { "[+]" } else { "" };
+        let label = format!(" {icon_prefix}{basename}{dirty} ");
+        let style = if summary.is_active {
+            active_style
+        } else {
+            inactive_style
+        };
+        segments.push((label, style));
+    }
+
+    let max_w = tab_rect.width as usize;
+    let total_width: usize = segments
+        .iter()
+        .map(|(text, _)| unicode_width::UnicodeWidthStr::width(text.as_str()))
+        .sum();
+
+    let spans: Vec<Span<'static>> = if total_width <= max_w {
+        segments
+            .into_iter()
+            .map(|(text, style)| Span::styled(text, style))
+            .collect()
+    } else {
+        let budget = max_w.saturating_sub(1);
+        let mut used = 0usize;
+        let mut out = Vec::new();
+        if budget > 0 {
+            'outer: for (text, style) in segments {
+                let mut chunk = String::new();
+                for ch in text.chars() {
+                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if used + cw > budget {
+                        if !chunk.is_empty() {
+                            out.push(Span::styled(chunk, style));
+                        }
+                        break 'outer;
+                    }
+                    chunk.push(ch);
+                    used += cw;
+                }
+                if !chunk.is_empty() {
+                    out.push(Span::styled(chunk, style));
+                }
+            }
+        }
+        out.push(Span::styled("…", sep_style));
+        out
+    };
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), tab_rect);
+}
+
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
-    let areas = compute_workspace_areas_with_explorer(area, sidebar_visible);
+    let areas = compute_workspace_areas_full(area, sidebar_visible, state.tabline);
+
+    if let Some(tab_rect) = areas.tabline {
+        render_tabline(frame, tab_rect, state, theme);
+    }
+
     let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,
@@ -2876,5 +2973,92 @@ mod tests {
             joined.contains(" Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel "),
             "expected bottom hint in rendered theme picker:\n{joined}"
         );
+    }
+
+    #[test]
+    fn test_render_tabline_opt_in_multi_buffer_and_truncation() {
+        let buf1 = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("src/main.rs")));
+        let buf2 = VixBuffer::from_text("pub fn helper() {}\n", Some(PathBuf::from("src/lib.rs")));
+        let buf3 = VixBuffer::from_text("", None);
+        let config = Config {
+            icons: "ascii".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::from_buffers(vec![buf1, buf2, buf3], &config);
+        let theme = Theme::default();
+
+        // Default: tabline is OFF — row 0 is the pane top border, not tabline
+        assert!(!state.tabline);
+        let (buf_off, _) = render_to_buffer_and_cursor(&mut state, 80, 12);
+        let row0_off = get_line(&buf_off, 0);
+        assert!(
+            row0_off.starts_with('╭'),
+            "expected pane border on row 0 when tabline is off, got: {row0_off:?}"
+        );
+        assert!(!row0_off.contains("main.rs"));
+        assert!(!row0_off.contains("lib.rs"));
+
+        // Enable tabline and mark active buffer dirty
+        state.tabline = true;
+        state.dispatch(Command::EnterInsertMode(
+            vix_core::InsertPosition::BeforeCursor,
+        ));
+        state.dispatch(Command::InsertChar('x'));
+        state.dispatch(Command::ExitInsertMode);
+
+        let (buf_on, _) = render_to_buffer_and_cursor(&mut state, 80, 12);
+        let row0_on = get_line(&buf_on, 0);
+        let row1_on = get_line(&buf_on, 1);
+
+        assert!(
+            row0_on.contains("main.rs[+]"),
+            "expected dirty active basename in tabline: {row0_on:?}"
+        );
+        assert!(
+            row0_on.contains("lib.rs"),
+            "expected second buffer basename in tabline: {row0_on:?}"
+        );
+        assert!(
+            row0_on.contains("[No Name]"),
+            "expected unnamed buffer label in tabline: {row0_on:?}"
+        );
+        assert!(
+            row0_on.contains('│'),
+            "expected separator between tabs: {row0_on:?}"
+        );
+        assert!(
+            !row0_on.contains("src/"),
+            "tabline should use compact basenames without directory prefix: {row0_on:?}"
+        );
+        assert!(
+            row1_on.starts_with('╭'),
+            "expected pane border shifted to row 1 when tabline is on, got: {row1_on:?}"
+        );
+
+        // Active tab styling: normal_accent background, pill_fg foreground, BOLD
+        let active_cell = buf_on.cell((1, 0)).unwrap();
+        assert_eq!(active_cell.bg, theme.normal_accent);
+        assert_eq!(active_cell.fg, theme.pill_fg);
+        assert!(active_cell.modifier.contains(Modifier::BOLD));
+
+        // Nerd icon style renders cleanly too
+        state.icon_style = "nerd".to_string();
+        let (buf_nerd, _) = render_to_buffer_and_cursor(&mut state, 80, 12);
+        let row0_nerd = get_line(&buf_nerd, 0);
+        assert!(row0_nerd.contains("main.rs[+]"));
+        assert!(row0_nerd.contains("lib.rs"));
+
+        // Narrow terminal truncates cleanly with ellipsis and never panics
+        let (buf_narrow, _) = render_to_buffer_and_cursor(&mut state, 16, 8);
+        let row0_narrow = get_line(&buf_narrow, 0);
+        assert!(
+            row0_narrow.trim_end().ends_with('…'),
+            "expected narrow tabline to truncate with ellipsis: {row0_narrow:?}"
+        );
+
+        // Tiny dimensions never panic
+        let _ = render_to_buffer_and_cursor(&mut state, 1, 4);
+        let _ = render_to_buffer_and_cursor(&mut state, 2, 4);
+        let _ = render_to_buffer_and_cursor(&mut state, 10, 3);
     }
 }

@@ -114,6 +114,7 @@ pub struct AppState {
     pub has_ever_edited: bool,
     pub syntax_enabled: bool,
     pub wrap: bool,
+    pub tabline: bool,
     pub theme_name: String,
     pub icon_style: String,
     pub sidebar: SidebarKind,
@@ -217,6 +218,7 @@ impl AppState {
         }
 
         self.theme_name = config.theme.clone();
+        self.tabline = config.tabline;
 
         #[cfg(feature = "syntax")]
         {
@@ -246,6 +248,7 @@ impl AppState {
             has_ever_edited: false,
             syntax_enabled: config.syntax,
             wrap: config.wrap,
+            tabline: config.tabline,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
             sidebar: SidebarKind::None,
@@ -1820,6 +1823,21 @@ impl AppState {
                     });
                 }
             }
+            Command::SetTabline(opt) => {
+                let new_val = match opt {
+                    Some(b) => b,
+                    None => !self.tabline,
+                };
+                self.tabline = new_val;
+                self.message = Some(StatusMessage {
+                    kind: MessageKind::Info,
+                    text: if new_val {
+                        "Tabline: on".to_string()
+                    } else {
+                        "Tabline: off".to_string()
+                    },
+                });
+            }
             Command::SetTheme(opt) => {
                 if let Some(name) = opt {
                     if crate::config::is_valid_theme(&name) {
@@ -2249,6 +2267,9 @@ impl AppState {
                 }
                 Ok(ExCommand::SetWrap(opt)) => {
                     return self.dispatch(Command::SetWrap(opt));
+                }
+                Ok(ExCommand::SetTabline(opt)) => {
+                    return self.dispatch(Command::SetTabline(opt));
                 }
                 Ok(ExCommand::SetTheme(opt)) => {
                     return self.dispatch(Command::SetTheme(opt));
@@ -11014,5 +11035,54 @@ mod theme_picker_and_write_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tabline_config_apply_and_ex_commands() {
+        let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        assert!(!app.tabline);
+
+        // :set tabline enables tabline
+        app.dispatch(Command::ExecuteExCommand("set tabline".to_string()));
+        assert!(app.tabline);
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Tabline: on");
+
+        // :set notabline disables tabline
+        app.dispatch(Command::ExecuteExCommand("set notabline".to_string()));
+        assert!(!app.tabline);
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Tabline: off");
+
+        // :set tabline! toggles on then off
+        app.dispatch(Command::ExecuteExCommand("set tabline!".to_string()));
+        assert!(app.tabline);
+        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: on");
+        app.dispatch(Command::ExecuteExCommand("set tl!".to_string()));
+        assert!(!app.tabline);
+        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: off");
+
+        // :set tl / :set notl aliases
+        app.dispatch(Command::ExecuteExCommand("set tl".to_string()));
+        assert!(app.tabline);
+        app.dispatch(Command::ExecuteExCommand("set notl".to_string()));
+        assert!(!app.tabline);
+
+        // Config::tabline = true initializes AppState and apply_config updates it
+        let cfg_on = Config {
+            tabline: true,
+            ..Config::default()
+        };
+        let mut app_on = AppState::new(Buffer::empty(), &cfg_on);
+        assert!(app_on.tabline);
+
+        let cfg_off = Config {
+            tabline: false,
+            ..Config::default()
+        };
+        app_on.apply_config(&cfg_off);
+        assert!(!app_on.tabline);
     }
 }

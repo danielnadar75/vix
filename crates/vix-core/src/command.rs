@@ -380,6 +380,7 @@ pub enum Command {
     },
     PickerPersist,
     SetWrap(Option<bool>),
+    SetTabline(Option<bool>),
     SetTheme(Option<String>),
     ReloadConfig(Option<PathBuf>),
     MoveVisualLine {
@@ -437,6 +438,7 @@ pub enum ExCommand {
     WriteQuitAll,
     Perf,
     SetWrap(Option<bool>),
+    SetTabline(Option<bool>),
     SetTheme(Option<String>),
     ReloadConfig(Option<PathBuf>),
 }
@@ -703,6 +705,9 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "wrap" => Ok(ExCommand::SetWrap(Some(true))),
                     "nowrap" => Ok(ExCommand::SetWrap(Some(false))),
                     "wrap!" => Ok(ExCommand::SetWrap(None)),
+                    "tabline" | "tl" => Ok(ExCommand::SetTabline(Some(true))),
+                    "notabline" | "notl" => Ok(ExCommand::SetTabline(Some(false))),
+                    "tabline!" | "tl!" => Ok(ExCommand::SetTabline(None)),
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
             }
@@ -872,6 +877,31 @@ mod tests {
             parse_ex_command("noh extra").unwrap_err().to_string(),
             "E492: Not a vix command: noh extra"
         );
+    }
+
+    #[test]
+    fn parse_ex_command_set_tabline() {
+        assert_eq!(
+            parse_ex_command("set tabline"),
+            Ok(ExCommand::SetTabline(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set tl"),
+            Ok(ExCommand::SetTabline(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set notabline"),
+            Ok(ExCommand::SetTabline(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set notl"),
+            Ok(ExCommand::SetTabline(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set tabline!"),
+            Ok(ExCommand::SetTabline(None))
+        );
+        assert_eq!(parse_ex_command("set tl!"), Ok(ExCommand::SetTabline(None)));
     }
 
     #[test]
@@ -1146,6 +1176,9 @@ mod tests {
             Command::SetRelativeNumber(Some(true)),
             Command::SetRelativeNumber(Some(false)),
             Command::SetRelativeNumber(None),
+            Command::SetTabline(Some(true)),
+            Command::SetTabline(Some(false)),
+            Command::SetTabline(None),
             Command::SplitPane {
                 axis: SplitAxis::Horizontal,
                 path: Some(PathBuf::from("test.rs")),

@@ -118,7 +118,7 @@ impl Drop for TerminalGuard {
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     use vix_core::LayoutRect;
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
-    let areas = crate::compute_workspace_areas_with_explorer(terminal_area, sidebar_visible);
+    let areas = crate::compute_workspace_areas_full(terminal_area, sidebar_visible, state.tabline);
 
     if let (true, Some(r)) = (
         state.sidebar == vix_core::SidebarKind::Files || state.explorer.visible,
@@ -191,5 +191,29 @@ mod tests {
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
         assert_eq!(state.viewport.width, 70);
         assert_eq!(state.viewport.height, 20);
+    }
+
+    #[test]
+    fn sync_viewport_accounts_for_tabline_height() {
+        let buffer = Buffer::empty();
+        let config = Config::default();
+        let mut state = AppState::new(buffer, &config);
+
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        assert_eq!(state.viewport.height, 20);
+        assert_eq!(state.workspace_area.y, 0);
+        assert_eq!(state.workspace_area.height, 22);
+
+        state.tabline = true;
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        assert_eq!(state.viewport.height, 19);
+        assert_eq!(state.workspace_area.y, 1);
+        assert_eq!(state.workspace_area.height, 21);
+
+        state.tabline = false;
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        assert_eq!(state.viewport.height, 20);
+        assert_eq!(state.workspace_area.y, 0);
+        assert_eq!(state.workspace_area.height, 22);
     }
 }
