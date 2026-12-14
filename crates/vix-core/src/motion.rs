@@ -486,7 +486,7 @@ pub fn resolve_text_object(
 
             loop {
                 let ch = get_char(buffer, s_l, s_c).unwrap_or('\n');
-                if ch == close {
+                if ch == close && (s_l, s_c) != (line, col) {
                     depth += 1;
                 } else if ch == open {
                     if depth == 0 {

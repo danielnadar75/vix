@@ -2140,29 +2140,27 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
                 let c = count.max(1);
-                for _ in 0..c {
-                    match dir {
-                        Direction::Up => {
-                            self.cursor.line = self.cursor.line.saturating_sub(1);
-                            self.clamp_cursor_col_and_restore_display_col();
-                        }
-                        Direction::Down => {
-                            if self.cursor.line + 1 < line_count {
-                                self.cursor.line += 1;
-                            }
-                            self.clamp_cursor_col_and_restore_display_col();
-                        }
-                        Direction::Left => {
-                            self.cursor.col = self.cursor.col.saturating_sub(1);
-                            self.update_desired_display_col();
-                        }
-                        Direction::Right => {
-                            let max_col = self.max_col_for_mode(self.cursor.line);
-                            if self.cursor.col < max_col {
-                                self.cursor.col += 1;
-                            }
-                            self.update_desired_display_col();
-                        }
+                match dir {
+                    Direction::Up => {
+                        self.cursor.line = self.cursor.line.saturating_sub(c);
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                    Direction::Down => {
+                        self.cursor.line = self
+                            .cursor
+                            .line
+                            .saturating_add(c)
+                            .min(line_count.saturating_sub(1));
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                    Direction::Left => {
+                        self.cursor.col = self.cursor.col.saturating_sub(c);
+                        self.update_desired_display_col();
+                    }
+                    Direction::Right => {
+                        let max_col = self.max_col_for_mode(self.cursor.line);
+                        self.cursor.col = self.cursor.col.saturating_add(c).min(max_col);
+                        self.update_desired_display_col();
                     }
                 }
                 self.ensure_cursor_visible();
@@ -2564,8 +2562,15 @@ impl AppState {
                             .take_while(|c| *c == ' ' || *c == '\t')
                             .collect();
 
+                        let is_last_line_without_nl = self.cursor.line + 1
+                            == self.buffer.line_count()
+                            && !self.buffer.ends_with_newline();
                         let char_idx = self.buffer.char_idx_at(self.cursor.line, line_len);
-                        let text = format!("\n{}", indent);
+                        let text = if is_last_line_without_nl {
+                            format!("\n{}\n", indent)
+                        } else {
+                            format!("\n{}", indent)
+                        };
                         self.buffer.insert_chars(char_idx, &text);
                         self.cursor.line += 1;
                         self.cursor.col = indent.chars().count();
@@ -2661,7 +2666,13 @@ impl AppState {
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
 
-                let text = format!("\n{}", indent);
+                let at_eof_without_nl =
+                    char_idx == self.buffer.len_chars() && !self.buffer.ends_with_newline();
+                let text = if at_eof_without_nl {
+                    format!("\n{}\n", indent)
+                } else {
+                    format!("\n{}", indent)
+                };
                 let before = self.cursor.clone();
                 self.buffer.insert_chars(char_idx, &text);
                 self.cursor.line += 1;
@@ -3009,11 +3020,14 @@ impl AppState {
                                     );
                                 }
 
-                                self.history.commit_group(self.cursor.clone());
                                 self.mode = Mode::Normal;
                                 self.visual_anchor = None;
-                                self.cursor.line = start_line;
-                                self.cursor.col = start_col;
+                                self.cursor.line =
+                                    start_line.min(self.buffer.line_count().saturating_sub(1));
+                                self.cursor.col =
+                                    start_col.min(self.max_col_for_mode(self.cursor.line));
+                                self.update_desired_display_col();
+                                self.history.commit_group(self.cursor.clone());
                                 self.ensure_cursor_visible();
                             }
                         }
@@ -3076,11 +3090,14 @@ impl AppState {
                                     );
                                 }
 
-                                self.history.commit_group(self.cursor.clone());
                                 self.mode = Mode::Normal;
                                 self.visual_anchor = None;
-                                self.cursor.line = min_line;
-                                self.cursor.col = min_col;
+                                self.cursor.line =
+                                    min_line.min(self.buffer.line_count().saturating_sub(1));
+                                self.cursor.col =
+                                    min_col.min(self.max_col_for_mode(self.cursor.line));
+                                self.update_desired_display_col();
+                                self.history.commit_group(self.cursor.clone());
                                 self.ensure_cursor_visible();
                             }
                         }
@@ -4104,45 +4121,42 @@ impl AppState {
                     }
                 } else {
                     let len = self.buffer.line_grapheme_count(self.cursor.line);
-                    if self.cursor.col + count <= len {
-                        let mut ops = Vec::new();
-                        let mut char_idxs = Vec::new();
-                        for i in 0..count {
-                            char_idxs.push(
-                                self.buffer
-                                    .char_idx_at(self.cursor.line, self.cursor.col + i),
-                            );
-                        }
-                        for &ch_idx in char_idxs.iter().rev() {
-                            let old_c = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
-                            let op_del = EditOp::Delete {
-                                char_idx: ch_idx,
-                                text: old_c,
-                            };
-                            let op_ins = EditOp::Insert {
-                                char_idx: ch_idx,
-                                text: ch.to_string(),
-                            };
-                            self.buffer.apply_edit(&op_del);
-                            self.buffer.apply_edit(&op_ins);
-                            ops.push(op_ins);
-                            ops.push(op_del);
-                        }
-                        ops.reverse();
+                    if self.cursor.col.saturating_add(count) <= len {
                         let cursor_before = self.cursor.clone();
                         self.history.begin_group(cursor_before.clone());
-                        for op in ops {
-                            self.history.record_op(
-                                op,
-                                cursor_before.clone(),
-                                cursor_before.clone(),
-                            );
+                        for i in (0..count).rev() {
+                            if let Some((start_char, end_char)) = self
+                                .buffer
+                                .grapheme_char_range(self.cursor.line, self.cursor.col + i)
+                            {
+                                let old_c = self.buffer.slice_chars(start_char, end_char);
+                                let op_del = EditOp::Delete {
+                                    char_idx: start_char,
+                                    text: old_c,
+                                };
+                                let op_ins = EditOp::Insert {
+                                    char_idx: start_char,
+                                    text: ch.to_string(),
+                                };
+                                self.buffer.apply_edit(&op_del);
+                                self.buffer.apply_edit(&op_ins);
+                                self.history.record_op(
+                                    op_del,
+                                    cursor_before.clone(),
+                                    cursor_before.clone(),
+                                );
+                                self.history.record_op(
+                                    op_ins,
+                                    cursor_before.clone(),
+                                    cursor_before.clone(),
+                                );
+                            }
                         }
-                        self.history.commit_group(self.cursor.clone());
                         self.cursor.col += count - 1;
                         self.cursor.col =
                             self.cursor.col.min(self.max_col_for_mode(self.cursor.line));
                         self.update_desired_display_col();
+                        self.history.commit_group(self.cursor.clone());
                     }
                 }
             }
@@ -4186,7 +4200,6 @@ impl AppState {
                     for op in &ops {
                         self.buffer.apply_edit(op);
                     }
-                    ops.reverse();
                     let cursor_before = self.cursor.clone();
                     self.history.begin_group(cursor_before.clone());
                     for op in ops {
@@ -4442,13 +4455,14 @@ impl AppState {
                 for &line_idx in target_lines.iter().rev() {
                     let mut char_indices = Vec::new();
                     {
+                        let line_start_char = self.buffer.rope().line_to_char(line_idx);
                         let line_str = self.buffer.line_str(line_idx);
                         if global {
                             let mut start = 0;
                             while let Some(idx) = line_str[start..].find(&pattern) {
                                 let byte_idx = start + idx;
-                                let char_col = line_str[..byte_idx].chars().count();
-                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
+                                let char_offset = line_str[..byte_idx].chars().count();
+                                char_indices.push(line_start_char + char_offset);
                                 start = byte_idx + pattern.len();
                                 if pattern.is_empty() {
                                     if start < line_str.len() {
@@ -4459,11 +4473,9 @@ impl AppState {
                                     }
                                 }
                             }
-                        } else {
-                            if let Some(idx) = line_str.find(&pattern) {
-                                let char_col = line_str[..idx].chars().count();
-                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
-                            }
+                        } else if let Some(idx) = line_str.find(&pattern) {
+                            let char_offset = line_str[..idx].chars().count();
+                            char_indices.push(line_start_char + char_offset);
                         }
                     }
 
@@ -4591,15 +4603,17 @@ impl AppState {
                     }
                 }
 
-                self.history.commit_group(self.cursor.clone());
+                if visual {
+                    self.dispatch(Command::ExitVisual);
+                }
 
                 self.cursor.line = start_line;
                 self.cursor.col = self.buffer.line_first_non_blank_col(start_line);
                 self.update_desired_display_col();
+                self.history.commit_group(self.cursor.clone());
                 self.ensure_cursor_visible();
 
                 if visual {
-                    self.dispatch(Command::ExitVisual);
                     self.last_edit = Some(RecordedEdit {
                         initial: Command::IndentLines {
                             outdent,
@@ -4633,8 +4647,13 @@ impl AppState {
                     if exact_col {
                         self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
                     } else {
-                        self.cursor.col = self.buffer.line_first_non_blank_col(clamped_line);
+                        self.cursor.col = self
+                            .buffer
+                            .line_first_non_blank_col(clamped_line)
+                            .min(self.max_col_for_mode(clamped_line));
                     }
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
                 } else {
                     self.set_message(MessageKind::Error, "E20: Mark not set");
                 }
@@ -4657,16 +4676,18 @@ impl AppState {
                         let clamped_line = line.min(line_count.saturating_sub(1));
                         self.cursor.line = clamped_line;
                         self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
                     }
-                } else {
-                    if self.jump_list.index + 1 < self.jump_list.entries.len() {
-                        self.jump_list.index += 1;
-                        let (line, col) = self.jump_list.entries[self.jump_list.index];
-                        let line_count = self.buffer.line_count();
-                        let clamped_line = line.min(line_count.saturating_sub(1));
-                        self.cursor.line = clamped_line;
-                        self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
-                    }
+                } else if self.jump_list.index + 1 < self.jump_list.entries.len() {
+                    self.jump_list.index += 1;
+                    let (line, col) = self.jump_list.entries[self.jump_list.index];
+                    let line_count = self.buffer.line_count();
+                    let clamped_line = line.min(line_count.saturating_sub(1));
+                    self.cursor.line = clamped_line;
+                    self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
                 }
             }
             Command::JumpToLine(line) => {
@@ -4674,7 +4695,12 @@ impl AppState {
                 let line_count = self.buffer.line_count();
                 let target_line = if line == 0 { 0 } else { line - 1 };
                 self.cursor.line = target_line.min(line_count.saturating_sub(1));
-                self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                self.cursor.col = self
+                    .buffer
+                    .line_first_non_blank_col(self.cursor.line)
+                    .min(self.max_col_for_mode(self.cursor.line));
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
             }
             Command::AdjustNumber { delta, count } => {
                 use unicode_segmentation::UnicodeSegmentation;
@@ -5141,6 +5167,7 @@ impl AppState {
 
         let c = count.unwrap_or(1).max(1);
         for _ in 0..c {
+            let prev_pos = (self.cursor.line, self.cursor.col);
             match motion {
                 Motion::LineStart => {
                     self.cursor.col = 0;
@@ -5513,6 +5540,9 @@ impl AppState {
                     self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
                     self.update_desired_display_col();
                 }
+            }
+            if (self.cursor.line, self.cursor.col) == prev_pos {
+                break;
             }
         }
         self.ensure_cursor_visible();
