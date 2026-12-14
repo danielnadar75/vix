@@ -10,7 +10,7 @@ pub use clipboard::{encode_base64, format_osc52, write_osc52};
 pub use input::{TuiInput, map_crossterm_event};
 pub use layout::{
     PaneInnerLayout, PaneLayout, WorkspaceAreas, compute_layout, compute_pane_layout,
-    compute_workspace_areas,
+    compute_workspace_areas, compute_workspace_areas_with_explorer,
 };
 pub use render::render;
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};

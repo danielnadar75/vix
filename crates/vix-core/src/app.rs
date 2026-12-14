@@ -1242,11 +1242,15 @@ impl AppState {
                                         {
                                             if c1 == c2 {
                                                 self.buffer.set_path(Some(new_path.clone()));
-                                                if ext_changed { self.syntax = None; }
+                                                if ext_changed {
+                                                    self.syntax = None;
+                                                }
                                             }
                                         } else if p == &old_path {
                                             self.buffer.set_path(Some(new_path.clone()));
-                                            if ext_changed { self.syntax = None; }
+                                            if ext_changed {
+                                                self.syntax = None;
+                                            }
                                         }
                                     }
                                     for doc in self.other_docs.values_mut() {
@@ -1256,11 +1260,15 @@ impl AppState {
                                             {
                                                 if c1 == c2 {
                                                     doc.buffer.set_path(Some(new_path.clone()));
-                                                    if ext_changed { doc.syntax = None; }
+                                                    if ext_changed {
+                                                        doc.syntax = None;
+                                                    }
                                                 }
                                             } else if p == &old_path {
                                                 doc.buffer.set_path(Some(new_path.clone()));
-                                                if ext_changed { doc.syntax = None; }
+                                                if ext_changed {
+                                                    doc.syntax = None;
+                                                }
                                             }
                                         }
                                     }
@@ -9596,7 +9604,7 @@ mod explorer_app_tests {
         let path = app.explorer.root.join("newfile.txt");
         app.dispatch(Command::InsertChar('a'));
         app.dispatch(Command::SaveFile { path: Some(path) });
-        
+
         assert!(app.explorer.entries.len() > start_len);
     }
 }

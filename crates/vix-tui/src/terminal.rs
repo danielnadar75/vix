@@ -116,7 +116,14 @@ impl Drop for TerminalGuard {
 
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     use vix_core::LayoutRect;
-    let areas = crate::compute_workspace_areas(terminal_area);
+    let areas = crate::compute_workspace_areas_with_explorer(terminal_area, state.explorer.visible);
+
+    if let Some(r) = areas.explorer {
+        state
+            .explorer
+            .set_viewport_height(r.height.saturating_sub(2) as usize);
+    }
+
     let ws_rect = LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,

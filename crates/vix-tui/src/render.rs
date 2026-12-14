@@ -1,4 +1,5 @@
-use crate::layout::{compute_pane_layout, compute_workspace_areas};
+#![allow(clippy::collapsible_if)]
+use crate::layout::{compute_pane_layout, compute_workspace_areas_with_explorer};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -9,7 +10,7 @@ use vix_core::{AppState, MessageKind, Mode};
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
-    let areas = compute_workspace_areas(area);
+    let areas = compute_workspace_areas_with_explorer(area, state.explorer.visible);
     let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,
@@ -212,6 +213,88 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
     }
 
+    // Render Explorer
+    if let Some(exp_rect) = areas.explorer {
+        if exp_rect.width >= 4 && exp_rect.height >= 3 {
+            let border_style = if state.mode == Mode::Explorer {
+                theme.border_style(Mode::Explorer)
+            } else {
+                Style::default().fg(theme.gutter_fg)
+            };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(border_style)
+                .title(" Files ");
+            frame.render_widget(block, exp_rect);
+
+            let inner_rect = Rect::new(
+                exp_rect.x + 1,
+                exp_rect.y + 1,
+                exp_rect.width.saturating_sub(2),
+                exp_rect.height.saturating_sub(2),
+            );
+
+            let mut lines = Vec::new();
+            let start = state.explorer.scroll_top;
+            let end = (start + inner_rect.height as usize).min(state.explorer.entries.len());
+
+            for (i, entry) in state.explorer.entries[start..end].iter().enumerate() {
+                let actual_idx = start + i;
+                let is_selected = actual_idx == state.explorer.selected;
+
+                let mut style = Style::default();
+                if is_selected {
+                    style = style.bg(theme.selection_bg);
+                    if state.mode == Mode::Explorer {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                }
+
+                let indent = " ".repeat(entry.depth * 2);
+                let prefix = if entry.is_dir {
+                    if entry.expanded { "▾ " } else { "▸ " }
+                } else {
+                    if entry.depth == 0 { "● " } else { "  " }
+                };
+
+                let name_style = if entry.is_dir {
+                    Style::default().fg(theme.normal_accent)
+                } else {
+                    Style::default()
+                };
+
+                let full_text = format!("{}{}{}", indent, prefix, entry.name);
+                let max_len = inner_rect.width as usize;
+                let display_text = if full_text.chars().count() > max_len {
+                    let mut truncated: String =
+                        full_text.chars().take(max_len.saturating_sub(1)).collect();
+                    truncated.push('…');
+                    truncated
+                } else {
+                    format!("{:<w$}", full_text, w = max_len)
+                };
+
+                let mut spans = Vec::new();
+
+                // We simplify by just styling the whole line with selection bg, but dir names get color
+                // Actually to do it right:
+                let prefix_len = indent.len() + prefix.chars().count();
+                if display_text.chars().count() > prefix_len {
+                    let pfx: String = display_text.chars().take(prefix_len).collect();
+                    let name: String = display_text.chars().skip(prefix_len).collect();
+                    spans.push(Span::styled(pfx, style));
+                    spans.push(Span::styled(name, style.patch(name_style)));
+                } else {
+                    spans.push(Span::styled(display_text, style));
+                }
+
+                lines.push(Line::from(spans));
+            }
+            frame.render_widget(Paragraph::new(lines), inner_rect);
+        }
+    }
+
     if areas.status.height > 0 {
         let mode_str = match state.mode {
             Mode::Normal => " NORMAL ",
@@ -274,6 +357,130 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         );
     }
 
+    if let Some(ref prompt) = state.explorer.prompt {
+        if state.mode == Mode::Explorer && area.width >= 10 && area.height >= 5 {
+            use vix_core::ExplorerPromptKind;
+            let popup_width = 50u16.min(area.width.saturating_sub(4));
+            let popup_height = 5u16;
+            let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+            let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+            let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+            let inner_rect = Rect::new(
+                popup_rect.x + 1,
+                popup_rect.y + 1,
+                popup_rect.width.saturating_sub(2),
+                popup_rect.height.saturating_sub(2),
+            );
+
+            // CLEAR first!
+            frame.render_widget(ratatui::widgets::Clear, popup_rect);
+
+            match &prompt.kind {
+                ExplorerPromptKind::Create { .. } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(Mode::Explorer))
+                        .title(" New File / Dir ");
+                    frame.render_widget(block, popup_rect);
+
+                    let input = prompt.prompt.input();
+                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
+
+                    let max_w = inner_rect.width as usize;
+                    let display_input = if input.chars().count() > max_w {
+                        input.chars().take(max_w).collect::<String>()
+                    } else {
+                        input.to_string()
+                    };
+
+                    frame.render_widget(
+                        Paragraph::new(display_input),
+                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new("trailing / for dir  Enter: create  Esc: cancel")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                    );
+                    frame.set_cursor_position(ratatui::layout::Position {
+                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                        y: inner_rect.y,
+                    });
+                }
+                ExplorerPromptKind::Rename { .. } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(Mode::Explorer))
+                        .title(" Rename ");
+                    frame.render_widget(block, popup_rect);
+
+                    let input = prompt.prompt.input();
+                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
+
+                    let max_w = inner_rect.width as usize;
+                    let display_input = if input.chars().count() > max_w {
+                        input.chars().take(max_w).collect::<String>()
+                    } else {
+                        input.to_string()
+                    };
+
+                    frame.render_widget(
+                        Paragraph::new(display_input),
+                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new("Enter: rename  Esc: cancel")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                    );
+                    frame.set_cursor_position(ratatui::layout::Position {
+                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                        y: inner_rect.y,
+                    });
+                }
+                ExplorerPromptKind::Delete { name, is_dir, .. } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(theme.error_fg))
+                        .title(" Confirm Delete ");
+                    frame.render_widget(block, popup_rect);
+
+                    let dir_suffix = if *is_dir {
+                        " (directory & contents)"
+                    } else {
+                        ""
+                    };
+                    let msg = format!("Delete '{}'?{}", name, dir_suffix);
+
+                    let max_w = inner_rect.width as usize;
+                    let display_msg = if msg.chars().count() > max_w {
+                        let mut tr = msg
+                            .chars()
+                            .take(max_w.saturating_sub(1))
+                            .collect::<String>();
+                        tr.push('…');
+                        tr
+                    } else {
+                        msg
+                    };
+
+                    frame.render_widget(
+                        Paragraph::new(display_msg),
+                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new("y: delete  n/Esc: cancel")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                    );
+                }
+            }
+        }
+    }
+
     if areas.command.height > 0 {
         match state.mode {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
@@ -293,6 +500,24 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     areas.command,
                 );
             }
+            Mode::Explorer => {
+                if let Some(msg) = &state.message {
+                    let style = match msg.kind {
+                        MessageKind::Error => Style::default().fg(theme.error_fg),
+                        MessageKind::Info => Style::default(),
+                    };
+                    frame.render_widget(
+                        Paragraph::new(msg.text.as_str()).style(style),
+                        areas.command,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new("(a:new r:rename d:del .:hidden v/s:split q:close)")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        areas.command,
+                    );
+                }
+            }
             Mode::Normal | Mode::Insert => {
                 if let Some(msg) = &state.message {
                     let style = match msg.kind {
@@ -306,7 +531,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
             Mode::Picker => {}
-            Mode::Explorer => {}
         }
     }
 
@@ -455,6 +679,119 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 #[cfg(test)]
 #[allow(unused_variables)]
 mod tests {
+    #[test]
+    fn test_explorer_rendering_docked_sidebar() {
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.mode = Mode::Explorer;
+        state.explorer.visible = true;
+        state.explorer.entries = vec![
+            vix_core::ExplorerEntry {
+                path: std::path::PathBuf::from("src"),
+                name: "src".to_string(),
+                is_dir: true,
+                depth: 0,
+                expanded: true,
+            },
+            vix_core::ExplorerEntry {
+                path: std::path::PathBuf::from("src/main.rs"),
+                name: "main.rs".to_string(),
+                is_dir: false,
+                depth: 1,
+                expanded: false,
+            },
+        ];
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_files_title = false;
+        let mut found_expanded_dir = false;
+        let mut found_file = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Files ") {
+                found_files_title = true;
+            }
+            if row.contains("▾ src") {
+                found_expanded_dir = true;
+            }
+            if row.contains("  main.rs") {
+                found_file = true;
+            }
+        }
+        assert!(found_files_title);
+        assert!(found_expanded_dir);
+        assert!(found_file);
+    }
+
+    #[test]
+    fn test_explorer_popups_rendering() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.mode = Mode::Explorer;
+        state.explorer.visible = true;
+
+        // CREATE popup
+        let mut prompt = vix_core::PromptState::new();
+        prompt.set_input_end("test.rs");
+        state.explorer.prompt = Some(vix_core::ExplorerPrompt {
+            kind: vix_core::ExplorerPromptKind::Create {
+                parent_dir: std::path::PathBuf::from("."),
+            },
+            prompt,
+        });
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_create_title = false;
+        let mut found_input = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" New File / Dir ") {
+                found_create_title = true;
+            }
+            if row.contains("test.rs") {
+                found_input = true;
+            }
+        }
+        assert!(found_create_title);
+        assert!(found_input);
+
+        // check cursor is on input string
+        let (cx, cy) = cursor.unwrap();
+        assert_eq!(cy, 10); // it's at y + 1 where y is area.y + 24/2 - 5/2 = 12 - 2 = 10, so 11 is inner_y.
+        assert_eq!(cx, 16 + 7); // popup_width = 50, x = 15, inner_x = 16, cursor_col = 7
+    }
+
+    #[test]
+    fn test_explorer_tiny_terminal() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.mode = Mode::Explorer;
+        state.explorer.visible = true;
+
+        // Small enough that popups won't render but won't panic
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 16, 8));
+        let _ = render_to_buffer_and_cursor(&mut state, 16, 8);
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 8, 4));
+        let _ = render_to_buffer_and_cursor(&mut state, 8, 4);
+
+        // No panics means success
+    }
+
     use super::*;
     use crate::layout::compute_layout;
     use ratatui::buffer::Buffer;
