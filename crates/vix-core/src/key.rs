@@ -253,7 +253,7 @@ impl KeyMapper {
             }
             PendingState::PendingIndent { outdent: false } => self.pending_display.push('>'),
             PendingState::PendingIndent { outdent: true } => self.pending_display.push('<'),
-                    }
+        }
     }
 
     fn push_digit(&mut self, d: usize) {
@@ -454,16 +454,17 @@ impl KeyMapper {
 
             Mode::GitSidebar => {
                 if let KeyCode::Char(c) = event.code
-                    && c.is_ascii_digit() {
-                        if c == '0' && self.pre_count.is_none() {
-                            // nothing
-                        } else {
-                            let val = c.to_digit(10).unwrap() as usize;
-                            self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
-                            self.refresh_display();
-                            return None;
-                        }
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
                     }
+                }
                 let count = self.pre_count.unwrap_or(1).max(1);
 
                 match self.pending_state {
@@ -570,16 +571,17 @@ impl KeyMapper {
             }
             Mode::GitDiff => {
                 if let KeyCode::Char(c) = event.code
-                    && c.is_ascii_digit() {
-                        if c == '0' && self.pre_count.is_none() {
-                            // nothing
-                        } else {
-                            let val = c.to_digit(10).unwrap() as usize;
-                            self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
-                            self.refresh_display();
-                            return None;
-                        }
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
                     }
+                }
                 let count = self.pre_count.unwrap_or(1).max(1);
 
                 match self.pending_state {
@@ -593,24 +595,36 @@ impl KeyMapper {
                     PendingState::PrefixZ => {
                         self.clear_pending();
                         match event.code {
-                            KeyCode::Char('z') => return Some(Command::GitAlignViewport(ViewportAlign::Center)),
-                            KeyCode::Char('t') => return Some(Command::GitAlignViewport(ViewportAlign::Top)),
-                            KeyCode::Char('b') => return Some(Command::GitAlignViewport(ViewportAlign::Bottom)),
+                            KeyCode::Char('z') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Center));
+                            }
+                            KeyCode::Char('t') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Top));
+                            }
+                            KeyCode::Char('b') => {
+                                return Some(Command::GitAlignViewport(ViewportAlign::Bottom));
+                            }
                             _ => return None,
                         }
                     }
                     PendingState::BracketOpen => {
                         self.clear_pending();
                         match event.code {
-                            KeyCode::Char('h') | KeyCode::Char('c') => return Some(Command::GitJumpHunk { next: false }),
-                            KeyCode::Char('f') => return Some(Command::GitJumpFile { next: false }),
+                            KeyCode::Char('h') | KeyCode::Char('c') => {
+                                return Some(Command::GitJumpHunk { next: false });
+                            }
+                            KeyCode::Char('f') => {
+                                return Some(Command::GitJumpFile { next: false });
+                            }
                             _ => return None,
                         }
                     }
                     PendingState::BracketClose => {
                         self.clear_pending();
                         match event.code {
-                            KeyCode::Char('h') | KeyCode::Char('c') => return Some(Command::GitJumpHunk { next: true }),
+                            KeyCode::Char('h') | KeyCode::Char('c') => {
+                                return Some(Command::GitJumpHunk { next: true });
+                            }
                             KeyCode::Char('f') => return Some(Command::GitJumpFile { next: true }),
                             _ => return None,
                         }
@@ -785,7 +799,7 @@ impl KeyMapper {
                         }
                         return None;
                     }
-                                        PendingState::Leader => {
+                    PendingState::Leader => {
                         self.clear_pending();
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::CloseExplorer);
@@ -1264,7 +1278,8 @@ impl KeyMapper {
                         return cmd;
                     }
 
-                    PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {}
+                    PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {
+                    }
                 }
 
                 if c.is_ascii_digit() {
@@ -3821,31 +3836,151 @@ mod new_tests {
     fn test_git_modes() {
         use crate::command::ViewportAlign;
         let mut k = KeyMapper::new(' ');
-        
+
         // GitSidebar
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('j'), Modifiers::NONE)), Some(Command::GitMove { down: true, count: 1 }));
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('2'), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('k'), Modifiers::NONE)), Some(Command::GitMove { down: false, count: 2 }));
-        
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)), Some(Command::GitJumpTop));
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('G'), Modifiers::NONE)), Some(Command::GitJumpBottom));
-        
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('s'), Modifiers::NONE)), Some(Command::GitStage));
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)), Some(Command::GitStartCommit));
-        
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char(' '), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitSidebar, KeyEvent::new(KeyCode::Char('e'), Modifiers::NONE)), Some(Command::ToggleExplorer));
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('j'), Modifiers::NONE)
+            ),
+            Some(Command::GitMove {
+                down: true,
+                count: 1
+            })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('2'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('k'), Modifiers::NONE)
+            ),
+            Some(Command::GitMove {
+                down: false,
+                count: 2
+            })
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('g'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpTop)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('G'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpBottom)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('s'), Modifiers::NONE)
+            ),
+            Some(Command::GitStage)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)
+            ),
+            Some(Command::GitStartCommit)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Char('e'), Modifiers::NONE)
+            ),
+            Some(Command::ToggleExplorer)
+        );
 
         // GitDiff
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('d'), Modifiers { ctrl: true, ..Modifiers::NONE })), Some(Command::GitHalfPage { down: true }));
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('H'), Modifiers::NONE)), Some(Command::GitScreenPos(ViewportAlign::Top)));
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('z'), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('t'), Modifiers::NONE)), Some(Command::GitAlignViewport(ViewportAlign::Top)));
-        
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('['), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('h'), Modifiers::NONE)), Some(Command::GitJumpHunk { next: false }));
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char(']'), Modifiers::NONE)), None);
-        assert_eq!(k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)), Some(Command::GitJumpHunk { next: true }));
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(
+                    KeyCode::Char('d'),
+                    Modifiers {
+                        ctrl: true,
+                        ..Modifiers::NONE
+                    }
+                )
+            ),
+            Some(Command::GitHalfPage { down: true })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('H'), Modifiers::NONE)
+            ),
+            Some(Command::GitScreenPos(ViewportAlign::Top))
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('z'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('t'), Modifiers::NONE)
+            ),
+            Some(Command::GitAlignViewport(ViewportAlign::Top))
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('['), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('h'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpHunk { next: false })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char(']'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpHunk { next: true })
+        );
     }
 }

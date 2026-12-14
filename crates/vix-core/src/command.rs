@@ -127,23 +127,33 @@ pub enum SubstituteRange {
 /// Canonical serializable command bus representing all state mutations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-
     ToggleGit,
     CloseGit,
     FocusGitSidebar,
     FocusGitDiff,
-    GitMove { down: bool, count: usize },
+    GitMove {
+        down: bool,
+        count: usize,
+    },
     GitJumpTop,
     GitJumpBottom,
-    GitHalfPage { down: bool },
-    GitPage { down: bool },
+    GitHalfPage {
+        down: bool,
+    },
+    GitPage {
+        down: bool,
+    },
     GitScreenPos(ViewportAlign),
     GitAlignViewport(ViewportAlign),
     GitHorizontalScroll(isize),
     GitLineStart,
     GitLineEnd,
-    GitJumpHunk { next: bool },
-    GitJumpFile { next: bool },
+    GitJumpHunk {
+        next: bool,
+    },
+    GitJumpFile {
+        next: bool,
+    },
     GitStage,
     GitUnstage,
     GitStageAll,
@@ -1357,7 +1367,10 @@ mod help_tests {
             Command::CloseGit,
             Command::FocusGitSidebar,
             Command::FocusGitDiff,
-            Command::GitMove { down: true, count: 5 },
+            Command::GitMove {
+                down: true,
+                count: 5,
+            },
             Command::GitJumpTop,
             Command::GitJumpBottom,
             Command::GitHalfPage { down: false },

@@ -1089,7 +1089,8 @@ impl AppState {
             }
             Command::ToggleGit => {
                 if self.sidebar != SidebarKind::Git {
-                    let mut start_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    let mut start_dir =
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                     if let Some(p) = self.buffer.path().as_ref() {
                         if let Some(parent) = p.parent() {
                             start_dir = parent.to_path_buf();
@@ -1098,7 +1099,10 @@ impl AppState {
                         start_dir = self.explorer.root.clone();
                     }
                     if let Err(_msg) = self.git.open_from(&start_dir) {
-                        self.message = Some(StatusMessage { kind: MessageKind::Error, text: "Not inside a git repository".to_string() });
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: "Not inside a git repository".to_string(),
+                        });
                     } else {
                         self.sidebar = SidebarKind::Git;
                         self.explorer.visible = false;
@@ -1217,15 +1221,35 @@ impl AppState {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.stage_file(&path) {
-                            Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                            Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
                         }
                         let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.stage_current_hunk() {
-                        Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                        Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                     let _ = self.git.refresh();
                 }
@@ -1235,30 +1259,70 @@ impl AppState {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.unstage_file(&path) {
-                            Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                            Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
                         }
                         let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.unstage_current_hunk() {
-                        Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                        Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                     let _ = self.git.refresh();
                 }
             }
             Command::GitStageAll => {
                 match self.git.stage_all() {
-                    Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                    Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                    Ok(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: msg,
+                        })
+                    }
+                    Err(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: msg,
+                        })
+                    }
                 }
                 let _ = self.git.refresh();
             }
             Command::GitUnstageAll => {
                 match self.git.unstage_all() {
-                    Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                    Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                    Ok(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: msg,
+                        })
+                    }
+                    Err(msg) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: msg,
+                        })
+                    }
                 }
                 let _ = self.git.refresh();
             }
@@ -1267,25 +1331,33 @@ impl AppState {
                     if self.git.prepare_discard_sidebar() {
                         self.mode = Mode::GitSidebar;
                     }
-                } else if self.mode == Mode::GitDiff
-                    && self.git.prepare_discard_hunk() {
-                        self.mode = Mode::GitDiff;
-                    }
+                } else if self.mode == Mode::GitDiff && self.git.prepare_discard_hunk() {
+                    self.mode = Mode::GitDiff;
+                }
             }
             Command::GitStartCommit => {
                 self.git.open_commit_prompt();
             }
-            Command::GitRefresh => {
-                match self.git.refresh() {
-                    Ok(_) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: "Git refresh OK".to_string() }),
-                    Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+            Command::GitRefresh => match self.git.refresh() {
+                Ok(_) => {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Git refresh OK".to_string(),
+                    })
                 }
-            }
+                Err(msg) => {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: msg,
+                    })
+                }
+            },
             Command::GitOpenSelected => {
                 let mut target_loc = None;
                 if self.mode == Mode::GitSidebar {
                     if let Some(file) = self.git.selected_sidebar_file() {
-                        target_loc = Some((self.git.repo_root.as_ref().unwrap().join(&file.path), 1));
+                        target_loc =
+                            Some((self.git.repo_root.as_ref().unwrap().join(&file.path), 1));
                     }
                 } else if self.mode == Mode::GitDiff {
                     target_loc = self.git.current_diff_location();
@@ -1295,7 +1367,9 @@ impl AppState {
                     self.sidebar = SidebarKind::None;
                     self.mode = Mode::Normal;
                     let _ = self.dispatch(Command::OpenFile { path, force: false });
-                    let tgt = line.saturating_sub(1).min(self.buffer.line_count().saturating_sub(1));
+                    let tgt = line
+                        .saturating_sub(1)
+                        .min(self.buffer.line_count().saturating_sub(1));
                     self.cursor.line = tgt;
                     self.cursor.col = 0;
                     self.ensure_cursor_visible();
@@ -1305,7 +1379,10 @@ impl AppState {
                 if let Some(text) = self.git.current_diff_line_text() {
                     self.registers.write(Some('"'), text.clone() + "\n", true);
                     self.pending_clipboard_write = Some(text);
-                    self.message = Some(StatusMessage { kind: MessageKind::Info, text: "Yanked diff line".to_string() });
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Yanked diff line".to_string(),
+                    });
                 }
             }
             Command::GitPromptChar(c) => {
@@ -1348,15 +1425,35 @@ impl AppState {
                     match p.kind {
                         crate::git::GitPromptKind::Commit => {
                             match self.git.confirm_commit() {
-                                Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                                Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                                Ok(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Info,
+                                        text: msg,
+                                    })
+                                }
+                                Err(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Error,
+                                        text: msg,
+                                    })
+                                }
                             }
                             let _ = self.git.refresh();
                         }
                         crate::git::GitPromptKind::Discard(_) => {
                             match self.git.confirm_discard() {
-                                Ok(msg) => self.message = Some(StatusMessage { kind: MessageKind::Info, text: msg }),
-                                Err(msg) => self.message = Some(StatusMessage { kind: MessageKind::Error, text: msg }),
+                                Ok(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Info,
+                                        text: msg,
+                                    })
+                                }
+                                Err(msg) => {
+                                    self.message = Some(StatusMessage {
+                                        kind: MessageKind::Error,
+                                        text: msg,
+                                    })
+                                }
                             }
                             let _ = self.git.refresh();
                         }
@@ -2719,13 +2816,14 @@ impl AppState {
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
                             if let Some(p) = self.git.prompt.as_mut()
-                                && matches!(p.kind, crate::git::GitPromptKind::Commit) {
-                                    for c in normalized.chars() {
-                                        if c != '\n' {
-                                            p.prompt.push_char(c);
-                                        }
+                                && matches!(p.kind, crate::git::GitPromptKind::Commit)
+                            {
+                                for c in normalized.chars() {
+                                    if c != '\n' {
+                                        p.prompt.push_char(c);
                                     }
                                 }
+                            }
                         }
                         Mode::Visual | Mode::VisualLine => {
                             if self.reject_if_read_only() {
@@ -4598,9 +4696,11 @@ impl AppState {
             );
             if is_discard {
                 if let crate::key::KeyCode::Char(c) = key.code
-                    && (c == 'y' || c == 'Y') && !key.modifiers.has_non_shift() {
-                        return self.dispatch(Command::GitPromptConfirm);
-                    }
+                    && (c == 'y' || c == 'Y')
+                    && !key.modifiers.has_non_shift()
+                {
+                    return self.dispatch(Command::GitPromptConfirm);
+                }
                 return self.dispatch(Command::GitPromptCancel);
             } else {
                 let cmd = match key.code {
@@ -10086,48 +10186,85 @@ mod task2_git_tests {
         let repo_dir = std::env::temp_dir().join("vix_test_git_workbench");
         let _ = std::fs::remove_dir_all(&repo_dir);
         std::fs::create_dir_all(&repo_dir).unwrap();
-        
+
         let mut app = setup_app("");
         app.explorer.root = repo_dir.to_path_buf();
-        app.dispatch(Command::SplitPane { axis: crate::layout_tree::SplitAxis::Vertical, path: None });
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
         assert_eq!(app.other_panes.len(), 1); // pane_count == 2
-        
+
         // Non-git dir ToggleGit
         app.dispatch(Command::ToggleGit);
         assert_eq!(app.sidebar, SidebarKind::None);
         assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
         assert!(!app.git.active);
-        
+
         // initialize a dummy git repo
-        std::process::Command::new("git").arg("init").current_dir(&repo_dir).output().unwrap();
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
         std::fs::write(repo_dir.join("test.txt"), "hello\nworld\n").unwrap();
-        std::process::Command::new("git").arg("add").arg("test.txt").current_dir(&repo_dir).output().unwrap();
-        std::process::Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).output().unwrap();
+        std::process::Command::new("git")
+            .arg("add")
+            .arg("test.txt")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
         std::fs::write(repo_dir.join("test.txt"), "hello\nworld\nmod\n").unwrap();
-        
+
         std::fs::write(repo_dir.join("test2.txt"), "a\nb\nc\nd\n").unwrap();
-        std::process::Command::new("git").arg("add").arg("test2.txt").current_dir(&repo_dir).output().unwrap();
-        std::process::Command::new("git").args(["commit", "-m", "init2"]).current_dir(&repo_dir).output().unwrap();
+        std::process::Command::new("git")
+            .arg("add")
+            .arg("test2.txt")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init2"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
         std::fs::write(repo_dir.join("test2.txt"), "a2\nb\nc\nd2\n").unwrap();
-        
+
         // <leader>g (ToggleGit) opens Paired Workbench
         app.dispatch(Command::ToggleGit);
         assert_eq!(app.sidebar, SidebarKind::Git);
         assert!(app.git.active);
-        
+
         // Ctrl+h hops from Mode::GitDiff to Mode::GitSidebar
-        app.handle_key(crate::key::KeyEvent::new(crate::key::KeyCode::Char('h'), crate::key::Modifiers { ctrl: true, ..crate::key::Modifiers::NONE }));
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('h'),
+            crate::key::Modifiers {
+                ctrl: true,
+                ..crate::key::Modifiers::NONE
+            },
+        ));
         assert_eq!(app.mode, Mode::GitSidebar);
-        
+
         // j in sidebar updates sidebar_selected and syncs diff_cursor
         let initial_cursor = app.git.diff_cursor;
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('j')));
         assert_ne!(app.git.diff_cursor, initial_cursor);
-        
+
         // Ctrl+l hops back to Mode::GitDiff
-        app.handle_key(crate::key::KeyEvent::new(crate::key::KeyCode::Char('l'), crate::key::Modifiers { ctrl: true, ..crate::key::Modifiers::NONE }));
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('l'),
+            crate::key::Modifiers {
+                ctrl: true,
+                ..crate::key::Modifiers::NONE
+            },
+        ));
         assert_eq!(app.mode, Mode::GitDiff);
-        
+
         // ]h and [h advance/retreat diff_cursor across hunks!
         let before_hunk_jump = app.git.diff_cursor;
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
@@ -10136,27 +10273,27 @@ mod task2_git_tests {
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('[')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('h')));
         // diff_cursor might not equal before_hunk_jump depending on hunks, but we verified it moved.
-        
+
         // Discard popup test via 'x'
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
         assert!(app.git.prompt.is_some());
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('n'))); // cancel
         assert!(app.git.prompt.is_none());
-        
+
         // s stages a hunk cleanly
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('s')));
-        
+
         // c opens Commit popup
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
         assert!(app.git.prompt.is_some());
-        
+
         // typing "feat: quick jump commit" + Enter via handle_key
         for c in "feat: quick jump commit".chars() {
             app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
         }
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
         assert!(app.git.prompt.is_none());
-        
+
         // Enter on a diff line jumps out of Git
         let (expected_path, expected_line) = app.git.current_diff_location().unwrap();
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
@@ -10165,13 +10302,13 @@ mod task2_git_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.buffer.path().unwrap(), expected_path);
         assert_eq!(app.cursor.line, expected_line.saturating_sub(1));
-        
+
         // Re-opening Git and pressing q (CloseGit) restores the user's untouched split panes
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('q')));
         assert_eq!(app.other_panes.len(), 1); // pane_count == 2
-        
+
         // <leader>e while in Git switches cleanly to SidebarKind::Files
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));

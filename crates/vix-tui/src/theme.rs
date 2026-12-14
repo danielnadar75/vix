@@ -27,6 +27,12 @@ pub struct Theme {
     pub syntax_heading: Color,
     pub syntax_code: Color,
     pub syntax_link: Color,
+    pub diff_add_fg: Color,
+    pub diff_add_bg: Color,
+    pub diff_del_fg: Color,
+    pub diff_del_bg: Color,
+    pub diff_hunk_fg: Color,
+    pub diff_header_bg: Color,
 }
 
 impl Default for Theme {
@@ -56,6 +62,12 @@ impl Default for Theme {
             syntax_heading: Color::Rgb(122, 162, 247),
             syntax_code: Color::Rgb(158, 206, 106),
             syntax_link: Color::Rgb(125, 207, 255),
+            diff_add_fg: Color::Rgb(158, 206, 106),
+            diff_add_bg: Color::Rgb(25, 50, 35),
+            diff_del_fg: Color::Rgb(247, 118, 142),
+            diff_del_bg: Color::Rgb(55, 25, 30),
+            diff_hunk_fg: Color::Rgb(122, 162, 247),
+            diff_header_bg: Color::Rgb(40, 52, 87),
         }
     }
 }
@@ -98,6 +110,12 @@ impl Theme {
             syntax_heading: Color::Rgb(137, 180, 250),     // Blue
             syntax_code: Color::Rgb(166, 227, 161),        // Green
             syntax_link: Color::Rgb(245, 224, 220),        // Rosewater
+            diff_add_fg: Color::Rgb(166, 227, 161),
+            diff_add_bg: Color::Rgb(25, 50, 35),
+            diff_del_fg: Color::Rgb(243, 139, 168),
+            diff_del_bg: Color::Rgb(55, 25, 30),
+            diff_hunk_fg: Color::Rgb(137, 180, 250),
+            diff_header_bg: Color::Rgb(69, 71, 90),
         }
     }
 
@@ -127,6 +145,12 @@ impl Theme {
             syntax_heading: Color::Rgb(30, 102, 245), // Blue
             syntax_code: Color::Rgb(64, 160, 43), // Green
             syntax_link: Color::Rgb(220, 138, 120), // Rosewater
+            diff_add_fg: Color::Rgb(64, 160, 43),
+            diff_add_bg: Color::Rgb(218, 240, 224),
+            diff_del_fg: Color::Rgb(210, 15, 57),
+            diff_del_bg: Color::Rgb(248, 220, 224),
+            diff_hunk_fg: Color::Rgb(30, 102, 245),
+            diff_header_bg: Color::Rgb(204, 208, 218),
         }
     }
 
@@ -156,6 +180,12 @@ impl Theme {
             syntax_heading: Color::Rgb(122, 162, 247),     // Blue
             syntax_code: Color::Rgb(158, 206, 106),        // Green
             syntax_link: Color::Rgb(115, 218, 202),        // Teal
+            diff_add_fg: Color::Rgb(158, 206, 106),
+            diff_add_bg: Color::Rgb(25, 50, 35),
+            diff_del_fg: Color::Rgb(219, 75, 75),
+            diff_del_bg: Color::Rgb(55, 25, 30),
+            diff_hunk_fg: Color::Rgb(122, 162, 247),
+            diff_header_bg: Color::Rgb(40, 52, 87),
         }
     }
 
@@ -185,6 +215,12 @@ impl Theme {
             syntax_heading: Color::Rgb(250, 189, 47),      // bright yellow
             syntax_code: Color::Rgb(184, 187, 38),         // bright green
             syntax_link: Color::Rgb(131, 165, 152),        // bright blue
+            diff_add_fg: Color::Rgb(184, 187, 38),
+            diff_add_bg: Color::Rgb(25, 50, 35),
+            diff_del_fg: Color::Rgb(204, 36, 29),
+            diff_del_bg: Color::Rgb(55, 25, 30),
+            diff_hunk_fg: Color::Rgb(131, 165, 152),
+            diff_header_bg: Color::Rgb(80, 73, 69),
         }
     }
     pub fn border_style(&self, mode: Mode) -> Style {
@@ -213,7 +249,9 @@ impl Theme {
                 Style::default().bg(self.command_accent).fg(self.pill_fg)
             }
             Mode::Explorer => Style::default().bg(self.syntax_property).fg(self.pill_fg),
-            Mode::GitSidebar | Mode::GitDiff => Style::default().bg(self.syntax_property).fg(self.pill_fg),
+            Mode::GitSidebar | Mode::GitDiff => {
+                Style::default().bg(self.syntax_property).fg(self.pill_fg)
+            }
         }
     }
 

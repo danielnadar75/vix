@@ -10,7 +10,8 @@ use vix_core::{AppState, MessageKind, Mode};
 
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
-    let areas = compute_workspace_areas_with_explorer(area, state.explorer.visible);
+    let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
+    let areas = compute_workspace_areas_with_explorer(area, sidebar_visible);
     let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,
@@ -19,70 +20,240 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     });
     let multi_pane = pane_rects.len() > 1;
 
-    for (pane_id, lr) in pane_rects {
-        let Some(view) = state.pane_view(pane_id) else {
-            continue;
-        };
-        let pane_rect = Rect::new(lr.x, lr.y, lr.width, lr.height);
-        if pane_rect.width == 0 || pane_rect.height == 0 {
-            continue;
-        }
-
-        let inner = compute_pane_layout(pane_rect, view.buffer.line_count());
-        let border_style = if view.is_active {
-            theme.border_style(state.mode)
+    if state.git.active {
+        let diff_rect = areas.workspace;
+        let border_style = if state.mode == Mode::GitDiff {
+            theme.border_style(Mode::GitDiff)
         } else {
             Style::default().fg(theme.gutter_fg)
         };
-
-        let mut block = Block::default()
+        let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(border_style);
+            .border_style(border_style)
+            .title(format!(
+                " Continuous Diff ({} files, +{} -{}) ",
+                state.git.diff_files.len(),
+                state.git.total_additions,
+                state.git.total_deletions
+            ));
 
-        if multi_pane {
-            let title = format!(
-                " {}{} ",
-                view.buffer.display_name(),
-                if view.is_dirty { " [+]" } else { "" }
-            );
-            block = block.title(title);
+        frame.render_widget(block.clone(), diff_rect);
+
+        let inner = block.inner(diff_rect);
+        if state.git.diff_rows.is_empty() {
+            let msg = "Working tree clean — nothing to diff";
+            if inner.width >= msg.len() as u16 && inner.height >= 1 {
+                let r = ratatui::layout::Rect::new(
+                    inner.x + (inner.width - msg.len() as u16) / 2,
+                    inner.y + inner.height / 2,
+                    msg.len() as u16,
+                    1,
+                );
+                frame.render_widget(Paragraph::new(msg), r);
+            }
+        } else {
+            let start = state.git.diff_scroll;
+            let end = (start + inner.height as usize).min(state.git.diff_rows.len());
+            for i in 0..(end - start) {
+                let actual_idx = start + i;
+                let row = &state.git.diff_rows[actual_idx];
+                let is_cursor = actual_idx == state.git.diff_cursor;
+                let y = inner.y + i as u16;
+                let row_rect = ratatui::layout::Rect::new(inner.x, y, inner.width, 1);
+
+                let mut style = Style::default();
+                if is_cursor {
+                    style = style.bg(theme.selection_bg);
+                }
+
+                use vix_core::{DiffDisplayRowKind, DiffLineKind, GitSection};
+                match &row.kind {
+                    DiffDisplayRowKind::FileHeader { file_idx } => {
+                        let f_info = &state.git.diff_files[*file_idx];
+                        let adds = f_info.additions;
+                        let dels = f_info.deletions;
+                        let st = match f_info.section {
+                            GitSection::Staged => "Staged",
+                            GitSection::Unstaged => "Unstaged",
+                            GitSection::Untracked => "Untracked",
+                        };
+                        let title = format!(" ━━ {} (+{} -{}) [{}] ", row.path, adds, dels, st);
+                        let fill =
+                            "━"
+                                .repeat(inner.width.saturating_sub(title.chars().count() as u16)
+                                    as usize);
+                        let full = format!("{}{}", title, fill);
+
+                        let max_w = inner.width as usize;
+                        let display_full = if full.chars().count() > max_w {
+                            full.chars().take(max_w).collect::<String>()
+                        } else {
+                            full
+                        };
+                        frame.render_widget(
+                            Paragraph::new(display_full)
+                                .style(style.fg(theme.normal_accent).add_modifier(Modifier::BOLD)),
+                            row_rect,
+                        );
+                    }
+                    DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => {
+                        let txt = state.git.diff_files[*file_idx].hunks[*hunk_idx]
+                            .header
+                            .trim_end();
+                        let max_w = inner.width as usize;
+                        let display_txt = if txt.chars().count() > max_w {
+                            txt.chars().take(max_w).collect::<String>()
+                        } else {
+                            txt.to_string()
+                        };
+                        frame.render_widget(
+                            Paragraph::new(display_txt).style(style.fg(theme.diff_hunk_fg)),
+                            row_rect,
+                        );
+                    }
+                    DiffDisplayRowKind::Line {
+                        file_idx,
+                        hunk_idx,
+                        line_idx,
+                    } => {
+                        let old_s = row.old_line.map(|n| n.to_string()).unwrap_or_default();
+                        let new_s = row.new_line.map(|n| n.to_string()).unwrap_or_default();
+
+                        let line_info =
+                            &state.git.diff_files[*file_idx].hunks[*hunk_idx].lines[*line_idx];
+                        let sign = match line_info.kind {
+                            DiffLineKind::Added => "+",
+                            DiffLineKind::Removed => "-",
+                            _ => " ",
+                        };
+
+                        let gutter = format!("{:>4} {:>4} │ {}", old_s, new_s, sign);
+                        let gutter_w = gutter.chars().count() as u16;
+
+                        let text_w = inner.width.saturating_sub(gutter_w);
+                        let txt = line_info.text.trim_end();
+                        let scroll_x = state.git.diff_scroll_x;
+
+                        let display_txt = if txt.chars().count() > scroll_x {
+                            let s: String =
+                                txt.chars().skip(scroll_x).take(text_w as usize).collect();
+                            s
+                        } else {
+                            String::new()
+                        };
+
+                        let fg = match line_info.kind {
+                            DiffLineKind::Added => theme.diff_add_fg,
+                            DiffLineKind::Removed => theme.diff_del_fg,
+                            _ => theme.gutter_fg,
+                        };
+                        let bg = match line_info.kind {
+                            DiffLineKind::Added => theme.diff_add_bg,
+                            DiffLineKind::Removed => theme.diff_del_bg,
+                            _ => style.bg.unwrap_or(ratatui::style::Color::Reset),
+                        };
+
+                        let mut line_style = Style::default().fg(fg);
+                        if bg != ratatui::style::Color::Reset {
+                            line_style = line_style.bg(bg);
+                        }
+
+                        let spans = vec![
+                            Span::styled(
+                                gutter,
+                                Style::default()
+                                    .fg(theme.gutter_fg)
+                                    .bg(style.bg.unwrap_or(ratatui::style::Color::Reset)),
+                            ),
+                            Span::styled(display_txt, line_style),
+                        ];
+                        frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+                    }
+                    DiffDisplayRowKind::Blank => {
+                        frame.render_widget(Paragraph::new("").style(style), row_rect);
+                    }
+                }
+            }
         }
+    } else {
+        for (pane_id, lr) in pane_rects {
+            let Some(view) = state.pane_view(pane_id) else {
+                continue;
+            };
 
-        frame.render_widget(block, pane_rect);
+            let pane_rect = Rect::new(lr.x, lr.y, lr.width, lr.height);
+            if pane_rect.width == 0 || pane_rect.height == 0 {
+                continue;
+            }
 
-        let visual_rows = state.render_pane_visual_rows(
-            pane_id,
-            inner.text.width as usize,
-            inner.text.height as usize,
-        );
+            let inner = compute_pane_layout(pane_rect, view.buffer.line_count());
+            let border_style = if view.is_active {
+                theme.border_style(state.mode)
+            } else {
+                Style::default().fg(theme.gutter_fg)
+            };
 
-        for i in 0..inner.text.height {
-            let y = inner.text.y + i;
+            let mut block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(border_style);
 
-            if let Some(row) = visual_rows.get(i as usize) {
-                if inner.gutter.width > 0 {
-                    let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
-                    if row.is_first_row {
-                        let line_idx = row.line_idx;
-                        if state.relative_number && view.is_active {
-                            if line_idx == view.cursor.line {
+            if multi_pane {
+                let title = format!(
+                    " {}{} ",
+                    view.buffer.display_name(),
+                    if view.is_dirty { " [+]" } else { "" }
+                );
+                block = block.title(title);
+            }
+
+            frame.render_widget(block, pane_rect);
+
+            let visual_rows = state.render_pane_visual_rows(
+                pane_id,
+                inner.text.width as usize,
+                inner.text.height as usize,
+            );
+
+            for i in 0..inner.text.height {
+                let y = inner.text.y + i;
+
+                if let Some(row) = visual_rows.get(i as usize) {
+                    if inner.gutter.width > 0 {
+                        let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
+                        if row.is_first_row {
+                            let line_idx = row.line_idx;
+                            if state.relative_number && view.is_active {
+                                if line_idx == view.cursor.line {
+                                    let gutter_text = format!(
+                                        " {:>w$} │ ",
+                                        line_idx + 1,
+                                        w = inner.gutter_digits
+                                    );
+                                    frame.render_widget(
+                                        Paragraph::new(gutter_text).style(
+                                            Style::default()
+                                                .fg(theme.normal_accent)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                        gutter_rect,
+                                    );
+                                } else {
+                                    let gutter_text = format!(
+                                        " {:>w$} │ ",
+                                        line_idx.abs_diff(view.cursor.line),
+                                        w = inner.gutter_digits
+                                    );
+                                    frame.render_widget(
+                                        Paragraph::new(gutter_text)
+                                            .style(Style::default().fg(theme.gutter_fg)),
+                                        gutter_rect,
+                                    );
+                                }
+                            } else {
                                 let gutter_text =
                                     format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
-                                frame.render_widget(
-                                    Paragraph::new(gutter_text).style(
-                                        Style::default()
-                                            .fg(theme.normal_accent)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    gutter_rect,
-                                );
-                            } else {
-                                let gutter_text = format!(
-                                    " {:>w$} │ ",
-                                    line_idx.abs_diff(view.cursor.line),
-                                    w = inner.gutter_digits
-                                );
                                 frame.render_widget(
                                     Paragraph::new(gutter_text)
                                         .style(Style::default().fg(theme.gutter_fg)),
@@ -90,124 +261,122 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 );
                             }
                         } else {
-                            let gutter_text =
-                                format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
+                            let gutter_text = format!(" {:>w$} │ ", "", w = inner.gutter_digits);
                             frame.render_widget(
                                 Paragraph::new(gutter_text)
                                     .style(Style::default().fg(theme.gutter_fg)),
                                 gutter_rect,
                             );
                         }
-                    } else {
-                        let gutter_text = format!(" {:>w$} │ ", "", w = inner.gutter_digits);
+                    }
+
+                    if inner.text.width > 0 {
+                        let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
+                        let spans: Vec<Span> = row
+                            .segments
+                            .iter()
+                            .map(|seg| {
+                                let style = theme.segment_style(seg.syntax, seg.highlight);
+                                if style == Style::default() {
+                                    Span::raw(seg.text.clone())
+                                } else {
+                                    Span::styled(seg.text.clone(), style)
+                                }
+                            })
+                            .collect();
+                        frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
+                    }
+                } else {
+                    if inner.gutter.width > 0 {
+                        let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
                         frame.render_widget(
-                            Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
+                            Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)),
                             gutter_rect,
                         );
                     }
                 }
-
-                if inner.text.width > 0 {
-                    let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
-                    let spans: Vec<Span> = row
-                        .segments
-                        .iter()
-                        .map(|seg| {
-                            let style = theme.segment_style(seg.syntax, seg.highlight);
-                            if style == Style::default() {
-                                Span::raw(seg.text.clone())
-                            } else {
-                                Span::styled(seg.text.clone(), style)
-                            }
-                        })
-                        .collect();
-                    frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
-                }
-            } else {
-                if inner.gutter.width > 0 {
-                    let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
-                    frame.render_widget(
-                        Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)),
-                        gutter_rect,
-                    );
-                }
             }
-        }
 
-        if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 8 {
-            let welcome_lines = [
-                Line::from(vec![Span::styled(
-                    format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
-                    Style::default()
-                        .fg(theme.normal_accent)
-                        .add_modifier(Modifier::BOLD),
-                )]),
-                Line::from(vec![Span::styled(
-                    "A modern Vim-native editor built in Rust",
-                    Style::default().fg(theme.gutter_fg),
-                )]),
-                Line::from(vec![]),
-                Line::from(vec![
-                    Span::styled("i          ", Style::default().fg(theme.normal_accent)),
-                    Span::raw("Enter insert mode"),
-                ]),
-                Line::from(vec![
-                    Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
-                    Span::raw("Open or create a file"),
-                ]),
-                Line::from(vec![
-                    Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
-                    Span::raw("Toggle relative line numbers"),
-                ]),
-                Line::from(vec![
-                    Span::styled(":help      ", Style::default().fg(theme.normal_accent)),
-                    Span::raw("Open built-in help"),
-                ]),
-                Line::from(vec![
-                    Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
-                    Span::raw("Quit vix"),
-                ]),
-            ];
-            let w = 40u16.min(inner.text.width);
-            let h = (welcome_lines.len() as u16).min(inner.text.height);
-            let start_x = inner.text.x + (inner.text.width.saturating_sub(w)) / 2;
-            let start_y = inner.text.y + (inner.text.height.saturating_sub(h)) / 2;
-            let welcome_rect = Rect::new(start_x, start_y, w, h);
+            if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 8 {
+                let welcome_lines = [
+                    Line::from(vec![Span::styled(
+                        format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
+                        Style::default()
+                            .fg(theme.normal_accent)
+                            .add_modifier(Modifier::BOLD),
+                    )]),
+                    Line::from(vec![Span::styled(
+                        "A modern Vim-native editor built in Rust",
+                        Style::default().fg(theme.gutter_fg),
+                    )]),
+                    Line::from(vec![]),
+                    Line::from(vec![
+                        Span::styled("i          ", Style::default().fg(theme.normal_accent)),
+                        Span::raw("Enter insert mode"),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
+                        Span::raw("Open or create a file"),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
+                        Span::raw("Toggle relative line numbers"),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(":help      ", Style::default().fg(theme.normal_accent)),
+                        Span::raw("Open built-in help"),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
+                        Span::raw("Quit vix"),
+                    ]),
+                ];
+                let w = 40u16.min(inner.text.width);
+                let h = (welcome_lines.len() as u16).min(inner.text.height);
+                let start_x = inner.text.x + (inner.text.width.saturating_sub(w)) / 2;
+                let start_y = inner.text.y + (inner.text.height.saturating_sub(h)) / 2;
+                let welcome_rect = Rect::new(start_x, start_y, w, h);
 
-            frame.render_widget(
-                Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
-                Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1),
-            );
-            frame.render_widget(
-                Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
-                Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1),
-            );
+                frame.render_widget(
+                    Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
+                    Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1),
+                );
+                frame.render_widget(
+                    Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
+                    Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1),
+                );
 
-            let hints = vec![
-                welcome_lines[3].clone(),
-                welcome_lines[4].clone(),
-                welcome_lines[5].clone(),
-                welcome_lines[6].clone(),
-                welcome_lines[7].clone(),
-            ];
-            let hint_rect = Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 5);
-            frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
-        }
+                let hints = vec![
+                    welcome_lines[3].clone(),
+                    welcome_lines[4].clone(),
+                    welcome_lines[5].clone(),
+                    welcome_lines[6].clone(),
+                    welcome_lines[7].clone(),
+                ];
+                let hint_rect =
+                    Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 5);
+                frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
+            }
 
-        #[allow(clippy::collapsible_if)]
-        if view.is_active
-            && matches!(
-                state.mode,
-                Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
-            )
-        {
-            if let Some((cx, cy)) = state.pane_cursor_screen_pos(
-                pane_id,
-                inner.text.width as usize,
-                inner.text.height as usize,
-            ) {
-                if cx < inner.text.width && cy < inner.text.height {
-                    frame.set_cursor_position((inner.text.x + cx, inner.text.y + cy));
+            #[allow(clippy::collapsible_if)]
+            if view.is_active
+                && matches!(
+                    state.mode,
+                    Mode::Normal
+                        | Mode::Insert
+                        | Mode::Visual
+                        | Mode::VisualLine
+                        | Mode::VisualBlock
+                )
+            {
+                if let Some((cx, cy)) = state.pane_cursor_screen_pos(
+                    pane_id,
+                    inner.text.width as usize,
+                    inner.text.height as usize,
+                ) {
+                    if cx < inner.text.width && cy < inner.text.height {
+                        frame.set_cursor_position((inner.text.x + cx, inner.text.y + cy));
+                    }
                 }
             }
         }
@@ -216,95 +385,222 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     // Render Explorer
     if let Some(exp_rect) = areas.explorer {
         if exp_rect.width >= 4 && exp_rect.height >= 3 {
-            let border_style = if state.mode == Mode::Explorer {
-                theme.border_style(Mode::Explorer)
-            } else {
-                Style::default().fg(theme.gutter_fg)
-            };
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(border_style)
-                .title(" Files ");
-            frame.render_widget(block, exp_rect);
+            if state.sidebar == vix_core::SidebarKind::Git {
+                let border_style = if state.mode == Mode::GitSidebar {
+                    theme.border_style(Mode::GitSidebar)
+                } else {
+                    Style::default().fg(theme.gutter_fg)
+                };
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(border_style)
+                    .title(format!(" Git ({}) ", state.git.branch));
+                frame.render_widget(block, exp_rect);
 
-            let inner_rect = Rect::new(
-                exp_rect.x + 1,
-                exp_rect.y + 1,
-                exp_rect.width.saturating_sub(2),
-                exp_rect.height.saturating_sub(2),
-            );
-
-            let mut lines = Vec::new();
-            let start = state.explorer.scroll_top;
-            let end = (start + inner_rect.height as usize).min(state.explorer.entries.len());
-
-            for (i, entry) in state.explorer.entries[start..end].iter().enumerate() {
-                let actual_idx = start + i;
-                let is_selected = actual_idx == state.explorer.selected;
-
-                let mut style = Style::default();
-                if is_selected {
-                    style = style.bg(theme.selection_bg);
-                    if state.mode == Mode::Explorer {
-                        style = style.add_modifier(Modifier::BOLD);
-                    }
-                }
-
-                let indent = " ".repeat(entry.depth * 2);
-                let icon = crate::icons::entry_icon(
-                    entry.is_dir,
-                    entry.expanded,
-                    &entry.name,
-                    &state.icon_style,
-                    theme,
+                let inner_rect = ratatui::layout::Rect::new(
+                    exp_rect.x + 1,
+                    exp_rect.y + 1,
+                    exp_rect.width.saturating_sub(2),
+                    exp_rect.height.saturating_sub(2),
                 );
 
-                let name_style = if entry.is_dir {
-                    Style::default().fg(theme.normal_accent)
-                } else {
-                    Style::default()
-                };
+                let start = state.git.sidebar_scroll;
+                let end = (start + inner_rect.height as usize).min(state.git.sidebar_items.len());
+                let mut lines = Vec::new();
 
-                let prefix_str = format!("{}{}", indent, icon.glyph);
-                let prefix_len = unicode_width::UnicodeWidthStr::width(prefix_str.as_str());
+                for i in 0..(end - start) {
+                    let actual_idx = start + i;
+                    let item = &state.git.sidebar_items[actual_idx];
+                    let is_selected = actual_idx == state.git.sidebar_selected;
 
-                let mut spans = Vec::new();
-                spans.push(Span::styled(indent, style));
-                spans.push(Span::styled(
-                    icon.glyph.to_string(),
-                    style.patch(Style::default().fg(icon.color)),
-                ));
-
-                let max_len = inner_rect.width as usize;
-                if max_len > prefix_len {
-                    let max_name_width = max_len - prefix_len;
-                    let name_width = unicode_width::UnicodeWidthStr::width(entry.name.as_str());
-
-                    let display_name = if name_width > max_name_width {
-                        let mut truncated = String::new();
-                        let mut cur_w = 0;
-                        for c in entry.name.chars() {
-                            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                            if cur_w + w > max_name_width.saturating_sub(1) {
-                                break;
-                            }
-                            cur_w += w;
-                            truncated.push(c);
+                    let mut style = Style::default();
+                    if is_selected {
+                        style = style.bg(theme.selection_bg);
+                        if state.mode == Mode::GitSidebar {
+                            style = style.add_modifier(Modifier::BOLD);
                         }
-                        truncated.push('…');
-                        truncated
+                    }
+
+                    use vix_core::GitSidebarItem;
+                    match item {
+                        GitSidebarItem::Header {
+                            title,
+                            count,
+                            section: _,
+                        } => {
+                            let text = format!(" {} ({})", title, count);
+                            let max_w = inner_rect.width as usize;
+                            let disp = if text.chars().count() > max_w {
+                                text.chars().take(max_w).collect::<String>()
+                            } else {
+                                text
+                            };
+                            lines.push(Line::from(vec![Span::styled(
+                                disp,
+                                style.fg(theme.normal_accent).add_modifier(Modifier::BOLD),
+                            )]));
+                        }
+                        GitSidebarItem::File(f) => {
+                            let st_char = f.status_char.to_string();
+                            let st_color = match f.status_char {
+                                'M' => theme.command_accent, // yellow
+                                'A' => theme.diff_add_fg,    // green
+                                'D' => theme.diff_del_fg,    // red
+                                '?' => theme.syntax_type,    // cyan/teal
+                                'R' => theme.normal_accent,  // blue
+                                _ => theme.gutter_fg,
+                            };
+
+                            let name = std::path::Path::new(&f.path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let icon = crate::icons::entry_icon(
+                                false,
+                                false,
+                                &name,
+                                &state.icon_style,
+                                theme,
+                            );
+
+                            let mut spans = vec![
+                                Span::styled("  ", style),
+                                Span::styled(
+                                    st_char.to_string(),
+                                    style.patch(Style::default().fg(st_color)),
+                                ),
+                                Span::styled(" ", style),
+                                Span::styled(
+                                    icon.glyph.to_string(),
+                                    style.patch(Style::default().fg(icon.color)),
+                                ),
+                                Span::styled(" ", style),
+                            ];
+
+                            let prefix_len =
+                                2 + 1 + 1 + unicode_width::UnicodeWidthStr::width(icon.glyph) + 1;
+                            let max_len = inner_rect.width as usize;
+                            if max_len > prefix_len {
+                                let max_name_width = max_len - prefix_len;
+                                let name_width =
+                                    unicode_width::UnicodeWidthStr::width(name.as_str());
+                                let display_name = if name_width > max_name_width {
+                                    let mut truncated = String::new();
+                                    let mut cur_w = 0;
+                                    for c in name.chars() {
+                                        let w =
+                                            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                                        if cur_w + w > max_name_width.saturating_sub(1) {
+                                            break;
+                                        }
+                                        cur_w += w;
+                                        truncated.push(c);
+                                    }
+                                    truncated.push('…');
+                                    truncated
+                                } else {
+                                    let padding = " ".repeat(max_name_width - name_width);
+                                    format!("{}{}", name, padding)
+                                };
+                                spans.push(Span::styled(display_name, style));
+                            }
+                            lines.push(Line::from(spans));
+                        }
+                    }
+                }
+                frame.render_widget(Paragraph::new(lines), inner_rect);
+            } else {
+                let border_style = if state.mode == Mode::Explorer {
+                    theme.border_style(Mode::Explorer)
+                } else {
+                    Style::default().fg(theme.gutter_fg)
+                };
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(border_style)
+                    .title(" Files ");
+                frame.render_widget(block, exp_rect);
+
+                let inner_rect = Rect::new(
+                    exp_rect.x + 1,
+                    exp_rect.y + 1,
+                    exp_rect.width.saturating_sub(2),
+                    exp_rect.height.saturating_sub(2),
+                );
+
+                let mut lines = Vec::new();
+                let start = state.explorer.scroll_top;
+                let end = (start + inner_rect.height as usize).min(state.explorer.entries.len());
+
+                for (i, entry) in state.explorer.entries[start..end].iter().enumerate() {
+                    let actual_idx = start + i;
+                    let is_selected = actual_idx == state.explorer.selected;
+
+                    let mut style = Style::default();
+                    if is_selected {
+                        style = style.bg(theme.selection_bg);
+                        if state.mode == Mode::Explorer {
+                            style = style.add_modifier(Modifier::BOLD);
+                        }
+                    }
+
+                    let indent = " ".repeat(entry.depth * 2);
+                    let icon = crate::icons::entry_icon(
+                        entry.is_dir,
+                        entry.expanded,
+                        &entry.name,
+                        &state.icon_style,
+                        theme,
+                    );
+
+                    let name_style = if entry.is_dir {
+                        Style::default().fg(theme.normal_accent)
                     } else {
-                        let padding = " ".repeat(max_name_width - name_width);
-                        format!("{}{}", entry.name, padding)
+                        Style::default()
                     };
 
-                    spans.push(Span::styled(display_name, style.patch(name_style)));
-                }
+                    let prefix_str = format!("{}{}", indent, icon.glyph);
+                    let prefix_len = unicode_width::UnicodeWidthStr::width(prefix_str.as_str());
 
-                lines.push(Line::from(spans));
+                    let mut spans = Vec::new();
+                    spans.push(Span::styled(indent, style));
+                    spans.push(Span::styled(
+                        icon.glyph.to_string(),
+                        style.patch(Style::default().fg(icon.color)),
+                    ));
+
+                    let max_len = inner_rect.width as usize;
+                    if max_len > prefix_len {
+                        let max_name_width = max_len - prefix_len;
+                        let name_width = unicode_width::UnicodeWidthStr::width(entry.name.as_str());
+
+                        let display_name = if name_width > max_name_width {
+                            let mut truncated = String::new();
+                            let mut cur_w = 0;
+                            for c in entry.name.chars() {
+                                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                                if cur_w + w > max_name_width.saturating_sub(1) {
+                                    break;
+                                }
+                                cur_w += w;
+                                truncated.push(c);
+                            }
+                            truncated.push('…');
+                            truncated
+                        } else {
+                            let padding = " ".repeat(max_name_width - name_width);
+                            format!("{}{}", entry.name, padding)
+                        };
+
+                        spans.push(Span::styled(display_name, style.patch(name_style)));
+                    }
+
+                    lines.push(Line::from(spans));
+                }
+                frame.render_widget(Paragraph::new(lines), inner_rect);
             }
-            frame.render_widget(Paragraph::new(lines), inner_rect);
         }
     }
 
@@ -370,6 +666,104 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Paragraph::new(right_line).alignment(Alignment::Right),
             areas.status,
         );
+    }
+
+    if let Some(ref prompt) = state.git.prompt {
+        if (state.mode == Mode::GitSidebar || state.mode == Mode::GitDiff)
+            && area.width >= 10
+            && area.height >= 5
+        {
+            use vix_core::GitPromptKind;
+            let popup_width = 60u16.min(area.width.saturating_sub(4));
+            let popup_height = 5u16;
+            let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+            let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+            let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+            let inner_rect = Rect::new(
+                popup_rect.x + 1,
+                popup_rect.y + 1,
+                popup_rect.width.saturating_sub(2),
+                popup_rect.height.saturating_sub(2),
+            );
+
+            frame.render_widget(ratatui::widgets::Clear, popup_rect);
+
+            match &prompt.kind {
+                GitPromptKind::Commit => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(state.mode))
+                        .title(" Git Commit ");
+                    frame.render_widget(block, popup_rect);
+
+                    let input = prompt.prompt.input();
+                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
+
+                    let max_w = inner_rect.width as usize;
+                    let display_input = if input.chars().count() > max_w {
+                        input.chars().take(max_w).collect::<String>()
+                    } else {
+                        input.to_string()
+                    };
+
+                    frame.render_widget(
+                        Paragraph::new(display_input),
+                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new("Enter: commit  Esc: cancel")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                    );
+                    frame.set_cursor_position(ratatui::layout::Position {
+                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                        y: inner_rect.y,
+                    });
+                }
+                GitPromptKind::Discard(target) => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(theme.error_fg))
+                        .title(" Confirm Discard ");
+                    frame.render_widget(block, popup_rect);
+
+                    use vix_core::GitDiscardTarget;
+                    let desc = match target {
+                        GitDiscardTarget::File { path, section: _ } => path.to_string(),
+                        GitDiscardTarget::Hunk {
+                            path,
+                            hunk_header,
+                            patch: _,
+                        } => format!("{}: {}", path, hunk_header),
+                    };
+
+                    let msg = format!("Discard changes in {}?", desc);
+                    let max_w = inner_rect.width as usize;
+                    let display_msg = if msg.chars().count() > max_w {
+                        let mut tr = msg
+                            .chars()
+                            .take(max_w.saturating_sub(1))
+                            .collect::<String>();
+                        tr.push('…');
+                        tr
+                    } else {
+                        msg
+                    };
+
+                    frame.render_widget(
+                        Paragraph::new(display_msg),
+                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new("y: discard  n/Esc: cancel")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                    );
+                }
+            }
+        }
     }
 
     if let Some(ref prompt) = state.explorer.prompt {
@@ -533,6 +927,26 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
             }
+            Mode::GitSidebar | Mode::GitDiff => {
+                if let Some(msg) = &state.message {
+                    let style = match msg.kind {
+                        MessageKind::Error => Style::default().fg(theme.error_fg),
+                        MessageKind::Info => Style::default(),
+                    };
+                    frame.render_widget(
+                        Paragraph::new(msg.text.as_str()).style(style),
+                        areas.command,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new(
+                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit Enter:edit q:close)",
+                        )
+                        .style(Style::default().fg(theme.gutter_fg)),
+                        areas.command,
+                    );
+                }
+            }
             Mode::Normal | Mode::Insert => {
                 if let Some(msg) = &state.message {
                     let style = match msg.kind {
@@ -546,7 +960,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
             Mode::Picker => {}
-            Mode::GitSidebar | Mode::GitDiff => {}
         }
     }
 
@@ -1902,5 +2315,228 @@ mod tests {
             cy, 1,
             "Cursor should be on the first text row (y=1 due to border)"
         );
+    }
+
+    #[test]
+    fn test_git_paired_workbench_rendering() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.mode = Mode::GitSidebar;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+        state.git.branch = "main".to_string();
+
+        use vix_core::{
+            DiffDisplayRow, DiffDisplayRowKind, DiffLineKind, GitDiffFile, GitDiffLine,
+            GitFileEntry, GitHunk, GitSection, GitSidebarItem,
+        };
+
+        state.git.sidebar_items = vec![
+            GitSidebarItem::Header {
+                title: "Staged".to_string(),
+                count: 1,
+                section: GitSection::Staged,
+            },
+            GitSidebarItem::File(GitFileEntry {
+                path: "src/main.rs".to_string(),
+                status_char: 'M',
+                section: GitSection::Staged,
+            }),
+        ];
+
+        let diff_file = GitDiffFile {
+            path: "src/main.rs".to_string(),
+            old_path: None,
+            section: GitSection::Staged,
+            raw_header_lines: vec![],
+            additions: 1,
+            deletions: 1,
+            is_binary: false,
+            hunks: vec![GitHunk {
+                header: "@@ -1,1 +1,1 @@".to_string(),
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 1,
+                lines: vec![
+                    GitDiffLine {
+                        kind: DiffLineKind::Removed,
+                        old_line: Some(1),
+                        new_line: None,
+                        text: "-old".to_string(),
+                    },
+                    GitDiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(1),
+                        text: "+new".to_string(),
+                    },
+                ],
+            }],
+        };
+        state.git.diff_files = vec![diff_file];
+
+        state.git.diff_rows = vec![
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::FileHeader { file_idx: 0 },
+                path: "src/main.rs".to_string(),
+                section: GitSection::Staged,
+                old_line: None,
+                new_line: None,
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::HunkHeader {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                },
+                path: "src/main.rs".to_string(),
+                section: GitSection::Staged,
+                old_line: None,
+                new_line: None,
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::Line {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                    line_idx: 0,
+                },
+                path: "src/main.rs".to_string(),
+                section: GitSection::Staged,
+                old_line: Some(1),
+                new_line: None,
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::Line {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                    line_idx: 1,
+                },
+                path: "src/main.rs".to_string(),
+                section: GitSection::Staged,
+                old_line: None,
+                new_line: Some(1),
+            },
+        ];
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_sidebar_title = false;
+        let mut found_staged = false;
+        let mut found_file = false;
+        let mut found_diff_title = false;
+        let mut found_file_banner = false;
+        let mut found_hunk = false;
+        let mut found_old = false;
+        let mut found_new = false;
+
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Git (main) ") {
+                found_sidebar_title = true;
+            }
+            if row.contains(" Staged (1)") {
+                found_staged = true;
+            }
+            if row.contains("M ") && row.contains("main.rs") {
+                found_file = true;
+            }
+            if row.contains(" Continuous Diff ") {
+                found_diff_title = true;
+            }
+            if row.contains(" ━━ src/main.rs (+1 -1) [Staged] ━━") {
+                found_file_banner = true;
+            }
+            if row.contains("@@ -1,1 +1,1 @@") {
+                found_hunk = true;
+            }
+            if row.contains("   1      │ --old") {
+                found_old = true;
+            }
+            if row.contains("        1 │ ++new") {
+                found_new = true;
+            }
+        }
+
+        assert!(found_sidebar_title);
+        assert!(found_staged);
+        assert!(found_file);
+        assert!(found_diff_title);
+        assert!(found_file_banner);
+        assert!(found_hunk);
+        assert!(found_old);
+        assert!(found_new);
+    }
+
+    #[test]
+    fn test_git_popups_and_tiny_terminal() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.mode = Mode::GitSidebar;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+
+        use vix_core::prompt::PromptState;
+        use vix_core::{GitDiscardTarget, GitPrompt, GitPromptKind, GitSection};
+
+        let mut prompt = PromptState::default();
+        prompt.open("my msg");
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::Commit,
+            prompt,
+        });
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_commit = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Git Commit ") {
+                found_commit = true;
+            }
+            if row.contains("my msg") {
+                found_commit = true;
+            } // simplistic
+        }
+        assert!(found_commit);
+        assert!(cursor.is_some());
+
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::Discard(GitDiscardTarget::File {
+                path: "src/main.rs".to_string(),
+                section: GitSection::Staged,
+            }),
+            prompt: PromptState::default(),
+        });
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_discard = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Confirm Discard ") {
+                found_discard = true;
+            }
+        }
+        assert!(found_discard);
+
+        // Tiny terminal safety
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 16, 8));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 16, 8); // Should not panic
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 8, 4));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 8, 4); // Should not panic
     }
 }

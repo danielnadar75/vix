@@ -117,12 +117,26 @@ impl Drop for TerminalGuard {
 
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     use vix_core::LayoutRect;
-    let areas = crate::compute_workspace_areas_with_explorer(terminal_area, state.explorer.visible);
+    let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
+    let areas = crate::compute_workspace_areas_with_explorer(terminal_area, sidebar_visible);
 
-    if let Some(r) = areas.explorer {
+    if let (true, Some(r)) = (
+        state.sidebar == vix_core::SidebarKind::Files || state.explorer.visible,
+        areas.explorer,
+    ) {
         state
             .explorer
             .set_viewport_height(r.height.saturating_sub(2) as usize);
+    }
+
+    if state.sidebar == vix_core::SidebarKind::Git || state.git.active {
+        let sidebar_h = areas
+            .explorer
+            .map(|r| r.height.saturating_sub(2) as usize)
+            .unwrap_or(0);
+        let diff_w = areas.workspace.width.saturating_sub(2) as usize;
+        let diff_h = areas.workspace.height.saturating_sub(2) as usize;
+        state.git.set_viewport_sizes(sidebar_h, diff_w, diff_h);
     }
 
     let ws_rect = LayoutRect {
