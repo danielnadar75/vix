@@ -1,7 +1,7 @@
+use crate::command::ViewportAlign;
+use crate::prompt::PromptState;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use crate::prompt::PromptState;
-use crate::command::ViewportAlign;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitSection {
@@ -67,9 +67,18 @@ pub struct GitDiffFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffDisplayRowKind {
-    FileHeader { file_idx: usize },
-    HunkHeader { file_idx: usize, hunk_idx: usize },
-    Line { file_idx: usize, hunk_idx: usize, line_idx: usize },
+    FileHeader {
+        file_idx: usize,
+    },
+    HunkHeader {
+        file_idx: usize,
+        hunk_idx: usize,
+    },
+    Line {
+        file_idx: usize,
+        hunk_idx: usize,
+        line_idx: usize,
+    },
     Blank,
 }
 
@@ -84,8 +93,15 @@ pub struct DiffDisplayRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitDiscardTarget {
-    File { path: String, section: GitSection },
-    Hunk { path: String, hunk_header: String, patch: String },
+    File {
+        path: String,
+        section: GitSection,
+    },
+    Hunk {
+        path: String,
+        hunk_header: String,
+        patch: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +141,12 @@ pub struct GitState {
 }
 
 impl GitState {
-    pub fn set_viewport_sizes(&mut self, sidebar_height: usize, diff_width: usize, diff_height: usize) {
+    pub fn set_viewport_sizes(
+        &mut self,
+        sidebar_height: usize,
+        diff_width: usize,
+        diff_height: usize,
+    ) {
         self.sidebar_height = sidebar_height;
         self.diff_width = diff_width;
         self.diff_height = diff_height;
@@ -135,12 +156,14 @@ impl GitState {
 pub fn parse_porcelain_status(out: &str) -> Vec<GitFileEntry> {
     let mut entries = Vec::new();
     for line in out.lines() {
-        if line.len() < 3 { continue; }
+        if line.len() < 3 {
+            continue;
+        }
         let mut chars = line.chars();
         let x = chars.next().unwrap();
         let y = chars.next().unwrap();
         let path_str = &line[3..];
-        
+
         let path = if let Some(idx) = path_str.find(" -> ") {
             path_str[idx + 4..].to_string()
         } else {
@@ -148,13 +171,25 @@ pub fn parse_porcelain_status(out: &str) -> Vec<GitFileEntry> {
         };
 
         if x == '?' && y == '?' {
-            entries.push(GitFileEntry { path: path.clone(), status_char: '?', section: GitSection::Untracked });
+            entries.push(GitFileEntry {
+                path: path.clone(),
+                status_char: '?',
+                section: GitSection::Untracked,
+            });
         } else {
             if x != ' ' && x != '?' {
-                entries.push(GitFileEntry { path: path.clone(), status_char: x, section: GitSection::Staged });
+                entries.push(GitFileEntry {
+                    path: path.clone(),
+                    status_char: x,
+                    section: GitSection::Staged,
+                });
             }
             if y != ' ' && y != '?' {
-                entries.push(GitFileEntry { path: path.clone(), status_char: y, section: GitSection::Unstaged });
+                entries.push(GitFileEntry {
+                    path: path.clone(),
+                    status_char: y,
+                    section: GitSection::Unstaged,
+                });
             }
         }
     }
@@ -172,12 +207,13 @@ pub fn parse_unified_diff(out: &str, section: GitSection) -> Vec<GitDiffFile> {
         }
     };
 
-    let flush_file = |files: &mut Vec<GitDiffFile>, f: &mut Option<GitDiffFile>, h: &mut Option<GitHunk>| {
-        if let Some(mut file) = f.take() {
-            flush_hunk(&mut file, h);
-            files.push(file);
-        }
-    };
+    let flush_file =
+        |files: &mut Vec<GitDiffFile>, f: &mut Option<GitDiffFile>, h: &mut Option<GitHunk>| {
+            if let Some(mut file) = f.take() {
+                flush_hunk(&mut file, h);
+                files.push(file);
+            }
+        };
 
     let lines = out.lines().peekable();
     for line in lines {
@@ -228,7 +264,10 @@ pub fn parse_unified_diff(out: &str, section: GitSection) -> Vec<GitDiffFile> {
                 let parse_range = |s: &str| -> (usize, usize) {
                     let s = &s[1..];
                     if let Some(comma) = s.find(',') {
-                        (s[..comma].parse().unwrap_or(1), s[comma + 1..].parse().unwrap_or(1))
+                        (
+                            s[..comma].parse().unwrap_or(1),
+                            s[comma + 1..].parse().unwrap_or(1),
+                        )
                     } else {
                         (s.parse().unwrap_or(1), 1)
                     }
@@ -258,16 +297,42 @@ pub fn parse_unified_diff(out: &str, section: GitSection) -> Vec<GitDiffFile> {
 
                 let (old_line, new_line) = match kind {
                     DiffLineKind::Added => {
-                        let nl = h.new_start + h.lines.iter().filter(|l| l.kind == DiffLineKind::Added || l.kind == DiffLineKind::Context).count();
+                        let nl = h.new_start
+                            + h.lines
+                                .iter()
+                                .filter(|l| {
+                                    l.kind == DiffLineKind::Added || l.kind == DiffLineKind::Context
+                                })
+                                .count();
                         (None, Some(nl))
                     }
                     DiffLineKind::Removed => {
-                        let ol = h.old_start + h.lines.iter().filter(|l| l.kind == DiffLineKind::Removed || l.kind == DiffLineKind::Context).count();
+                        let ol = h.old_start
+                            + h.lines
+                                .iter()
+                                .filter(|l| {
+                                    l.kind == DiffLineKind::Removed
+                                        || l.kind == DiffLineKind::Context
+                                })
+                                .count();
                         (Some(ol), None)
                     }
                     DiffLineKind::Context => {
-                        let nl = h.new_start + h.lines.iter().filter(|l| l.kind == DiffLineKind::Added || l.kind == DiffLineKind::Context).count();
-                        let ol = h.old_start + h.lines.iter().filter(|l| l.kind == DiffLineKind::Removed || l.kind == DiffLineKind::Context).count();
+                        let nl = h.new_start
+                            + h.lines
+                                .iter()
+                                .filter(|l| {
+                                    l.kind == DiffLineKind::Added || l.kind == DiffLineKind::Context
+                                })
+                                .count();
+                        let ol = h.old_start
+                            + h.lines
+                                .iter()
+                                .filter(|l| {
+                                    l.kind == DiffLineKind::Removed
+                                        || l.kind == DiffLineKind::Context
+                                })
+                                .count();
                         (Some(ol), Some(nl))
                     }
                     DiffLineKind::Meta => (None, None),
@@ -310,21 +375,23 @@ impl GitState {
             .args(["rev-parse", "--show-toplevel"])
             .output()
             .map_err(|e| e.to_string())?;
-        
+
         if !root.status.success() {
             return Err("Not a git repository".to_string());
         }
-        
+
         self.repo_root = Some(PathBuf::from(String::from_utf8_lossy(&root.stdout).trim()));
-        
+
         let branch_cmd = Command::new("git")
             .current_dir(dir)
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .output()
             .map_err(|e| e.to_string())?;
-            
+
         if branch_cmd.status.success() {
-            self.branch = String::from_utf8_lossy(&branch_cmd.stdout).trim().to_string();
+            self.branch = String::from_utf8_lossy(&branch_cmd.stdout)
+                .trim()
+                .to_string();
         } else {
             let sym_cmd = Command::new("git")
                 .current_dir(dir)
@@ -337,7 +404,7 @@ impl GitState {
                 self.branch = "HEAD".to_string();
             }
         }
-        
+
         self.active = true;
         self.refresh()
     }
@@ -349,23 +416,29 @@ impl GitState {
             .args(["status", "--porcelain=v1", "-uall"])
             .output()
             .map_err(|e| e.to_string())?;
-            
+
         let entries = parse_porcelain_status(&String::from_utf8_lossy(&status.stdout));
-        
+
         let diff_cached = Command::new("git")
             .current_dir(&root)
             .args(["diff", "--cached", "--no-color"])
             .output()
             .map_err(|e| e.to_string())?;
-        let mut diff_files = parse_unified_diff(&String::from_utf8_lossy(&diff_cached.stdout), GitSection::Staged);
-        
+        let mut diff_files = parse_unified_diff(
+            &String::from_utf8_lossy(&diff_cached.stdout),
+            GitSection::Staged,
+        );
+
         let diff_unstaged = Command::new("git")
             .current_dir(&root)
             .args(["diff", "--no-color"])
             .output()
             .map_err(|e| e.to_string())?;
-        diff_files.extend(parse_unified_diff(&String::from_utf8_lossy(&diff_unstaged.stdout), GitSection::Unstaged));
-        
+        diff_files.extend(parse_unified_diff(
+            &String::from_utf8_lossy(&diff_unstaged.stdout),
+            GitSection::Unstaged,
+        ));
+
         for entry in &entries {
             if entry.section == GitSection::Untracked {
                 let path = root.join(&entry.path);
@@ -373,13 +446,18 @@ impl GitState {
                     path: entry.path.clone(),
                     old_path: None,
                     section: GitSection::Untracked,
-                    raw_header_lines: vec![format!("diff --git a/{} b/{}", entry.path, entry.path), "new file mode 100644".to_string(), "--- /dev/null".to_string(), format!("+++ b/{}", entry.path)],
+                    raw_header_lines: vec![
+                        format!("diff --git a/{} b/{}", entry.path, entry.path),
+                        "new file mode 100644".to_string(),
+                        "--- /dev/null".to_string(),
+                        format!("+++ b/{}", entry.path),
+                    ],
                     additions: 0,
                     deletions: 0,
                     hunks: Vec::new(),
                     is_binary: false,
                 };
-                
+
                 if let Ok(content) = std::fs::read_to_string(&path) {
                     let mut lines = Vec::new();
                     for (i, line) in content.lines().take(500).enumerate() {
@@ -407,40 +485,70 @@ impl GitState {
                 diff_files.push(file);
             }
         }
-        
+
         self.diff_files = diff_files;
         self.total_additions = self.diff_files.iter().map(|f| f.additions).sum();
         self.total_deletions = self.diff_files.iter().map(|f| f.deletions).sum();
-        
+
         self.build_sidebar(entries);
         self.build_diff_rows();
-        
+
         Ok(())
     }
 
     fn build_sidebar(&mut self, entries: Vec<GitFileEntry>) {
         let mut items = Vec::new();
-        let staged: Vec<_> = entries.iter().filter(|e| e.section == GitSection::Staged).cloned().collect();
-        let unstaged: Vec<_> = entries.iter().filter(|e| e.section == GitSection::Unstaged).cloned().collect();
-        let untracked: Vec<_> = entries.iter().filter(|e| e.section == GitSection::Untracked).cloned().collect();
+        let staged: Vec<_> = entries
+            .iter()
+            .filter(|e| e.section == GitSection::Staged)
+            .cloned()
+            .collect();
+        let unstaged: Vec<_> = entries
+            .iter()
+            .filter(|e| e.section == GitSection::Unstaged)
+            .cloned()
+            .collect();
+        let untracked: Vec<_> = entries
+            .iter()
+            .filter(|e| e.section == GitSection::Untracked)
+            .cloned()
+            .collect();
 
         if !staged.is_empty() {
-            items.push(GitSidebarItem::Header { title: "Staged Changes".to_string(), count: staged.len(), section: GitSection::Staged });
-            for e in staged { items.push(GitSidebarItem::File(e)); }
+            items.push(GitSidebarItem::Header {
+                title: "Staged Changes".to_string(),
+                count: staged.len(),
+                section: GitSection::Staged,
+            });
+            for e in staged {
+                items.push(GitSidebarItem::File(e));
+            }
         }
         if !unstaged.is_empty() {
-            items.push(GitSidebarItem::Header { title: "Unstaged Changes".to_string(), count: unstaged.len(), section: GitSection::Unstaged });
-            for e in unstaged { items.push(GitSidebarItem::File(e)); }
+            items.push(GitSidebarItem::Header {
+                title: "Unstaged Changes".to_string(),
+                count: unstaged.len(),
+                section: GitSection::Unstaged,
+            });
+            for e in unstaged {
+                items.push(GitSidebarItem::File(e));
+            }
         }
         if !untracked.is_empty() {
-            items.push(GitSidebarItem::Header { title: "Untracked Files".to_string(), count: untracked.len(), section: GitSection::Untracked });
-            for e in untracked { items.push(GitSidebarItem::File(e)); }
+            items.push(GitSidebarItem::Header {
+                title: "Untracked Files".to_string(),
+                count: untracked.len(),
+                section: GitSection::Untracked,
+            });
+            for e in untracked {
+                items.push(GitSidebarItem::File(e));
+            }
         }
-        
+
         let old_selected_path = self.selected_sidebar_file().map(|e| e.path.clone());
         self.sidebar_items = items;
         self.sidebar_selected = 0;
-        
+
         if let Some(path) = old_selected_path {
             if let Some(idx) = self.sidebar_items.iter().position(|i| match i {
                 GitSidebarItem::File(f) => f.path == path,
@@ -467,7 +575,10 @@ impl GitState {
             });
             for (h_idx, hunk) in file.hunks.iter().enumerate() {
                 rows.push(DiffDisplayRow {
-                    kind: DiffDisplayRowKind::HunkHeader { file_idx: f_idx, hunk_idx: h_idx },
+                    kind: DiffDisplayRowKind::HunkHeader {
+                        file_idx: f_idx,
+                        hunk_idx: h_idx,
+                    },
                     path: file.path.clone(),
                     section: file.section,
                     old_line: None,
@@ -475,7 +586,11 @@ impl GitState {
                 });
                 for (l_idx, line) in hunk.lines.iter().enumerate() {
                     rows.push(DiffDisplayRow {
-                        kind: DiffDisplayRowKind::Line { file_idx: f_idx, hunk_idx: h_idx, line_idx: l_idx },
+                        kind: DiffDisplayRowKind::Line {
+                            file_idx: f_idx,
+                            hunk_idx: h_idx,
+                            line_idx: l_idx,
+                        },
                         path: file.path.clone(),
                         section: file.section,
                         old_line: line.old_line,
@@ -518,7 +633,7 @@ impl GitState {
             .args(["restore", "--staged", "--", path])
             .output()
             .map_err(|e| e.to_string())?;
-            
+
         if !output.status.success() {
             let rm_out = Command::new("git")
                 .current_dir(root)
@@ -568,28 +683,34 @@ impl GitState {
         Ok("Unstaged all changes".to_string())
     }
     pub fn stage_current_hunk(&mut self) -> Result<String, String> {
-        if self.diff_rows.is_empty() { return Err("No diff selected".to_string()); }
+        if self.diff_rows.is_empty() {
+            return Err("No diff selected".to_string());
+        }
         let row = &self.diff_rows[self.diff_cursor];
-        
+
         let (f_idx, h_idx) = match row.kind {
-            DiffDisplayRowKind::Line { file_idx, hunk_idx, .. } => (file_idx, Some(hunk_idx)),
+            DiffDisplayRowKind::Line {
+                file_idx, hunk_idx, ..
+            } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::FileHeader { file_idx } => (file_idx, None),
             _ => return Err("Cannot stage blank line".to_string()),
         };
-        
+
         let file_path = self.diff_files[f_idx].path.clone();
         let section = self.diff_files[f_idx].section;
-        let patch = h_idx.map(|idx| build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx]));
-        
+        let patch = h_idx.map(|idx| {
+            build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx])
+        });
+
         if section == GitSection::Staged {
             return Err("Already staged".to_string());
         }
-        
+
         if section == GitSection::Untracked {
             return self.stage_file(&file_path);
         }
-        
+
         if let Some(p) = patch {
             self.apply_patch(&p, false)?;
             self.refresh()?;
@@ -600,24 +721,30 @@ impl GitState {
     }
 
     pub fn unstage_current_hunk(&mut self) -> Result<String, String> {
-        if self.diff_rows.is_empty() { return Err("No diff selected".to_string()); }
+        if self.diff_rows.is_empty() {
+            return Err("No diff selected".to_string());
+        }
         let row = &self.diff_rows[self.diff_cursor];
-        
+
         let (f_idx, h_idx) = match row.kind {
-            DiffDisplayRowKind::Line { file_idx, hunk_idx, .. } => (file_idx, Some(hunk_idx)),
+            DiffDisplayRowKind::Line {
+                file_idx, hunk_idx, ..
+            } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::FileHeader { file_idx } => (file_idx, None),
             _ => return Err("Cannot unstage blank line".to_string()),
         };
-        
+
         let file_path = self.diff_files[f_idx].path.clone();
         let section = self.diff_files[f_idx].section;
-        let patch = h_idx.map(|idx| build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx]));
-        
+        let patch = h_idx.map(|idx| {
+            build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx])
+        });
+
         if section != GitSection::Staged {
             return Err("Not staged".to_string());
         }
-        
+
         if let Some(p) = patch {
             self.apply_patch(&p, true)?;
             self.refresh()?;
@@ -632,16 +759,22 @@ impl GitState {
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let mut child = Command::new("git")
             .current_dir(root)
-            .args(if reverse { &["apply", "--cached", "--unidiff-zero", "--reverse", "-"][..] } else { &["apply", "--cached", "--unidiff-zero", "-"][..] })
+            .args(if reverse {
+                &["apply", "--cached", "--unidiff-zero", "--reverse", "-"][..]
+            } else {
+                &["apply", "--cached", "--unidiff-zero", "-"][..]
+            })
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-            
+
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(patch.as_bytes()).map_err(|e| e.to_string())?;
+            stdin
+                .write_all(patch.as_bytes())
+                .map_err(|e| e.to_string())?;
         }
-        
+
         let output = child.wait_with_output().map_err(|e| e.to_string())?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned());
@@ -665,16 +798,20 @@ impl GitState {
     }
 
     pub fn prepare_discard_hunk(&mut self) -> bool {
-        if self.diff_rows.is_empty() { return false; }
+        if self.diff_rows.is_empty() {
+            return false;
+        }
         let row = &self.diff_rows[self.diff_cursor];
-        
+
         let (f_idx, h_idx) = match row.kind {
-            DiffDisplayRowKind::Line { file_idx, hunk_idx, .. } => (file_idx, Some(hunk_idx)),
+            DiffDisplayRowKind::Line {
+                file_idx, hunk_idx, ..
+            } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => (file_idx, Some(hunk_idx)),
             DiffDisplayRowKind::FileHeader { file_idx } => (file_idx, None),
             _ => return false,
         };
-        
+
         let file = &self.diff_files[f_idx];
         if file.section == GitSection::Untracked {
             self.prompt = Some(GitPrompt {
@@ -686,7 +823,7 @@ impl GitState {
             });
             return true;
         }
-        
+
         if let Some(hunk_idx) = h_idx {
             let hunk = &file.hunks[hunk_idx];
             let patch = build_hunk_patch(file, hunk);
@@ -717,9 +854,9 @@ impl GitState {
             GitPromptKind::Discard(t) => t,
             _ => return Err("Not a discard prompt".to_string()),
         };
-        
+
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
-        
+
         match target {
             GitDiscardTarget::File { path, section } => {
                 match section {
@@ -774,11 +911,13 @@ impl GitState {
                     .stderr(std::process::Stdio::piped())
                     .spawn()
                     .map_err(|e| e.to_string())?;
-                    
+
                 if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(patch.as_bytes()).map_err(|e| e.to_string())?;
+                    stdin
+                        .write_all(patch.as_bytes())
+                        .map_err(|e| e.to_string())?;
                 }
-                
+
                 let output = child.wait_with_output().map_err(|e| e.to_string())?;
                 if !output.status.success() {
                     return Err(String::from_utf8_lossy(&output.stderr).into_owned());
@@ -797,19 +936,24 @@ impl GitState {
     }
 
     pub fn confirm_commit(&mut self) -> Result<String, String> {
-        let prompt = self.prompt.take().ok_or("No prompt")?;
-        let msg = match prompt.kind {
-            GitPromptKind::Commit => prompt.prompt.input().to_string(),
+        let msg = match self.prompt.as_ref().map(|p| &p.kind) {
+            Some(GitPromptKind::Commit) => self.prompt.as_ref().unwrap().prompt.input().to_string(),
             _ => return Err("Not a commit prompt".to_string()),
         };
-        
+
+        if msg.trim().is_empty() {
+            return Err("Commit message cannot be empty".to_string());
+        }
+
+        let _ = self.prompt.take();
+
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let output = Command::new("git")
             .current_dir(root)
             .args(["commit", "-m", &msg])
             .output()
             .map_err(|e| e.to_string())?;
-            
+
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned());
         }
@@ -821,7 +965,9 @@ impl GitState {
         self.prompt = None;
     }
     pub fn sidebar_move(&mut self, down: bool, count: usize) {
-        if self.sidebar_items.is_empty() { return; }
+        if self.sidebar_items.is_empty() {
+            return;
+        }
         for _ in 0..count {
             if down {
                 if self.sidebar_selected < self.sidebar_items.len() - 1 {
@@ -834,31 +980,58 @@ impl GitState {
             }
         }
         if down {
-            while self.sidebar_selected < self.sidebar_items.len() && matches!(self.sidebar_items[self.sidebar_selected], GitSidebarItem::Header { .. }) {
+            while self.sidebar_selected < self.sidebar_items.len()
+                && matches!(
+                    self.sidebar_items[self.sidebar_selected],
+                    GitSidebarItem::Header { .. }
+                )
+            {
                 self.sidebar_selected += 1;
             }
             if self.sidebar_selected >= self.sidebar_items.len() {
                 self.sidebar_selected = self.sidebar_items.len().saturating_sub(1);
-                while self.sidebar_selected > 0 && matches!(self.sidebar_items[self.sidebar_selected], GitSidebarItem::Header { .. }) {
+                while self.sidebar_selected > 0
+                    && matches!(
+                        self.sidebar_items[self.sidebar_selected],
+                        GitSidebarItem::Header { .. }
+                    )
+                {
                     self.sidebar_selected -= 1;
                 }
             }
         } else {
-            while self.sidebar_selected > 0 && matches!(self.sidebar_items[self.sidebar_selected], GitSidebarItem::Header { .. }) {
+            while self.sidebar_selected > 0
+                && matches!(
+                    self.sidebar_items[self.sidebar_selected],
+                    GitSidebarItem::Header { .. }
+                )
+            {
                 self.sidebar_selected -= 1;
             }
-            if matches!(self.sidebar_items[self.sidebar_selected], GitSidebarItem::Header { .. }) {
+            if matches!(
+                self.sidebar_items[self.sidebar_selected],
+                GitSidebarItem::Header { .. }
+            ) {
                 self.sidebar_selected = 0;
-                while self.sidebar_selected < self.sidebar_items.len() && matches!(self.sidebar_items[self.sidebar_selected], GitSidebarItem::Header { .. }) {
+                while self.sidebar_selected < self.sidebar_items.len()
+                    && matches!(
+                        self.sidebar_items[self.sidebar_selected],
+                        GitSidebarItem::Header { .. }
+                    )
+                {
                     self.sidebar_selected += 1;
                 }
             }
         }
-        self.sidebar_selected = self.sidebar_selected.min(self.sidebar_items.len().saturating_sub(1));
-        
+        self.sidebar_selected = self
+            .sidebar_selected
+            .min(self.sidebar_items.len().saturating_sub(1));
+
         if self.sidebar_selected < self.sidebar_scroll {
             self.sidebar_scroll = self.sidebar_selected;
-        } else if self.sidebar_selected >= self.sidebar_scroll + self.sidebar_height && self.sidebar_height > 0 {
+        } else if self.sidebar_selected >= self.sidebar_scroll + self.sidebar_height
+            && self.sidebar_height > 0
+        {
             self.sidebar_scroll = self.sidebar_selected - self.sidebar_height + 1;
         }
     }
@@ -888,14 +1061,20 @@ impl GitState {
 
     pub fn sync_diff_to_selected_file(&mut self) {
         if let Some(file) = self.selected_sidebar_file()
-            && let Some(idx) = self.diff_rows.iter().position(|r| r.path == file.path && r.section == file.section) {
-                self.diff_cursor = idx;
-                self.diff_align_viewport(ViewportAlign::Center);
-            }
+            && let Some(idx) = self
+                .diff_rows
+                .iter()
+                .position(|r| r.path == file.path && r.section == file.section)
+        {
+            self.diff_cursor = idx;
+            self.diff_align_viewport(ViewportAlign::Center);
+        }
     }
 
     pub fn diff_move(&mut self, down: bool, count: usize) {
-        if self.diff_rows.is_empty() { return; }
+        if self.diff_rows.is_empty() {
+            return;
+        }
         for _ in 0..count {
             if down {
                 if self.diff_cursor < self.diff_rows.len() - 1 {
@@ -947,7 +1126,9 @@ impl GitState {
     }
 
     pub fn diff_align_viewport(&mut self, align: ViewportAlign) {
-        if self.diff_rows.is_empty() { return; }
+        if self.diff_rows.is_empty() {
+            return;
+        }
         match align {
             ViewportAlign::Top => {
                 self.diff_scroll = self.diff_cursor;
@@ -957,10 +1138,12 @@ impl GitState {
                 self.diff_scroll = self.diff_cursor.saturating_sub(half);
             }
             ViewportAlign::Bottom => {
-                self.diff_scroll = self.diff_cursor.saturating_sub(self.diff_height.saturating_sub(1));
+                self.diff_scroll = self
+                    .diff_cursor
+                    .saturating_sub(self.diff_height.saturating_sub(1));
             }
         }
-        
+
         if self.diff_cursor < self.diff_scroll {
             self.diff_scroll = self.diff_cursor;
         } else if self.diff_cursor >= self.diff_scroll + self.diff_height && self.diff_height > 0 {
@@ -985,17 +1168,23 @@ impl GitState {
     }
 
     pub fn diff_jump_hunk(&mut self, next: bool) {
-        if self.diff_rows.is_empty() { return; }
+        if self.diff_rows.is_empty() {
+            return;
+        }
         let mut curr = self.diff_cursor;
         loop {
             if next {
-                if curr >= self.diff_rows.len() - 1 { break; }
+                if curr >= self.diff_rows.len() - 1 {
+                    break;
+                }
                 curr += 1;
             } else {
-                if curr == 0 { break; }
+                if curr == 0 {
+                    break;
+                }
                 curr -= 1;
             }
-            
+
             match &self.diff_rows[curr].kind {
                 DiffDisplayRowKind::HunkHeader { .. } => {
                     self.diff_cursor = curr;
@@ -1003,29 +1192,39 @@ impl GitState {
                     return;
                 }
                 DiffDisplayRowKind::FileHeader { file_idx }
-                    if self.diff_files[*file_idx].hunks.is_empty() => {
-                        self.diff_cursor = curr;
-                        self.diff_align_viewport(ViewportAlign::Center);
-                        return;
-                    }
+                    if self.diff_files[*file_idx].hunks.is_empty() =>
+                {
+                    self.diff_cursor = curr;
+                    self.diff_align_viewport(ViewportAlign::Center);
+                    return;
+                }
                 _ => {}
             }
         }
     }
 
     pub fn diff_jump_file(&mut self, next: bool) {
-        if self.diff_rows.is_empty() { return; }
+        if self.diff_rows.is_empty() {
+            return;
+        }
         let mut curr = self.diff_cursor;
         loop {
             if next {
-                if curr >= self.diff_rows.len() - 1 { break; }
+                if curr >= self.diff_rows.len() - 1 {
+                    break;
+                }
                 curr += 1;
             } else {
-                if curr == 0 { break; }
+                if curr == 0 {
+                    break;
+                }
                 curr -= 1;
             }
-            
-            if matches!(&self.diff_rows[curr].kind, DiffDisplayRowKind::FileHeader { .. }) {
+
+            if matches!(
+                &self.diff_rows[curr].kind,
+                DiffDisplayRowKind::FileHeader { .. }
+            ) {
                 self.diff_cursor = curr;
                 self.diff_align_viewport(ViewportAlign::Center);
                 return;
@@ -1034,7 +1233,9 @@ impl GitState {
     }
 
     pub fn current_diff_location(&self) -> Option<(PathBuf, usize)> {
-        if self.diff_rows.is_empty() { return None; }
+        if self.diff_rows.is_empty() {
+            return None;
+        }
         let row = &self.diff_rows[self.diff_cursor];
         let root = self.repo_root.as_ref()?;
         let path = root.join(&row.path);
@@ -1043,12 +1244,20 @@ impl GitState {
     }
 
     pub fn current_diff_line_text(&self) -> Option<String> {
-        if self.diff_rows.is_empty() { return None; }
+        if self.diff_rows.is_empty() {
+            return None;
+        }
         let row = &self.diff_rows[self.diff_cursor];
         match row.kind {
-            DiffDisplayRowKind::Line { file_idx, hunk_idx, line_idx } => {
-                Some(self.diff_files[file_idx].hunks[hunk_idx].lines[line_idx].text.clone())
-            }
+            DiffDisplayRowKind::Line {
+                file_idx,
+                hunk_idx,
+                line_idx,
+            } => Some(
+                self.diff_files[file_idx].hunks[hunk_idx].lines[line_idx]
+                    .text
+                    .clone(),
+            ),
             _ => None,
         }
     }
@@ -1057,8 +1266,8 @@ impl GitState {
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::UNIX_EPOCH;
     use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn test_parse_porcelain_status() {
@@ -1092,61 +1301,139 @@ diff --git a/test b/test
 
     #[test]
     fn test_git_repo_operations() {
-        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!("vix_test_{}", id));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.as_path();
-        
-        Command::new("git").current_dir(path).args(["init"]).output().unwrap();
-        Command::new("git").current_dir(path).args(["config", "user.name", "Test"]).output().unwrap();
-        Command::new("git").current_dir(path).args(["config", "user.email", "test@test.com"]).output().unwrap();
-        Command::new("git").current_dir(path).args(["config", "commit.gpgsign", "false"]).output().unwrap();
-        
+
+        Command::new("git")
+            .current_dir(path)
+            .args(["init"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .current_dir(path)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .current_dir(path)
+            .args(["config", "user.email", "test@test.com"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .current_dir(path)
+            .args(["config", "commit.gpgsign", "false"])
+            .output()
+            .unwrap();
+
         fs::write(path.join("file1"), "line1\nline2\n").unwrap();
-        Command::new("git").current_dir(path).args(["add", "file1"]).output().unwrap();
-        Command::new("git").current_dir(path).args(["commit", "-m", "init"]).output().unwrap();
-        
+        Command::new("git")
+            .current_dir(path)
+            .args(["add", "file1"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .current_dir(path)
+            .args(["commit", "-m", "init"])
+            .output()
+            .unwrap();
+
         fs::write(path.join("file1"), "line1_mod\nline2\nline3\n").unwrap();
         fs::write(path.join("file2"), "untracked").unwrap();
-        
+
         let mut state = GitState::default();
         state.open_from(path).unwrap();
-        
+
         assert_eq!(state.sidebar_items.len(), 4); // 2 headers, 2 files
         assert_eq!(state.diff_files.len(), 2);
-        
+
         // Stage file1
         state.stage_file("file1").unwrap();
-        assert_eq!(state.diff_files.iter().filter(|f| f.section == GitSection::Staged && f.path == "file1").count(), 1);
-        
+        assert_eq!(
+            state
+                .diff_files
+                .iter()
+                .filter(|f| f.section == GitSection::Staged && f.path == "file1")
+                .count(),
+            1
+        );
+
         // Unstage file1
         state.unstage_file("file1").unwrap();
-        assert_eq!(state.diff_files.iter().filter(|f| f.section == GitSection::Unstaged && f.path == "file1").count(), 1);
-        
+        assert_eq!(
+            state
+                .diff_files
+                .iter()
+                .filter(|f| f.section == GitSection::Unstaged && f.path == "file1")
+                .count(),
+            1
+        );
+
         // Stage all
         state.stage_all().unwrap();
-        assert_eq!(state.diff_files.iter().filter(|f| f.section == GitSection::Staged).count(), 2);
-        
+        assert_eq!(
+            state
+                .diff_files
+                .iter()
+                .filter(|f| f.section == GitSection::Staged)
+                .count(),
+            2
+        );
+
         // Unstage all
         state.unstage_all().unwrap();
-        assert_eq!(state.diff_files.iter().filter(|f| f.section == GitSection::Unstaged || f.section == GitSection::Untracked).count(), 2);
-        
+        assert_eq!(
+            state
+                .diff_files
+                .iter()
+                .filter(|f| f.section == GitSection::Unstaged || f.section == GitSection::Untracked)
+                .count(),
+            2
+        );
+
         // Discard file2
-        state.sidebar_selected = state.sidebar_items.iter().position(|i| match i {
-            GitSidebarItem::File(f) => f.path == "file2",
-            _ => false,
-        }).unwrap();
+        state.sidebar_selected = state
+            .sidebar_items
+            .iter()
+            .position(|i| match i {
+                GitSidebarItem::File(f) => f.path == "file2",
+                _ => false,
+            })
+            .unwrap();
         assert!(state.prepare_discard_sidebar());
         state.confirm_discard().unwrap();
         assert!(!path.join("file2").exists());
-        
-        // Commit file1
+
+        // Test empty commit message
         state.stage_file("file1").unwrap();
         state.open_commit_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("");
+        assert_eq!(
+            state.confirm_commit(),
+            Err("Commit message cannot be empty".to_string())
+        );
+        assert!(state.prompt.is_some()); // Prompt should remain open
+
+        state.prompt.as_mut().unwrap().prompt.open("   ");
+        assert_eq!(
+            state.confirm_commit(),
+            Err("Commit message cannot be empty".to_string())
+        );
+        assert!(state.prompt.is_some()); // Prompt should remain open
+
+        // Commit file1
         state.prompt.as_mut().unwrap().prompt.open("test commit");
         state.confirm_commit().unwrap();
-        
-        let log = Command::new("git").current_dir(path).args(["log", "--oneline"]).output().unwrap();
+
+        let log = Command::new("git")
+            .current_dir(path)
+            .args(["log", "--oneline"])
+            .output()
+            .unwrap();
         let log_out = String::from_utf8_lossy(&log.stdout);
         assert!(log_out.contains("test commit"));
         let _ = fs::remove_dir_all(dir);
