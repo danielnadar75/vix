@@ -1111,14 +1111,16 @@ impl AppState {
                     self.dispatch(Command::Move { dir, count });
                 } else {
                     let width = self.viewport.width.max(1);
-                    let (mut sub_row, screen_col) = crate::wrap::cursor_visual_pos(
+                    let (mut sub_row, _screen_col) = crate::wrap::cursor_visual_pos(
                         &self.buffer,
                         self.cursor.line,
                         self.cursor.col,
                         width,
                     );
 
-                    let target_screen_col = screen_col;
+                    
+                    let target_screen_col = self.cursor.desired_display_col % width;
+
 
                     let mut curr_line = self.cursor.line;
                     let mut remaining = count.max(1);
@@ -1170,7 +1172,6 @@ impl AppState {
                         self.cursor.col = max_col;
                     }
 
-                    self.update_desired_display_col();
                     self.ensure_cursor_visible();
                 }
             }
@@ -8870,5 +8871,155 @@ mod task3_final_tests {
 
         app.dispatch(Command::SwitchBuffer(1));
         assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
+    }
+}
+
+#[cfg(test)]
+mod wrap_app_tests {
+    use super::*;
+    use crate::command::{Command, Direction, VisualKind};
+    use crate::config::Config;
+
+    fn test_buffer(text: &str) -> Buffer {
+        Buffer::from_text(text, None)
+    }
+
+    #[test]
+    fn test_wrap_rendering_long_line_with_highlights() {
+        let text = "a".repeat(120);
+        let mut app = AppState::new(test_buffer(&text), &Config::default());
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 40,
+            height: 10,
+        });
+
+        app.cursor.col = 45;
+        app.dispatch(Command::EnterVisual(VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 10,
+        });
+
+        let rows = app.render_pane_visual_rows(app.active_pane, 40, 10);
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].line_idx, 0);
+        assert!(rows[0].is_first_row);
+        assert_eq!(rows[1].line_idx, 0);
+        assert!(!rows[1].is_first_row);
+        assert_eq!(rows[2].line_idx, 0);
+        assert!(!rows[2].is_first_row);
+
+        // Check visual selection across the boundary
+        let has_sel_row1 = rows[1]
+            .segments
+            .iter()
+            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
+        let has_sel_row2 = rows[2]
+            .segments
+            .iter()
+            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
+        assert!(has_sel_row1 || has_sel_row2); // The selection is from 45 to 55, which is mostly in row 1, but we just check it highlights properly
+    }
+
+    #[test]
+    fn test_scrolling_within_single_long_line() {
+        let text = "a".repeat(100);
+        let mut app = AppState::new(test_buffer(&text), &Config::default());
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 10,
+            height: 5,
+        });
+
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 6,
+        });
+
+        assert_eq!(app.viewport.top_line, 0);
+        assert_eq!(app.viewport.top_row_offset, 2); // 6 down, screen height 5 -> scrolled by 2 sub_rows
+
+        // Delete text to make line shorter
+        app.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            count: 1,
+            register: None,
+            target: crate::command::OperatorTarget::Motion(crate::command::Motion::WordForward),
+        }); // wait, deleting in normal mode is 1 char
+        // Let's delete a lot
+        app.dispatch(Command::EnterVisual(VisualKind::Line));
+        app.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            count: 1,
+            register: None,
+            target: crate::command::OperatorTarget::Motion(crate::command::Motion::WordForward),
+        });
+
+        app.ensure_cursor_visible();
+        assert_eq!(app.viewport.top_row_offset, 0);
+    }
+
+    #[test]
+    fn test_gj_gk_preserves_desired_col_across_short_lines() {
+        let text = "0123456789abcde
+short
+0123456789abcde";
+        let mut app = AppState::new(test_buffer(text), &Config::default());
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 100,
+            height: 10,
+        });
+
+        app.cursor.line = 0;
+        app.cursor.col = 10;
+        app.cursor.desired_display_col = 10;
+
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 4); // clamped to max length of "short"
+        assert_eq!(app.cursor.desired_display_col, 10);
+
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 10);
+    }
+
+    #[test]
+    fn test_multi_pane_independent_wrapping_widths() {
+        let mut app = AppState::new(test_buffer(&"a".repeat(80)), &Config::default());
+        app.wrap = true;
+        let pane1 = app.active_pane;
+        let pane2 = crate::layout_tree::PaneId(2);
+
+        app.other_panes.insert(
+            pane2,
+            crate::workspace::Pane {
+                id: pane2,
+                doc_id: app.active_doc,
+                cursor: crate::app::Cursor::default(),
+                viewport: crate::app::Viewport::default(),
+                jump_list: crate::app::JumpList::default(),
+                visual_anchor: None,
+                last_visual: None,
+                last_visual_lines: None,
+            },
+        );
+
+        let rows1 = app.render_pane_visual_rows(pane1, 20, 10);
+        let rows2 = app.render_pane_visual_rows(pane2, 40, 10);
+
+        assert_eq!(rows1.len(), 4);
+        assert_eq!(rows2.len(), 2);
     }
 }
