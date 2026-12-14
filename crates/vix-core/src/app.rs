@@ -1457,6 +1457,11 @@ impl AppState {
                             }
                             let _ = self.git.refresh();
                         }
+                        crate::git::GitPromptKind::AddComment { .. }
+                        | crate::git::GitPromptKind::EditComment { .. }
+                        | crate::git::GitPromptKind::DeleteComment { .. } => {
+                            // Handled later in task 2
+                        }
                     }
                 }
             }

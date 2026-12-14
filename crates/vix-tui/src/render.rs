@@ -170,6 +170,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         ];
                         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
                     }
+                    DiffDisplayRowKind::Comment { .. } => {}
                     DiffDisplayRowKind::Blank => {
                         frame.render_widget(Paragraph::new("").style(style), row_rect);
                     }
@@ -723,6 +724,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
                         y: inner_rect.y,
                     });
+                }
+                GitPromptKind::AddComment { .. }
+                | GitPromptKind::EditComment { .. }
+                | GitPromptKind::DeleteComment { .. } => {
+                    // Handled in task 2
                 }
                 GitPromptKind::Discard(target) => {
                     let block = Block::default()
