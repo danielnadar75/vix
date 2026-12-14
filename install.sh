@@ -48,10 +48,15 @@ curl -fsSL -o "$TMPDIR/SHA256SUMS.txt" "$CHECKSUM_URL"
 
 echo "Verifying checksum..."
 cd "$TMPDIR"
+EXPECTED=$(grep -F "$TARBALL" SHA256SUMS.txt || true)
+if [ -z "$EXPECTED" ]; then
+  echo "Error: Checksum entry for '$TARBALL' not found in SHA256SUMS.txt"
+  exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-  grep "$TARBALL" SHA256SUMS.txt | sha256sum -c -
+  printf '%s\n' "$EXPECTED" | sha256sum -c -
 elif command -v shasum >/dev/null 2>&1; then
-  grep "$TARBALL" SHA256SUMS.txt | shasum -a 256 -c -
+  printf '%s\n' "$EXPECTED" | shasum -a 256 -c -
 else
   echo "Warning: sha256sum or shasum not found, skipping checksum verification"
 fi
