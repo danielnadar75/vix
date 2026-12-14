@@ -5299,8 +5299,10 @@ impl AppState {
                     let line_str = self.buffer.line_str(found_line);
                     let mut grapheme_idx = 0;
                     let mut char_count = 0;
-                    use unicode_segmentation::UnicodeSegmentation;
-                    for g in line_str.graphemes(true) {
+                    for g in unicode_segmentation::UnicodeSegmentation::graphemes(
+                        line_str.as_ref(),
+                        true,
+                    ) {
                         if char_count >= c_idx {
                             break;
                         }
@@ -5626,8 +5628,39 @@ impl AppState {
 
                 let orig_cursor = self.cursor.clone();
                 self.apply_motion(motion, Some(count));
-                let end_line = self.cursor.line;
-                let end_col = self.cursor.col;
+                let mut end_line = self.cursor.line;
+                let mut end_col = self.cursor.col;
+
+                if end_line > start_line {
+                    if matches!(motion, Motion::WordForward | Motion::BigWordForward) {
+                        let is_first_non_blank = {
+                            let line_str = self.buffer.line_str(end_line);
+                            let mut fnb = 0;
+                            for (i, g) in unicode_segmentation::UnicodeSegmentation::graphemes(
+                                line_str.as_ref(),
+                                true,
+                            )
+                            .enumerate()
+                            {
+                                if !g.chars().all(|c| c.is_whitespace()) {
+                                    fnb = i;
+                                    break;
+                                }
+                            }
+                            end_col == 0 || end_col == fnb
+                        };
+                        if is_first_non_blank || op == Operator::Change {
+                            end_line -= 1;
+                            end_col = self.buffer.line_grapheme_count(end_line);
+                        }
+                    } else if matches!(motion, Motion::WordEnd | Motion::BigWordEnd) {
+                        end_line = start_line;
+                        end_col = self
+                            .buffer
+                            .line_grapheme_count(start_line)
+                            .saturating_sub(1);
+                    }
+                }
 
                 if start_line == end_line
                     && start_col == end_col
@@ -5856,10 +5889,28 @@ impl AppState {
             return;
         }
 
-        if op == Operator::Change
-            && let OperatorTarget::Motion(Motion::WordForward) = target
-        {
-            actual_target = OperatorTarget::Motion(Motion::WordEnd);
+        let is_whitespace = {
+            let line_str = self.buffer.line_str(self.cursor.line);
+            if self.cursor.col
+                < unicode_segmentation::UnicodeSegmentation::graphemes(line_str.as_ref(), true)
+                    .count()
+            {
+                let g =
+                    unicode_segmentation::UnicodeSegmentation::graphemes(line_str.as_ref(), true)
+                        .nth(self.cursor.col)
+                        .unwrap_or("");
+                g.chars().all(|c| c.is_whitespace())
+            } else {
+                true
+            }
+        };
+
+        if op == Operator::Change && !is_whitespace {
+            if let OperatorTarget::Motion(Motion::WordForward) = target {
+                actual_target = OperatorTarget::Motion(Motion::WordEnd);
+            } else if let OperatorTarget::Motion(Motion::BigWordForward) = target {
+                actual_target = OperatorTarget::Motion(Motion::BigWordEnd);
+            }
         }
 
         let selection = match self.resolve_operator_range(actual_target, op, count) {
@@ -10318,5 +10369,93 @@ mod task2_git_tests {
         assert!(!app.git.active);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Explorer);
+    }
+}
+
+#[cfg(test)]
+mod cw_dw_newline_tests {
+    use super::*;
+    use crate::Config;
+    use crate::{KeyCode, KeyEvent, Modifiers};
+
+    fn run_keys(app: &mut AppState, keys: &str) {
+        for c in keys.chars() {
+            let key = KeyEvent::new(
+                if c == '\x1b' {
+                    KeyCode::Esc
+                } else if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(if c == '\n' { '\n' } else { c })
+                },
+                Modifiers::NONE,
+            );
+            if let Some(cmd) = app.key_mapper.map(app.mode, key) {
+                app.dispatch(cmd);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cw_start_of_word() {
+        let mut app = AppState::new(Buffer::from_text("hello world", None), &Config::default());
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), " world");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_last_word_of_line() {
+        let mut app = AppState::new(Buffer::from_text("foo bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 4;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "foo ");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_single_char_last_word() {
+        let mut app = AppState::new(Buffer::from_text("a b\nc", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 2;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "a ");
+        assert_eq!(app.buffer.line_str(1), "c");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_last_word_big() {
+        let mut app = AppState::new(Buffer::from_text("foo.bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        run_keys(&mut app, "cW");
+        assert_eq!(app.buffer.line_str(0), "");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_cw_on_spaces_before_eol() {
+        let mut app = AppState::new(Buffer::from_text("foo   \nbar", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 3;
+        run_keys(&mut app, "cw");
+        assert_eq!(app.buffer.line_str(0), "foo");
+        assert_eq!(app.buffer.line_str(1), "bar");
+        assert_eq!(app.mode, Mode::Insert);
+    }
+
+    #[test]
+    fn test_dw_last_word_of_line() {
+        let mut app = AppState::new(Buffer::from_text("foo bar\nbaz", None), &Config::default());
+        app.cursor.line = 0;
+        app.cursor.col = 4;
+        run_keys(&mut app, "dw");
+        assert_eq!(app.buffer.line_str(0), "foo ");
+        assert_eq!(app.buffer.line_str(1), "baz");
+        assert_eq!(app.mode, Mode::Normal);
     }
 }
