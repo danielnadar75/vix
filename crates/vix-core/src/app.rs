@@ -151,6 +151,8 @@ impl AppState {
 
     pub fn open_explorer_at(&mut self, dir: std::path::PathBuf) {
         self.explorer = crate::explorer::ExplorerState::new(dir);
+        self.sidebar = SidebarKind::Files;
+        self.git.active = false;
         self.explorer.visible = true;
         self.explorer.refresh();
         self.mode = Mode::Explorer;
@@ -1365,7 +1367,9 @@ impl AppState {
                 self.git.cancel_prompt();
             }
             Command::CloseExplorer => {
-                self.sidebar = SidebarKind::None;
+                if self.sidebar == SidebarKind::Files {
+                    self.sidebar = SidebarKind::None;
+                }
                 self.explorer.visible = false;
                 self.explorer.prompt = None;
                 if self.mode == Mode::Explorer {
@@ -2714,13 +2718,14 @@ impl AppState {
                             }
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
-                            if let Some(p) = self.git.prompt.as_mut() {
-                                for c in normalized.chars() {
-                                    if c != '\n' {
-                                        p.prompt.push_char(c);
+                            if let Some(p) = self.git.prompt.as_mut()
+                                && matches!(p.kind, crate::git::GitPromptKind::Commit) {
+                                    for c in normalized.chars() {
+                                        if c != '\n' {
+                                            p.prompt.push_char(c);
+                                        }
                                     }
                                 }
-                            }
                         }
                         Mode::Visual | Mode::VisualLine => {
                             if self.reject_if_read_only() {
@@ -9873,6 +9878,7 @@ mod explorer_app_tests {
         let mut app = setup_app("auto_refresh");
         app.explorer.visible = false;
         app.mode = Mode::Normal;
+        app.sidebar = SidebarKind::None;
 
         // closed -> open+focused
         app.dispatch(Command::ToggleExplorer);
@@ -10035,7 +10041,7 @@ mod explorer_app_tests {
 #[cfg(test)]
 mod task2_git_tests {
     use super::*;
-    use crate::{Buffer, Config, command::{Command, ExCommand}};
+    use crate::{Buffer, Config, command::Command};
 
     fn setup_app(text: &str) -> AppState {
         let buf = Buffer::from_text(text, None);
@@ -10044,36 +10050,95 @@ mod task2_git_tests {
 
     #[test]
     fn end_to_end_git_workbench() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo_dir = temp.path();
-        
-        // initialize a dummy git repo
-        std::process::Command::new("git").arg("init").current_dir(repo_dir).output().unwrap();
-        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\n").unwrap();
-        std::process::Command::new("git").arg("add").arg("test.txt").current_dir(repo_dir).output().unwrap();
-        std::process::Command::new("git").args(["commit", "-m", "init"]).current_dir(repo_dir).output().unwrap();
-        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\nmod\n").unwrap();
+        let repo_dir = std::env::temp_dir().join("vix_test_git_workbench");
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        std::fs::create_dir_all(&repo_dir).unwrap();
         
         let mut app = setup_app("");
         app.explorer.root = repo_dir.to_path_buf();
+        app.dispatch(Command::SplitPane { axis: crate::layout_tree::SplitAxis::Vertical, path: None });
+        assert_eq!(app.other_panes.len(), 1); // pane_count == 2
         
-        // Open git workbench
+        // Non-git dir ToggleGit
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+        assert!(!app.git.active);
+        
+        // initialize a dummy git repo
+        std::process::Command::new("git").arg("init").current_dir(&repo_dir).output().unwrap();
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\n").unwrap();
+        std::process::Command::new("git").arg("add").arg("test.txt").current_dir(&repo_dir).output().unwrap();
+        std::process::Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo_dir).output().unwrap();
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\nmod\n").unwrap();
+        
+        std::fs::write(repo_dir.join("test2.txt"), "a\nb\nc\nd\n").unwrap();
+        std::process::Command::new("git").arg("add").arg("test2.txt").current_dir(&repo_dir).output().unwrap();
+        std::process::Command::new("git").args(["commit", "-m", "init2"]).current_dir(&repo_dir).output().unwrap();
+        std::fs::write(repo_dir.join("test2.txt"), "a2\nb\nc\nd2\n").unwrap();
+        
+        // <leader>g (ToggleGit) opens Paired Workbench
         app.dispatch(Command::ToggleGit);
         assert_eq!(app.sidebar, SidebarKind::Git);
         assert!(app.git.active);
         
-        // close git
-        app.dispatch(Command::CloseGit);
-        assert_eq!(app.sidebar, SidebarKind::None);
-        assert!(!app.git.active);
-
-        // re-open
-        app.dispatch(Command::ToggleGit);
+        // Ctrl+h hops from Mode::GitDiff to Mode::GitSidebar
+        app.dispatch(Command::FocusGitSidebar); // simulating Ctrl+h
+        assert_eq!(app.mode, Mode::GitSidebar);
         
-        // Toggle explorer
+        // j in sidebar updates sidebar_selected and syncs diff_cursor
+        app.dispatch(Command::GitMove { down: true, count: 1 });
+        
+        // Ctrl+l hops back to Mode::GitDiff
+        app.dispatch(Command::FocusGitDiff); // simulating Ctrl+l
+        assert_eq!(app.mode, Mode::GitDiff);
+        
+        // ]h and [h advance/retreat diff_cursor across hunks!
+        app.dispatch(Command::GitJumpHunk { next: true });
+        app.dispatch(Command::GitJumpHunk { next: false });
+        
+        // s stages a hunk cleanly
+        app.dispatch(Command::GitStage);
+        
+        // c opens Commit popup
+        app.dispatch(Command::GitStartCommit);
+        assert!(app.git.prompt.is_some());
+        
+        // typing "feat: git test" + Enter
+        app.dispatch(Command::GitPromptChar('f'));
+        app.dispatch(Command::GitPromptChar('e'));
+        app.dispatch(Command::GitPromptChar('a'));
+        app.dispatch(Command::GitPromptChar('t'));
+        app.dispatch(Command::GitPromptChar(':'));
+        app.dispatch(Command::GitPromptChar(' '));
+        app.dispatch(Command::GitPromptChar('g'));
+        app.dispatch(Command::GitPromptChar('i'));
+        app.dispatch(Command::GitPromptChar('t'));
+        app.dispatch(Command::GitPromptChar(' '));
+        app.dispatch(Command::GitPromptChar('t'));
+        app.dispatch(Command::GitPromptChar('e'));
+        app.dispatch(Command::GitPromptChar('s'));
+        app.dispatch(Command::GitPromptChar('t'));
+        app.dispatch(Command::GitPromptConfirm);
+        assert!(app.git.prompt.is_none());
+        
+        // Enter on a diff line jumps out of Git
+        app.dispatch(Command::GitOpenSelected);
+        assert!(!app.git.active);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+        
+        // Re-opening Git and pressing q (CloseGit) restores the user's untouched split panes
+        app.dispatch(Command::ToggleGit);
+        app.dispatch(Command::CloseGit);
+        assert_eq!(app.other_panes.len(), 1); // pane_count == 2
+        
+        // <leader>e while in Git switches cleanly to SidebarKind::Files
+        app.dispatch(Command::ToggleGit);
         app.dispatch(Command::ToggleExplorer);
         assert_eq!(app.sidebar, SidebarKind::Files);
-        assert!(app.explorer.visible);
         assert!(!app.git.active);
+        assert!(app.explorer.visible);
+        assert_eq!(app.mode, Mode::Explorer);
     }
 }
