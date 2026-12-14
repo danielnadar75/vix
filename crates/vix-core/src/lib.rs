@@ -21,7 +21,7 @@ pub mod workspace;
 pub mod wrap;
 pub use wrap::VisualRow;
 
-pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
+pub use app::{AppState, SidebarKind, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
     CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,

@@ -319,6 +319,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Search => " SEARCH ",
             Mode::Picker => " PICKER ",
             Mode::Explorer => " EXPLORER ",
+            Mode::GitSidebar => " GIT ",
+            Mode::GitDiff => " DIFF ",
         };
         let file_name = if state.buffer.display_name().is_empty() {
             "[No Name]".to_string()
@@ -544,6 +546,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
             Mode::Picker => {}
+            Mode::GitSidebar | Mode::GitDiff => {}
         }
     }
 

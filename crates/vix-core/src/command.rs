@@ -127,6 +127,42 @@ pub enum SubstituteRange {
 /// Canonical serializable command bus representing all state mutations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+
+    ToggleGit,
+    CloseGit,
+    FocusGitSidebar,
+    FocusGitDiff,
+    GitMove { down: bool, count: usize },
+    GitJumpTop,
+    GitJumpBottom,
+    GitHalfPage { down: bool },
+    GitPage { down: bool },
+    GitScreenPos(ViewportAlign),
+    GitAlignViewport(ViewportAlign),
+    GitHorizontalScroll(isize),
+    GitLineStart,
+    GitLineEnd,
+    GitJumpHunk { next: bool },
+    GitJumpFile { next: bool },
+    GitStage,
+    GitUnstage,
+    GitStageAll,
+    GitUnstageAll,
+    GitStartDiscard,
+    GitStartCommit,
+    GitRefresh,
+    GitOpenSelected,
+    GitYankLine,
+    GitPromptChar(char),
+    GitPromptBackspace,
+    GitPromptDelete,
+    GitPromptMoveLeft,
+    GitPromptMoveRight,
+    GitPromptHome,
+    GitPromptEnd,
+    GitPromptConfirm,
+    GitPromptCancel,
+
     OpenHelp(Option<String>),
     SetSyntax(Option<bool>),
     Move {
@@ -339,6 +375,7 @@ pub enum Command {
 /// Parsed ex-command actions supported in Milestone 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
+    Git,
     Explorer,
     Help(Option<String>),
     Quit {
@@ -502,6 +539,7 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
     let rest = rest.trim();
 
     match cmd {
+        "G" | "Git" | "git" => Ok(ExCommand::Git),
         "syntax" | "syntax!" => {
             let force = cmd.ends_with('!');
             if rest.is_empty() {
@@ -1303,5 +1341,57 @@ mod help_tests {
         );
         assert_eq!(parse_ex_command("perf"), Ok(ExCommand::Perf));
         assert!(parse_ex_command("perf extra").is_err());
+    }
+
+    #[test]
+    fn parse_ex_command_git() {
+        assert_eq!(parse_ex_command("G"), Ok(ExCommand::Git));
+        assert_eq!(parse_ex_command("Git"), Ok(ExCommand::Git));
+        assert_eq!(parse_ex_command("git"), Ok(ExCommand::Git));
+    }
+
+    #[test]
+    fn serde_git_commands() {
+        let cmds = vec![
+            Command::ToggleGit,
+            Command::CloseGit,
+            Command::FocusGitSidebar,
+            Command::FocusGitDiff,
+            Command::GitMove { down: true, count: 5 },
+            Command::GitJumpTop,
+            Command::GitJumpBottom,
+            Command::GitHalfPage { down: false },
+            Command::GitPage { down: true },
+            Command::GitScreenPos(ViewportAlign::Center),
+            Command::GitAlignViewport(ViewportAlign::Top),
+            Command::GitHorizontalScroll(-4),
+            Command::GitLineStart,
+            Command::GitLineEnd,
+            Command::GitJumpHunk { next: true },
+            Command::GitJumpFile { next: false },
+            Command::GitStage,
+            Command::GitUnstage,
+            Command::GitStageAll,
+            Command::GitUnstageAll,
+            Command::GitStartDiscard,
+            Command::GitStartCommit,
+            Command::GitRefresh,
+            Command::GitOpenSelected,
+            Command::GitYankLine,
+            Command::GitPromptChar('c'),
+            Command::GitPromptBackspace,
+            Command::GitPromptDelete,
+            Command::GitPromptMoveLeft,
+            Command::GitPromptMoveRight,
+            Command::GitPromptHome,
+            Command::GitPromptEnd,
+            Command::GitPromptConfirm,
+            Command::GitPromptCancel,
+        ];
+        for cmd in cmds {
+            let serialized = serde_json::to_string(&cmd).unwrap();
+            let deserialized: Command = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(cmd, deserialized);
+        }
     }
 }
