@@ -945,11 +945,10 @@ impl KeyMapper {
                 KeyCode::Char('v') if event.modifiers.ctrl => Some(Command::PickerSelect {
                     split: Some(crate::layout_tree::SplitAxis::Vertical),
                 }),
-                KeyCode::Char('s') | KeyCode::Char('x') if event.modifiers.ctrl => {
-                    Some(Command::PickerSelect {
-                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
-                    })
-                }
+                KeyCode::Char('s') if event.modifiers.ctrl => Some(Command::PickerPersist),
+                KeyCode::Char('x') if event.modifiers.ctrl => Some(Command::PickerSelect {
+                    split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                }),
                 KeyCode::Up => Some(Command::PickerMoveUp),
                 KeyCode::Char('p') if event.modifiers.ctrl => Some(Command::PickerMoveUp),
                 KeyCode::Down => Some(Command::PickerMoveDown),
@@ -3580,9 +3579,7 @@ mod new_tests {
                 Mode::Picker,
                 KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)
             ),
-            Some(Command::PickerSelect {
-                split: Some(crate::layout_tree::SplitAxis::Horizontal)
-            })
+            Some(Command::PickerPersist)
         );
         assert_eq!(
             km.map(

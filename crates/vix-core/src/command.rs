@@ -378,6 +378,7 @@ pub enum Command {
     PickerSelect {
         split: Option<SplitAxis>,
     },
+    PickerPersist,
     SetWrap(Option<bool>),
     SetTheme(Option<String>),
     ReloadConfig(Option<PathBuf>),
@@ -706,7 +707,7 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 }
             }
         }
-        "colorscheme" | "colo" => {
+        "colorscheme" | "colo" | "theme" => {
             let arg = if rest.is_empty() {
                 None
             } else {
@@ -740,6 +741,11 @@ mod tests {
         assert_eq!(parse_ex_command("set wrap!"), Ok(ExCommand::SetWrap(None)));
 
         assert_eq!(parse_ex_command("colo"), Ok(ExCommand::SetTheme(None)));
+        assert_eq!(parse_ex_command("theme"), Ok(ExCommand::SetTheme(None)));
+        assert_eq!(
+            parse_ex_command("theme tokyo-night"),
+            Ok(ExCommand::SetTheme(Some("tokyo-night".to_string())))
+        );
         assert_eq!(
             parse_ex_command("colorscheme GruvBox"),
             Ok(ExCommand::SetTheme(Some("gruvbox".to_string())))
@@ -1157,6 +1163,7 @@ mod tests {
             Command::WriteAll,
             Command::WriteQuitAll,
             Command::OpenPicker(PickerKind::Files),
+            Command::OpenPicker(PickerKind::Themes),
             Command::ClosePicker,
             Command::PickerPushChar('a'),
             Command::PickerBackspace,
@@ -1166,6 +1173,7 @@ mod tests {
             Command::PickerSelect {
                 split: Some(SplitAxis::Vertical),
             },
+            Command::PickerPersist,
         ];
 
         for cmd in commands {

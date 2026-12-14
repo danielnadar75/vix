@@ -1151,9 +1151,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 let title_str = match picker.kind {
                     vix_core::picker::PickerKind::Files => "Find Files",
                     vix_core::picker::PickerKind::Buffers => "Buffers",
+                    vix_core::picker::PickerKind::Themes => "Themes",
                 };
 
-                let block = Block::default()
+                let mut block = Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(theme.border_style(Mode::Picker))
@@ -1163,6 +1164,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         picker.filtered().len(),
                         picker.total_count()
                     ));
+
+                if picker.kind == vix_core::picker::PickerKind::Themes {
+                    block = block.title_bottom(
+                        Line::from(" Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel ")
+                            .style(Style::default().fg(theme.gutter_fg)),
+                    );
+                }
 
                 frame.render_widget(block, modal_rect);
 
@@ -2841,5 +2849,32 @@ mod tests {
         crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 16, 8));
         let _ = render_to_buffer_and_cursor(&mut state, 16, 8);
         let _ = render_to_buffer_and_cursor(&mut state, 8, 4);
+    }
+
+    #[test]
+    fn test_render_theme_picker_title_and_hint() {
+        let buf = VixBuffer::from_text("fn main() {}\n", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.dispatch(Command::SetTheme(None));
+        assert_eq!(state.mode, Mode::Picker);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 100, 30);
+        let rows: Vec<String> = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains(" Themes (5/5) "),
+            "expected Themes title in rendered picker:\n{joined}"
+        );
+        assert!(
+            joined.contains(" Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel "),
+            "expected bottom hint in rendered theme picker:\n{joined}"
+        );
     }
 }

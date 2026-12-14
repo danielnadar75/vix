@@ -95,6 +95,13 @@ pub enum SidebarKind {
     Git,
 }
 
+fn short_write_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -138,6 +145,7 @@ pub struct AppState {
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
+    pub theme_picker_original: Option<String>,
     pub explorer: crate::explorer::ExplorerState,
     pub perf: crate::telemetry::PerfRecorder,
     pub log_path: Option<String>,
@@ -147,6 +155,26 @@ pub struct AppState {
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    fn preview_theme_picker(&mut self) {
+        let is_themes = self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind == PickerKind::Themes);
+        if !is_themes {
+            return;
+        }
+        if let Some(label) = self
+            .picker
+            .as_ref()
+            .and_then(|p| p.selected_item())
+            .map(|item| item.label.clone())
+        {
+            self.theme_name = label;
+        } else if let Some(orig) = self.theme_picker_original.as_ref() {
+            self.theme_name = orig.clone();
+        }
     }
 
     pub fn open_explorer_at(&mut self, dir: std::path::PathBuf) {
@@ -254,6 +282,7 @@ impl AppState {
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
+            theme_picker_original: None,
             explorer: crate::explorer::ExplorerState::new(
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             ),
@@ -1808,13 +1837,7 @@ impl AppState {
                         });
                     }
                 } else {
-                    self.message = Some(StatusMessage {
-                        kind: MessageKind::Info,
-                        text: format!(
-                            "Theme: {} (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)",
-                            self.theme_name
-                        ),
-                    });
+                    return self.dispatch(Command::OpenPicker(PickerKind::Themes));
                 }
             }
             Command::ReloadConfig(path_opt) => {
@@ -2441,7 +2464,7 @@ impl AppState {
                             MessageKind::Info,
                             format!(
                                 "\"{}\" {}L, {}B written",
-                                info.path.display(),
+                                short_write_name(&info.path),
                                 info.lines,
                                 info.bytes
                             ),
@@ -2471,7 +2494,7 @@ impl AppState {
                             MessageKind::Info,
                             format!(
                                 "\"{}\" {}L, {}B written",
-                                self.buffer.display_name(),
+                                short_write_name(&info.path),
                                 info.lines,
                                 info.bytes
                             ),
@@ -2872,6 +2895,7 @@ impl AppState {
                                     picker.push_char(c);
                                 }
                             }
+                            self.preview_theme_picker();
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
                             if let Some(p) = self.git.prompt.as_mut()
@@ -3583,6 +3607,9 @@ impl AppState {
                 }
             }
             Command::OpenPicker(kind) => {
+                if let Some(orig) = self.theme_picker_original.take() {
+                    self.theme_name = orig;
+                }
                 self.commit_transient_modes();
                 if self.mode != Mode::Normal {
                     self.mode = Mode::Normal;
@@ -3621,9 +3648,38 @@ impl AppState {
                         self.picker = Some(PickerState::new(PickerKind::Buffers, items));
                         self.mode = Mode::Picker;
                     }
+                    PickerKind::Themes => {
+                        self.theme_picker_original = Some(self.theme_name.clone());
+                        let items: Vec<PickerItem> = crate::config::VALID_THEMES
+                            .iter()
+                            .map(|&name| PickerItem {
+                                label: name.to_string(),
+                                path: None,
+                                doc_id: None,
+                                badge: if name.eq_ignore_ascii_case(&self.theme_name) {
+                                    "*".to_string()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect();
+                        let mut picker = PickerState::new(PickerKind::Themes, items);
+                        if let Some(pos) = picker.filtered().iter().position(|f| {
+                            picker
+                                .item(f.item_idx)
+                                .is_some_and(|it| it.label.eq_ignore_ascii_case(&self.theme_name))
+                        }) {
+                            picker.selected = pos;
+                        }
+                        self.picker = Some(picker);
+                        self.mode = Mode::Picker;
+                    }
                 }
             }
             Command::ClosePicker => {
+                if let Some(orig) = self.theme_picker_original.take() {
+                    self.theme_name = orig;
+                }
                 self.picker = None;
                 self.mode = Mode::Normal;
             }
@@ -3631,26 +3687,38 @@ impl AppState {
                 if let Some(p) = self.picker.as_mut() {
                     p.push_char(c);
                 }
+                self.preview_theme_picker();
             }
             Command::PickerBackspace => {
                 if let Some(p) = self.picker.as_mut() {
                     p.backspace();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerMoveUp => {
                 if let Some(p) = self.picker.as_mut() {
                     p.move_up();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerMoveDown => {
                 if let Some(p) = self.picker.as_mut() {
                     p.move_down();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerSelect { split } => {
                 if let Some(p) = self.picker.take() {
                     self.mode = Mode::Normal;
-                    if let Some(item) = p.selected_item().cloned() {
+                    if p.kind == PickerKind::Themes {
+                        if let Some(item) = p.selected_item().cloned() {
+                            self.theme_picker_original = None;
+                            self.theme_name = item.label.clone();
+                            self.set_message(MessageKind::Info, format!("Theme: {}", item.label));
+                        } else if let Some(orig) = self.theme_picker_original.take() {
+                            self.theme_name = orig;
+                        }
+                    } else if let Some(item) = p.selected_item().cloned() {
                         let path = item.path;
                         let doc_id = item.doc_id;
                         if let Some(path) = path {
@@ -3686,6 +3754,51 @@ impl AppState {
                                 return self.dispatch(Command::SwitchBuffer(doc_id.0));
                             }
                         }
+                    }
+                }
+            }
+            Command::PickerPersist => {
+                let is_theme_picker = self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| p.kind == PickerKind::Themes);
+                if !is_theme_picker {
+                    return DispatchOutcome::Continue;
+                }
+                let selected_label = self
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.selected_item())
+                    .map(|item| item.label.clone());
+                let Some(label) = selected_label else {
+                    return DispatchOutcome::Continue;
+                };
+                self.picker = None;
+                self.mode = Mode::Normal;
+                self.theme_picker_original = None;
+                self.theme_name = label.clone();
+                match crate::config::Config::default_config_path() {
+                    Some(path) => {
+                        match crate::config::Config::save_key_to_path(&path, "theme", &label) {
+                            Ok(()) => {
+                                self.set_message(
+                                    MessageKind::Info,
+                                    format!("Theme: {} (saved to ~/.vixrc)", label),
+                                );
+                            }
+                            Err(err) => {
+                                self.set_message(
+                                    MessageKind::Error,
+                                    format!("Theme: {} (failed to save ~/.vixrc: {})", label, err),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        self.set_message(
+                            MessageKind::Error,
+                            format!("Theme: {} (failed to save ~/.vixrc: HOME not set)", label),
+                        );
                     }
                 }
             }
@@ -10755,5 +10868,135 @@ mod cw_dw_newline_tests {
         assert_eq!(app.buffer.line_str(0), "foo ");
         assert_eq!(app.buffer.line_str(1), "baz");
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn test_theme_picker_open_live_preview_cancel_and_commit() {
+        let cfg = Config {
+            theme: "gruvbox".to_string(),
+            ..Config::default()
+        };
+        let mut app = AppState::new(Buffer::from_text("hello", None), &cfg);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // :theme with no argument opens PickerKind::Themes with active theme pre-selected & badged
+        app.dispatch(Command::ExecuteExCommand("theme".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        assert_eq!(app.theme_picker_original.as_deref(), Some("gruvbox"));
+        let picker = app.picker().expect("theme picker open");
+        assert_eq!(picker.kind(), PickerKind::Themes);
+        assert_eq!(picker.total_count(), crate::config::VALID_THEMES.len());
+        let selected = picker.selected_item().expect("active theme selected");
+        assert_eq!(selected.label, "gruvbox");
+        assert_eq!(selected.badge, "*");
+
+        // Move down live-previews next theme (tokyo-night in sorted order)
+        app.dispatch(Command::PickerMoveDown);
+        assert_eq!(app.theme_name, "tokyo-night");
+
+        // Move up live-previews back to gruvbox, then another up to default
+        app.dispatch(Command::PickerMoveUp);
+        assert_eq!(app.theme_name, "gruvbox");
+        app.dispatch(Command::PickerMoveUp);
+        assert_eq!(app.theme_name, "default");
+
+        // Typing filters and live-previews matching theme; 0 matches falls back to original
+        app.dispatch(Command::PickerPushChar('m'));
+        app.dispatch(Command::PickerPushChar('o'));
+        assert_eq!(app.theme_name, "catppuccin-mocha");
+
+        app.dispatch(Command::PickerPushChar('z'));
+        app.dispatch(Command::PickerPushChar('z'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 0);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // Backspace restores live preview of matching theme
+        app.dispatch(Command::PickerBackspace);
+        app.dispatch(Command::PickerBackspace);
+        assert_eq!(app.theme_name, "catppuccin-mocha");
+
+        // Esc cancels and restores original theme
+        app.dispatch(Command::ClosePicker);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.theme_picker_original, None);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // Re-open via :colo, select catppuccin-latte, press Enter to commit
+        app.dispatch(Command::ExecuteExCommand("colo".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        for c in "latte".chars() {
+            app.dispatch(Command::PickerPushChar(c));
+        }
+        assert_eq!(app.theme_name, "catppuccin-latte");
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.theme_picker_original, None);
+        assert_eq!(app.theme_name, "catppuccin-latte");
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Theme: catppuccin-latte");
+    }
+
+    #[test]
+    fn test_picker_persist_noop_on_non_theme_picker() {
+        let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        assert_eq!(app.mode, Mode::Picker);
+        app.dispatch(Command::PickerPersist);
+        assert_eq!(app.mode, Mode::Picker);
+        assert!(app.picker().is_some());
+    }
+
+    #[test]
+    fn test_concise_write_and_wq_status_messages() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_test_concise_write_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full_path = dir.join("nested_sample.rs");
+
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::SaveFile {
+            path: Some(full_path.clone()),
+        });
+        let w_msg = &app.message.as_ref().expect("write message").text;
+        assert!(
+            w_msg.starts_with("\"nested_sample.rs\" "),
+            "expected concise filename, got: {w_msg}"
+        );
+        assert!(w_msg.ends_with(" written"), "got: {w_msg}");
+        assert!(
+            !w_msg.contains(&dir.display().to_string()),
+            "message should not repeat full directory path: {w_msg}"
+        );
+
+        // :wq also uses concise filename
+        let outcome = app.dispatch(Command::SaveAndQuit {
+            path: Some(full_path.clone()),
+        });
+        assert_eq!(outcome, DispatchOutcome::Quit);
+        let wq_msg = &app.message.as_ref().expect("wq message").text;
+        assert!(
+            wq_msg.starts_with("\"nested_sample.rs\" "),
+            "expected concise filename, got: {wq_msg}"
+        );
+        assert!(wq_msg.ends_with(" written"), "got: {wq_msg}");
+        assert!(
+            !wq_msg.contains(&dir.display().to_string()),
+            "message should not repeat full directory path: {wq_msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

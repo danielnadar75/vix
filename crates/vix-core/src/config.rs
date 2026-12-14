@@ -99,6 +99,68 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
+fn escape_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn is_toml_key_assignment(line: &str, key: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(key) {
+        let rest = rest.trim_start_matches([' ', '\t']);
+        rest.starts_with('=')
+    } else {
+        false
+    }
+}
+
+/// Insert or replace a top-level TOML string key assignment while preserving comments,
+/// blank lines, and all other keys.
+pub fn upsert_toml_string_key(content: &str, key: &str, value: &str) -> String {
+    let escaped = escape_toml_string(value);
+    let assignment = format!("{key} = \"{escaped}\"");
+    let mut out = String::with_capacity(content.len() + assignment.len() + 2);
+    let mut replaced = false;
+
+    for raw_line in content.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        if !replaced && is_toml_key_assignment(line, key) {
+            out.push_str(&assignment);
+            out.push_str(ending);
+            replaced = true;
+        } else {
+            out.push_str(raw_line);
+        }
+    }
+
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&assignment);
+        out.push('\n');
+    }
+
+    out
+}
+
 impl Config {
     /// Parse configuration from a TOML string.
     ///
@@ -171,15 +233,56 @@ impl Config {
         }
     }
 
+    /// Return the default configuration file path (`$HOME/.vixrc`), if `$HOME` is set.
+    pub fn default_config_path() -> Option<PathBuf> {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".vixrc"))
+    }
+
+    /// Upsert a string key in the TOML config file at `path`, preserving comments and other keys.
+    ///
+    /// Treats a missing file as empty and writes atomically via a temporary file in the parent
+    /// directory with rename (falling back to direct write if rename fails).
+    pub fn save_key_to_path(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+        let existing = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
+
+        let updated = upsert_toml_string_key(&existing, key, value);
+
+        let target_dir = path.parent().unwrap_or(Path::new(""));
+        let target_dir = if target_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            std::fs::create_dir_all(target_dir)?;
+            target_dir
+        };
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp_path = target_dir.join(format!(".vixrc-tmp-{}-{}", std::process::id(), id));
+
+        let atomic_res =
+            std::fs::write(&tmp_path, &updated).and_then(|_| std::fs::rename(&tmp_path, path));
+
+        if atomic_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(path, &updated)?;
+        }
+
+        Ok(())
+    }
+
     /// Load configuration from `$HOME/.vixrc`.
     ///
     /// Returns `Ok(Config::default())` if `$HOME` is unset or if `$HOME/.vixrc` does not exist.
     pub fn load_default() -> Result<Self, ConfigError> {
-        let Some(home) = std::env::var_os("HOME") else {
+        let Some(path) = Self::default_config_path() else {
             return Ok(Self::default());
         };
 
-        let path = PathBuf::from(home).join(".vixrc");
         match Self::load_from_path(&path)? {
             Some(cfg) => Ok(cfg),
             None => Ok(Self::default()),
@@ -371,5 +474,107 @@ relative_number = true"#,
         let err_leader = ConfigError::InvalidLeader("xyz".to_string());
         assert_eq!(err_leader.to_string(), "invalid leader key: xyz");
         assert!(err_leader.source().is_none());
+    }
+
+    #[test]
+    fn upsert_toml_string_key_replaces_existing_preserving_comments_and_blanks() {
+        let input = "\
+# vix configuration
+leader = \",\"
+
+# theme = \"old-commented\"
+theme_variant = \"dark\"
+theme = \"default\" # inline comment
+
+wrap = false
+";
+        let updated = upsert_toml_string_key(input, "theme", "tokyo-night");
+        let expected = "\
+# vix configuration
+leader = \",\"
+
+# theme = \"old-commented\"
+theme_variant = \"dark\"
+theme = \"tokyo-night\"
+
+wrap = false
+";
+        assert_eq!(updated, expected);
+    }
+
+    #[test]
+    fn upsert_toml_string_key_appends_when_missing() {
+        let input = "# comment\nwrap = false\n";
+        let updated = upsert_toml_string_key(input, "theme", "gruvbox");
+        assert_eq!(updated, "# comment\nwrap = false\ntheme = \"gruvbox\"\n");
+    }
+
+    #[test]
+    fn upsert_toml_string_key_empty_file() {
+        let updated = upsert_toml_string_key("", "theme", "catppuccin-mocha");
+        assert_eq!(updated, "theme = \"catppuccin-mocha\"\n");
+    }
+
+    #[test]
+    fn upsert_toml_string_key_crlf_and_no_trailing_newline() {
+        // Existing key with CRLF endings preserves CRLF
+        let crlf_existing = "wrap = false\r\ntheme = \"default\"\r\nleader = \",\"\r\n";
+        assert_eq!(
+            upsert_toml_string_key(crlf_existing, "theme", "gruvbox"),
+            "wrap = false\r\ntheme = \"gruvbox\"\r\nleader = \",\"\r\n"
+        );
+
+        // Missing key without trailing newline adds leading newline before appending
+        let no_trailing = "wrap = false";
+        assert_eq!(
+            upsert_toml_string_key(no_trailing, "theme", "catppuccin-latte"),
+            "wrap = false\ntheme = \"catppuccin-latte\"\n"
+        );
+
+        // Existing key without trailing newline
+        let existing_no_trailing = "wrap = false\ntheme = \"default\"";
+        assert_eq!(
+            upsert_toml_string_key(existing_no_trailing, "theme", "tokyo-night"),
+            "wrap = false\ntheme = \"tokyo-night\""
+        );
+    }
+
+    #[test]
+    fn save_key_to_path_creates_and_updates_in_temp_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_test_save_key_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join(".vixrc");
+
+        // Creating new file when missing
+        Config::save_key_to_path(&cfg_path, "theme", "tokyo-night").unwrap();
+        let loaded = Config::load_from_path(&cfg_path).unwrap().unwrap();
+        assert_eq!(loaded.theme, "tokyo-night");
+
+        // Updating existing file preserves comments and other settings
+        std::fs::write(
+            &cfg_path,
+            "# my config\nleader = \",\"\nwrap = false\ntheme = \"tokyo-night\"\n",
+        )
+        .unwrap();
+        Config::save_key_to_path(&cfg_path, "theme", "gruvbox").unwrap();
+        let raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(
+            raw,
+            "# my config\nleader = \",\"\nwrap = false\ntheme = \"gruvbox\"\n"
+        );
+        let reloaded = Config::load_from_path(&cfg_path).unwrap().unwrap();
+        assert_eq!(reloaded.theme, "gruvbox");
+        assert_eq!(reloaded.leader, ',');
+        assert!(!reloaded.wrap);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
