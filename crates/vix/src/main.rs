@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use vix_core::{AppState, Buffer, Config, MessageKind, expand_tilde};
 
+mod update;
+
 fn print_help() {
     println!(
         "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
@@ -32,16 +34,22 @@ BUFFERS, SPLITS & PICKER:
                      Split creation and navigation
     <leader>v / s / q, <leader>ff / fb
                      Split shortcuts and Fuzzy Picker
+    <leader>e, :Ex, vix <dir>
+                     Open file explorer
 
 OPTIONS & HELP:
     :set rnu         Enable relative line numbers
     :set nornu       Disable relative line numbers
     :set rnu!        Toggle relative line numbers
+    :set wrap        Enable text wrapping
+    :colo            Change color scheme
+    :reload          Reload configuration
     :syntax on|off|toggle
                      Enable, disable, or toggle syntax highlighting
     :help [topic]    Open built-in help (supports Tab completion)
     :h [topic]       Alias for :help
     :perf            Open performance telemetry buffer
+    --update [VER]   Update vix to a specific version or latest
 
 CONFIGURATION (~/.vixrc):
     leader = \" \"
@@ -59,6 +67,31 @@ fn print_usage() {
     eprintln!("Usage: vix [OPTIONS] [<path> ...]");
     eprintln!("Options:");
     eprintln!("  --log <PATH>   Write JSONL telemetry to PATH");
+}
+
+fn build_startup_state(file_args: &[String], config: &Config) -> Result<AppState, String> {
+    if file_args.len() == 1 {
+        let path = Path::new(&file_args[0]);
+        if path.is_dir() {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let mut state = AppState::from_buffers(vec![Buffer::empty()], config);
+            state.open_explorer_at(canonical);
+            return Ok(state);
+        }
+    }
+
+    let mut buffers = Vec::new();
+    if file_args.is_empty() {
+        buffers.push(Buffer::empty());
+    } else {
+        for arg in file_args {
+            match Buffer::open_or_new(Path::new(arg)) {
+                Ok((buf, _is_new)) => buffers.push(buf),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+    Ok(AppState::from_buffers(buffers, config))
 }
 
 fn main() {
@@ -80,6 +113,42 @@ fn main() {
         } else if arg == "-V" || arg == "--version" {
             println!("vix {}", env!("CARGO_PKG_VERSION"));
             process::exit(0);
+        } else if arg.starts_with("--update=") {
+            let v = arg.trim_start_matches("--update=");
+            if v.is_empty() {
+                print_usage();
+                process::exit(2);
+            }
+            match update::run_update(Some(v)) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("vix update error: {}", e);
+                    process::exit(1);
+                }
+            }
+        } else if arg == "--update" {
+            let ver = if let Some(peek) = args.peek() {
+                if !peek.starts_with('-') {
+                    args.next()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match update::run_update(ver.as_deref()) {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("vix update error: {}", e);
+                    process::exit(1);
+                }
+            }
         } else if arg.starts_with("--log=") {
             let p = arg.trim_start_matches("--log=");
             if p.is_empty() {
@@ -116,29 +185,21 @@ fn main() {
         log_path = config.log_path.clone();
     }
 
-    let mut buffers = Vec::new();
     let mut new_buffers_count = 0;
-
-    if file_args.is_empty() {
-        buffers.push(Buffer::empty());
-    } else {
-        for arg in &file_args {
-            match Buffer::open_or_new(Path::new(arg)) {
-                Ok((buf, is_new)) => {
-                    buffers.push(buf);
-                    if is_new {
-                        new_buffers_count += 1;
-                    }
-                }
-                Err(e) => {
-                    eprintln!("vix: {}", e);
-                    process::exit(1);
-                }
-            }
+    #[allow(clippy::collapsible_if)]
+    if file_args.len() == 1 && !Path::new(&file_args[0]).is_dir() {
+        if let Ok((_, true)) = Buffer::open_or_new(Path::new(&file_args[0])) {
+            new_buffers_count += 1;
         }
     }
 
-    let mut state = AppState::from_buffers(buffers, &config);
+    let mut state = match build_startup_state(&file_args, &config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("vix: {}", e);
+            process::exit(1);
+        }
+    };
     state.log_path = log_path.as_ref().map(|p| p.display().to_string());
 
     if let Err(e) = config_res {
@@ -161,5 +222,25 @@ fn main() {
     if let Err(e) = vix_tui::run_with_log(state, log_path.as_deref()) {
         eprintln!("vix error: {}", e);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vix_core::Mode;
+
+    #[test]
+    fn test_build_startup_state_dir() {
+        let temp_dir = env::temp_dir();
+        let config = Config::default();
+        let state =
+            build_startup_state(&[temp_dir.to_str().unwrap().to_string()], &config).unwrap();
+        assert!(state.explorer.visible);
+        assert_eq!(state.mode, Mode::Explorer);
+        assert_eq!(
+            state.explorer.root,
+            temp_dir.canonicalize().unwrap_or(temp_dir)
+        );
     }
 }
