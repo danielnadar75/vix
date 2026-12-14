@@ -100,18 +100,28 @@ impl Theme {
             SyntaxKind::Function => Style::default().fg(self.syntax_function),
             SyntaxKind::String => Style::default().fg(self.syntax_string),
             SyntaxKind::Number => Style::default().fg(self.syntax_number),
-            SyntaxKind::Comment => Style::default().fg(self.syntax_comment).add_modifier(Modifier::ITALIC),
+            SyntaxKind::Comment => Style::default()
+                .fg(self.syntax_comment)
+                .add_modifier(Modifier::ITALIC),
             SyntaxKind::Operator => Style::default().fg(self.syntax_operator),
             SyntaxKind::Property => Style::default().fg(self.syntax_property),
             SyntaxKind::Constant => Style::default().fg(self.syntax_constant),
             SyntaxKind::Punctuation => Style::default().fg(self.syntax_punctuation),
-            SyntaxKind::Heading => Style::default().fg(self.syntax_heading).add_modifier(Modifier::BOLD),
+            SyntaxKind::Heading => Style::default()
+                .fg(self.syntax_heading)
+                .add_modifier(Modifier::BOLD),
             SyntaxKind::Code => Style::default().fg(self.syntax_code),
-            SyntaxKind::Link => Style::default().fg(self.syntax_link).add_modifier(Modifier::UNDERLINED),
+            SyntaxKind::Link => Style::default()
+                .fg(self.syntax_link)
+                .add_modifier(Modifier::UNDERLINED),
         }
     }
 
-    pub fn segment_style(&self, syntax: Option<SyntaxKind>, highlight: Option<HighlightKind>) -> Style {
+    pub fn segment_style(
+        &self,
+        syntax: Option<SyntaxKind>,
+        highlight: Option<HighlightKind>,
+    ) -> Style {
         let mut style = syntax.map(|k| self.syntax_style(k)).unwrap_or_default();
         match highlight {
             Some(HighlightKind::Selection) => {
