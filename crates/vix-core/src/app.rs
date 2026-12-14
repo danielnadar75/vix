@@ -1118,9 +1118,7 @@ impl AppState {
                         width,
                     );
 
-                    
                     let target_screen_col = self.cursor.desired_display_col % width;
-
 
                     let mut curr_line = self.cursor.line;
                     let mut remaining = count.max(1);
@@ -7183,7 +7181,7 @@ impl AppState {
 #[cfg(test)]
 mod extra_tests {
     use super::*;
-    use crate::command::{Command, Direction, VisualKind};
+    use crate::command::{Command, VisualKind};
 
     #[test]
     fn test_toggle_case_normal_unicode_length_change() {
@@ -8877,7 +8875,7 @@ mod task3_final_tests {
 #[cfg(test)]
 mod wrap_app_tests {
     use super::*;
-    use crate::command::{Command, Direction, VisualKind};
+    use crate::command::{Command, VisualKind};
     use crate::config::Config;
 
     fn test_buffer(text: &str) -> Buffer {
@@ -8886,20 +8884,26 @@ mod wrap_app_tests {
 
     #[test]
     fn test_wrap_rendering_long_line_with_highlights() {
-        let text = "a".repeat(120);
-        let mut app = AppState::new(test_buffer(&text), &Config::default());
+        let text = "let long_var = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+        let mut app = AppState::new(
+            Buffer::from_text(text, Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
         app.wrap = true;
         app.dispatch(Command::SetViewportSize {
             width: 40,
             height: 10,
         });
 
+        // Ensure syntax is ready
+        #[cfg(feature = "syntax")]
+        app.ensure_syntax_ready();
+
+        // Set visual selection across the boundary at col 40
+        app.visual_anchor = Some((0, 35));
+        app.cursor.line = 0;
         app.cursor.col = 45;
-        app.dispatch(Command::EnterVisual(VisualKind::Char));
-        app.dispatch(Command::Move {
-            dir: Direction::Right,
-            count: 10,
-        });
+        app.mode = crate::key::Mode::Visual;
 
         let rows = app.render_pane_visual_rows(app.active_pane, 40, 10);
         assert_eq!(rows.len(), 3);
@@ -8912,15 +8916,36 @@ mod wrap_app_tests {
         assert!(!rows[2].is_first_row);
 
         // Check visual selection across the boundary
+        let has_sel_row0 = rows[0]
+            .segments
+            .iter()
+            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
         let has_sel_row1 = rows[1]
             .segments
             .iter()
             .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
-        let has_sel_row2 = rows[2]
-            .segments
-            .iter()
-            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
-        assert!(has_sel_row1 || has_sel_row2); // The selection is from 45 to 55, which is mostly in row 1, but we just check it highlights properly
+        assert!(has_sel_row0);
+        assert!(has_sel_row1);
+
+        #[cfg(feature = "syntax")]
+        {
+            let has_keyword_row0 = rows[0]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::Keyword));
+            let has_string_row0 = rows[0]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String));
+            let has_string_row1 = rows[1]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String));
+
+            assert!(has_keyword_row0);
+            assert!(has_string_row0);
+            assert!(has_string_row1);
+        }
     }
 
     #[test]
@@ -8963,36 +8988,76 @@ mod wrap_app_tests {
 
     #[test]
     fn test_gj_gk_preserves_desired_col_across_short_lines() {
-        let text = "0123456789abcde
-short
-0123456789abcde";
+        let text = "0123456789abcdefghij0123456789abcdefghij0123456789
+hi
+0123456789abcdefghij0123456789abcdefghij0123456789";
         let mut app = AppState::new(test_buffer(text), &Config::default());
         app.wrap = true;
         app.dispatch(Command::SetViewportSize {
-            width: 100,
+            width: 20,
             height: 10,
         });
 
         app.cursor.line = 0;
-        app.cursor.col = 10;
-        app.cursor.desired_display_col = 10;
+        app.cursor.col = 5;
+        app.cursor.desired_display_col = 5;
 
+        // Start at (line: 0, col: 5), sub-row 0.
+        // gj down 1 -> sub-row 1
         app.dispatch(Command::MoveVisualLine {
             down: true,
             count: 1,
         });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 25);
 
+        // gj down 1 -> sub-row 2
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 45);
+
+        // gj down 1 -> crosses to short line 1 ("hi")
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
         assert_eq!(app.cursor.line, 1);
-        assert_eq!(app.cursor.col, 4); // clamped to max length of "short"
-        assert_eq!(app.cursor.desired_display_col, 10);
+        assert_eq!(app.cursor.col, 1); // clamped to max length of "hi" which is 1 (index 0 and 1 are 'h', 'i', max_col is 1)
 
+        // gj down 1 -> crosses to line 2 (sub-row 0)
         app.dispatch(Command::MoveVisualLine {
             down: true,
             count: 1,
         });
-        
         assert_eq!(app.cursor.line, 2);
-        assert_eq!(app.cursor.col, 10);
+        assert_eq!(app.cursor.col, 5); // sticky desired_display_col restored
+
+        // gk up 1 -> back to short line 1
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 1);
+
+        // gk up 1 -> back to line 0, last sub-row
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 45);
+
+        // gk up 1 -> back to line 0, sub-row 1
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 25);
     }
 
     #[test]
