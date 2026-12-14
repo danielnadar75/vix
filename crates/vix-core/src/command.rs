@@ -1120,6 +1120,38 @@ mod tests {
             assert_eq!(cmd, round_tripped);
         }
 
+        let explorer_cmds = vec![
+            Command::ToggleExplorer,
+            Command::CloseExplorer,
+            Command::FocusExplorer,
+            Command::FocusEditor,
+            Command::ExplorerMove { down: true, count: 3 },
+            Command::ExplorerJumpTop,
+            Command::ExplorerJumpBottom,
+            Command::ExplorerHalfPage { down: false },
+            Command::ExplorerOpen { split: None },
+            Command::ExplorerOpen { split: Some(SplitAxis::Vertical) },
+            Command::ExplorerCollapseOrParent,
+            Command::ExplorerToggleHidden,
+            Command::ExplorerRefresh,
+            Command::ExplorerStartCreate,
+            Command::ExplorerStartRename,
+            Command::ExplorerStartDelete,
+            Command::ExplorerPromptChar('x'),
+            Command::ExplorerPromptBackspace,
+            Command::ExplorerPromptDelete,
+            Command::ExplorerPromptMoveLeft,
+            Command::ExplorerPromptMoveRight,
+            Command::ExplorerPromptHome,
+            Command::ExplorerPromptEnd,
+            Command::ExplorerPromptConfirm,
+            Command::ExplorerPromptCancel,
+        ];
+        for cmd in explorer_cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(cmd, serde_json::from_str(&json).unwrap());
+        }
+
         let operators = vec![Operator::Delete, Operator::Change, Operator::Yank];
         for op in operators {
             let json = serde_json::to_string(&op).unwrap();

@@ -1235,19 +1235,18 @@ impl AppState {
                         crate::explorer::ExplorerPromptKind::Rename { .. } => {
                             match self.explorer.confirm_rename() {
                                 Ok((old_path, new_path)) => {
+                                    let ext_changed = old_path.extension() != new_path.extension();
                                     if let Some(p) = &self.buffer.path() {
                                         if let (Ok(c1), Ok(c2)) =
                                             (p.canonicalize(), old_path.canonicalize())
                                         {
                                             if c1 == c2 {
                                                 self.buffer.set_path(Some(new_path.clone()));
-                                                if old_path.extension() != new_path.extension() {
-                                                    self.syntax = None;
-                                                }
+                                                if ext_changed { self.syntax = None; }
                                             }
                                         } else if p == &old_path {
                                             self.buffer.set_path(Some(new_path.clone()));
-                                            self.syntax = None;
+                                            if ext_changed { self.syntax = None; }
                                         }
                                     }
                                     for doc in self.other_docs.values_mut() {
@@ -1257,13 +1256,11 @@ impl AppState {
                                             {
                                                 if c1 == c2 {
                                                     doc.buffer.set_path(Some(new_path.clone()));
-                                                    doc.syntax = None;
+                                                    if ext_changed { doc.syntax = None; }
                                                 }
                                             } else if p == &old_path {
                                                 doc.buffer.set_path(Some(new_path.clone()));
-                                                if old_path.extension() != new_path.extension() {
-                                                    doc.syntax = None;
-                                                }
+                                                if ext_changed { doc.syntax = None; }
                                             }
                                         }
                                     }
@@ -1960,6 +1957,9 @@ impl AppState {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
+                        if self.explorer.visible {
+                            self.explorer.refresh();
+                        }
                         self.set_message(
                             MessageKind::Info,
                             format!(
@@ -1987,6 +1987,9 @@ impl AppState {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
+                        if self.explorer.visible {
+                            self.explorer.refresh();
+                        }
                         self.set_message(
                             MessageKind::Info,
                             format!(
@@ -3074,6 +3077,9 @@ impl AppState {
                             written += 1;
                         }
                     }
+                }
+                if written > 0 && self.explorer.visible {
+                    self.explorer.refresh();
                 }
                 self.set_message(MessageKind::Info, format!("{} buffer(s) written", written));
             }
@@ -9590,9 +9596,7 @@ mod explorer_app_tests {
         let path = app.explorer.root.join("newfile.txt");
         app.dispatch(Command::InsertChar('a'));
         app.dispatch(Command::SaveFile { path: Some(path) });
-        // Instead of asserting entries, let's manually call refresh and check if it's there.
-        // Or wait, if the auto-refresh worked, it's there.
-        app.explorer.refresh();
+        
         assert!(app.explorer.entries.len() > start_len);
     }
 }
