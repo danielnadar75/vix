@@ -756,6 +756,16 @@ impl KeyMapper {
                         return self.handle_text_object(mode, kind);
                     }
                     PendingState::PrefixG => match c {
+                        'j' => {
+                            let count = self.take_count();
+                            self.clear_pending();
+                            return Some(Command::MoveVisualLine { down: true, count });
+                        }
+                        'k' => {
+                            let count = self.take_count();
+                            self.clear_pending();
+                            return Some(Command::MoveVisualLine { down: false, count });
+                        }
                         'v' => {
                             self.clear_pending();
                             return Some(Command::ReselectVisual);
@@ -3110,6 +3120,71 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::Picker, KeyEvent::plain(KeyCode::Char('a'))),
             Some(Command::PickerPushChar('a'))
+        );
+    }
+
+    #[test]
+    fn test_keymapper_gj_gk() {
+        let mut km = KeyMapper::new(' ');
+
+        // gj
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::MoveVisualLine {
+                down: true,
+                count: 1
+            })
+        );
+
+        // 3gj
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::MoveVisualLine {
+                down: true,
+                count: 3
+            })
+        );
+
+        // gk
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::MoveVisualLine {
+                down: false,
+                count: 1
+            })
+        );
+
+        // 2gk
+        assert_eq!(
+            km.map(Mode::VisualLine, KeyEvent::plain(KeyCode::Char('2'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::VisualLine, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::VisualLine, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::MoveVisualLine {
+                down: false,
+                count: 2
+            })
         );
     }
 }

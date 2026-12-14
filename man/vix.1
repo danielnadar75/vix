@@ -1,4 +1,4 @@
-.TH VIX 1 "2026-12-13" "vix 0.1.0" "User Commands"
+.TH VIX 1 "2026-12-14" "vix 0.1.1" "User Commands"
 .SH NAME
 vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH SYNOPSIS
@@ -7,7 +7,8 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
-and a clean layout with multi-pane support.
+soft line wrapping, 5 built-in color themes, and Tree-sitter syntax highlighting
+for 8 built-in languages (Rust, TypeScript/TSX, JavaScript/JSX, Go, JSON, Markdown, YAML, TOML).
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
@@ -19,16 +20,17 @@ Print version information
 \fB\-\-log\fR \fIPATH\fR
 Enable JSONL telemetry logging to PATH (or via VIX_LOG)
 .SH MODES
-Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker
+Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker.
+Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
 .SH KEYBINDINGS
 .SS Motions
-hjkl, w, b, {, }, gg, G
+hjkl, w, b, {, }, gg, G, gj, gk (visual wrapped line navigation)
 .SS Text Objects
 iw, aw, iW, aW, i", a", i', a', i\(ga, a\(ga, i(/)/b, a(/)/b, i[/], a[/], i{/}/B, a{/}/B
 .SS Operators & Quick Edits
 d, c, y, p, u, Ctrl+r, .
 .SS Visual & Visual-Block
-v, V, Ctrl+v
+v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
 .SS Splits & <leader>
@@ -36,13 +38,15 @@ v, V, Ctrl+v
 .SS Fuzzy Picker
 <leader>ff, <leader>fb
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :colorscheme <name>, :colo <name>, :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
 .nf
 leader = " "
 relative_number = true
+wrap = true
+theme = "default"
 syntax = true
 log_path = ""
 .fi
@@ -65,10 +69,19 @@ Open multiple files:
 .PP
 Open help for a specific topic:
 .IP
-.B :help rnu
+.B :help wrap
 .PP
-Toggle relative line numbers:
+Toggle soft line wrapping:
 .IP
-.B :set rnu
+.B :set wrap!
+.PP
+Change color theme:
+.IP
+.B :colorscheme catppuccin-mocha
+.PP
+Reload configuration:
+.IP
+.B :reload
 .SH SEE ALSO
 .BR vi (1)
+

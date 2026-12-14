@@ -50,34 +50,47 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
         frame.render_widget(block, pane_rect);
 
-        let viewport = &view.viewport;
-        let line_count = view.buffer.line_count();
+        let visual_rows = state.render_pane_visual_rows(
+            pane_id,
+            inner.text.width as usize,
+            inner.text.height as usize,
+        );
 
         for i in 0..inner.text.height {
-            let line_idx = viewport.top_line + i as usize;
             let y = inner.text.y + i;
 
-            if inner.gutter.width > 0 {
-                let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
-                if line_idx < line_count {
-                    if state.relative_number && view.is_active {
-                        if line_idx == view.cursor.line {
+            if let Some(row) = visual_rows.get(i as usize) {
+                if inner.gutter.width > 0 {
+                    let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
+                    if row.is_first_row {
+                        let line_idx = row.line_idx;
+                        if state.relative_number && view.is_active {
+                            if line_idx == view.cursor.line {
+                                let gutter_text =
+                                    format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
+                                frame.render_widget(
+                                    Paragraph::new(gutter_text).style(
+                                        Style::default()
+                                            .fg(theme.normal_accent)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    gutter_rect,
+                                );
+                            } else {
+                                let gutter_text = format!(
+                                    " {:>w$} │ ",
+                                    line_idx.abs_diff(view.cursor.line),
+                                    w = inner.gutter_digits
+                                );
+                                frame.render_widget(
+                                    Paragraph::new(gutter_text)
+                                        .style(Style::default().fg(theme.gutter_fg)),
+                                    gutter_rect,
+                                );
+                            }
+                        } else {
                             let gutter_text =
                                 format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
-                            frame.render_widget(
-                                Paragraph::new(gutter_text).style(
-                                    Style::default()
-                                        .fg(theme.normal_accent)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                gutter_rect,
-                            );
-                        } else {
-                            let gutter_text = format!(
-                                " {:>w$} │ ",
-                                line_idx.abs_diff(view.cursor.line),
-                                w = inner.gutter_digits
-                            );
                             frame.render_widget(
                                 Paragraph::new(gutter_text)
                                     .style(Style::default().fg(theme.gutter_fg)),
@@ -85,41 +98,38 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             );
                         }
                     } else {
-                        let gutter_text =
-                            format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
+                        let gutter_text = format!(" {:>w$} │ ", "", w = inner.gutter_digits);
                         frame.render_widget(
                             Paragraph::new(gutter_text).style(Style::default().fg(theme.gutter_fg)),
                             gutter_rect,
                         );
                     }
-                } else {
+                }
+
+                if inner.text.width > 0 {
+                    let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
+                    let spans: Vec<Span> = row
+                        .segments
+                        .iter()
+                        .map(|seg| {
+                            let style = theme.segment_style(seg.syntax, seg.highlight);
+                            if style == Style::default() {
+                                Span::raw(seg.text.clone())
+                            } else {
+                                Span::styled(seg.text.clone(), style)
+                            }
+                        })
+                        .collect();
+                    frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
+                }
+            } else {
+                if inner.gutter.width > 0 {
+                    let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
                     frame.render_widget(
                         Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)),
                         gutter_rect,
                     );
                 }
-            }
-
-            if inner.text.width > 0 && line_idx < line_count {
-                let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
-                let spans: Vec<Span> = state
-                    .render_pane_styled_line(
-                        pane_id,
-                        line_idx,
-                        view.viewport.left_col,
-                        inner.text.width as usize,
-                    )
-                    .into_iter()
-                    .map(|seg| {
-                        let style = theme.segment_style(seg.syntax, seg.highlight);
-                        if style == Style::default() {
-                            Span::raw(seg.text)
-                        } else {
-                            Span::styled(seg.text, style)
-                        }
-                    })
-                    .collect();
-                frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
             }
         }
 
@@ -183,24 +193,20 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
         }
 
+        #[allow(clippy::collapsible_if)]
         if view.is_active
             && matches!(
                 state.mode,
                 Mode::Normal | Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
             )
-            && view.cursor.line >= viewport.top_line
-            && view.cursor.line < viewport.top_line + inner.text.height as usize
         {
-            let display_col = view
-                .buffer
-                .display_col_for_grapheme(view.cursor.line, view.cursor.col);
-            if display_col >= viewport.left_col {
-                let cx = (display_col - viewport.left_col) as u16;
-                if cx < inner.text.width {
-                    frame.set_cursor_position((
-                        inner.text.x + cx,
-                        inner.text.y + (view.cursor.line - viewport.top_line) as u16,
-                    ));
+            if let Some((cx, cy)) = state.pane_cursor_screen_pos(
+                pane_id,
+                inner.text.width as usize,
+                inner.text.height as usize,
+            ) {
+                if cx < inner.text.width && cy < inner.text.height {
+                    frame.set_cursor_position((inner.text.x + cx, inner.text.y + cy));
                 }
             }
         }
@@ -463,13 +469,14 @@ mod tests {
     }
 
     fn render_to_buffer_and_cursor(
-        state: &AppState,
+        state: &mut AppState,
         width: u16,
         height: u16,
     ) -> (Buffer, Option<(u16, u16)>) {
+        crate::terminal::sync_viewport(state, ratatui::layout::Rect::new(0, 0, width, height));
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
+        let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
         terminal.draw(|f| render(f, state, &theme)).unwrap();
         let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
         (terminal.backend().buffer().clone(), pos)
@@ -480,6 +487,7 @@ mod tests {
         let buf = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::Move {
             dir: Direction::Right,
             count: 1,
@@ -493,7 +501,7 @@ mod tests {
             count: 1,
         });
 
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         let l0 = get_line(&buffer, 0);
         assert!(l0.starts_with('╭'));
@@ -518,10 +526,11 @@ mod tests {
         let buf = VixBuffer::from_text("", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::EnterCommandMode);
         state.dispatch(Command::CommandPushChar('q'));
 
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains(" COMMAND "));
@@ -538,9 +547,11 @@ mod tests {
         let buf = VixBuffer::from_text("a界b界c界", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
+        state.wrap = false;
         state.viewport.left_col = 2;
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 20, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 20, 8);
         assert_eq!(buffer.area.width, 20);
         assert_eq!(buffer.area.height, 8);
     }
@@ -549,12 +560,13 @@ mod tests {
     fn renders_tiny_terminal_without_panic() {
         let buf = VixBuffer::from_text("text", Some(PathBuf::from("test.rs")));
         let config = Config::default();
-        let state = AppState::new(buf, &config);
+        let mut state = AppState::new(buf, &config);
+        // state.wrap = false; (immutable)
 
-        let (buf4x2, _) = render_to_buffer_and_cursor(&state, 4, 2);
+        let (buf4x2, _) = render_to_buffer_and_cursor(&mut state, 4, 2);
         assert_eq!(buf4x2.area.width, 4);
 
-        let (buf1x1, _) = render_to_buffer_and_cursor(&state, 1, 1);
+        let (buf1x1, _) = render_to_buffer_and_cursor(&mut state, 1, 1);
         assert_eq!(buf1x1.area.width, 1);
     }
 
@@ -563,12 +575,13 @@ mod tests {
         let buf = VixBuffer::from_text("hi", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterInsertMode(InsertPosition::LineEnd));
         state.dispatch(Command::InsertChar('!'));
 
         let theme = Theme::default();
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains(" INSERT "));
@@ -589,6 +602,8 @@ mod tests {
         let buf = VixBuffer::from_text("\t界abcd", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
+        state.wrap = false;
 
         // Move to 'c'
         state.dispatch(Command::Move {
@@ -610,7 +625,7 @@ mod tests {
 
         state.viewport.left_col = 3;
 
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let layout = compute_layout(
             ratatui::layout::Rect::new(0, 0, 40, 8),
             state.buffer.line_count(),
@@ -624,12 +639,13 @@ mod tests {
         let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         // Send 'g' directly to handle_key to get a pending key
         use vix_core::{KeyCode, KeyEvent};
         state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let status_line = get_line(&buffer, 6);
         // It should contain 'g' right before the line/col indicator
         assert!(status_line.contains("g"));
@@ -639,7 +655,7 @@ mod tests {
             state.dispatch(Command::CommandPushChar('界'));
         }
 
-        let (_buffer2, cursor2) = render_to_buffer_and_cursor(&state, 20, 8);
+        let (_buffer2, cursor2) = render_to_buffer_and_cursor(&mut state, 20, 8);
         let layout = compute_layout(
             ratatui::layout::Rect::new(0, 0, 20, 8),
             state.buffer.line_count(),
@@ -653,6 +669,7 @@ mod tests {
         let buf = VixBuffer::from_text("a界👍b\n\nc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::Move {
             dir: Direction::Right,
@@ -665,7 +682,7 @@ mod tests {
         });
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
 
@@ -695,7 +712,7 @@ mod tests {
             count: 1,
         });
 
-        let (buffer2, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer2, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let status_line2 = get_line(&buffer2, 6);
         assert!(status_line2.contains(" V-LINE "));
         assert_eq!(
@@ -710,6 +727,7 @@ mod tests {
         let buf = VixBuffer::from_text("foo bar foo", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterSearch(SearchDirection::Forward));
         state.dispatch(Command::SearchPushChar('f'));
@@ -719,7 +737,7 @@ mod tests {
         state.search.highlighted = true;
 
         let theme = Theme::default();
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains(" SEARCH "));
@@ -764,11 +782,12 @@ mod tests {
         let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('d')));
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains("3d"));
     }
@@ -779,12 +798,13 @@ mod tests {
         let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.handle_key(KeyEvent::plain(KeyCode::Char('"')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('+')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('y')));
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains("\"+y"));
     }
@@ -794,6 +814,7 @@ mod tests {
         let buf = VixBuffer::from_text("abcde\n12345\nVWXYZ", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::Move {
             dir: Direction::Right,
@@ -810,7 +831,7 @@ mod tests {
         });
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         // Check border and pill
         assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
@@ -871,13 +892,14 @@ mod tests {
             ..Config::default()
         };
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::Move {
             dir: Direction::Down,
             count: 2,
         }); // line 3 (index 2)
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 40, 10);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 10);
 
         let l1 = get_line(&buffer, 1);
         let l2 = get_line(&buffer, 2);
@@ -897,6 +919,7 @@ mod tests {
         let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterCommandMode);
         for c in "e 界b".chars() {
@@ -904,7 +927,7 @@ mod tests {
         }
         state.dispatch(Command::PromptMoveLeft);
 
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
         let layout = compute_layout(
             ratatui::layout::Rect::new(0, 0, 40, 8),
             state.buffer.line_count(),
@@ -920,7 +943,7 @@ mod tests {
             state.dispatch(Command::SearchPushChar(c));
         }
         state.dispatch(Command::PromptMoveLeft);
-        let (_, cursor) = render_to_buffer_and_cursor(&state, 40, 8);
+        let (_, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
         // "a界" -> 1 + 2 = 3 -> x + 1 (prompt '/') + 3 = x + 4
         assert_eq!(cursor, Some((layout.command.x + 4, layout.command.y)));
     }
@@ -931,8 +954,9 @@ mod tests {
         let buf = VixBuffer::empty();
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 16);
         let screen = (0..16)
             .map(|i| get_line(&buffer, i as u16))
             .collect::<Vec<_>>()
@@ -941,14 +965,14 @@ mod tests {
         assert!(screen.contains(":e <file>"));
         assert!(screen.contains(":help"));
 
-        let (small_buffer, _) = render_to_buffer_and_cursor(&state, 10, 5);
+        let (small_buffer, _) = render_to_buffer_and_cursor(&mut state, 10, 5);
         let small_screen = (0..5)
             .map(|i| get_line(&small_buffer, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!small_screen.contains("Vi eXpress"));
 
-        let (narrow_buf1, _) = render_to_buffer_and_cursor(&state, 38, 12);
+        let (narrow_buf1, _) = render_to_buffer_and_cursor(&mut state, 38, 12);
         let narrow_screen1 = (0..12)
             .map(|i| get_line(&narrow_buf1, i as u16))
             .collect::<Vec<_>>()
@@ -958,7 +982,7 @@ mod tests {
             assert_eq!(narrow_buf1.cell((37, y)).unwrap().symbol(), "│");
         }
 
-        let (narrow_buf2, _) = render_to_buffer_and_cursor(&state, 34, 10);
+        let (narrow_buf2, _) = render_to_buffer_and_cursor(&mut state, 34, 10);
         for y in 1..7 {
             assert_eq!(narrow_buf2.cell((33, y)).unwrap().symbol(), "│");
         }
@@ -966,7 +990,7 @@ mod tests {
         state.dispatch(Command::EnterInsertMode(
             vix_core::command::InsertPosition::BeforeCursor,
         ));
-        let (buffer_ins, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let (buffer_ins, _) = render_to_buffer_and_cursor(&mut state, 60, 16);
         let screen_ins = (0..16)
             .map(|i| get_line(&buffer_ins, i as u16))
             .collect::<Vec<_>>()
@@ -974,7 +998,7 @@ mod tests {
         assert!(!screen_ins.contains("Vi eXpress"));
 
         state.dispatch(Command::ExitInsertMode);
-        let (buffer_norm, _) = render_to_buffer_and_cursor(&state, 60, 16);
+        let (buffer_norm, _) = render_to_buffer_and_cursor(&mut state, 60, 16);
         let screen_norm = (0..16)
             .map(|i| get_line(&buffer_norm, i as u16))
             .collect::<Vec<_>>()
@@ -982,8 +1006,8 @@ mod tests {
         assert!(!screen_norm.contains("Vi eXpress"));
 
         let buf2 = VixBuffer::from_text("", Some(PathBuf::from("empty.rs")));
-        let state2 = AppState::new(buf2, &config);
-        let (buffer_file, _) = render_to_buffer_and_cursor(&state2, 60, 16);
+        let mut state2 = AppState::new(buf2, &config);
+        let (buffer_file, _) = render_to_buffer_and_cursor(&mut state2, 60, 16);
         let screen_file = (0..16)
             .map(|i| get_line(&buffer_file, i as u16))
             .collect::<Vec<_>>()
@@ -1008,7 +1032,7 @@ mod tests {
         crate::sync_viewport(&mut state, Rect::new(0, 0, 80, 20));
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 20);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 20);
 
         // left pane border inactive
         assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.gutter_fg);
@@ -1038,7 +1062,7 @@ mod tests {
             state.dispatch(Command::InsertChar(c));
         }
 
-        let (buffer2, _) = render_to_buffer_and_cursor(&state, 80, 20);
+        let (buffer2, _) = render_to_buffer_and_cursor(&mut state, 80, 20);
         assert_eq!(buffer2.cell((40, 0)).unwrap().fg, theme.insert_accent);
 
         let l2 = get_line(&buffer2, 1);
@@ -1057,9 +1081,9 @@ mod tests {
         let buf1 = VixBuffer::from_text("file1", Some(PathBuf::from("file1.rs")));
         let buf2 = VixBuffer::from_text("file2", Some(PathBuf::from("file2.rs")));
         let config = Config::default();
-        let state = AppState::from_buffers(vec![buf1, buf2], &config);
+        let mut state = AppState::from_buffers(vec![buf1, buf2], &config);
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
         let status = get_line(&buffer, 22);
         assert!(status.contains("[buf 1/2]"));
     }
@@ -1077,7 +1101,7 @@ mod tests {
         }
 
         let theme = Theme::default();
-        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 80, 24);
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
 
         let mut found_title = false;
         let mut found_prompt = false;
@@ -1127,10 +1151,10 @@ mod tests {
 
         // Push wide char
         state.dispatch(Command::PickerPushChar('界'));
-        let (_, cursor2) = render_to_buffer_and_cursor(&state, 80, 24);
+        let (_, cursor2) = render_to_buffer_and_cursor(&mut state, 80, 24);
         assert_eq!(cursor2.unwrap().0, cursor.unwrap().0 + 2); // 17 + 2 = 19
 
-        let (tiny_buf, _) = render_to_buffer_and_cursor(&state, 10, 4);
+        let (tiny_buf, _) = render_to_buffer_and_cursor(&mut state, 10, 4);
         assert_eq!(tiny_buf.area.width, 10);
     }
 
@@ -1154,7 +1178,7 @@ mod tests {
         }
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 80, 24);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
 
         let mut found_item_line = None;
         for i in 0..24 {
@@ -1208,13 +1232,14 @@ mod tests {
         );
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         #[cfg(feature = "syntax")]
         state.dispatch(vix_core::Command::SetSyntax(Some(true)));
         state.ensure_syntax_ready();
 
         let theme = Theme::default();
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 10);
 
         #[cfg(feature = "syntax")]
         {
@@ -1250,7 +1275,7 @@ mod tests {
             count: 1,
         });
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 10);
 
         #[cfg(feature = "syntax")]
         {
@@ -1279,7 +1304,7 @@ mod tests {
         state.dispatch(Command::CommandPushChar('f'));
         state.dispatch(Command::ExecuteExCommand("syntax off".to_string()));
 
-        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 10);
 
         #[cfg(feature = "syntax")]
         {
@@ -1293,5 +1318,147 @@ mod tests {
             let cell_f = buffer.cell((x_f, 1)).unwrap(); // 'f'
             assert_eq!(cell_f.fg, ratatui::style::Color::Reset);
         }
+    }
+
+    #[test]
+    fn test_soft_wrap_rendering_with_continuation_gutter_and_cursor() {
+        use vix_core::command::Direction;
+        let text = format!("{}Z", "a".repeat(60));
+        let buf = VixBuffer::from_text(&text, None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.wrap = true;
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 40, 10));
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 60,
+        });
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 40, 10));
+
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 10);
+        let (cx, cy) = cursor.unwrap();
+
+        let mut r1_gutter_1 = false;
+        let mut r1_gutter_pipe = false;
+        let mut r1_text_a = false;
+        for c in 0..6 {
+            let sym = buffer.cell((c, 1)).unwrap().symbol();
+            if sym.contains('1') {
+                r1_gutter_1 = true;
+            }
+            if sym == "│" {
+                r1_gutter_pipe = true;
+            }
+        }
+        for c in 6..15 {
+            if buffer.cell((c, 1)).unwrap().symbol() == "a" {
+                r1_text_a = true;
+            }
+        }
+        assert!(r1_gutter_1, "Row 1 gutter contains '1'");
+        assert!(r1_gutter_pipe, "Row 1 gutter contains '│'");
+        assert!(r1_text_a, "Row 1 text starts with 'aaa...'");
+
+        let mut r2_gutter_pipe = false;
+        let mut r2_gutter_digit = false;
+        let mut r2_gutter_tilde = false;
+        let mut r2_text_wrapped = false;
+        for c in 0..6 {
+            let sym = buffer.cell((c, 2)).unwrap().symbol();
+            if sym == "│" {
+                r2_gutter_pipe = true;
+            }
+            if sym.chars().any(|ch| ch.is_ascii_digit()) {
+                r2_gutter_digit = true;
+            }
+            if sym == "~" {
+                r2_gutter_tilde = true;
+            }
+        }
+        for c in 6..15 {
+            let sym = buffer.cell((c, 2)).unwrap().symbol();
+            if sym == "a" || sym == "Z" {
+                r2_text_wrapped = true;
+            }
+        }
+        assert!(r2_gutter_pipe, "Row 2 gutter contains '│'");
+        assert!(!r2_gutter_digit, "Row 2 gutter NO digit");
+        assert!(!r2_gutter_tilde, "Row 2 gutter NO '~'");
+        assert!(r2_text_wrapped, "Row 2 text contains wrapped chars");
+
+        let mut r3_gutter_tilde = false;
+        for c in 0..6 {
+            let sym = buffer.cell((c, 3)).unwrap().symbol();
+            if sym == "~" {
+                r3_gutter_tilde = true;
+            }
+        }
+        assert!(r3_gutter_tilde, "Row 3 gutter contains '~'");
+
+        assert_eq!(cy, 2, "Returned cursor cy should be screen row 2");
+        assert_eq!(cx, 35, "Returned cursor cx should be exact expected_col");
+    }
+
+    #[test]
+    fn test_live_colorscheme_catppuccin_mocha() {
+        let buf = VixBuffer::from_text("fn main() {}", Some(std::path::PathBuf::from("main.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.theme_name = "catppuccin-mocha".to_string();
+
+        #[cfg(feature = "syntax")]
+        state.dispatch(vix_core::Command::SetSyntax(Some(true)));
+        state.ensure_syntax_ready();
+
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 10);
+
+        let mut found_lavender_border = false;
+        let expected_border_fg = ratatui::style::Color::Rgb(180, 190, 254);
+
+        for col in 0..60 {
+            if buffer.cell((col, 0)).unwrap().fg == expected_border_fg {
+                found_lavender_border = true;
+                break;
+            }
+        }
+        assert!(
+            found_lavender_border,
+            "Expected Lavender border for catppuccin-mocha normal mode"
+        );
+
+        #[cfg(feature = "syntax")]
+        {
+            let mut found_mauve_fn = false;
+            let expected_keyword_fg = ratatui::style::Color::Rgb(203, 166, 247);
+
+            for col in 0..60 {
+                let cell = buffer.cell((col, 1)).unwrap();
+                if cell.symbol() == "f" && cell.fg == expected_keyword_fg {
+                    found_mauve_fn = true;
+                    break;
+                }
+            }
+            assert!(found_mauve_fn, "Expected Mauve 'fn' keyword");
+        }
+    }
+
+    #[test]
+    fn test_nowrap_switches_back_to_horizontal_scrolling() {
+        let buf = VixBuffer::from_text(
+            "This is a very long line that should wrap across multiple rows in the terminal viewport.",
+            None,
+        );
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.wrap = true;
+        state.wrap = false;
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 20, 10);
+        let (cx, cy) = cursor.unwrap();
+        assert_eq!(
+            cy, 1,
+            "Cursor should be on the first text row (y=1 due to border)"
+        );
     }
 }

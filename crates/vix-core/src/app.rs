@@ -21,6 +21,7 @@ pub struct Cursor {
 pub struct Viewport {
     pub top_line: usize,
     pub left_col: usize,
+    pub top_row_offset: usize,
     pub width: usize,
     pub height: usize,
 }
@@ -98,6 +99,8 @@ pub struct AppState {
     pub relative_number: bool,
     pub has_ever_edited: bool,
     pub syntax_enabled: bool,
+    pub wrap: bool,
+    pub theme_name: String,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
@@ -154,6 +157,34 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    pub fn apply_config(&mut self, config: &Config) {
+        self.key_mapper = KeyMapper::new(config.leader);
+        self.relative_number = config.relative_number;
+
+        let old_wrap = self.wrap;
+        self.wrap = config.wrap;
+        if self.wrap && !old_wrap {
+            self.viewport.left_col = 0;
+            self.ensure_cursor_visible();
+        }
+
+        self.theme_name = config.theme.clone();
+
+        #[cfg(feature = "syntax")]
+        {
+            let old_syntax = self.syntax_enabled;
+            self.syntax_enabled = config.syntax;
+            if self.syntax_enabled && !old_syntax {
+                self.ensure_syntax_ready();
+            }
+        }
+
+        #[cfg(not(feature = "syntax"))]
+        {
+            self.syntax_enabled = config.syntax;
+        }
+    }
+
     pub fn new(buffer: Buffer, config: &Config) -> Self {
         Self {
             buffer,
@@ -166,6 +197,8 @@ impl AppState {
             relative_number: config.relative_number,
             has_ever_edited: false,
             syntax_enabled: config.syntax,
+            wrap: config.wrap,
+            theme_name: config.theme.clone(),
             syntax: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
@@ -449,6 +482,140 @@ impl AppState {
 
     pub fn set_workspace_area(&mut self, area: LayoutRect) {
         self.workspace_area = area;
+    }
+
+    pub fn render_pane_visual_rows(
+        &self,
+        pane_id: PaneId,
+        width: usize,
+        height: usize,
+    ) -> Vec<crate::wrap::VisualRow> {
+        let view = match self.pane_view(pane_id) {
+            Some(v) => v,
+            None => return Vec::new(),
+        };
+        let mut rows = Vec::new();
+        let width = width.max(1);
+        let height = height.max(1);
+
+        if !self.wrap {
+            for i in 0..height {
+                let line_idx = view.viewport.top_line + i;
+                if line_idx >= self.buffer.line_count() {
+                    break;
+                }
+                let segments =
+                    self.render_pane_styled_line(pane_id, line_idx, view.viewport.left_col, width);
+                rows.push(crate::wrap::VisualRow {
+                    line_idx,
+                    is_first_row: true,
+                    segments,
+                });
+            }
+        } else {
+            let mut curr_line = view.viewport.top_line;
+            let mut curr_sub_row = view.viewport.top_row_offset;
+
+            while rows.len() < height && curr_line < self.buffer.line_count() {
+                let spans = crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                if curr_sub_row >= spans.len() {
+                    curr_sub_row = 0;
+                    curr_line += 1;
+                    continue;
+                }
+
+                let span = &spans[curr_sub_row];
+                let is_first_row = curr_sub_row == 0;
+
+                let left_col = self
+                    .buffer
+                    .display_col_for_grapheme(curr_line, span.start_col);
+                let segments = self.render_pane_styled_line(pane_id, curr_line, left_col, width);
+
+                rows.push(crate::wrap::VisualRow {
+                    line_idx: curr_line,
+                    is_first_row,
+                    segments,
+                });
+
+                curr_sub_row += 1;
+                if curr_sub_row >= spans.len() {
+                    curr_sub_row = 0;
+                    curr_line += 1;
+                }
+            }
+        }
+        rows
+    }
+
+    pub fn pane_cursor_screen_pos(
+        &self,
+        pane_id: PaneId,
+        width: usize,
+        height: usize,
+    ) -> Option<(u16, u16)> {
+        if pane_id != self.active_pane {
+            return None;
+        }
+        let view = self.pane_view(pane_id)?;
+        if !self.wrap {
+            if self.cursor.line < view.viewport.top_line
+                || self.cursor.line >= view.viewport.top_line + view.viewport.height
+            {
+                return None;
+            }
+            let screen_row = (self.cursor.line - view.viewport.top_line) as u16;
+
+            let start_col = self
+                .buffer
+                .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+            if start_col < view.viewport.left_col
+                || start_col >= view.viewport.left_col + view.viewport.width
+            {
+                return None;
+            }
+            let screen_col = (start_col - view.viewport.left_col) as u16;
+            Some((screen_col, screen_row))
+        } else {
+            let width = width.max(1);
+            let height = height.max(1);
+            let (cur_sub_row, cur_screen_col) = crate::wrap::cursor_visual_pos(
+                &self.buffer,
+                self.cursor.line,
+                self.cursor.col,
+                width,
+            );
+
+            if (self.cursor.line, cur_sub_row)
+                < (view.viewport.top_line, view.viewport.top_row_offset)
+            {
+                return None;
+            }
+
+            let mut rows_from_top = 0;
+            let mut curr_line = view.viewport.top_line;
+            let mut curr_sub_row = view.viewport.top_row_offset;
+
+            while (curr_line, curr_sub_row) < (self.cursor.line, cur_sub_row) {
+                rows_from_top += 1;
+                let spans = crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                if curr_sub_row + 1 < spans.len() {
+                    curr_sub_row += 1;
+                } else {
+                    curr_line += 1;
+                    curr_sub_row = 0;
+                }
+                if rows_from_top >= height {
+                    return None;
+                }
+            }
+
+            if rows_from_top < height {
+                Some((cur_screen_col as u16, rows_from_top as u16))
+            } else {
+                None
+            }
+        }
     }
 
     pub fn render_pane_styled_line(
@@ -861,6 +1028,151 @@ impl AppState {
         }
 
         match command {
+            Command::SetWrap(opt) => {
+                let current = self.wrap;
+                let new_val = match opt {
+                    Some(b) => b,
+                    None => !current,
+                };
+                self.wrap = new_val;
+                if new_val {
+                    self.viewport.left_col = 0;
+                    self.ensure_cursor_visible();
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Wrap: on".to_string(),
+                    });
+                } else {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Wrap: off".to_string(),
+                    });
+                }
+            }
+            Command::SetTheme(opt) => {
+                if let Some(name) = opt {
+                    if crate::config::is_valid_theme(&name) {
+                        self.theme_name = name.clone();
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: format!("Theme: {name}"),
+                        });
+                    } else {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: format!(
+                                "E185: Cannot find color scheme '{name}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
+                            ),
+                        });
+                    }
+                } else {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: format!(
+                            "Theme: {} (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)",
+                            self.theme_name
+                        ),
+                    });
+                }
+            }
+            Command::ReloadConfig(path_opt) => {
+                let res = if let Some(p) = path_opt {
+                    crate::config::Config::load_from_path(&p).and_then(|cfg_opt| {
+                        cfg_opt.ok_or_else(|| {
+                            crate::config::ConfigError::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "File not found",
+                            ))
+                        })
+                    })
+                } else {
+                    crate::config::Config::load_default()
+                };
+
+                match res {
+                    Ok(cfg) => {
+                        self.apply_config(&cfg);
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: "Config reloaded".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: e.to_string(),
+                        });
+                    }
+                }
+            }
+            Command::MoveVisualLine { down, count } => {
+                if !self.wrap {
+                    let dir = if down { Direction::Down } else { Direction::Up };
+                    self.dispatch(Command::Move { dir, count });
+                } else {
+                    let width = self.viewport.width.max(1);
+                    let (mut sub_row, _screen_col) = crate::wrap::cursor_visual_pos(
+                        &self.buffer,
+                        self.cursor.line,
+                        self.cursor.col,
+                        width,
+                    );
+
+                    let target_screen_col = self.cursor.desired_display_col % width;
+
+                    let mut curr_line = self.cursor.line;
+                    let mut remaining = count.max(1);
+
+                    while remaining > 0 {
+                        let spans =
+                            crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                        if down {
+                            if sub_row + 1 < spans.len() {
+                                sub_row += 1;
+                                remaining -= 1;
+                            } else if curr_line + 1 < self.buffer.line_count() {
+                                curr_line += 1;
+                                sub_row = 0;
+                                remaining -= 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            if sub_row > 0 {
+                                sub_row -= 1;
+                                remaining -= 1;
+                            } else if curr_line > 0 {
+                                curr_line -= 1;
+                                let prev_spans = crate::wrap::wrap_line_grapheme_ranges(
+                                    &self.buffer,
+                                    curr_line,
+                                    width,
+                                );
+                                sub_row = prev_spans.len().saturating_sub(1);
+                                remaining -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    self.cursor.line = curr_line;
+                    self.cursor.col = crate::wrap::col_for_visual_pos(
+                        &self.buffer,
+                        curr_line,
+                        sub_row,
+                        target_screen_col,
+                        width,
+                    );
+
+                    let max_col = self.max_col_for_mode(self.cursor.line);
+                    if self.cursor.col > max_col {
+                        self.cursor.col = max_col;
+                    }
+
+                    self.ensure_cursor_visible();
+                }
+            }
             Command::OpenPerf => {
                 let active_lines = self.buffer.line_count();
                 let active_bytes = self.buffer.len_bytes();
@@ -1163,6 +1475,15 @@ impl AppState {
                 }
                 Ok(ExCommand::SetSyntax(opt)) => {
                     return self.dispatch(Command::SetSyntax(opt));
+                }
+                Ok(ExCommand::SetWrap(opt)) => {
+                    return self.dispatch(Command::SetWrap(opt));
+                }
+                Ok(ExCommand::SetTheme(opt)) => {
+                    return self.dispatch(Command::SetTheme(opt));
+                }
+                Ok(ExCommand::ReloadConfig(opt)) => {
+                    return self.dispatch(Command::ReloadConfig(opt));
                 }
 
                 Ok(ExCommand::Empty) => {}
@@ -1783,7 +2104,156 @@ impl AppState {
                                 }
                             }
                         }
-                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
+                        Mode::Visual | Mode::VisualLine => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
+                            let linewise = self.mode == Mode::VisualLine;
+                            if let Some(anchor) = self.visual_anchor {
+                                let (mut start_line, mut start_col) = anchor;
+                                let (mut end_line, mut end_col) =
+                                    (self.cursor.line, self.cursor.col);
+                                if (start_line, start_col) > (end_line, end_col) {
+                                    std::mem::swap(&mut start_line, &mut end_line);
+                                    std::mem::swap(&mut start_col, &mut end_col);
+                                }
+                                let start_char_base =
+                                    self.buffer.char_idx_at(start_line, start_col);
+                                let end_grapheme = end_col + 1;
+                                let end_char_base = self
+                                    .buffer
+                                    .char_idx_at(end_line, end_grapheme)
+                                    .min(self.buffer.len_chars());
+
+                                let start_char = if linewise {
+                                    self.buffer.char_idx_at(start_line, 0)
+                                } else {
+                                    start_char_base
+                                };
+                                let end_char = if linewise {
+                                    if end_line + 1 < self.buffer.line_count() {
+                                        self.buffer.char_idx_at(end_line + 1, 0)
+                                    } else {
+                                        self.buffer.len_chars()
+                                    }
+                                } else {
+                                    end_char_base
+                                };
+
+                                let deleted_text =
+                                    self.buffer.slice_chars(start_char, end_char).to_string();
+                                let mut final_normalized = normalized.clone();
+                                if linewise
+                                    && !final_normalized.ends_with('\n')
+                                    && deleted_text.ends_with('\n')
+                                {
+                                    final_normalized.push('\n');
+                                }
+
+                                let before_cursor = self.cursor.clone();
+                                self.history.begin_group(before_cursor.clone());
+
+                                let del_edit = crate::EditOp::Delete {
+                                    char_idx: start_char,
+                                    text: deleted_text,
+                                };
+                                self.buffer.apply_edit(&del_edit);
+                                self.history.record_op(
+                                    del_edit,
+                                    before_cursor.clone(),
+                                    before_cursor.clone(),
+                                );
+
+                                if !final_normalized.is_empty() {
+                                    let ins_edit = crate::EditOp::Insert {
+                                        char_idx: start_char,
+                                        text: final_normalized,
+                                    };
+                                    self.buffer.apply_edit(&ins_edit);
+                                    self.history.record_op(
+                                        ins_edit,
+                                        before_cursor.clone(),
+                                        before_cursor.clone(),
+                                    );
+                                }
+
+                                self.history.commit_group(self.cursor.clone());
+                                self.mode = Mode::Normal;
+                                self.visual_anchor = None;
+                                self.cursor.line = start_line;
+                                self.cursor.col = start_col;
+                                self.ensure_cursor_visible();
+                            }
+                        }
+                        Mode::VisualBlock => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
+                            if let Some((min_line, max_line, min_col, max_col)) =
+                                self.visual_block_bounds()
+                            {
+                                let before_cursor = self.cursor.clone();
+                                self.history.begin_group(before_cursor.clone());
+
+                                for line in (min_line..=max_line).rev() {
+                                    let line_len = self.buffer.line_grapheme_count(line);
+                                    if line_len > min_col {
+                                        let col_end = max_col.min(line_len.saturating_sub(1));
+                                        if let Some((start_char, _)) =
+                                            self.buffer.grapheme_char_range(line, min_col)
+                                            && let Some((_, end_char)) =
+                                                self.buffer.grapheme_char_range(line, col_end)
+                                        {
+                                            let deleted_text = self
+                                                .buffer
+                                                .slice_chars(start_char, end_char)
+                                                .to_string();
+                                            let del_edit = crate::EditOp::Delete {
+                                                char_idx: start_char,
+                                                text: deleted_text,
+                                            };
+                                            self.buffer.apply_edit(&del_edit);
+                                            self.history.record_op(
+                                                del_edit,
+                                                before_cursor.clone(),
+                                                before_cursor.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                if !normalized.is_empty() {
+                                    let insert_char = if let Some((c, _)) =
+                                        self.buffer.grapheme_char_range(min_line, min_col)
+                                    {
+                                        c
+                                    } else {
+                                        self.buffer.char_idx_at(min_line, min_col)
+                                    };
+                                    let ins_edit = crate::EditOp::Insert {
+                                        char_idx: insert_char,
+                                        text: normalized.clone(),
+                                    };
+                                    self.buffer.apply_edit(&ins_edit);
+                                    self.history.record_op(
+                                        ins_edit,
+                                        before_cursor.clone(),
+                                        before_cursor.clone(),
+                                    );
+                                }
+
+                                self.history.commit_group(self.cursor.clone());
+                                self.mode = Mode::Normal;
+                                self.visual_anchor = None;
+                                self.cursor.line = min_line;
+                                self.cursor.col = min_col;
+                                self.ensure_cursor_visible();
+                            }
+                        }
                     }
                 }
             }
@@ -3486,33 +3956,100 @@ impl AppState {
     }
 
     fn ensure_cursor_visible(&mut self) {
-        if self.viewport.height > 0 {
-            if self.cursor.line < self.viewport.top_line {
-                self.viewport.top_line = self.cursor.line;
-            } else if self.cursor.line >= self.viewport.top_line + self.viewport.height {
-                self.viewport.top_line = self.cursor.line - self.viewport.height + 1;
+        if !self.wrap {
+            self.viewport.top_row_offset = 0;
+            if self.viewport.height > 0 {
+                if self.cursor.line < self.viewport.top_line {
+                    self.viewport.top_line = self.cursor.line;
+                } else if self.cursor.line >= self.viewport.top_line + self.viewport.height {
+                    self.viewport.top_line = self.cursor.line - self.viewport.height + 1;
+                }
             }
-        }
 
-        if self.viewport.width > 0 {
-            let start_col = self
-                .buffer
-                .display_col_for_grapheme(self.cursor.line, self.cursor.col);
-            let glyph_w = self
-                .buffer
-                .grapheme_width_at(self.cursor.line, self.cursor.col)
-                .max(1);
+            if self.viewport.width > 0 {
+                let start_col = self
+                    .buffer
+                    .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+                let glyph_w = self
+                    .buffer
+                    .grapheme_width_at(self.cursor.line, self.cursor.col)
+                    .max(1);
 
-            if start_col < self.viewport.left_col {
-                self.viewport.left_col = start_col;
-            } else if start_col + glyph_w > self.viewport.left_col + self.viewport.width {
-                self.viewport.left_col = (start_col + glyph_w)
-                    .saturating_sub(self.viewport.width)
-                    .min(start_col);
+                if start_col < self.viewport.left_col {
+                    self.viewport.left_col = start_col;
+                } else if start_col + glyph_w > self.viewport.left_col + self.viewport.width {
+                    self.viewport.left_col = (start_col + glyph_w)
+                        .saturating_sub(self.viewport.width)
+                        .min(start_col);
+                }
+            }
+        } else {
+            self.viewport.left_col = 0;
+            let width = self.viewport.width.max(1);
+            let height = self.viewport.height.max(1);
+
+            let (cur_sub_row, _) = crate::wrap::cursor_visual_pos(
+                &self.buffer,
+                self.cursor.line,
+                self.cursor.col,
+                width,
+            );
+
+            if (self.cursor.line, cur_sub_row)
+                < (self.viewport.top_line, self.viewport.top_row_offset)
+            {
+                self.viewport.top_line = self.cursor.line;
+                self.viewport.top_row_offset = cur_sub_row;
+            } else {
+                let mut rows_from_top = 0;
+                let mut curr_line = self.viewport.top_line;
+                let mut curr_sub_row = self.viewport.top_row_offset;
+
+                while (curr_line, curr_sub_row) < (self.cursor.line, cur_sub_row) {
+                    rows_from_top += 1;
+                    let spans =
+                        crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                    if curr_sub_row + 1 < spans.len() {
+                        curr_sub_row += 1;
+                    } else {
+                        curr_line += 1;
+                        curr_sub_row = 0;
+                    }
+                }
+
+                if rows_from_top >= height {
+                    let mut rows_to_advance = rows_from_top - height + 1;
+                    while rows_to_advance > 0 {
+                        let spans = crate::wrap::wrap_line_grapheme_ranges(
+                            &self.buffer,
+                            self.viewport.top_line,
+                            width,
+                        );
+                        if self.viewport.top_row_offset + 1 < spans.len() {
+                            self.viewport.top_row_offset += 1;
+                        } else {
+                            self.viewport.top_line += 1;
+                            self.viewport.top_row_offset = 0;
+                        }
+                        rows_to_advance -= 1;
+                    }
+                }
+            }
+
+            if self.viewport.top_line < self.buffer.line_count() {
+                let spans = crate::wrap::wrap_line_grapheme_ranges(
+                    &self.buffer,
+                    self.viewport.top_line,
+                    width,
+                );
+                if self.viewport.top_row_offset >= spans.len() {
+                    self.viewport.top_row_offset = spans.len().saturating_sub(1);
+                }
+            } else {
+                self.viewport.top_row_offset = 0;
             }
         }
     }
-
     pub fn visual_selection_line_range(&self, line_idx: usize) -> Option<(usize, usize)> {
         if !matches!(
             self.mode,
@@ -5170,6 +5707,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut app = AppState::new(test_buffer(&text), &Config::default());
+        app.wrap = false;
 
         app.dispatch(Command::SetViewportSize {
             width: 5,
@@ -5221,6 +5759,7 @@ mod tests {
     fn wide_char_at_right_edge_scrolls_viewport_so_full_glyph_fits() {
         // Line "abc界d", viewport width 4: 'a'(0), 'b'(1), 'c'(2), '界'(3..5)
         let mut app = AppState::new(test_buffer("abc界d"), &Config::default());
+        app.wrap = false;
         app.dispatch(Command::SetViewportSize {
             width: 4,
             height: 10,
@@ -5325,6 +5864,7 @@ mod tests {
     #[test]
     fn ensure_cursor_visible_when_glyph_wider_than_viewport() {
         let mut app = AppState::new(test_buffer("\tabc"), &Config::default());
+        app.wrap = false;
         app.dispatch(Command::SetViewportSize {
             width: 2,
             height: 10,
@@ -6641,7 +7181,7 @@ impl AppState {
 #[cfg(test)]
 mod extra_tests {
     use super::*;
-    use crate::command::{Command, Direction, VisualKind};
+    use crate::command::{Command, VisualKind};
 
     #[test]
     fn test_toggle_case_normal_unicode_length_change() {
@@ -8329,5 +8869,222 @@ mod task3_final_tests {
 
         app.dispatch(Command::SwitchBuffer(1));
         assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
+    }
+}
+
+#[cfg(test)]
+mod wrap_app_tests {
+    use super::*;
+    use crate::command::{Command, VisualKind};
+    use crate::config::Config;
+
+    fn test_buffer(text: &str) -> Buffer {
+        Buffer::from_text(text, None)
+    }
+
+    #[test]
+    fn test_wrap_rendering_long_line_with_highlights() {
+        let text = "let long_var = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+        let mut app = AppState::new(
+            Buffer::from_text(text, Some(std::path::PathBuf::from("test.rs"))),
+            &Config::default(),
+        );
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 40,
+            height: 10,
+        });
+
+        // Ensure syntax is ready
+        #[cfg(feature = "syntax")]
+        app.ensure_syntax_ready();
+
+        // Set visual selection across the boundary at col 40
+        app.visual_anchor = Some((0, 35));
+        app.cursor.line = 0;
+        app.cursor.col = 45;
+        app.mode = crate::key::Mode::Visual;
+
+        let rows = app.render_pane_visual_rows(app.active_pane, 40, 10);
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].line_idx, 0);
+        assert!(rows[0].is_first_row);
+        assert_eq!(rows[1].line_idx, 0);
+        assert!(!rows[1].is_first_row);
+        assert_eq!(rows[2].line_idx, 0);
+        assert!(!rows[2].is_first_row);
+
+        // Check visual selection across the boundary
+        let has_sel_row0 = rows[0]
+            .segments
+            .iter()
+            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
+        let has_sel_row1 = rows[1]
+            .segments
+            .iter()
+            .any(|s| s.highlight == Some(crate::highlight::HighlightKind::Selection));
+        assert!(has_sel_row0);
+        assert!(has_sel_row1);
+
+        #[cfg(feature = "syntax")]
+        {
+            let has_keyword_row0 = rows[0]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::Keyword));
+            let has_string_row0 = rows[0]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String));
+            let has_string_row1 = rows[1]
+                .segments
+                .iter()
+                .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String));
+
+            assert!(has_keyword_row0);
+            assert!(has_string_row0);
+            assert!(has_string_row1);
+        }
+    }
+
+    #[test]
+    fn test_scrolling_within_single_long_line() {
+        let text = "a".repeat(100);
+        let mut app = AppState::new(test_buffer(&text), &Config::default());
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 10,
+            height: 5,
+        });
+
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 6,
+        });
+
+        assert_eq!(app.viewport.top_line, 0);
+        assert_eq!(app.viewport.top_row_offset, 2); // 6 down, screen height 5 -> scrolled by 2 sub_rows
+
+        // Delete text to make line shorter
+        app.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            count: 1,
+            register: None,
+            target: crate::command::OperatorTarget::Motion(crate::command::Motion::WordForward),
+        }); // wait, deleting in normal mode is 1 char
+        // Let's delete a lot
+        app.dispatch(Command::EnterVisual(VisualKind::Line));
+        app.dispatch(Command::ApplyOperator {
+            op: crate::command::Operator::Delete,
+            count: 1,
+            register: None,
+            target: crate::command::OperatorTarget::Motion(crate::command::Motion::WordForward),
+        });
+
+        app.ensure_cursor_visible();
+        assert_eq!(app.viewport.top_row_offset, 0);
+    }
+
+    #[test]
+    fn test_gj_gk_preserves_desired_col_across_short_lines() {
+        let text = "0123456789abcdefghij0123456789abcdefghij0123456789
+hi
+0123456789abcdefghij0123456789abcdefghij0123456789";
+        let mut app = AppState::new(test_buffer(text), &Config::default());
+        app.wrap = true;
+        app.dispatch(Command::SetViewportSize {
+            width: 20,
+            height: 10,
+        });
+
+        app.cursor.line = 0;
+        app.cursor.col = 5;
+        app.cursor.desired_display_col = 5;
+
+        // Start at (line: 0, col: 5), sub-row 0.
+        // gj down 1 -> sub-row 1
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 25);
+
+        // gj down 1 -> sub-row 2
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 45);
+
+        // gj down 1 -> crosses to short line 1 ("hi")
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 1); // clamped to max length of "hi" which is 1 (index 0 and 1 are 'h', 'i', max_col is 1)
+
+        // gj down 1 -> crosses to line 2 (sub-row 0)
+        app.dispatch(Command::MoveVisualLine {
+            down: true,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 5); // sticky desired_display_col restored
+
+        // gk up 1 -> back to short line 1
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 1);
+
+        // gk up 1 -> back to line 0, last sub-row
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 45);
+
+        // gk up 1 -> back to line 0, sub-row 1
+        app.dispatch(Command::MoveVisualLine {
+            down: false,
+            count: 1,
+        });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 25);
+    }
+
+    #[test]
+    fn test_multi_pane_independent_wrapping_widths() {
+        let mut app = AppState::new(test_buffer(&"a".repeat(80)), &Config::default());
+        app.wrap = true;
+        let pane1 = app.active_pane;
+        let pane2 = crate::layout_tree::PaneId(2);
+
+        app.other_panes.insert(
+            pane2,
+            crate::workspace::Pane {
+                id: pane2,
+                doc_id: app.active_doc,
+                cursor: crate::app::Cursor::default(),
+                viewport: crate::app::Viewport::default(),
+                jump_list: crate::app::JumpList::default(),
+                visual_anchor: None,
+                last_visual: None,
+                last_visual_lines: None,
+            },
+        );
+
+        let rows1 = app.render_pane_visual_rows(pane1, 20, 10);
+        let rows2 = app.render_pane_visual_rows(pane2, 40, 10);
+
+        assert_eq!(rows1.len(), 4);
+        assert_eq!(rows2.len(), 2);
     }
 }

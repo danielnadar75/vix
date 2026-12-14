@@ -17,6 +17,8 @@ pub mod register;
 pub mod search;
 pub mod syntax;
 pub mod workspace;
+pub mod wrap;
+pub use wrap::VisualRow;
 
 pub use app::{AppState, Cursor, DispatchOutcome, MessageKind, StatusMessage, Viewport};
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};

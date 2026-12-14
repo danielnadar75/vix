@@ -1,5 +1,6 @@
 pub const HELP_TOPICS: &[&str] = &[
     "buffers",
+    "colorscheme",
     "commands",
     "config",
     "editing",
@@ -16,28 +17,34 @@ pub const HELP_TOPICS: &[&str] = &[
     "substitute",
     "syntax",
     "telemetry",
+    "theme",
     "visual",
     "vixrc",
     "windows",
+    "wrap",
 ];
 
 pub const HELP_TEXT: &str = r#"*vix-help*
 Welcome to Vix!
 
-*modes*
-Modes & Color Theme
+*modes* *colorscheme* *theme*
+Modes & Color Themes:
+  :colorscheme <name> (or :colo <name>)
+  Built-in themes: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox
 
 *motions*
-Navigation, {}/H/M/L/g_, f/F/t/T/;/,, %, Jump List, Marks, :42
+Navigation: h/j/k/l, w/b/e/ge, {}/H/M/L/g_, f/F/t/T/;/,, %, Jump List, Marks, :42
+Visual line navigation: gj (down visual row), gk (up visual row)
 
 *editing*
 Insert + Auto-Indent, Operators, Text Objects, Quick Edits (~/r/J/D/C/Y/s/S/Ctrl+a/Ctrl+x/.), Undo/Redo
 
 *visual*
 Visual (v), V-Line (V), Visual-Block (Ctrl+v I/A/c/d/y/~/r, blockwise p/P), o, gv
+Visual paste: p/P replaces the visual selection
 
 *registers*
-"", "a–"z, "A–"Z, "+ OSC 52
+"", "a–"z, "A–"Z, "+ OSC 52 system clipboard
 
 *search* *substitute*
 /, ?, *, #, n/N, :noh, :s, :%s, :'<,'>s
@@ -51,18 +58,33 @@ Visual (v), V-Line (V), Visual-Block (Ctrl+v I/A/c/d/y/~/r, blockwise p/P), o, g
 *picker*
 <leader>ff, <leader>fb, Enter, Ctrl+v, Ctrl+s/Ctrl+x, Up/Down/Ctrl+p/Ctrl+n, Esc
 
-*options* *rnu* *relativenumber* *config* *vixrc*
-:set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!, ~/.vixrc (leader, relative_number = true)
+*options* *wrap* *rnu* *relativenumber* *config* *vixrc*
+Options:
+  :set wrap, :set nowrap, :set wrap!   Toggle soft line wrapping
+  :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
+  :source [file] (or :so [file], :reload) Reload ~/.vixrc configuration
+  Configuration (~/.vixrc):
+    leader = " "
+    relative_number = true
+    wrap = true
+    theme = "default"
+    syntax = true
+    log_path = "..."
 
 *commands*
-Full Ex Command & Prompt Editing/History/Autocomplete Reference
+Full Ex Command & Prompt Editing/History/Autocomplete Reference:
+  :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
+  :sp, :vsp, :only, :help (:h), :perf
+  :colorscheme (:colo), :source (:so), :reload
+  :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
+  :syntax on|off|toggle, :set syntax|nosyntax
 
 *perf* *telemetry*
 :perf (performance stats), --log <path> / VIX_LOG=<path> (Flight Recorder), >2s Hang Watchdog
-*syntax*
 
-Tree-sitter syntax highlighting is supported for:
-Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, and Markdown.
+*syntax*
+Tree-sitter syntax highlighting is supported for 8 built-in languages:
+Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, Markdown, YAML, and TOML.
 
 Commands:
   :syntax on        Enable syntax highlighting
@@ -73,9 +95,8 @@ Commands:
   :set nosyntax     Alias for :syntax off
 
 Configuration (~/.vixrc):
-  syntax = true     (default: true)
+  syntax = true     (default: false)
   log_path = "..."  Set a custom path for the debug log file (e.g. "~/.vix.log")
-
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -100,6 +121,9 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "s" | "%s" => "substitute",
         "leader" => "config",
         "ff" | "fb" | "fuzzy" => "picker",
+        "colo" => "colorscheme",
+        "nowrap" => "wrap",
+        "reload" | "so" => "config",
         _ => "",
     };
 
@@ -128,7 +152,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 20);
+        assert_eq!(HELP_TOPICS.len(), 23);
         for topic in HELP_TOPICS {
             assert!(
                 find_help_topic_line(topic).is_some(),
@@ -157,6 +181,10 @@ mod tests {
             "ff",
             "fb",
             "fuzzy",
+            "colo",
+            "nowrap",
+            "reload",
+            "so",
         ];
         for alias in aliases {
             assert!(
@@ -169,6 +197,9 @@ mod tests {
         assert!(find_help_topic_line("indent").is_some());
         assert!(find_help_topic_line("perf").is_some());
         assert!(find_help_topic_line("telemetry").is_some());
+        assert!(find_help_topic_line("wrap").is_some());
+        assert!(find_help_topic_line("colorscheme").is_some());
+        assert!(find_help_topic_line("theme").is_some());
         assert_eq!(find_help_topic_line(""), Some(0));
         assert_eq!(find_help_topic_line("zzz_nonexistent_topic"), None);
     }

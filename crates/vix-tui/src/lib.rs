@@ -30,7 +30,6 @@ pub fn run_with_log(
     log_path: Option<&std::path::Path>,
 ) -> std::io::Result<()> {
     let mut guard = TerminalGuard::new()?;
-    let theme = Theme::default();
 
     let recorder = if let Some(path) = log_path {
         let r = FlightRecorder::open(path, DEFAULT_HANG_THRESHOLD)?;
@@ -50,6 +49,7 @@ pub fn run_with_log(
 
         let t0 = Instant::now();
         state.ensure_syntax_ready();
+        let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
         guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
         let render_us = t0.elapsed().as_micros() as u64;
         state.record_render_us(render_us);

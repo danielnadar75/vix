@@ -11,6 +11,8 @@ pub enum LanguageId {
     Go,
     Json,
     Markdown,
+    Yaml,
+    Toml,
 }
 
 impl LanguageId {
@@ -24,6 +26,8 @@ impl LanguageId {
             "go" => Some(Self::Go),
             "json" => Some(Self::Json),
             "md" | "markdown" => Some(Self::Markdown),
+            "yml" | "yaml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
             _ => None,
         }
     }
@@ -223,6 +227,79 @@ fn compiled_md() -> &'static CompiledLanguage {
 }
 
 #[cfg(feature = "syntax")]
+fn compiled_yaml() -> &'static CompiledLanguage {
+    static CELL: OnceLock<CompiledLanguage> = OnceLock::new();
+    CELL.get_or_init(|| {
+        CompiledLanguage::new(
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY,
+        )
+        .unwrap()
+    })
+}
+
+#[cfg(feature = "syntax")]
+const TOML_HIGHLIGHTS_QUERY: &str = r#"
+[
+  (table (bare_key) @type)
+  (table (dotted_key) @type)
+  (table (quoted_key) @type)
+  (table_array_element (bare_key) @type)
+  (table_array_element (dotted_key) @type)
+  (table_array_element (quoted_key) @type)
+]
+
+(pair
+  [
+    (bare_key)
+    (dotted_key)
+    (quoted_key)
+  ] @property)
+
+(boolean) @boolean
+
+(comment) @comment
+
+(string) @string
+
+[
+  (integer)
+  (float)
+] @number
+
+[
+  (offset_date_time)
+  (local_date_time)
+  (local_date)
+  (local_time)
+] @string.special
+
+[
+  "."
+  ","
+] @punctuation.delimiter
+
+"=" @operator
+
+[
+  "["
+  "]"
+  "[["
+  "]]"
+  "{"
+  "}"
+] @punctuation.bracket
+"#;
+
+#[cfg(feature = "syntax")]
+fn compiled_toml() -> &'static CompiledLanguage {
+    static CELL: OnceLock<CompiledLanguage> = OnceLock::new();
+    CELL.get_or_init(|| {
+        CompiledLanguage::new(tree_sitter_toml_ng::LANGUAGE.into(), TOML_HIGHLIGHTS_QUERY).unwrap()
+    })
+}
+
+#[cfg(feature = "syntax")]
 impl LanguageId {
     fn compiled(&self) -> &'static CompiledLanguage {
         match self {
@@ -233,6 +310,8 @@ impl LanguageId {
             Self::Go => compiled_go(),
             Self::Json => compiled_json(),
             Self::Markdown => compiled_md(),
+            Self::Yaml => compiled_yaml(),
+            Self::Toml => compiled_toml(),
         }
     }
 }
@@ -421,6 +500,18 @@ mod tests {
             LanguageId::from_path(Path::new("README.markdown")),
             Some(LanguageId::Markdown)
         );
+        assert_eq!(
+            LanguageId::from_path(Path::new("config.yml")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("deploy.yaml")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("Cargo.toml")),
+            Some(LanguageId::Toml)
+        );
         assert_eq!(LanguageId::from_path(Path::new("no_ext")), None);
         assert_eq!(LanguageId::from_path(Path::new("text.txt")), None);
     }
@@ -565,5 +656,168 @@ mod tests {
         state.ensure_parsed(&buffer);
         let cols = state.line_syntax_cols(&buffer, 0);
         assert!(cols.contains(&Some(SyntaxKind::Comment)));
+    }
+
+    #[test]
+    fn test_language_id_yaml_and_toml() {
+        assert_eq!(
+            LanguageId::from_path(Path::new("config.yml")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("deploy.yaml")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("CONFIG.YML")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("DEPLOY.YAML")),
+            Some(LanguageId::Yaml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("Cargo.toml")),
+            Some(LanguageId::Toml)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("CONFIG.TOML")),
+            Some(LanguageId::Toml)
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_yaml() {
+        let yaml_src = "name: \"vix\"\nport: 8080\nenabled: true\n# comment\nitems:\n  - hello";
+        let buffer = Buffer::from_text(yaml_src, None);
+        let mut state = SyntaxState::new(LanguageId::Yaml);
+        state.ensure_parsed(&buffer);
+
+        // Line 0: name: "vix"
+        let cols0 = state.line_syntax_cols(&buffer, 0);
+        assert_eq!(cols0[0], Some(SyntaxKind::Property)); // 'n'
+        assert_eq!(cols0[3], Some(SyntaxKind::Property)); // 'e'
+        assert_eq!(cols0[4], Some(SyntaxKind::Punctuation)); // ':'
+        assert_eq!(cols0[5], None); // ' '
+        assert_eq!(cols0[6], Some(SyntaxKind::String)); // '"'
+        assert_eq!(cols0[10], Some(SyntaxKind::String)); // '"'
+
+        // Line 1: port: 8080
+        let cols1 = state.line_syntax_cols(&buffer, 1);
+        assert_eq!(cols1[0], Some(SyntaxKind::Property)); // 'p'
+        assert_eq!(cols1[4], Some(SyntaxKind::Punctuation)); // ':'
+        assert_eq!(cols1[5], None); // ' '
+        assert_eq!(cols1[6], Some(SyntaxKind::Number)); // '8'
+
+        // Line 2: enabled: true
+        let cols2 = state.line_syntax_cols(&buffer, 2);
+        assert_eq!(cols2[0], Some(SyntaxKind::Property)); // 'e'
+        assert_eq!(cols2[7], Some(SyntaxKind::Punctuation)); // ':'
+        assert_eq!(cols2[8], None); // ' '
+        assert_eq!(cols2[9], Some(SyntaxKind::Constant)); // 't'
+
+        // Line 3: # comment
+        let cols3 = state.line_syntax_cols(&buffer, 3);
+        assert_eq!(cols3[0], Some(SyntaxKind::Comment)); // '#'
+
+        // Line 4: items:
+        let cols4 = state.line_syntax_cols(&buffer, 4);
+        assert_eq!(cols4[0], Some(SyntaxKind::Property)); // 'i'
+        assert_eq!(cols4[5], Some(SyntaxKind::Punctuation)); // ':'
+
+        // Line 5:   - hello
+        let cols5 = state.line_syntax_cols(&buffer, 5);
+        assert_eq!(cols5[0], None); // ' '
+        assert_eq!(cols5[2], Some(SyntaxKind::Punctuation)); // '-'
+        assert_eq!(cols5[3], None); // ' '
+        assert_eq!(cols5[4], Some(SyntaxKind::String)); // 'h'
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_toml() {
+        let toml_src = "[package]\nname = \"vix\"\ncount = 42\nenabled = true # note";
+        let buffer = Buffer::from_text(toml_src, None);
+        let mut state = SyntaxState::new(LanguageId::Toml);
+        state.ensure_parsed(&buffer);
+
+        // Line 0: [package]
+        let cols0 = state.line_syntax_cols(&buffer, 0);
+        assert_eq!(cols0[0], Some(SyntaxKind::Punctuation)); // '['
+        assert_eq!(cols0[1], Some(SyntaxKind::Type)); // 'p'
+        assert_eq!(cols0[7], Some(SyntaxKind::Type)); // 'e'
+        assert_eq!(cols0[8], Some(SyntaxKind::Punctuation)); // ']'
+
+        // Line 1: name = "vix"
+        let cols1 = state.line_syntax_cols(&buffer, 1);
+        assert_eq!(cols1[0], Some(SyntaxKind::Property)); // 'n'
+        assert_eq!(cols1[3], Some(SyntaxKind::Property)); // 'e'
+        assert_eq!(cols1[4], None); // ' '
+        assert_eq!(cols1[5], Some(SyntaxKind::Operator)); // '='
+        assert_eq!(cols1[6], None); // ' '
+        assert_eq!(cols1[7], Some(SyntaxKind::String)); // '"'
+        assert_eq!(cols1[11], Some(SyntaxKind::String)); // '"'
+
+        // Line 2: count = 42
+        let cols2 = state.line_syntax_cols(&buffer, 2);
+        assert_eq!(cols2[0], Some(SyntaxKind::Property)); // 'c'
+        assert_eq!(cols2[4], Some(SyntaxKind::Property)); // 't'
+        assert_eq!(cols2[5], None); // ' '
+        assert_eq!(cols2[6], Some(SyntaxKind::Operator)); // '='
+        assert_eq!(cols2[7], None); // ' '
+        assert_eq!(cols2[8], Some(SyntaxKind::Number)); // '4'
+        assert_eq!(cols2[9], Some(SyntaxKind::Number)); // '2'
+
+        // Line 3: enabled = true # note
+        let cols3 = state.line_syntax_cols(&buffer, 3);
+        assert_eq!(cols3[0], Some(SyntaxKind::Property)); // 'e'
+        assert_eq!(cols3[6], Some(SyntaxKind::Property)); // 'd'
+        assert_eq!(cols3[7], None); // ' '
+        assert_eq!(cols3[8], Some(SyntaxKind::Operator)); // '='
+        assert_eq!(cols3[9], None); // ' '
+        assert_eq!(cols3[10], Some(SyntaxKind::Constant)); // 't'
+        assert_eq!(cols3[13], Some(SyntaxKind::Constant)); // 'e'
+        assert_eq!(cols3[14], None); // ' '
+        assert_eq!(cols3[15], Some(SyntaxKind::Comment)); // '#'
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_yaml_toml_unicode() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        // TOML with unicode quoted key and string value
+        let toml_line = "\"名前\" = \"ヴィックス\"";
+        let toml_buffer = Buffer::from_text(toml_line, None);
+        let mut toml_state = SyntaxState::new(LanguageId::Toml);
+        toml_state.ensure_parsed(&toml_buffer);
+        let toml_cols = toml_state.line_syntax_cols(&toml_buffer, 0);
+        assert_eq!(toml_cols.len(), toml_line.graphemes(true).count());
+        // "名前" is property
+        assert_eq!(toml_cols[0], Some(SyntaxKind::Property)); // '"'
+        assert_eq!(toml_cols[1], Some(SyntaxKind::Property)); // '名'
+        assert_eq!(toml_cols[2], Some(SyntaxKind::Property)); // '前'
+        assert_eq!(toml_cols[3], Some(SyntaxKind::Property)); // '"'
+        assert_eq!(toml_cols[4], None); // ' '
+        assert_eq!(toml_cols[5], Some(SyntaxKind::Operator)); // '='
+        assert_eq!(toml_cols[6], None); // ' '
+        // "ヴィックス" is string
+        assert_eq!(toml_cols[7], Some(SyntaxKind::String)); // '"'
+        assert_eq!(toml_cols[8], Some(SyntaxKind::String)); // 'ヴ'
+
+        // YAML with unicode key and string value
+        let yaml_line = "名前: \"ヴィックス\"";
+        let yaml_buffer = Buffer::from_text(yaml_line, None);
+        let mut yaml_state = SyntaxState::new(LanguageId::Yaml);
+        yaml_state.ensure_parsed(&yaml_buffer);
+        let yaml_cols = yaml_state.line_syntax_cols(&yaml_buffer, 0);
+        assert_eq!(yaml_cols.len(), yaml_line.graphemes(true).count());
+        assert_eq!(yaml_cols[0], Some(SyntaxKind::Property)); // '名'
+        assert_eq!(yaml_cols[1], Some(SyntaxKind::Property)); // '前'
+        assert_eq!(yaml_cols[2], Some(SyntaxKind::Punctuation)); // ':'
+        assert_eq!(yaml_cols[3], None); // ' '
+        assert_eq!(yaml_cols[4], Some(SyntaxKind::String)); // '"'
+        assert_eq!(yaml_cols[5], Some(SyntaxKind::String)); // 'ヴ'
     }
 }

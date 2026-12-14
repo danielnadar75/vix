@@ -295,6 +295,13 @@ pub enum Command {
     PickerSelect {
         split: Option<SplitAxis>,
     },
+    SetWrap(Option<bool>),
+    SetTheme(Option<String>),
+    ReloadConfig(Option<PathBuf>),
+    MoveVisualLine {
+        down: bool,
+        count: usize,
+    },
     OpenPerf,
 }
 
@@ -343,6 +350,9 @@ pub enum ExCommand {
     WriteAll,
     WriteQuitAll,
     Perf,
+    SetWrap(Option<bool>),
+    SetTheme(Option<String>),
+    ReloadConfig(Option<PathBuf>),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -596,15 +606,67 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "syntax" => Ok(ExCommand::SetSyntax(Some(true))),
                     "nosyntax" => Ok(ExCommand::SetSyntax(Some(false))),
                     "syntax!" => Ok(ExCommand::SetSyntax(None)),
+                    "wrap" => Ok(ExCommand::SetWrap(Some(true))),
+                    "nowrap" => Ok(ExCommand::SetWrap(Some(false))),
+                    "wrap!" => Ok(ExCommand::SetWrap(None)),
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
             }
+        }
+        "colorscheme" | "colo" => {
+            let arg = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_lowercase())
+            };
+            Ok(ExCommand::SetTheme(arg))
+        }
+        "source" | "so" | "reload" => {
+            let path = if rest.is_empty() {
+                None
+            } else {
+                Some(crate::expand_tilde(std::path::Path::new(rest)))
+            };
+            Ok(ExCommand::ReloadConfig(path))
         }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_ex_command_task1() {
+        assert_eq!(
+            parse_ex_command("set wrap"),
+            Ok(ExCommand::SetWrap(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set nowrap"),
+            Ok(ExCommand::SetWrap(Some(false)))
+        );
+        assert_eq!(parse_ex_command("set wrap!"), Ok(ExCommand::SetWrap(None)));
+
+        assert_eq!(parse_ex_command("colo"), Ok(ExCommand::SetTheme(None)));
+        assert_eq!(
+            parse_ex_command("colorscheme GruvBox"),
+            Ok(ExCommand::SetTheme(Some("gruvbox".to_string())))
+        );
+
+        assert_eq!(parse_ex_command("so"), Ok(ExCommand::ReloadConfig(None)));
+        assert_eq!(
+            parse_ex_command("source ~/.vixrc"),
+            Ok(ExCommand::ReloadConfig(Some(crate::expand_tilde(
+                std::path::Path::new("~/.vixrc")
+            ))))
+        );
+        assert_eq!(
+            parse_ex_command("reload foo.toml"),
+            Ok(ExCommand::ReloadConfig(Some(std::path::PathBuf::from(
+                "foo.toml"
+            ))))
+        );
+    }
+
     #[test]
     fn parse_ex_command_syntax() {
         assert_eq!(
