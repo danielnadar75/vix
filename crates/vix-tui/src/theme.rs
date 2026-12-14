@@ -9,9 +9,11 @@ pub struct Theme {
     pub visual_accent: Color,
     pub gutter_fg: Color,
     pub error_fg: Color,
+    pub pill_fg: Color,
     pub selection_bg: Color,
     pub search_match_bg: Color,
     pub search_current_bg: Color,
+    pub search_current_fg: Color,
     pub syntax_keyword: Color,
     pub syntax_type: Color,
     pub syntax_function: Color,
@@ -36,9 +38,11 @@ impl Default for Theme {
             visual_accent: Color::Rgb(100, 100, 255),
             gutter_fg: Color::DarkGray,
             error_fg: Color::Red,
+            pill_fg: Color::Black,
             selection_bg: Color::Rgb(60, 60, 120),
             search_match_bg: Color::Rgb(100, 80, 0),
             search_current_bg: Color::Rgb(200, 150, 0),
+            search_current_fg: Color::Black,
             syntax_keyword: Color::Rgb(187, 154, 247),
             syntax_type: Color::Rgb(224, 175, 104),
             syntax_function: Color::Rgb(122, 162, 247),
@@ -57,6 +61,132 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name.to_lowercase().as_str() {
+            "default" => Some(Self::default()),
+            "catppuccin-mocha" => Some(Self::catppuccin_mocha()),
+            "catppuccin-latte" => Some(Self::catppuccin_latte()),
+            "tokyo-night" => Some(Self::tokyo_night()),
+            "gruvbox" => Some(Self::gruvbox()),
+            _ => None,
+        }
+    }
+
+    pub fn catppuccin_mocha() -> Self {
+        Self {
+            normal_accent: Color::Rgb(180, 190, 254),      // Lavender
+            command_accent: Color::Rgb(249, 226, 175),     // Yellow
+            insert_accent: Color::Rgb(243, 139, 168),      // Red
+            visual_accent: Color::Rgb(137, 180, 250),      // Blue
+            gutter_fg: Color::Rgb(108, 112, 134),          // Overlay0
+            error_fg: Color::Rgb(243, 139, 168),           // Red
+            pill_fg: Color::Rgb(17, 17, 27),               // Crust
+            selection_bg: Color::Rgb(69, 71, 90),          // Surface1
+            search_match_bg: Color::Rgb(88, 91, 112),      // Surface2
+            search_current_bg: Color::Rgb(249, 226, 175),  // Yellow
+            search_current_fg: Color::Rgb(17, 17, 27),     // Crust
+            syntax_keyword: Color::Rgb(203, 166, 247),     // Mauve
+            syntax_type: Color::Rgb(249, 226, 175),        // Yellow
+            syntax_function: Color::Rgb(137, 180, 250),    // Blue
+            syntax_string: Color::Rgb(166, 227, 161),      // Green
+            syntax_number: Color::Rgb(250, 179, 135),      // Peach
+            syntax_comment: Color::Rgb(147, 153, 178),     // Overlay2
+            syntax_operator: Color::Rgb(137, 220, 235),    // Sky
+            syntax_property: Color::Rgb(148, 226, 213),    // Teal
+            syntax_constant: Color::Rgb(250, 179, 135),    // Peach
+            syntax_punctuation: Color::Rgb(186, 194, 222), // Subtext1
+            syntax_heading: Color::Rgb(137, 180, 250),     // Blue
+            syntax_code: Color::Rgb(166, 227, 161),        // Green
+            syntax_link: Color::Rgb(245, 224, 220),        // Rosewater
+        }
+    }
+
+    pub fn catppuccin_latte() -> Self {
+        Self {
+            normal_accent: Color::Rgb(114, 135, 253),     // Lavender
+            command_accent: Color::Rgb(223, 142, 29),     // Yellow
+            insert_accent: Color::Rgb(210, 15, 57),       // Red
+            visual_accent: Color::Rgb(30, 102, 245),      // Blue
+            gutter_fg: Color::Rgb(156, 160, 176),         // Overlay0
+            error_fg: Color::Rgb(210, 15, 57),            // Red
+            pill_fg: Color::Rgb(239, 241, 245),           // Base (light text on dark accents)
+            selection_bg: Color::Rgb(204, 208, 218),      // Surface1
+            search_match_bg: Color::Rgb(188, 192, 204),   // Surface2
+            search_current_bg: Color::Rgb(223, 142, 29),  // Yellow
+            search_current_fg: Color::Rgb(239, 241, 245), // Base
+            syntax_keyword: Color::Rgb(136, 57, 239),     // Mauve
+            syntax_type: Color::Rgb(223, 142, 29),        // Yellow
+            syntax_function: Color::Rgb(30, 102, 245),    // Blue
+            syntax_string: Color::Rgb(64, 160, 43),       // Green
+            syntax_number: Color::Rgb(254, 100, 11),      // Peach
+            syntax_comment: Color::Rgb(124, 127, 147),    // Overlay2
+            syntax_operator: Color::Rgb(4, 165, 229),     // Sky
+            syntax_property: Color::Rgb(23, 146, 153),    // Teal
+            syntax_constant: Color::Rgb(254, 100, 11),    // Peach
+            syntax_punctuation: Color::Rgb(92, 95, 119),  // Subtext1
+            syntax_heading: Color::Rgb(30, 102, 245),     // Blue
+            syntax_code: Color::Rgb(64, 160, 43),         // Green
+            syntax_link: Color::Rgb(220, 138, 120),       // Rosewater
+        }
+    }
+
+    pub fn tokyo_night() -> Self {
+        Self {
+            normal_accent: Color::Rgb(122, 162, 247),      // Blue
+            command_accent: Color::Rgb(224, 175, 104),     // Yellow
+            insert_accent: Color::Rgb(247, 118, 142),      // Red
+            visual_accent: Color::Rgb(187, 154, 247),      // Purple
+            gutter_fg: Color::Rgb(59, 66, 82),             // Comment bg
+            error_fg: Color::Rgb(219, 75, 75),             // Error red
+            pill_fg: Color::Rgb(26, 27, 38),               // Background
+            selection_bg: Color::Rgb(40, 52, 87),          // Selection
+            search_match_bg: Color::Rgb(61, 89, 161),      // Search
+            search_current_bg: Color::Rgb(255, 158, 100),  // Orange
+            search_current_fg: Color::Rgb(26, 27, 38),     // Background
+            syntax_keyword: Color::Rgb(187, 154, 247),     // Purple
+            syntax_type: Color::Rgb(42, 203, 213),         // Cyan
+            syntax_function: Color::Rgb(122, 162, 247),    // Blue
+            syntax_string: Color::Rgb(158, 206, 106),      // Green
+            syntax_number: Color::Rgb(255, 158, 100),      // Orange
+            syntax_comment: Color::Rgb(86, 95, 137),       // Comment
+            syntax_operator: Color::Rgb(137, 221, 255),    // Cyan
+            syntax_property: Color::Rgb(115, 218, 202),    // Teal
+            syntax_constant: Color::Rgb(255, 158, 100),    // Orange
+            syntax_punctuation: Color::Rgb(169, 177, 214), // Fg
+            syntax_heading: Color::Rgb(122, 162, 247),     // Blue
+            syntax_code: Color::Rgb(158, 206, 106),        // Green
+            syntax_link: Color::Rgb(115, 218, 202),        // Teal
+        }
+    }
+
+    pub fn gruvbox() -> Self {
+        Self {
+            normal_accent: Color::Rgb(168, 153, 132),      // fg4
+            command_accent: Color::Rgb(215, 153, 33),      // yellow
+            insert_accent: Color::Rgb(204, 36, 29),        // red
+            visual_accent: Color::Rgb(69, 133, 136),       // blue
+            gutter_fg: Color::Rgb(146, 131, 116),          // gray
+            error_fg: Color::Rgb(204, 36, 29),             // red
+            pill_fg: Color::Rgb(40, 40, 40),               // bg
+            selection_bg: Color::Rgb(80, 73, 69),          // bg2
+            search_match_bg: Color::Rgb(102, 92, 84),      // bg3
+            search_current_bg: Color::Rgb(250, 189, 47),   // bright yellow
+            search_current_fg: Color::Rgb(40, 40, 40),     // bg
+            syntax_keyword: Color::Rgb(251, 73, 52),       // bright red
+            syntax_type: Color::Rgb(250, 189, 47),         // bright yellow
+            syntax_function: Color::Rgb(184, 187, 38),     // bright green
+            syntax_string: Color::Rgb(184, 187, 38),       // bright green
+            syntax_number: Color::Rgb(211, 134, 155),      // bright purple
+            syntax_comment: Color::Rgb(146, 131, 116),     // gray
+            syntax_operator: Color::Rgb(142, 192, 124),    // aqua
+            syntax_property: Color::Rgb(131, 165, 152),    // bright blue
+            syntax_constant: Color::Rgb(211, 134, 155),    // bright purple
+            syntax_punctuation: Color::Rgb(235, 219, 178), // fg
+            syntax_heading: Color::Rgb(250, 189, 47),      // bright yellow
+            syntax_code: Color::Rgb(184, 187, 38),         // bright green
+            syntax_link: Color::Rgb(131, 165, 152),        // bright blue
+        }
+    }
     pub fn border_style(&self, mode: Mode) -> Style {
         match mode {
             Mode::Normal => Style::default().fg(self.normal_accent),
@@ -71,14 +201,14 @@ impl Theme {
 
     pub fn mode_pill_style(&self, mode: Mode) -> Style {
         match mode {
-            Mode::Normal => Style::default().bg(self.normal_accent).fg(Color::Black),
-            Mode::Command => Style::default().bg(self.command_accent).fg(Color::Black),
-            Mode::Insert => Style::default().bg(self.insert_accent).fg(Color::Black),
+            Mode::Normal => Style::default().bg(self.normal_accent).fg(self.pill_fg),
+            Mode::Command => Style::default().bg(self.command_accent).fg(self.pill_fg),
+            Mode::Insert => Style::default().bg(self.insert_accent).fg(self.pill_fg),
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                Style::default().bg(self.visual_accent).fg(Color::Black)
+                Style::default().bg(self.visual_accent).fg(self.pill_fg)
             }
             Mode::Search | Mode::Picker => {
-                Style::default().bg(self.command_accent).fg(Color::Black)
+                Style::default().bg(self.command_accent).fg(self.pill_fg)
             }
         }
     }
@@ -87,9 +217,9 @@ impl Theme {
         match kind {
             HighlightKind::Selection => Style::default().bg(self.selection_bg),
             HighlightKind::SearchMatch => Style::default().bg(self.search_match_bg),
-            HighlightKind::SearchCurrent => {
-                Style::default().bg(self.search_current_bg).fg(Color::Black)
-            }
+            HighlightKind::SearchCurrent => Style::default()
+                .bg(self.search_current_bg)
+                .fg(self.search_current_fg),
         }
     }
 
@@ -136,5 +266,22 @@ impl Theme {
             None => {}
         }
         style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_themes() {
+        for theme in vix_core::config::VALID_THEMES {
+            assert!(Theme::by_name(theme).is_some());
+        }
+    }
+
+    #[test]
+    fn test_invalid_theme() {
+        assert!(Theme::by_name("unknown").is_none());
     }
 }

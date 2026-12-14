@@ -469,7 +469,7 @@ mod tests {
     ) -> (Buffer, Option<(u16, u16)>) {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::default();
+        let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
         terminal.draw(|f| render(f, state, &theme)).unwrap();
         let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
         (terminal.backend().buffer().clone(), pos)
@@ -541,6 +541,7 @@ mod tests {
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
         state.wrap = false;
+        state.wrap = false;
         state.viewport.left_col = 2;
 
         let (buffer, _) = render_to_buffer_and_cursor(&state, 20, 8);
@@ -594,6 +595,7 @@ mod tests {
         let buf = VixBuffer::from_text("\t界abcd", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.wrap = false;
 
         // Move to 'c'
@@ -1309,5 +1311,109 @@ mod tests {
             let cell_f = buffer.cell((x_f, 1)).unwrap(); // 'f'
             assert_eq!(cell_f.fg, ratatui::style::Color::Reset);
         }
+    }
+
+    #[test]
+    fn test_soft_wrap_rendering_with_continuation_gutter_and_cursor() {
+        let buf = VixBuffer::from_text(
+            "This is a very long line that should wrap across multiple rows in the terminal viewport.",
+            None,
+        );
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.wrap = true;
+
+        state.dispatch(Command::Move {
+            dir: vix_core::command::Direction::Right,
+            count: 80,
+        });
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 20, 10));
+
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 20, 10);
+        let (cx, cy) = cursor.unwrap();
+
+        let mut found_1 = false;
+        for col in 0..5 {
+            if buffer.cell((col, 1)).unwrap().symbol() == "1" {
+                found_1 = true;
+            }
+        }
+        assert!(found_1, "First row should have line number 1");
+
+        let mut found_digit = false;
+        for col in 0..5 {
+            let sym = buffer.cell((col, 2)).unwrap().symbol();
+            if sym.chars().next().unwrap().is_ascii_digit() {
+                found_digit = true;
+            }
+        }
+        assert!(
+            !found_digit,
+            "Second row should have blank continuation gutter"
+        );
+    }
+
+    #[test]
+    fn test_live_colorscheme_catppuccin_mocha() {
+        let buf = VixBuffer::from_text("fn main() {}", Some(std::path::PathBuf::from("main.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        state.theme_name = "catppuccin-mocha".to_string();
+
+        #[cfg(feature = "syntax")]
+        state.dispatch(vix_core::Command::SetSyntax(Some(true)));
+        state.ensure_syntax_ready();
+
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+
+        let mut found_lavender_border = false;
+        let expected_border_fg = ratatui::style::Color::Rgb(180, 190, 254);
+
+        for col in 0..60 {
+            if buffer.cell((col, 0)).unwrap().fg == expected_border_fg {
+                found_lavender_border = true;
+                break;
+            }
+        }
+        assert!(
+            found_lavender_border,
+            "Expected Lavender border for catppuccin-mocha normal mode"
+        );
+
+        #[cfg(feature = "syntax")]
+        {
+            let mut found_mauve_fn = false;
+            let expected_keyword_fg = ratatui::style::Color::Rgb(203, 166, 247);
+
+            for col in 0..60 {
+                let cell = buffer.cell((col, 1)).unwrap();
+                if cell.symbol() == "f" && cell.fg == expected_keyword_fg {
+                    found_mauve_fn = true;
+                    break;
+                }
+            }
+            assert!(found_mauve_fn, "Expected Mauve 'fn' keyword");
+        }
+    }
+
+    #[test]
+    fn test_nowrap_switches_back_to_horizontal_scrolling() {
+        let buf = VixBuffer::from_text(
+            "This is a very long line that should wrap across multiple rows in the terminal viewport.",
+            None,
+        );
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.wrap = true;
+
+        state.wrap = false;
+
+        let (buffer, cursor) = render_to_buffer_and_cursor(&state, 20, 10);
+        let (cx, cy) = cursor.unwrap();
+        assert_eq!(
+            cy, 1,
+            "Cursor should be on the first text row (y=1 due to border)"
+        );
     }
 }
