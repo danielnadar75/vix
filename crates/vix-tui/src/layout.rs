@@ -2,6 +2,7 @@ use ratatui::layout::Rect;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceAreas {
+    pub explorer: Option<Rect>,
     pub workspace: Rect,
     pub status: Rect,
     pub command: Rect,
@@ -15,7 +16,7 @@ pub struct PaneInnerLayout {
     pub gutter_digits: usize,
 }
 
-pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
+pub fn compute_workspace_areas_with_explorer(area: Rect, explorer_visible: bool) -> WorkspaceAreas {
     let mut command = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
     let mut status = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
 
@@ -30,13 +31,35 @@ pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
     }
 
     let workspace_height = area.height.saturating_sub(2);
-    let workspace = Rect::new(area.x, area.y, area.width, workspace_height);
+
+    let (explorer, workspace) = if explorer_visible && area.width >= 20 {
+        let explorer_width = 30.min(area.width / 2);
+        (
+            Some(Rect::new(area.x, area.y, explorer_width, workspace_height)),
+            Rect::new(
+                area.x + explorer_width,
+                area.y,
+                area.width.saturating_sub(explorer_width),
+                workspace_height,
+            ),
+        )
+    } else {
+        (
+            None,
+            Rect::new(area.x, area.y, area.width, workspace_height),
+        )
+    };
 
     WorkspaceAreas {
+        explorer,
         workspace,
         status,
         command,
     }
+}
+
+pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
+    compute_workspace_areas_with_explorer(area, false)
 }
 
 pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
@@ -143,6 +166,7 @@ mod tests {
     #[test]
     fn compute_workspace_areas_and_pane_layout_calculates_correctly() {
         let wa = compute_workspace_areas(Rect::new(0, 0, 80, 24));
+        assert_eq!(wa.explorer, None);
         assert_eq!(wa.workspace, Rect::new(0, 0, 80, 22));
         assert_eq!(wa.status, Rect::new(0, 22, 80, 1));
         assert_eq!(wa.command, Rect::new(0, 23, 80, 1));
@@ -153,5 +177,23 @@ mod tests {
         assert_eq!(pl.gutter, Rect::new(1, 1, 6, 20));
         assert_eq!(pl.text, Rect::new(7, 1, 32, 20));
         assert_eq!(pl.gutter_digits, 2);
+    }
+
+    #[test]
+    fn compute_workspace_areas_with_explorer_tests() {
+        // Normal
+        let w = compute_workspace_areas_with_explorer(Rect::new(0, 0, 100, 24), true);
+        assert_eq!(w.explorer, Some(Rect::new(0, 0, 30, 22)));
+        assert_eq!(w.workspace, Rect::new(30, 0, 70, 22));
+
+        // Narrow
+        let w = compute_workspace_areas_with_explorer(Rect::new(0, 0, 40, 24), true);
+        assert_eq!(w.explorer, Some(Rect::new(0, 0, 20, 22)));
+        assert_eq!(w.workspace, Rect::new(20, 0, 20, 22));
+
+        // Tiny
+        let w = compute_workspace_areas_with_explorer(Rect::new(0, 0, 16, 24), true);
+        assert_eq!(w.explorer, None);
+        assert_eq!(w.workspace, Rect::new(0, 0, 16, 22));
     }
 }

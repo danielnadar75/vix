@@ -15,6 +15,7 @@ pub enum Mode {
     Command,
     Search,
     Picker,
+    Explorer,
 }
 
 /// Logical key codes independent of terminal encoding.
@@ -446,6 +447,137 @@ impl KeyMapper {
                     _ => None,
                 }
             }
+            Mode::Explorer => {
+                if let KeyCode::Char(c) = event.code
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
+                    }
+                }
+
+                let count = self.pre_count.unwrap_or(1).max(1);
+
+                match self.pending_state {
+                    PendingState::PrefixG => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::ExplorerJumpTop);
+                        }
+                        return None;
+                    }
+                    PendingState::Leader => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('e') {
+                            return Some(Command::CloseExplorer);
+                        }
+                        return None;
+                    }
+                    _ => {}
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::PrefixG;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.clear_pending();
+                        Some(Command::ExplorerMove { down: true, count })
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.clear_pending();
+                        Some(Command::ExplorerMove { down: false, count })
+                    }
+                    KeyCode::Char('G') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerJumpBottom)
+                    }
+                    KeyCode::Char('d') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::ExplorerHalfPage { down: true })
+                    }
+                    KeyCode::Char('u') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::ExplorerHalfPage { down: false })
+                    }
+                    KeyCode::Enter | KeyCode::Right => {
+                        self.clear_pending();
+                        Some(Command::ExplorerOpen { split: None })
+                    }
+                    KeyCode::Char('l') => {
+                        if event.modifiers.ctrl {
+                            self.clear_pending();
+                            return Some(Command::FocusEditor);
+                        } else if !event.modifiers.has_non_shift() {
+                            self.clear_pending();
+                            return Some(Command::ExplorerOpen { split: None });
+                        }
+                        self.clear_pending();
+                        None
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        self.clear_pending();
+                        Some(Command::ExplorerCollapseOrParent)
+                    }
+                    KeyCode::Char('v') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerOpen {
+                            split: Some(crate::layout_tree::SplitAxis::Vertical),
+                        })
+                    }
+                    KeyCode::Char('s') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerOpen {
+                            split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                        })
+                    }
+                    KeyCode::Char('.') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerToggleHidden)
+                    }
+                    KeyCode::Char('R') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerRefresh)
+                    }
+                    KeyCode::Char('a') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerStartCreate)
+                    }
+                    KeyCode::Char('r') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerStartRename)
+                    }
+                    KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerStartDelete)
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CloseExplorer)
+                    }
+
+                    KeyCode::Esc => {
+                        self.clear_pending();
+                        Some(Command::FocusEditor)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
             Mode::Picker => match event.code {
                 KeyCode::Esc => Some(Command::ClosePicker),
                 KeyCode::Enter => Some(Command::PickerSelect { split: None }),
@@ -649,6 +781,10 @@ impl KeyMapper {
                         }
                     }
                     PendingState::Leader => match c {
+                        'e' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleExplorer);
+                        }
                         'v' => {
                             self.clear_pending();
                             return Some(Command::SplitPane {
@@ -3120,6 +3256,178 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::Picker, KeyEvent::plain(KeyCode::Char('a'))),
             Some(Command::PickerPushChar('a'))
+        );
+    }
+
+    #[test]
+    fn test_keymapper_explorer() {
+        let mut km = KeyMapper::new(' ');
+
+        // <leader>e in Normal mode
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('e'))),
+            Some(Command::ToggleExplorer)
+        );
+
+        // Mode::Explorer
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('e'))),
+            Some(Command::CloseExplorer)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('q'))),
+            Some(Command::CloseExplorer)
+        );
+
+        // FocusEditor
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::FocusEditor)
+        );
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusEditor)
+        );
+
+        // j/k
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::ExplorerMove {
+                down: true,
+                count: 1
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::ExplorerMove {
+                down: false,
+                count: 1
+            })
+        );
+
+        // counts 3j, 2k
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::ExplorerMove {
+                down: true,
+                count: 3
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('2'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::ExplorerMove {
+                down: false,
+                count: 2
+            })
+        );
+
+        // gg/G
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('g'))),
+            Some(Command::ExplorerJumpTop)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('G'))),
+            Some(Command::ExplorerJumpBottom)
+        );
+
+        // half page
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL)
+            ),
+            Some(Command::ExplorerHalfPage { down: true })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL)
+            ),
+            Some(Command::ExplorerHalfPage { down: false })
+        );
+
+        // open
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::ExplorerOpen { split: None })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('l'))),
+            Some(Command::ExplorerOpen { split: None })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Right)),
+            Some(Command::ExplorerOpen { split: None })
+        );
+
+        // collapse/parent
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('h'))),
+            Some(Command::ExplorerCollapseOrParent)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Left)),
+            Some(Command::ExplorerCollapseOrParent)
+        );
+
+        // splits
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::ExplorerOpen {
+                split: Some(crate::layout_tree::SplitAxis::Vertical)
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('s'))),
+            Some(Command::ExplorerOpen {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal)
+            })
+        );
+
+        // other
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('.'))),
+            Some(Command::ExplorerToggleHidden)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('R'))),
+            Some(Command::ExplorerRefresh)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('a'))),
+            Some(Command::ExplorerStartCreate)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('r'))),
+            Some(Command::ExplorerStartRename)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('d'))),
+            Some(Command::ExplorerStartDelete)
         );
     }
 

@@ -210,6 +210,37 @@ pub enum Command {
     Quit {
         force: bool,
     },
+    FocusEditor,
+    ToggleExplorer,
+    CloseExplorer,
+    FocusExplorer,
+    ExplorerMove {
+        down: bool,
+        count: usize,
+    },
+    ExplorerJumpTop,
+    ExplorerJumpBottom,
+    ExplorerHalfPage {
+        down: bool,
+    },
+    ExplorerOpen {
+        split: Option<SplitAxis>,
+    },
+    ExplorerCollapseOrParent,
+    ExplorerToggleHidden,
+    ExplorerRefresh,
+    ExplorerStartCreate,
+    ExplorerStartRename,
+    ExplorerStartDelete,
+    ExplorerPromptChar(char),
+    ExplorerPromptBackspace,
+    ExplorerPromptDelete,
+    ExplorerPromptMoveLeft,
+    ExplorerPromptMoveRight,
+    ExplorerPromptHome,
+    ExplorerPromptEnd,
+    ExplorerPromptConfirm,
+    ExplorerPromptCancel,
     EnterVisual(VisualKind),
     ExitVisual,
     EnterSearch(SearchDirection),
@@ -308,6 +339,7 @@ pub enum Command {
 /// Parsed ex-command actions supported in Milestone 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
+    Explorer,
     Help(Option<String>),
     Quit {
         force: bool,
@@ -487,6 +519,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "toggle" => Ok(ExCommand::SetSyntax(None)),
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
+            }
+        }
+        "Ex" | "ex" | "Explorer" | "explorer" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Explorer)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
         "h" | "help" => {
@@ -1081,6 +1120,43 @@ mod tests {
             assert_eq!(cmd, round_tripped);
         }
 
+        let explorer_cmds = vec![
+            Command::ToggleExplorer,
+            Command::CloseExplorer,
+            Command::FocusExplorer,
+            Command::FocusEditor,
+            Command::ExplorerMove {
+                down: true,
+                count: 3,
+            },
+            Command::ExplorerJumpTop,
+            Command::ExplorerJumpBottom,
+            Command::ExplorerHalfPage { down: false },
+            Command::ExplorerOpen { split: None },
+            Command::ExplorerOpen {
+                split: Some(SplitAxis::Vertical),
+            },
+            Command::ExplorerCollapseOrParent,
+            Command::ExplorerToggleHidden,
+            Command::ExplorerRefresh,
+            Command::ExplorerStartCreate,
+            Command::ExplorerStartRename,
+            Command::ExplorerStartDelete,
+            Command::ExplorerPromptChar('x'),
+            Command::ExplorerPromptBackspace,
+            Command::ExplorerPromptDelete,
+            Command::ExplorerPromptMoveLeft,
+            Command::ExplorerPromptMoveRight,
+            Command::ExplorerPromptHome,
+            Command::ExplorerPromptEnd,
+            Command::ExplorerPromptConfirm,
+            Command::ExplorerPromptCancel,
+        ];
+        for cmd in explorer_cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(cmd, serde_json::from_str(&json).unwrap());
+        }
+
         let operators = vec![Operator::Delete, Operator::Change, Operator::Yank];
         for op in operators {
             let json = serde_json::to_string(&op).unwrap();
@@ -1204,6 +1280,14 @@ fn parse_ex_command_milestone_5_split_buffer() {
 #[cfg(test)]
 mod help_tests {
     use super::*;
+
+    #[test]
+    fn test_explorer_ex_command_parsing() {
+        assert_eq!(parse_ex_command("Ex"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("ex"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("Explorer"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("explorer"), Ok(ExCommand::Explorer));
+    }
 
     #[test]
     fn test_help_ex_command_parsing() {

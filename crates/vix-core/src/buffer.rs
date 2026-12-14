@@ -297,6 +297,10 @@ impl Buffer {
         self.path.as_deref()
     }
 
+    pub fn set_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.path = path;
+    }
+
     pub fn display_name(&self) -> String {
         if let Some(ref name) = self.virtual_name {
             return name.clone();

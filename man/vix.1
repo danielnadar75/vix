@@ -1,9 +1,9 @@
-.TH VIX 1 "2026-12-14" "vix 0.1.1" "User Commands"
+.TH VIX 1 "2026-12-14" "vix 0.2.0" "User Commands"
 .SH NAME
 vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH SYNOPSIS
 .B vix
-[\fIOPTIONS\fR] [\fIFILE\fR ...]
+[\fIOPTIONS\fR] [\fIFILE\fR ... | \fIDIRECTORY\fR]
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
@@ -17,10 +17,13 @@ Print help information
 \fB\-V\fR, \fB\-\-version\fR
 Print version information
 .TP
+\fB\-\-update\fR [\fIVERSION\fR]
+Update vix in-place to latest release or specified VERSION (e.g. 0.2.0)
+.TP
 \fB\-\-log\fR \fIPATH\fR
 Enable JSONL telemetry logging to PATH (or via VIX_LOG)
 .SH MODES
-Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker.
+Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker, Explorer.
 Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
 .SH KEYBINDINGS
 .SS Motions
@@ -34,11 +37,13 @@ v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
 .SS Splits & <leader>
-<leader>v, <leader>s, <leader>q
+<leader>e (toggle file explorer), <leader>v, <leader>s, <leader>q
 .SS Fuzzy Picker
 <leader>ff, <leader>fb
+.SS File Explorer
+<leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u. Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh), a (create file or directory), r (rename), d (delete), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :colorscheme <name>, :colo <name>, :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :colorscheme <name>, :colo <name>, :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
@@ -66,6 +71,14 @@ Open vix with an empty buffer:
 Open multiple files:
 .IP
 .B vix src/main.rs src/lib.rs
+.PP
+Open directory in file explorer:
+.IP
+.B vix .
+.PP
+Update vix to latest version:
+.IP
+.B vix --update
 .PP
 Open help for a specific topic:
 .IP
