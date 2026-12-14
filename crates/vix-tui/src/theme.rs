@@ -109,11 +109,11 @@ impl Theme {
             visual_accent: Color::Rgb(30, 102, 245),      // Blue
             gutter_fg: Color::Rgb(156, 160, 176),         // Overlay0
             error_fg: Color::Rgb(210, 15, 57),            // Red
-            pill_fg: Color::Rgb(239, 241, 245),           // Base (light text on dark accents)
+            pill_fg: Color::Rgb(255, 255, 255),           // Clean white for high contrast on dark/vibrant accents
             selection_bg: Color::Rgb(204, 208, 218),      // Surface1
             search_match_bg: Color::Rgb(188, 192, 204),   // Surface2
             search_current_bg: Color::Rgb(223, 142, 29),  // Yellow
-            search_current_fg: Color::Rgb(239, 241, 245), // Base
+            search_current_fg: Color::Black,              // Black text on yellow background
             syntax_keyword: Color::Rgb(136, 57, 239),     // Mauve
             syntax_type: Color::Rgb(223, 142, 29),        // Yellow
             syntax_function: Color::Rgb(30, 102, 245),    // Blue
