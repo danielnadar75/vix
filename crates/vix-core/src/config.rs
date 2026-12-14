@@ -100,6 +100,7 @@ impl From<std::io::Error> for ConfigError {
 }
 
 fn escape_toml_string(value: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -108,6 +109,9 @@ fn escape_toml_string(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             _ => out.push(c),
         }
     }
@@ -513,6 +517,9 @@ wrap = false
     fn upsert_toml_string_key_empty_file() {
         let updated = upsert_toml_string_key("", "theme", "catppuccin-mocha");
         assert_eq!(updated, "theme = \"catppuccin-mocha\"\n");
+
+        let escaped = upsert_toml_string_key("", "log_path", "a\\b\"c\x1b");
+        assert_eq!(escaped, "log_path = \"a\\\\b\\\"c\\u001b\"\n");
     }
 
     #[test]

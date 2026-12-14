@@ -158,6 +158,9 @@ const SET_OPTIONS: &[&str] = &[
     "rnu!",
     "relativenumber",
     "norelativenumber",
+    "syntax",
+    "nosyntax",
+    "syntax!",
     "wrap",
     "nowrap",
     "wrap!",
@@ -408,10 +411,15 @@ mod tests {
             vec!["set tabline", "set tabline!"]
         );
         assert_eq!(
+            complete_ex_command("set syn").unwrap(),
+            vec!["set syntax", "set syntax!"]
+        );
+        assert_eq!(
             complete_ex_command("set no").unwrap(),
             vec![
                 "set nornu",
                 "set norelativenumber",
+                "set nosyntax",
                 "set nowrap",
                 "set notabline"
             ]

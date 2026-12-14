@@ -3758,12 +3758,13 @@ impl AppState {
                 }
             }
             Command::PickerPersist => {
-                let is_theme_picker = self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|p| p.kind == PickerKind::Themes);
-                if !is_theme_picker {
+                let Some(kind) = self.picker.as_ref().map(|p| p.kind) else {
                     return DispatchOutcome::Continue;
+                };
+                if matches!(kind, PickerKind::Files | PickerKind::Buffers) {
+                    return self.dispatch(Command::PickerSelect {
+                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                    });
                 }
                 let selected_label = self
                     .picker
@@ -10869,6 +10870,12 @@ mod cw_dw_newline_tests {
         assert_eq!(app.buffer.line_str(1), "baz");
         assert_eq!(app.mode, Mode::Normal);
     }
+}
+
+#[cfg(test)]
+mod theme_picker_and_write_tests {
+    use super::*;
+    use crate::{Buffer, Config, SplitAxis, command::Command};
 
     #[test]
     fn test_theme_picker_open_live_preview_cancel_and_commit() {
@@ -10940,13 +10947,22 @@ mod cw_dw_newline_tests {
     }
 
     #[test]
-    fn test_picker_persist_noop_on_non_theme_picker() {
+    fn test_picker_persist_horizontal_split_on_non_theme_picker() {
         let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        assert_eq!(app.pane_count(), 1);
         app.dispatch(Command::OpenPicker(PickerKind::Buffers));
         assert_eq!(app.mode, Mode::Picker);
         app.dispatch(Command::PickerPersist);
-        assert_eq!(app.mode, Mode::Picker);
-        assert!(app.picker().is_some());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.pane_count(), 2);
+        assert!(matches!(
+            app.layout,
+            SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ..
+            }
+        ));
     }
 
     #[test]
