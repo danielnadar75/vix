@@ -30,13 +30,22 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(border_style)
-            .title(format!(
-                " Continuous Diff ({} files, +{} -{}) ",
-                state.git.diff_files.len(),
-                state.git.total_additions,
-                state.git.total_deletions
-            ));
+            .border_style(border_style);
+        let open_comments = state.git.review.open_count_total();
+        let comment_str = if open_comments == 1 {
+            ", 1 comment".to_string()
+        } else if open_comments > 1 {
+            format!(", {} comments", open_comments)
+        } else {
+            String::new()
+        };
+        let block = block.title(format!(
+            " Continuous Diff ({} files, +{} -{}){} ",
+            state.git.diff_files.len(),
+            state.git.total_additions,
+            state.git.total_deletions,
+            comment_str
+        ));
 
         frame.render_widget(block.clone(), diff_rect);
 
@@ -170,7 +179,62 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         ];
                         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
                     }
-                    DiffDisplayRowKind::Comment { .. } => {}
+                    DiffDisplayRowKind::Comment { comment_id } => {
+                        if let Some(comment) = state.git.comment_by_id(*comment_id) {
+                            let is_nerd = state.icon_style == "nerd";
+                            let (bg, fg) = if comment.resolved {
+                                (theme.comment_resolved_bg, theme.comment_resolved_fg)
+                            } else {
+                                (theme.comment_open_bg, theme.comment_open_fg)
+                            };
+
+                            let mut row_style = Style::default().bg(bg).fg(fg);
+                            if is_cursor {
+                                row_style = row_style
+                                    .add_modifier(Modifier::BOLD)
+                                    .bg(theme.selection_bg);
+                            }
+
+                            let prefix = if is_nerd {
+                                if comment.resolved {
+                                    format!("       │  ▎ ✓ #{} [resolved] ", comment.id)
+                                } else {
+                                    format!("       │  ▎ 💬 #{} [{}] ", comment.id, comment.author)
+                                }
+                            } else {
+                                if comment.resolved {
+                                    format!("       │  | [ok] #{} ", comment.id)
+                                } else {
+                                    format!("       │  | #{} [{}] ", comment.id, comment.author)
+                                }
+                            };
+
+                            let mut text = format!("{}{}", prefix, comment.body);
+                            let max_w = row_rect.width as usize;
+                            if unicode_width::UnicodeWidthStr::width(text.as_str()) > max_w {
+                                let mut truncated = String::new();
+                                let mut cur_w = 0;
+                                for c in text.chars() {
+                                    let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                                    if cur_w + w > max_w.saturating_sub(1) {
+                                        break;
+                                    }
+                                    cur_w += w;
+                                    truncated.push(c);
+                                }
+                                truncated.push('…');
+                                text = truncated;
+                            } else {
+                                let w = unicode_width::UnicodeWidthStr::width(text.as_str());
+                                text.push_str(&" ".repeat(max_w.saturating_sub(w)));
+                            }
+
+                            frame.render_widget(
+                                Paragraph::new(Span::styled(text, row_style)),
+                                row_rect,
+                            );
+                        }
+                    }
                     DiffDisplayRowKind::Blank => {
                         frame.render_widget(Paragraph::new("").style(style), row_rect);
                     }
@@ -479,8 +543,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 Span::styled(" ", style),
                             ];
 
-                            let prefix_len =
-                                2 + 1 + 1 + unicode_width::UnicodeWidthStr::width(icon.glyph) + 1;
+                            let count = state.git.review.open_count_for_file(&f.path);
+                            let count_badge = if count > 0 {
+                                if state.icon_style == "nerd" {
+                                    format!(" 💬{}", count)
+                                } else {
+                                    format!(" [{}]", count)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            let count_width =
+                                unicode_width::UnicodeWidthStr::width(count_badge.as_str());
+
+                            let prefix_len = 2
+                                + 1
+                                + 1
+                                + unicode_width::UnicodeWidthStr::width(icon.glyph)
+                                + 1
+                                + count_width;
                             let max_len = inner_rect.width as usize;
                             if max_len > prefix_len {
                                 let max_name_width = max_len - prefix_len;
@@ -505,6 +586,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     format!("{}{}", name, padding)
                                 };
                                 spans.push(Span::styled(display_name, style));
+                                if !count_badge.is_empty() {
+                                    spans.push(Span::styled(
+                                        count_badge,
+                                        style.fg(theme.command_accent),
+                                    ));
+                                }
                             }
                             lines.push(Line::from(spans));
                         }
@@ -725,10 +812,69 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         y: inner_rect.y,
                     });
                 }
-                GitPromptKind::AddComment { .. }
-                | GitPromptKind::EditComment { .. }
-                | GitPromptKind::DeleteComment { .. } => {
-                    // Handled in task 2
+                GitPromptKind::AddComment {
+                    file,
+                    line,
+                    side: _,
+                    line_text: _,
+                } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(state.mode))
+                        .title(format!(" Add Review Comment ({}:{}) ", file, line));
+                    frame.render_widget(block, popup_rect);
+
+                    let input = prompt.prompt.input();
+                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
+                    frame.render_widget(
+                        Paragraph::new(Span::raw(input))
+                            .style(Style::default().fg(theme.command_accent)),
+                        inner_rect,
+                    );
+                    frame.set_cursor_position(ratatui::layout::Position {
+                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                        y: inner_rect.y,
+                    });
+                }
+                GitPromptKind::EditComment { comment_id } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(state.mode))
+                        .title(format!(" Edit Review Comment #{} ", comment_id));
+                    frame.render_widget(block, popup_rect);
+
+                    let input = prompt.prompt.input();
+                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
+                    frame.render_widget(
+                        Paragraph::new(Span::raw(input))
+                            .style(Style::default().fg(theme.command_accent)),
+                        inner_rect,
+                    );
+                    frame.set_cursor_position(ratatui::layout::Position {
+                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                        y: inner_rect.y,
+                    });
+                }
+                GitPromptKind::DeleteComment { comment_id } => {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(theme.error_fg))
+                        .title(format!(" Delete Comment #{}? ", comment_id));
+                    frame.render_widget(block, popup_rect);
+
+                    frame.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled("y:", Style::default().fg(theme.error_fg)),
+                            Span::raw(" delete  "),
+                            Span::styled("n/Esc:", Style::default().fg(theme.command_accent)),
+                            Span::raw(" cancel"),
+                        ]))
+                        .alignment(ratatui::layout::Alignment::Center),
+                        Rect::new(inner_rect.x, inner_rect.y + 1, inner_rect.width, 1),
+                    );
                 }
                 GitPromptKind::Discard(target) => {
                     let block = Block::default()
@@ -944,6 +1090,14 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     };
                     frame.render_widget(
                         Paragraph::new(msg.text.as_str()).style(style),
+                        areas.command,
+                    );
+                } else if state.mode == Mode::GitDiff {
+                    frame.render_widget(
+                        Paragraph::new(
+                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit m:comment ]m/[m:notes t:resolve Enter:edit q:close)",
+                        )
+                        .style(Style::default().fg(theme.gutter_fg)),
                         areas.command,
                     );
                 } else {
@@ -2557,5 +2711,135 @@ mod tests {
 
         crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 8, 4));
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 8, 4); // Should not panic
+    }
+
+    #[test]
+    fn test_git_comments_rendering() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.icon_style = "ascii".to_string();
+
+        state.mode = Mode::GitDiff;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+
+        use vix_core::{GitPrompt, GitPromptKind, ReviewSide, prompt::PromptState};
+        state.git.review.add(
+            "foo.rs".to_string(),
+            10,
+            ReviewSide::New,
+            "fn bar()".to_string(),
+            "alice".to_string(),
+            "Fix this".to_string(),
+        );
+
+        state.git.diff_files.push(vix_core::GitDiffFile {
+            path: "foo.rs".to_string(),
+            old_path: None,
+            section: vix_core::GitSection::Staged,
+            raw_header_lines: vec![],
+            additions: 1,
+            deletions: 1,
+            hunks: vec![],
+            is_binary: false,
+        });
+        state.git.sidebar_items = vec![vix_core::GitSidebarItem::File(vix_core::GitFileEntry {
+            path: "foo.rs".to_string(),
+            status_char: 'M',
+            section: vix_core::GitSection::Staged,
+        })];
+        state.git.diff_rows.push(vix_core::DiffDisplayRow {
+            kind: vix_core::DiffDisplayRowKind::Comment { comment_id: 1 },
+            path: "foo.rs".to_string(),
+            section: vix_core::GitSection::Staged,
+            old_line: None,
+            new_line: Some(10),
+        });
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 100, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+
+        let mut found_badge = false;
+        let mut found_title = false;
+        let mut found_strip = false;
+        for y in 0..24 {
+            let row = (0..100)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains("[1]") {
+                found_badge = true;
+            }
+            if row.contains("1 comment") {
+                found_title = true;
+            }
+            if row.contains("#1 [alice] Fix this") {
+                found_strip = true;
+            }
+        }
+        assert!(found_badge);
+        assert!(found_title);
+        assert!(found_strip);
+
+        let mut prompt = PromptState::default();
+        prompt.open("hello");
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::AddComment {
+                file: "foo.rs".to_string(),
+                line: 10,
+                side: ReviewSide::New,
+                line_text: "".to_string(),
+            },
+            prompt: prompt.clone(),
+        });
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        assert!(cursor.is_some());
+        let mut found_add = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Add Review Comment (foo.rs:10) ") {
+                found_add = true;
+            }
+        }
+        assert!(found_add);
+
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::EditComment { comment_id: 1 },
+            prompt: prompt.clone(),
+        });
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        assert!(cursor.is_some());
+        let mut found_edit = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Edit Review Comment #1 ") {
+                found_edit = true;
+            }
+        }
+        assert!(found_edit);
+
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::DeleteComment { comment_id: 1 },
+            prompt,
+        });
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let mut found_del = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains(" Delete Comment #1? ") {
+                found_del = true;
+            }
+        }
+        assert!(found_del);
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 16, 8));
+        let _ = render_to_buffer_and_cursor(&mut state, 16, 8);
+        let _ = render_to_buffer_and_cursor(&mut state, 8, 4);
     }
 }

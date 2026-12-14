@@ -1331,8 +1331,48 @@ impl AppState {
                     if self.git.prepare_discard_sidebar() {
                         self.mode = Mode::GitSidebar;
                     }
-                } else if self.mode == Mode::GitDiff && self.git.prepare_discard_hunk() {
-                    self.mode = Mode::GitDiff;
+                } else if self.mode == Mode::GitDiff {
+                    let is_comment = self
+                        .git
+                        .diff_rows
+                        .get(self.git.diff_cursor)
+                        .is_some_and(|r| {
+                            matches!(r.kind, crate::git::DiffDisplayRowKind::Comment { .. })
+                        });
+                    if is_comment {
+                        self.git.prepare_delete_current_comment();
+                    } else if self.git.prepare_discard_hunk() {
+                        self.mode = Mode::GitDiff;
+                    }
+                }
+            }
+            Command::GitStartComment => {
+                if self.mode == Mode::GitDiff {
+                    let _ = self.git.open_comment_prompt();
+                }
+            }
+            Command::GitToggleCommentResolved => {
+                if self.mode == Mode::GitDiff {
+                    let result = self.git.toggle_current_comment_resolved();
+                    if let Err(e) = result {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: e,
+                        });
+                    }
+                }
+            }
+            Command::GitStartDeleteComment => {
+                if self.mode == Mode::GitDiff && !self.git.prepare_delete_current_comment() {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: "Not on a comment".to_string(),
+                    });
+                }
+            }
+            Command::GitJumpComment { next } => {
+                if self.mode == Mode::GitDiff {
+                    self.git.diff_jump_comment(next);
                 }
             }
             Command::GitStartCommit => {
@@ -1458,9 +1498,21 @@ impl AppState {
                             let _ = self.git.refresh();
                         }
                         crate::git::GitPromptKind::AddComment { .. }
-                        | crate::git::GitPromptKind::EditComment { .. }
-                        | crate::git::GitPromptKind::DeleteComment { .. } => {
-                            // Handled later in task 2
+                        | crate::git::GitPromptKind::EditComment { .. } => {
+                            if let Err(e) = self.git.confirm_comment_prompt() {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: e,
+                                });
+                            }
+                        }
+                        crate::git::GitPromptKind::DeleteComment { .. } => {
+                            if let Err(e) = self.git.confirm_delete_comment() {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: e,
+                                });
+                            }
                         }
                     }
                 }
@@ -2821,7 +2873,12 @@ impl AppState {
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
                             if let Some(p) = self.git.prompt.as_mut()
-                                && matches!(p.kind, crate::git::GitPromptKind::Commit)
+                                && matches!(
+                                    p.kind,
+                                    crate::git::GitPromptKind::Commit
+                                        | crate::git::GitPromptKind::AddComment { .. }
+                                        | crate::git::GitPromptKind::EditComment { .. }
+                                )
                             {
                                 for c in normalized.chars() {
                                     if c != '\n' {
@@ -4695,11 +4752,13 @@ impl AppState {
         }
 
         if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff) && self.git.prompt.is_some() {
-            let is_discard = matches!(
-                self.git.prompt.as_ref().unwrap().kind,
+            let p_kind = &self.git.prompt.as_ref().unwrap().kind;
+            let is_confirm_only = matches!(
+                p_kind,
                 crate::git::GitPromptKind::Discard(_)
+                    | crate::git::GitPromptKind::DeleteComment { .. }
             );
-            if is_discard {
+            if is_confirm_only {
                 if let crate::key::KeyCode::Char(c) = key.code
                     && (c == 'y' || c == 'Y')
                     && !key.modifiers.has_non_shift()
@@ -10457,6 +10516,90 @@ mod task2_git_tests {
         assert!(!app.git.active);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Explorer);
+    }
+
+    #[test]
+    fn end_to_end_git_comments() {
+        let repo_dir = std::env::temp_dir().join("vix_test_git_comments");
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld\nmod\n").unwrap();
+        std::process::Command::new("git")
+            .arg("add")
+            .arg("test.txt")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("test.txt"), "hello\nworld2\nmod2\n").unwrap();
+
+        let mut app = setup_app("");
+        app.explorer.root = repo_dir.to_path_buf();
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        assert!(app.git.active);
+
+        // Move focus to diff
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('l'),
+            crate::key::Modifiers {
+                ctrl: true,
+                ..crate::key::Modifiers::NONE
+            },
+        ));
+        assert_eq!(app.mode, Mode::GitDiff);
+        
+        // Jump to first hunk
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
+
+        // m (StartComment) opens AddComment popup
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        assert!(app.git.prompt.is_some());
+        
+        // type comment containing 'j', 'q', 'x' and enter
+        for c in "j q x".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(app.git.review.open_count_total(), 1);
+
+        // Jump away
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('k')));
+        
+        // ]m navigate to comment
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+
+        // toggle resolved (t)
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('t')));
+        assert_eq!(app.git.review.open_count_total(), 0);
+
+        // m on comment row (edit)
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        assert!(app.git.prompt.is_some());
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('2')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+
+        // x + y on comment row (delete)
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(app.git.prompt.is_some());
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('y')));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(app.git.review.open_count_total(), 0);
     }
 }
 

@@ -523,6 +523,18 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::GitStage)
                     }
+                    KeyCode::Char('m') | KeyCode::Char('i') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartComment)
+                    }
+                    KeyCode::Char('t') | KeyCode::Char(' ') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitToggleCommentResolved)
+                    }
+                    KeyCode::Char('D') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartDeleteComment)
+                    }
                     KeyCode::Char('u') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::GitUnstage)
@@ -616,6 +628,9 @@ impl KeyMapper {
                             KeyCode::Char('f') => {
                                 return Some(Command::GitJumpFile { next: false });
                             }
+                            KeyCode::Char('m') => {
+                                return Some(Command::GitJumpComment { next: false });
+                            }
                             _ => return None,
                         }
                     }
@@ -626,6 +641,9 @@ impl KeyMapper {
                                 return Some(Command::GitJumpHunk { next: true });
                             }
                             KeyCode::Char('f') => return Some(Command::GitJumpFile { next: true }),
+                            KeyCode::Char('m') => {
+                                return Some(Command::GitJumpComment { next: true });
+                            }
                             _ => return None,
                         }
                     }
@@ -736,6 +754,18 @@ impl KeyMapper {
                     KeyCode::Char('s') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::GitStage)
+                    }
+                    KeyCode::Char('m') | KeyCode::Char('i') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartComment)
+                    }
+                    KeyCode::Char('t') | KeyCode::Char(' ') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitToggleCommentResolved)
+                    }
+                    KeyCode::Char('D') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitStartDeleteComment)
                     }
                     KeyCode::Char('u') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
@@ -3981,6 +4011,74 @@ mod new_tests {
                 KeyEvent::new(KeyCode::Char('c'), Modifiers::NONE)
             ),
             Some(Command::GitJumpHunk { next: true })
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('['), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('m'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpComment { next: false })
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char(']'), Modifiers::NONE)
+            ),
+            None
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('m'), Modifiers::NONE)
+            ),
+            Some(Command::GitJumpComment { next: true })
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('m'), Modifiers::NONE)
+            ),
+            Some(Command::GitStartComment)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('i'), Modifiers::NONE)
+            ),
+            Some(Command::GitStartComment)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('t'), Modifiers::NONE)
+            ),
+            Some(Command::GitToggleCommentResolved)
+        );
+        let mut k2 = KeyMapper::new(',');
+        assert_eq!(
+            k2.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char(' '), Modifiers::NONE)
+            ),
+            Some(Command::GitToggleCommentResolved)
+        );
+
+        assert_eq!(
+            k.map(
+                Mode::GitDiff,
+                KeyEvent::new(KeyCode::Char('D'), Modifiers::NONE)
+            ),
+            Some(Command::GitStartDeleteComment)
         );
     }
 }
