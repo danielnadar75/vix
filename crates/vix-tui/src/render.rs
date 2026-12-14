@@ -203,7 +203,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 }
                             } else {
                                 if comment.resolved {
-                                    format!("       │  | [ok] #{} ", comment.id)
+                                    format!("       │  | #{} [resolved] ", comment.id)
                                 } else {
                                     format!("       │  | #{} [{}] ", comment.id, comment.author)
                                 }

@@ -1613,7 +1613,7 @@ impl GitState {
             } => {
                 let c = self
                     .review
-                    .add(file, line, side, line_text, "User".to_string(), body);
+                    .add(file, line, side, line_text, "human".to_string(), body);
                 c.id
             }
             GitPromptKind::EditComment { comment_id } => {
