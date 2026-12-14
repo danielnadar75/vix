@@ -6,6 +6,21 @@ pub struct Config {
     pub relative_number: bool,
     pub syntax: bool,
     pub log_path: Option<PathBuf>,
+    pub wrap: bool,
+    pub theme: String,
+}
+
+pub const VALID_THEMES: &[&str] = &[
+    "default",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "tokyo-night",
+    "gruvbox",
+];
+
+pub fn is_valid_theme(name: &str) -> bool {
+    let name = name.trim();
+    VALID_THEMES.iter().any(|t| t.eq_ignore_ascii_case(name))
 }
 
 impl Default for Config {
@@ -15,6 +30,8 @@ impl Default for Config {
             relative_number: false,
             syntax: true,
             log_path: None,
+            wrap: true,
+            theme: "default".to_string(),
         }
     }
 }
@@ -25,6 +42,8 @@ struct RawConfig {
     relative_number: Option<bool>,
     syntax: Option<bool>,
     log_path: Option<String>,
+    wrap: Option<bool>,
+    theme: Option<String>,
 }
 
 #[derive(Debug)]
@@ -32,6 +51,7 @@ pub enum ConfigError {
     Io(std::io::Error),
     Parse(String),
     InvalidLeader(String),
+    InvalidTheme(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -40,6 +60,10 @@ impl std::fmt::Display for ConfigError {
             ConfigError::Io(err) => write!(f, "config I/O error: {err}"),
             ConfigError::Parse(msg) => write!(f, "config parse error: {msg}"),
             ConfigError::InvalidLeader(leader) => write!(f, "invalid leader key: {leader}"),
+            ConfigError::InvalidTheme(theme) => write!(
+                f,
+                "invalid theme '{theme}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
+            ),
         }
     }
 }
@@ -85,6 +109,14 @@ impl Config {
 
         let relative_number = raw.relative_number.unwrap_or(false);
         let syntax = raw.syntax.unwrap_or(true);
+        let wrap = raw.wrap.unwrap_or(true);
+        let theme = raw.theme.unwrap_or_else(|| "default".to_string());
+
+        let theme_normalized = theme.trim().to_lowercase();
+        if !is_valid_theme(&theme_normalized) {
+            return Err(ConfigError::InvalidTheme(theme));
+        }
+
         let log_path = raw.log_path.and_then(|s| {
             let t = s.trim();
             if t.is_empty() {
@@ -99,6 +131,8 @@ impl Config {
             relative_number,
             syntax,
             log_path,
+            wrap,
+            theme: theme_normalized,
         })
     }
 
@@ -132,6 +166,27 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_config_wrap_and_theme() {
+        let cfg = Config::default();
+        assert!(cfg.wrap);
+        assert_eq!(cfg.theme, "default");
+
+        let cfg_parsed = Config::parse_toml(
+            r#"wrap = false
+theme = " catppuccin-mocha ""#,
+        )
+        .unwrap();
+        assert!(!cfg_parsed.wrap);
+        assert_eq!(cfg_parsed.theme, "catppuccin-mocha");
+
+        let cfg_parsed2 = Config::parse_toml(r#"theme = "TOKYO-NIGHT""#).unwrap();
+        assert_eq!(cfg_parsed2.theme, "tokyo-night");
+
+        let err = Config::parse_toml(r#"theme = "invalid-theme""#).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidTheme(_)));
+    }
+
     #[test]
     fn test_config_syntax_and_log_path() {
         let cfg = Config::default();
@@ -231,6 +286,8 @@ relative_number = true"#,
                 relative_number: false,
                 syntax: true,
                 log_path: None,
+                wrap: true,
+                theme: "default".to_string(),
             })
         );
     }

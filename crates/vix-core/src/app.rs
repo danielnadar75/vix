@@ -98,6 +98,8 @@ pub struct AppState {
     pub relative_number: bool,
     pub has_ever_edited: bool,
     pub syntax_enabled: bool,
+    pub wrap: bool,
+    pub theme_name: String,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
@@ -154,6 +156,34 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    pub fn apply_config(&mut self, config: &Config) {
+        self.key_mapper = KeyMapper::new(config.leader);
+        self.relative_number = config.relative_number;
+
+        let old_wrap = self.wrap;
+        self.wrap = config.wrap;
+        if self.wrap && !old_wrap {
+            self.viewport.left_col = 0;
+            self.ensure_cursor_visible();
+        }
+
+        self.theme_name = config.theme.clone();
+
+        #[cfg(feature = "syntax")]
+        {
+            let old_syntax = self.syntax_enabled;
+            self.syntax_enabled = config.syntax;
+            if self.syntax_enabled && !old_syntax {
+                self.ensure_syntax_ready();
+            }
+        }
+
+        #[cfg(not(feature = "syntax"))]
+        {
+            self.syntax_enabled = config.syntax;
+        }
+    }
+
     pub fn new(buffer: Buffer, config: &Config) -> Self {
         Self {
             buffer,
@@ -166,6 +196,8 @@ impl AppState {
             relative_number: config.relative_number,
             has_ever_edited: false,
             syntax_enabled: config.syntax,
+            wrap: config.wrap,
+            theme_name: config.theme.clone(),
             syntax: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
@@ -861,6 +893,87 @@ impl AppState {
         }
 
         match command {
+            Command::SetWrap(opt) => {
+                let current = self.wrap;
+                let new_val = match opt {
+                    Some(b) => b,
+                    None => !current,
+                };
+                self.wrap = new_val;
+                if new_val {
+                    self.viewport.left_col = 0;
+                    self.ensure_cursor_visible();
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Wrap: on".to_string(),
+                    });
+                } else {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: "Wrap: off".to_string(),
+                    });
+                }
+            }
+            Command::SetTheme(opt) => {
+                if let Some(name) = opt {
+                    if crate::config::is_valid_theme(&name) {
+                        self.theme_name = name.clone();
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: format!("Theme: {name}"),
+                        });
+                    } else {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: format!(
+                                "E185: Cannot find color scheme '{name}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
+                            ),
+                        });
+                    }
+                } else {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Info,
+                        text: format!(
+                            "Theme: {} (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)",
+                            self.theme_name
+                        ),
+                    });
+                }
+            }
+            Command::ReloadConfig(path_opt) => {
+                let res = if let Some(p) = path_opt {
+                    crate::config::Config::load_from_path(&p).and_then(|cfg_opt| {
+                        cfg_opt.ok_or_else(|| {
+                            crate::config::ConfigError::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "File not found",
+                            ))
+                        })
+                    })
+                } else {
+                    crate::config::Config::load_default()
+                };
+
+                match res {
+                    Ok(cfg) => {
+                        self.apply_config(&cfg);
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Info,
+                            text: "Config reloaded".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: e.to_string(),
+                        });
+                    }
+                }
+            }
+            Command::MoveVisualLine { down, count } => {
+                let dir = if down { Direction::Down } else { Direction::Up };
+                self.dispatch(Command::Move { dir, count });
+            }
             Command::OpenPerf => {
                 let active_lines = self.buffer.line_count();
                 let active_bytes = self.buffer.len_bytes();
@@ -1163,6 +1276,15 @@ impl AppState {
                 }
                 Ok(ExCommand::SetSyntax(opt)) => {
                     return self.dispatch(Command::SetSyntax(opt));
+                }
+                Ok(ExCommand::SetWrap(opt)) => {
+                    return self.dispatch(Command::SetWrap(opt));
+                }
+                Ok(ExCommand::SetTheme(opt)) => {
+                    return self.dispatch(Command::SetTheme(opt));
+                }
+                Ok(ExCommand::ReloadConfig(opt)) => {
+                    return self.dispatch(Command::ReloadConfig(opt));
                 }
 
                 Ok(ExCommand::Empty) => {}
@@ -1783,7 +1905,156 @@ impl AppState {
                                 }
                             }
                         }
-                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
+                        Mode::Visual | Mode::VisualLine => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
+                            let linewise = self.mode == Mode::VisualLine;
+                            if let Some(anchor) = self.visual_anchor {
+                                let (mut start_line, mut start_col) = anchor;
+                                let (mut end_line, mut end_col) =
+                                    (self.cursor.line, self.cursor.col);
+                                if (start_line, start_col) > (end_line, end_col) {
+                                    std::mem::swap(&mut start_line, &mut end_line);
+                                    std::mem::swap(&mut start_col, &mut end_col);
+                                }
+                                let start_char_base =
+                                    self.buffer.char_idx_at(start_line, start_col);
+                                let end_grapheme = end_col + 1;
+                                let end_char_base = self
+                                    .buffer
+                                    .char_idx_at(end_line, end_grapheme)
+                                    .min(self.buffer.len_chars());
+
+                                let start_char = if linewise {
+                                    self.buffer.char_idx_at(start_line, 0)
+                                } else {
+                                    start_char_base
+                                };
+                                let end_char = if linewise {
+                                    if end_line + 1 < self.buffer.line_count() {
+                                        self.buffer.char_idx_at(end_line + 1, 0)
+                                    } else {
+                                        self.buffer.len_chars()
+                                    }
+                                } else {
+                                    end_char_base
+                                };
+
+                                let deleted_text =
+                                    self.buffer.slice_chars(start_char, end_char).to_string();
+                                let mut final_normalized = normalized.clone();
+                                if linewise
+                                    && !final_normalized.ends_with('\n')
+                                    && deleted_text.ends_with('\n')
+                                {
+                                    final_normalized.push('\n');
+                                }
+
+                                let before_cursor = self.cursor.clone();
+                                self.history.begin_group(before_cursor.clone());
+
+                                let del_edit = crate::EditOp::Delete {
+                                    char_idx: start_char,
+                                    text: deleted_text,
+                                };
+                                self.buffer.apply_edit(&del_edit);
+                                self.history.record_op(
+                                    del_edit,
+                                    before_cursor.clone(),
+                                    before_cursor.clone(),
+                                );
+
+                                if !final_normalized.is_empty() {
+                                    let ins_edit = crate::EditOp::Insert {
+                                        char_idx: start_char,
+                                        text: final_normalized,
+                                    };
+                                    self.buffer.apply_edit(&ins_edit);
+                                    self.history.record_op(
+                                        ins_edit,
+                                        before_cursor.clone(),
+                                        before_cursor.clone(),
+                                    );
+                                }
+
+                                self.history.commit_group(self.cursor.clone());
+                                self.mode = Mode::Normal;
+                                self.visual_anchor = None;
+                                self.cursor.line = start_line;
+                                self.cursor.col = start_col;
+                                self.ensure_cursor_visible();
+                            }
+                        }
+                        Mode::VisualBlock => {
+                            if self.reject_if_read_only() {
+                                return DispatchOutcome::Continue;
+                            }
+                            buffer_changed = true;
+                            self.has_ever_edited = true;
+                            if let Some((min_line, max_line, min_col, max_col)) =
+                                self.visual_block_bounds()
+                            {
+                                let before_cursor = self.cursor.clone();
+                                self.history.begin_group(before_cursor.clone());
+
+                                for line in (min_line..=max_line).rev() {
+                                    let line_len = self.buffer.line_grapheme_count(line);
+                                    if line_len > min_col {
+                                        let col_end = max_col.min(line_len.saturating_sub(1));
+                                        if let Some((start_char, _)) =
+                                            self.buffer.grapheme_char_range(line, min_col)
+                                            && let Some((_, end_char)) =
+                                                self.buffer.grapheme_char_range(line, col_end)
+                                        {
+                                            let deleted_text = self
+                                                .buffer
+                                                .slice_chars(start_char, end_char)
+                                                .to_string();
+                                            let del_edit = crate::EditOp::Delete {
+                                                char_idx: start_char,
+                                                text: deleted_text,
+                                            };
+                                            self.buffer.apply_edit(&del_edit);
+                                            self.history.record_op(
+                                                del_edit,
+                                                before_cursor.clone(),
+                                                before_cursor.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+
+                                if !normalized.is_empty() {
+                                    let insert_char = if let Some((c, _)) =
+                                        self.buffer.grapheme_char_range(min_line, min_col)
+                                    {
+                                        c
+                                    } else {
+                                        self.buffer.char_idx_at(min_line, min_col)
+                                    };
+                                    let ins_edit = crate::EditOp::Insert {
+                                        char_idx: insert_char,
+                                        text: normalized.clone(),
+                                    };
+                                    self.buffer.apply_edit(&ins_edit);
+                                    self.history.record_op(
+                                        ins_edit,
+                                        before_cursor.clone(),
+                                        before_cursor.clone(),
+                                    );
+                                }
+
+                                self.history.commit_group(self.cursor.clone());
+                                self.mode = Mode::Normal;
+                                self.visual_anchor = None;
+                                self.cursor.line = min_line;
+                                self.cursor.col = min_col;
+                                self.ensure_cursor_visible();
+                            }
+                        }
                     }
                 }
             }
