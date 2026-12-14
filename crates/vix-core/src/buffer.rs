@@ -470,18 +470,21 @@ impl Buffer {
     }
 
     pub fn insert_chars(&mut self, char_idx: usize, text: &str) {
+        self.version = self.version.wrapping_add(1);
+
         let char_idx = char_idx.min(self.rope.len_chars());
         self.rope.insert(char_idx, text);
     }
 
     pub fn remove_chars(&mut self, start_char: usize, end_char: usize) {
+        self.version = self.version.wrapping_add(1);
+
         let start = start_char.min(self.rope.len_chars());
         let end = end_char.min(self.rope.len_chars()).max(start);
         self.rope.remove(start..end);
     }
 
     pub fn apply_edit(&mut self, op: &crate::history::EditOp) {
-        self.version = self.version.wrapping_add(1);
         match op {
             crate::history::EditOp::Insert { char_idx, text } => {
                 self.insert_chars(*char_idx, text);
@@ -547,6 +550,24 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[test]
+    fn test_buffer_version_bump() {
+        let mut buf = Buffer::from_text("hello", None);
+        let v1 = buf.version();
+        buf.insert_chars(0, "a");
+        let v2 = buf.version();
+        assert_eq!(v2, v1.wrapping_add(1));
+        buf.remove_chars(0, 1);
+        let v3 = buf.version();
+        assert_eq!(v3, v2.wrapping_add(1));
+        buf.apply_edit(&crate::history::EditOp::Insert {
+            char_idx: 0,
+            text: "b".to_string(),
+        });
+        let v4 = buf.version();
+        assert_eq!(v4, v3.wrapping_add(1));
+    }
+
     fn test_buffer_byte_helpers() {
         let mut buf = Buffer::from_text("hello\nworld\r\n!", None);
         let initial_v = buf.version();
