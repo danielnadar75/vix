@@ -163,6 +163,25 @@ Continuous Diff Vim Motions (Editor Pane):
     Enter         Go to the corresponding line in the real file buffer.
     Ctrl+h        Focus the Git Sidebar pane.
     q             Close the Git Sidebar and Continuous Diff pane.
+
+Inline Review Comments (Continuous Diff):
+    m / i         Add or edit review comment bubble under cursor.
+    ]m / [m       Jump to the next / previous review comment.
+    t / Space     Toggle comment resolved / open status.
+    x / D         Delete review comment under cursor.
+
+Review CLI (`vix review`):
+    vix review [subcommand] operates on `.git/vix-review.json` for AI agents.
+    list [--json] [--all] [--file <path>]
+                  List open (or all) review comments.
+    add <file>:<line> <msg...> [--side new|old] [--author <name>]
+                  Add review comment at line.
+    resolve <id>  Mark comment #<id> as resolved.
+    reopen <id>   Reopen comment #<id>.
+    delete <id>   Delete comment #<id>.
+    clear [--resolved]
+                  Clear all (or only resolved) comments.
+    path          Print path to .git/vix-review.json store.
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -191,7 +210,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "nowrap" => "wrap",
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
-        "diff" | "g" => "git",
+        "diff" | "g" | "review" => "git",
         _ => "",
     };
 
@@ -261,6 +280,7 @@ mod tests {
             "filetree",
             "diff",
             "g",
+            "review",
         ];
         for alias in aliases {
             assert!(
@@ -272,6 +292,11 @@ mod tests {
 
         assert!(find_help_topic_line("explorer").is_some());
         assert!(find_help_topic_line("git").is_some());
+        assert_eq!(
+            find_help_topic_line("review"),
+            find_help_topic_line("git"),
+            "review alias should resolve to the git help section"
+        );
 
         assert!(find_help_topic_line("indent").is_some());
         assert!(find_help_topic_line("perf").is_some());

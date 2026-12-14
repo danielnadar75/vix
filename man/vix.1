@@ -1,9 +1,12 @@
-.TH VIX 1 "2026-12-14" "vix 0.2.0" "User Commands"
+.TH VIX 1 "2026-12-14" "vix 0.2.3" "User Commands"
 .SH NAME
 vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH SYNOPSIS
 .B vix
 [\fIOPTIONS\fR] [\fIFILE\fR ... | \fIDIRECTORY\fR]
+.br
+.B vix review
+\fISUBCOMMAND\fR [\fIARGS\fR ...]
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
@@ -95,8 +98,16 @@ Change color theme:
 Reload configuration:
 .IP
 .B :reload
+.PP
+List code review comments as JSON:
+.IP
+.B vix review list --json
+.PP
+Add a review comment from the CLI:
+.IP
+.B vix review add src/main.rs:42 "Refactor this match block"
 .SH GIT PAIRED WORKBENCH
-Vix includes a built-in Git Paired Workbench for seamless version control.
+Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review.
 .TP
 .B Git Sidebar (<leader>g or :Git)
 Browse modified files and hunks.
@@ -109,6 +120,33 @@ Stage (s), unstage (u), or discard (x) individual hunks or whole files directly 
 .TP
 .B Commit Popup
 Press c to open a quick commit message popup.
+.TP
+.B Inline Diff Review Bubbles (.git/vix-review.json)
+In Continuous Diff mode, leave and navigate code review comments directly on diff hunks. Comments are persisted in \fB.git/vix-review.json\fR for persistent human-AI paired review workflows.
+Keybindings: \fBm\fR/\fBi\fR (add/edit comment bubble), \fB]m\fR/\fB[m\fR (jump to next/previous comment bubble), \fBt\fR/\fBSpace\fR (toggle comment resolved status), \fBx\fR/\fBD\fR (delete comment bubble under cursor).
+.SH REVIEW CLI
+The \fBvix review\fR command provides a scriptable CLI interface for AI agents and automation to interact with \fB.git/vix-review.json\fR:
+.TP
+.B vix review list [\-\-json] [\-\-all] [\-\-file <path>]
+List open review comments (or all with \-\-all). \-\-json outputs machine-readable JSON array.
+.TP
+.B vix review add <file>:<line> <message...> [\-\-side new|old] [\-\-author <name>]
+Add a review comment to a file and line. Defaults to \-\-side new and \-\-author agent.
+.TP
+.B vix review resolve <id>
+Mark comment #<id> as resolved.
+.TP
+.B vix review reopen <id>
+Reopen comment #<id>.
+.TP
+.B vix review delete <id>
+Delete comment #<id>.
+.TP
+.B vix review clear [\-\-resolved]
+Clear all comments or only resolved comments.
+.TP
+.B vix review path
+Print absolute path to .git/vix-review.json store.
 
 .SH SEE ALSO
 .BR vi (1)

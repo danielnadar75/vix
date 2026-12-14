@@ -33,6 +33,10 @@ pub struct Theme {
     pub diff_del_bg: Color,
     pub diff_hunk_fg: Color,
     pub diff_header_bg: Color,
+    pub comment_open_bg: Color,
+    pub comment_open_fg: Color,
+    pub comment_resolved_bg: Color,
+    pub comment_resolved_fg: Color,
 }
 
 impl Default for Theme {
@@ -68,6 +72,10 @@ impl Default for Theme {
             diff_del_bg: Color::Rgb(55, 25, 30),
             diff_hunk_fg: Color::Rgb(122, 162, 247),
             diff_header_bg: Color::Rgb(40, 52, 87),
+            comment_open_bg: Color::Rgb(30, 40, 70),
+            comment_open_fg: Color::Rgb(150, 180, 255),
+            comment_resolved_bg: Color::Rgb(20, 45, 30),
+            comment_resolved_fg: Color::Rgb(140, 200, 140),
         }
     }
 }
@@ -116,6 +124,10 @@ impl Theme {
             diff_del_bg: Color::Rgb(55, 25, 30),
             diff_hunk_fg: Color::Rgb(137, 180, 250),
             diff_header_bg: Color::Rgb(69, 71, 90),
+            comment_open_bg: Color::Rgb(49, 50, 68), // Surface0
+            comment_open_fg: Color::Rgb(137, 180, 250), // Blue
+            comment_resolved_bg: Color::Rgb(49, 50, 68), // Surface0
+            comment_resolved_fg: Color::Rgb(166, 227, 161), // Green
         }
     }
 
@@ -151,6 +163,10 @@ impl Theme {
             diff_del_bg: Color::Rgb(248, 220, 224),
             diff_hunk_fg: Color::Rgb(30, 102, 245),
             diff_header_bg: Color::Rgb(204, 208, 218),
+            comment_open_bg: Color::Rgb(230, 233, 239), // Crust
+            comment_open_fg: Color::Rgb(30, 102, 245),  // Blue
+            comment_resolved_bg: Color::Rgb(230, 233, 239), // Crust
+            comment_resolved_fg: Color::Rgb(64, 160, 43), // Green
         }
     }
 
@@ -186,6 +202,10 @@ impl Theme {
             diff_del_bg: Color::Rgb(55, 25, 30),
             diff_hunk_fg: Color::Rgb(122, 162, 247),
             diff_header_bg: Color::Rgb(40, 52, 87),
+            comment_open_bg: Color::Rgb(22, 22, 30),
+            comment_open_fg: Color::Rgb(122, 162, 247), // Blue
+            comment_resolved_bg: Color::Rgb(22, 22, 30),
+            comment_resolved_fg: Color::Rgb(158, 206, 106), // Green
         }
     }
 
@@ -221,6 +241,10 @@ impl Theme {
             diff_del_bg: Color::Rgb(55, 25, 30),
             diff_hunk_fg: Color::Rgb(131, 165, 152),
             diff_header_bg: Color::Rgb(80, 73, 69),
+            comment_open_bg: Color::Rgb(60, 56, 54),    // bg1
+            comment_open_fg: Color::Rgb(131, 165, 152), // blue
+            comment_resolved_bg: Color::Rgb(60, 56, 54), // bg1
+            comment_resolved_fg: Color::Rgb(184, 187, 38), // green
         }
     }
     pub fn border_style(&self, mode: Mode) -> Style {

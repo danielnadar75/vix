@@ -98,6 +98,10 @@ vix --update [version]
 vix --log /tmp/vix.jsonl [file ...]
 # or via environment variable
 VIX_LOG=/tmp/vix.jsonl vix [file ...]
+
+# Manage code review comments for AI agents and scripts (.git/vix-review.json)
+vix review list --json
+vix review add src/main.rs:42 "Refactor this match block" --side new --author agent
 ```
 
 Inside `vix`, run `:perf` at any time to open a live read-only `[Perf]` split showing dispatch & render latency percentiles (`p50`/`p95`/`p99`/`max`), slow-frame counts (`>16ms`), and recent commands.
@@ -255,13 +259,29 @@ Format: `[count][register][operator][motion|text-object]`
 | `Esc` | Close picker |
 
 
-### Git Paired Workbench
+### Git Paired Workbench & Inline Diff Review
 
-Vix includes a built-in Git Paired Workbench for seamless version control:
+Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review:
 - **Git Sidebar (`<leader>g` or `:Git`)**: Browse modified files and hunks.
 - **Continuous Diff**: Press `Enter` on any file in the sidebar to open a continuous diff view, showing all hunks as an editable stream. Use standard Vim motions to navigate and edit.
 - **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view.
 - **Commit Popup**: Press `c` to open a quick commit message popup.
+- **Inline Diff Review Bubbles (`.git/vix-review.json`)**: In Continuous Diff mode, leave and navigate code review comments directly on diff hunks. Comments are persisted in `.git/vix-review.json` for human–AI paired workflows.
+  - `m` / `i`: Add or edit review comment bubble under the cursor
+  - `]m` / `[m`: Jump to the next / previous review comment bubble
+  - `t` / `Space`: Toggle comment resolved / open status
+  - `x` / `D`: Delete review comment bubble under the cursor
+
+### `vix review` CLI for AI Agents
+
+`vix review` provides a headless command-line interface allowing AI agents, scripts, and CI tools to query and manipulate `.git/vix-review.json`:
+- `vix review list [--json] [--all] [--file <path>]`: List comments (defaults to open comments; `--json` outputs machine-readable JSON array, `--all` includes resolved comments).
+- `vix review add <file>:<line> <message...> [--side new|old] [--author <name>]`: Attach a review comment to a line (defaults to `--side new`, `--author agent`).
+- `vix review resolve <id>`: Mark comment `#<id>` as resolved.
+- `vix review reopen <id>`: Reopen comment `#<id>`.
+- `vix review delete <id>`: Delete comment `#<id>`.
+- `vix review clear [--resolved]`: Remove all comments (or only resolved comments).
+- `vix review path`: Print the absolute path of the `.git/vix-review.json` store file.
 
 ### File Explorer Sidebar
 
@@ -294,5 +314,4 @@ Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear center
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
 - Macros (`q` / `@`), folding, mouse support
-- Git diff review & agent panels — **Milestone 7**
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

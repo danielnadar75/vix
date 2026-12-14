@@ -2,6 +2,10 @@
     not(test),
     deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)
 )]
+pub mod review;
+pub use review::{
+    ReviewComment, ReviewSide, ReviewStore, comments_to_json_pretty, resolve_review_store_path,
+};
 pub mod app;
 pub mod buffer;
 pub mod command;

@@ -79,6 +79,9 @@ pub enum DiffDisplayRowKind {
         hunk_idx: usize,
         line_idx: usize,
     },
+    Comment {
+        comment_id: u64,
+    },
     Blank,
 }
 
@@ -108,6 +111,18 @@ pub enum GitDiscardTarget {
 pub enum GitPromptKind {
     Commit,
     Discard(GitDiscardTarget),
+    AddComment {
+        file: String,
+        line: usize,
+        side: crate::ReviewSide,
+        line_text: String,
+    },
+    EditComment {
+        comment_id: u64,
+    },
+    DeleteComment {
+        comment_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +153,9 @@ pub struct GitState {
     pub total_additions: usize,
     pub total_deletions: usize,
     pub prompt: Option<GitPrompt>,
+
+    pub review_path: Option<PathBuf>,
+    pub review: crate::ReviewStore,
 }
 
 impl GitState {
@@ -370,6 +388,11 @@ pub fn build_hunk_patch(file: &GitDiffFile, hunk: &GitHunk) -> String {
 
 impl GitState {
     pub fn open_from(&mut self, dir: &Path) -> Result<(), String> {
+        if let Ok(review_path) = crate::resolve_review_store_path(dir) {
+            self.review_path = Some(review_path.clone());
+            self.review = crate::ReviewStore::load(&review_path).unwrap_or_default();
+        }
+
         let root = Command::new("git")
             .current_dir(dir)
             .args(["rev-parse", "--show-toplevel"])
@@ -411,6 +434,13 @@ impl GitState {
 
     pub fn refresh(&mut self) -> Result<(), String> {
         let root = self.repo_root.as_ref().ok_or("No repo root")?.clone();
+        if let Some(ref path) = self.review_path {
+            self.review = crate::ReviewStore::load(path).unwrap_or_default();
+        } else if let Ok(path) = crate::resolve_review_store_path(&root) {
+            self.review_path = Some(path.clone());
+            self.review = crate::ReviewStore::load(&path).unwrap_or_default();
+        }
+
         let status = Command::new("git")
             .current_dir(&root)
             .args(["status", "--porcelain=v1", "-uall"])
@@ -566,6 +596,15 @@ impl GitState {
     fn build_diff_rows(&mut self) {
         let mut rows = Vec::new();
         for (f_idx, file) in self.diff_files.iter().enumerate() {
+            let file_comments: Vec<_> = self
+                .review
+                .comments
+                .iter()
+                .filter(|c| c.file == file.path)
+                .collect();
+            let mut placed_comments = std::collections::HashSet::new();
+
+            let file_header_idx = rows.len();
             rows.push(DiffDisplayRow {
                 kind: DiffDisplayRowKind::FileHeader { file_idx: f_idx },
                 path: file.path.clone(),
@@ -573,6 +612,7 @@ impl GitState {
                 old_line: None,
                 new_line: None,
             });
+
             for (h_idx, hunk) in file.hunks.iter().enumerate() {
                 rows.push(DiffDisplayRow {
                     kind: DiffDisplayRowKind::HunkHeader {
@@ -596,8 +636,55 @@ impl GitState {
                         old_line: line.old_line,
                         new_line: line.new_line,
                     });
+
+                    // Add matching comments
+                    for comment in &file_comments {
+                        let matches = match comment.side {
+                            crate::ReviewSide::New => {
+                                (line.kind == DiffLineKind::Added
+                                    || line.kind == DiffLineKind::Context)
+                                    && line.new_line == Some(comment.line)
+                            }
+                            crate::ReviewSide::Old => {
+                                line.kind == DiffLineKind::Removed
+                                    && line.old_line == Some(comment.line)
+                            }
+                        };
+                        if matches && placed_comments.insert(comment.id) {
+                            rows.push(DiffDisplayRow {
+                                kind: DiffDisplayRowKind::Comment {
+                                    comment_id: comment.id,
+                                },
+                                path: file.path.clone(),
+                                section: file.section,
+                                old_line: None,
+                                new_line: None,
+                            });
+                        }
+                    }
                 }
             }
+
+            // Place remaining unplaced comments under FileHeader
+            let mut insert_idx = file_header_idx + 1;
+            for comment in &file_comments {
+                if !placed_comments.contains(&comment.id) {
+                    rows.insert(
+                        insert_idx,
+                        DiffDisplayRow {
+                            kind: DiffDisplayRowKind::Comment {
+                                comment_id: comment.id,
+                            },
+                            path: file.path.clone(),
+                            section: file.section,
+                            old_line: None,
+                            new_line: None,
+                        },
+                    );
+                    insert_idx += 1;
+                }
+            }
+
             rows.push(DiffDisplayRow {
                 kind: DiffDisplayRowKind::Blank,
                 path: file.path.clone(),
@@ -1437,5 +1524,371 @@ diff --git a/test b/test
         let log_out = String::from_utf8_lossy(&log.stdout);
         assert!(log_out.contains("test commit"));
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+impl GitState {
+    pub fn open_comment_prompt(&mut self) -> Result<(), String> {
+        if self.diff_rows.is_empty() {
+            return Err("No diff available".to_string());
+        }
+        let row = &self.diff_rows[self.diff_cursor];
+        match row.kind {
+            DiffDisplayRowKind::Comment { comment_id } => {
+                let comment = self.comment_by_id(comment_id).ok_or("Comment not found")?;
+                let mut prompt = PromptState::default();
+                prompt.open(&comment.body);
+                self.prompt = Some(GitPrompt {
+                    kind: GitPromptKind::EditComment { comment_id },
+                    prompt,
+                });
+            }
+            DiffDisplayRowKind::Line {
+                file_idx,
+                hunk_idx,
+                line_idx,
+            } => {
+                let file = &self.diff_files[file_idx];
+                let line = &file.hunks[hunk_idx].lines[line_idx];
+                let (side, line_num) = match line.kind {
+                    DiffLineKind::Removed => (crate::ReviewSide::Old, line.old_line.unwrap_or(0)),
+                    _ => (crate::ReviewSide::New, line.new_line.unwrap_or(0)),
+                };
+                self.prompt = Some(GitPrompt {
+                    kind: GitPromptKind::AddComment {
+                        file: file.path.clone(),
+                        line: line_num,
+                        side,
+                        line_text: line.text.clone(),
+                    },
+                    prompt: PromptState::default(),
+                });
+            }
+            DiffDisplayRowKind::FileHeader { file_idx } => {
+                let file = &self.diff_files[file_idx];
+                self.prompt = Some(GitPrompt {
+                    kind: GitPromptKind::AddComment {
+                        file: file.path.clone(),
+                        line: 1,
+                        side: crate::ReviewSide::New,
+                        line_text: "".to_string(),
+                    },
+                    prompt: PromptState::default(),
+                });
+            }
+            DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => {
+                let file = &self.diff_files[file_idx];
+                let hunk = &file.hunks[hunk_idx];
+                self.prompt = Some(GitPrompt {
+                    kind: GitPromptKind::AddComment {
+                        file: file.path.clone(),
+                        line: hunk.new_start,
+                        side: crate::ReviewSide::New,
+                        line_text: "".to_string(),
+                    },
+                    prompt: PromptState::default(),
+                });
+            }
+            DiffDisplayRowKind::Blank => {
+                return Err("Cannot add comment on blank line".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn confirm_comment_prompt(&mut self) -> Result<String, String> {
+        let prompt = self.prompt.take().ok_or("No prompt active")?;
+        let body = prompt.prompt.input().trim().to_string();
+        if body.is_empty() {
+            self.prompt = Some(prompt);
+            return Err("Comment cannot be empty".to_string());
+        }
+
+        let new_comment_id = match prompt.kind {
+            GitPromptKind::AddComment {
+                file,
+                line,
+                side,
+                line_text,
+            } => {
+                let c = self
+                    .review
+                    .add(file, line, side, line_text, "human".to_string(), body);
+                c.id
+            }
+            GitPromptKind::EditComment { comment_id } => {
+                self.review.edit_body(comment_id, body);
+                comment_id
+            }
+            _ => return Err("Invalid prompt kind for comment".to_string()),
+        };
+
+        if let Some(ref path) = self.review_path {
+            self.review.save(path)?;
+        }
+
+        self.build_diff_rows();
+
+        // Select the comment row
+        if let Some(pos) = self.diff_rows.iter().position(|r| match r.kind {
+            DiffDisplayRowKind::Comment { comment_id } => comment_id == new_comment_id,
+            _ => false,
+        }) {
+            self.diff_cursor = pos;
+        }
+
+        Ok("Comment saved".to_string())
+    }
+
+    pub fn toggle_current_comment_resolved(&mut self) -> Result<String, String> {
+        if self.diff_rows.is_empty() {
+            return Err("No diff available".to_string());
+        }
+        if let DiffDisplayRowKind::Comment { comment_id } = self.diff_rows[self.diff_cursor].kind {
+            self.review.toggle_resolved(comment_id);
+            if let Some(ref path) = self.review_path {
+                self.review.save(path)?;
+            }
+            self.build_diff_rows();
+            Ok("Comment resolved status toggled".to_string())
+        } else {
+            Err("Not on a comment".to_string())
+        }
+    }
+
+    pub fn prepare_delete_current_comment(&mut self) -> bool {
+        if self.diff_rows.is_empty() {
+            return false;
+        }
+        if let DiffDisplayRowKind::Comment { comment_id } = self.diff_rows[self.diff_cursor].kind {
+            self.prompt = Some(GitPrompt {
+                kind: GitPromptKind::DeleteComment { comment_id },
+                prompt: PromptState::default(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn confirm_delete_comment(&mut self) -> Result<String, String> {
+        let prompt = self.prompt.take().ok_or("No prompt active")?;
+        match prompt.kind {
+            GitPromptKind::DeleteComment { comment_id } => {
+                self.review.delete(comment_id);
+                if let Some(ref path) = self.review_path {
+                    self.review.save(path)?;
+                }
+                self.build_diff_rows();
+                Ok("Comment deleted".to_string())
+            }
+            _ => Err("Invalid prompt kind for delete".to_string()),
+        }
+    }
+
+    pub fn diff_jump_comment(&mut self, next: bool) {
+        if self.diff_rows.is_empty() {
+            return;
+        }
+        let len = self.diff_rows.len();
+        let mut idx = self.diff_cursor;
+        loop {
+            if next {
+                idx = (idx + 1) % len;
+            } else {
+                idx = (idx + len - 1) % len;
+            }
+            if idx == self.diff_cursor {
+                break; // No other comments
+            }
+            if let DiffDisplayRowKind::Comment { .. } = self.diff_rows[idx].kind {
+                self.diff_cursor = idx;
+                break;
+            }
+        }
+    }
+
+    pub fn comment_by_id(&self, id: u64) -> Option<&crate::ReviewComment> {
+        self.review.get(id)
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_git_state_review_comments() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let temp_dir = std::env::temp_dir().join(format!("vix_test_review_{}", timestamp));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        Command::new("git")
+            .arg("init")
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        let file_path = temp_dir.join("test.txt");
+        fs::write(&file_path, "line1\nline2\nline3\n").unwrap();
+
+        Command::new("git")
+            .args(["add", "test.txt"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "Initial"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        fs::write(&file_path, "line1\nmodified2\nline3\nadded4\n").unwrap();
+
+        let mut state = GitState::default();
+        state.open_from(&temp_dir).unwrap();
+
+        let mut row_idx = state
+            .diff_rows
+            .iter()
+            .position(|r| {
+                if let DiffDisplayRowKind::Line {
+                    file_idx: _,
+                    hunk_idx: _,
+                    line_idx,
+                } = r.kind
+                {
+                    let f = &state.diff_files[0];
+                    let l = &f.hunks[0].lines[line_idx];
+                    l.kind == DiffLineKind::Removed && l.old_line == Some(2)
+                } else {
+                    false
+                }
+            })
+            .unwrap();
+
+        state.diff_cursor = row_idx;
+        state.open_comment_prompt().unwrap();
+
+        let mut prompt = state.prompt.take().unwrap();
+        prompt.prompt.open("This is an old line comment");
+        state.prompt = Some(prompt);
+        state.confirm_comment_prompt().unwrap();
+
+        row_idx = state
+            .diff_rows
+            .iter()
+            .position(|r| {
+                if let DiffDisplayRowKind::Line {
+                    file_idx: _,
+                    hunk_idx: _,
+                    line_idx,
+                } = r.kind
+                {
+                    let f = &state.diff_files[0];
+                    let l = &f.hunks[0].lines[line_idx];
+                    l.kind == DiffLineKind::Added && l.new_line == Some(4)
+                } else {
+                    false
+                }
+            })
+            .unwrap();
+
+        state.diff_cursor = row_idx;
+        state.open_comment_prompt().unwrap();
+
+        let mut prompt2 = state.prompt.take().unwrap();
+        prompt2.prompt.open("This is a new line comment");
+        state.prompt = Some(prompt2);
+        state.confirm_comment_prompt().unwrap();
+
+        // Verify git status doesn't see vix-review.json
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        let status_out = String::from_utf8_lossy(&status.stdout);
+        assert!(!status_out.contains("vix-review.json"));
+
+        let review_file = temp_dir.join(".git").join("vix-review.json");
+        assert!(review_file.exists());
+
+        // Reload
+        let mut state2 = GitState::default();
+        state2.open_from(&temp_dir).unwrap();
+        assert_eq!(state2.review.comments.len(), 2);
+
+        // Edit
+        let comment_row_idx = state2
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, DiffDisplayRowKind::Comment { .. }))
+            .unwrap();
+        state2.diff_cursor = comment_row_idx;
+        state2.open_comment_prompt().unwrap();
+        let mut prompt3 = state2.prompt.take().unwrap();
+        prompt3.prompt.open("Edited body");
+        state2.prompt = Some(prompt3);
+        state2.confirm_comment_prompt().unwrap();
+
+        let c_id = match state2.diff_rows[state2.diff_cursor].kind {
+            DiffDisplayRowKind::Comment { comment_id } => comment_id,
+            _ => panic!("Expected comment"),
+        };
+        assert_eq!(state2.review.get(c_id).unwrap().body, "Edited body");
+
+        // Toggle
+        state2.toggle_current_comment_resolved().unwrap();
+        assert!(state2.review.get(c_id).unwrap().resolved);
+
+        // Jump
+        let initial_cursor = state2.diff_cursor;
+        state2.diff_jump_comment(true);
+        assert_ne!(initial_cursor, state2.diff_cursor);
+        state2.diff_jump_comment(false);
+        assert_eq!(initial_cursor, state2.diff_cursor);
+
+        // Delete
+        state2.prepare_delete_current_comment();
+        state2.confirm_delete_comment().unwrap();
+        assert_eq!(state2.review.comments.len(), 1);
+
+        // Orphan
+        let mut file_comments = state2.review.comments.clone();
+        file_comments[0].line = 999;
+        state2.review.comments = file_comments;
+        state2.build_diff_rows();
+
+        let orphan_row_idx = state2
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, DiffDisplayRowKind::Comment { .. }))
+            .unwrap();
+        assert_eq!(
+            state2.diff_rows[orphan_row_idx - 1].kind,
+            DiffDisplayRowKind::FileHeader { file_idx: 0 }
+        );
+
+        fs::remove_dir_all(&temp_dir).unwrap();
     }
 }
