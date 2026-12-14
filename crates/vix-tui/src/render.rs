@@ -252,11 +252,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
 
                 let indent = " ".repeat(entry.depth * 2);
-                let prefix = if entry.is_dir {
-                    if entry.expanded { "▾ " } else { "▸ " }
-                } else {
-                    if entry.depth == 0 { "● " } else { "  " }
-                };
+                let icon = crate::icons::entry_icon(
+                    entry.is_dir,
+                    entry.expanded,
+                    &entry.name,
+                    &state.icon_style,
+                    theme,
+                );
 
                 let name_style = if entry.is_dir {
                     Style::default().fg(theme.normal_accent)
@@ -264,29 +266,40 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     Style::default()
                 };
 
-                let full_text = format!("{}{}{}", indent, prefix, entry.name);
-                let max_len = inner_rect.width as usize;
-                let display_text = if full_text.chars().count() > max_len {
-                    let mut truncated: String =
-                        full_text.chars().take(max_len.saturating_sub(1)).collect();
-                    truncated.push('…');
-                    truncated
-                } else {
-                    format!("{:<w$}", full_text, w = max_len)
-                };
+                let prefix_str = format!("{}{}", indent, icon.glyph);
+                let prefix_len = unicode_width::UnicodeWidthStr::width(prefix_str.as_str());
 
                 let mut spans = Vec::new();
+                spans.push(Span::styled(indent, style));
+                spans.push(Span::styled(
+                    icon.glyph.to_string(),
+                    style.patch(Style::default().fg(icon.color)),
+                ));
 
-                // We simplify by just styling the whole line with selection bg, but dir names get color
-                // Actually to do it right:
-                let prefix_len = indent.len() + prefix.chars().count();
-                if display_text.chars().count() > prefix_len {
-                    let pfx: String = display_text.chars().take(prefix_len).collect();
-                    let name: String = display_text.chars().skip(prefix_len).collect();
-                    spans.push(Span::styled(pfx, style));
-                    spans.push(Span::styled(name, style.patch(name_style)));
-                } else {
-                    spans.push(Span::styled(display_text, style));
+                let max_len = inner_rect.width as usize;
+                if max_len > prefix_len {
+                    let max_name_width = max_len - prefix_len;
+                    let name_width = unicode_width::UnicodeWidthStr::width(entry.name.as_str());
+
+                    let display_name = if name_width > max_name_width {
+                        let mut truncated = String::new();
+                        let mut cur_w = 0;
+                        for c in entry.name.chars() {
+                            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                            if cur_w + w > max_name_width.saturating_sub(1) {
+                                break;
+                            }
+                            cur_w += w;
+                            truncated.push(c);
+                        }
+                        truncated.push('…');
+                        truncated
+                    } else {
+                        let padding = " ".repeat(max_name_width - name_width);
+                        format!("{}{}", entry.name, padding)
+                    };
+
+                    spans.push(Span::styled(display_name, style.patch(name_style)));
                 }
 
                 lines.push(Line::from(spans));
@@ -702,14 +715,32 @@ mod tests {
                 depth: 1,
                 expanded: false,
             },
+            vix_core::ExplorerEntry {
+                path: std::path::PathBuf::from("src/test.yaml"),
+                name: "test.yaml".to_string(),
+                is_dir: false,
+                depth: 1,
+                expanded: false,
+            },
+            vix_core::ExplorerEntry {
+                path: std::path::PathBuf::from("src/test.go"),
+                name: "test.go".to_string(),
+                is_dir: false,
+                depth: 1,
+                expanded: false,
+            },
         ];
 
+        // test nerd mode
+        state.icon_style = "nerd".to_string();
         crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
 
         let mut found_files_title = false;
         let mut found_expanded_dir = false;
-        let mut found_file = false;
+        let mut found_rs = false;
+        let mut found_yaml = false;
+        let mut found_go = false;
         for y in 0..24 {
             let row = (0..80)
                 .map(|x| buffer.cell((x, y)).unwrap().symbol())
@@ -717,16 +748,45 @@ mod tests {
             if row.contains(" Files ") {
                 found_files_title = true;
             }
-            if row.contains("▾ src") {
+            if row.contains("▾ \u{f07c} src") {
                 found_expanded_dir = true;
             }
-            if row.contains("  main.rs") {
-                found_file = true;
+            if row.contains("    \u{e7a8} main.rs") {
+                found_rs = true;
+            }
+            if row.contains("    \u{e6a8} test.yaml") {
+                found_yaml = true;
+            }
+            if row.contains("    \u{e627} test.go") {
+                found_go = true;
             }
         }
         assert!(found_files_title);
         assert!(found_expanded_dir);
-        assert!(found_file);
+        assert!(found_rs);
+        assert!(found_yaml);
+        assert!(found_go);
+
+        // test ascii mode
+        state.icon_style = "ascii".to_string();
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let mut found_expanded_dir_ascii = false;
+        let mut found_rs_ascii = false;
+        for y in 0..24 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains("▾ src") {
+                found_expanded_dir_ascii = true;
+            }
+            if row.contains("    • main.rs") {
+                found_rs_ascii = true;
+            }
+        }
+        assert!(found_expanded_dir_ascii);
+        assert!(found_rs_ascii);
     }
 
     #[test]
@@ -798,6 +858,46 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use std::path::PathBuf;
     use vix_core::{AppState, Buffer as VixBuffer, Command, Config, Direction, InsertPosition};
+
+    #[test]
+    fn test_multipane_rendering_regression() {
+        let short_buf = VixBuffer::from_text("line 1\nline 2\nline 3", None);
+        let mut long_text = String::new();
+        for i in 1..=30 {
+            long_text.push_str(&format!("long line {}\n", i));
+        }
+        let long_buf = VixBuffer::from_text(&long_text, None);
+
+        let config = Config::default();
+        let mut state = AppState::from_buffers(vec![short_buf, long_buf], &config);
+
+        // Split and switch to long_buf in one of the panes
+        let _ = state.dispatch(Command::SplitPane {
+            axis: vix_core::SplitAxis::Horizontal,
+            path: None,
+        });
+        let _ = state.dispatch(Command::NextBuffer);
+
+        // Focus the first pane (short buf) to make the long buf inactive
+        let _ = state.dispatch(Command::FocusPane(Direction::Up));
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 80));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 80);
+
+        let mut found_long_line_30 = false;
+        for y in 0..80 {
+            let row = (0..80)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect::<String>();
+            if row.contains("long line 30") {
+                found_long_line_30 = true;
+            }
+        }
+        assert!(
+            found_long_line_30,
+            "Inactive pane should render all visible lines"
+        );
+    }
 
     fn get_line(buf: &Buffer, y: u16) -> String {
         let mut s = String::new();

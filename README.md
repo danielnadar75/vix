@@ -65,6 +65,10 @@ theme = "default"
 # Enable Tree-sitter syntax highlighting (default is false)
 syntax = true
 
+# Set icons style for file explorer (default is "nerd")
+# Available: "nerd", "ascii"
+icons = "nerd"
+
 # Path for flight recorder telemetry/performance log
 log_path = "/tmp/vix_telemetry.jsonl"
 ```

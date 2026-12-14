@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod icons;
 pub mod input;
 pub mod layout;
 pub mod render;
