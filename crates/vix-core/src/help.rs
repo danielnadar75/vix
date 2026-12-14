@@ -5,6 +5,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "config",
     "editing",
     "explorer",
+    "git",
     "modes",
     "motions",
     "options",
@@ -190,6 +191,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "nowrap" => "wrap",
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
+        "diff" | "g" => "git",
         _ => "",
     };
 
@@ -218,7 +220,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 24);
+        assert_eq!(HELP_TOPICS.len(), 25);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -257,6 +259,8 @@ mod tests {
             "so",
             "ex",
             "filetree",
+            "diff",
+            "g",
         ];
         for alias in aliases {
             assert!(
@@ -267,6 +271,7 @@ mod tests {
         }
 
         assert!(find_help_topic_line("explorer").is_some());
+        assert!(find_help_topic_line("git").is_some());
 
         assert!(find_help_topic_line("indent").is_some());
         assert!(find_help_topic_line("perf").is_some());

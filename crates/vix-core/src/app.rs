@@ -5627,11 +5627,13 @@ impl AppState {
                 let start_char = self.buffer.char_idx_at(start_line, start_col);
                 let orig_cursor = self.cursor.clone();
 
-                if op == Operator::Change && matches!(motion, Motion::WordForward | Motion::BigWordForward) {
+                if op == Operator::Change
+                    && matches!(motion, Motion::WordForward | Motion::BigWordForward)
+                {
                     let is_big = matches!(motion, Motion::BigWordForward);
                     let line_str = self.buffer.line_str(start_line);
                     let line_len = self.buffer.line_grapheme_count(start_line);
-                    
+
                     let mut end_line = start_line;
                     let mut end_col = start_col;
                     let mut is_inclusive = false;
@@ -5639,14 +5641,22 @@ impl AppState {
                     if line_len == 0 {
                         end_col = 0;
                     } else {
-                        let g = unicode_segmentation::UnicodeSegmentation::graphemes(line_str.as_ref(), true)
-                            .nth(start_col).unwrap_or("");
+                        let g = unicode_segmentation::UnicodeSegmentation::graphemes(
+                            line_str.as_ref(),
+                            true,
+                        )
+                        .nth(start_col)
+                        .unwrap_or("");
                         let is_whitespace = g.chars().all(|c| c.is_whitespace());
-                        
+
                         if is_whitespace {
                             while end_col < line_len {
-                                let next_g = unicode_segmentation::UnicodeSegmentation::graphemes(line_str.as_ref(), true)
-                                    .nth(end_col).unwrap_or("");
+                                let next_g = unicode_segmentation::UnicodeSegmentation::graphemes(
+                                    line_str.as_ref(),
+                                    true,
+                                )
+                                .nth(end_col)
+                                .unwrap_or("");
                                 if !next_g.chars().all(|c| c.is_whitespace()) {
                                     break;
                                 }
@@ -5656,7 +5666,11 @@ impl AppState {
                                 is_inclusive = false;
                             } else {
                                 self.cursor.col = end_col;
-                                let end_motion = if is_big { Motion::BigWordEnd } else { Motion::WordEnd };
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
                                 self.apply_motion(end_motion, Some(count - 1));
                                 end_line = self.cursor.line;
                                 end_col = self.cursor.col;
@@ -5664,7 +5678,11 @@ impl AppState {
                             }
                         } else {
                             if count == 1 {
-                                let end_motion = if is_big { Motion::BigWordEnd } else { Motion::WordEnd };
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
                                 self.apply_motion(end_motion, Some(1));
                                 if self.cursor.line > start_line {
                                     end_line = start_line;
@@ -5675,13 +5693,18 @@ impl AppState {
                                 }
                                 is_inclusive = true;
                             } else {
-                                self.apply_motion(motion.clone(), Some(count - 1));
+                                self.apply_motion(motion, Some(count - 1));
                                 let tmp_line = self.cursor.line;
-                                let end_motion = if is_big { Motion::BigWordEnd } else { Motion::WordEnd };
+                                let end_motion = if is_big {
+                                    Motion::BigWordEnd
+                                } else {
+                                    Motion::WordEnd
+                                };
                                 self.apply_motion(end_motion, Some(1));
                                 if self.cursor.line > tmp_line {
                                     end_line = tmp_line;
-                                    end_col = self.buffer.line_grapheme_count(tmp_line).saturating_sub(1);
+                                    end_col =
+                                        self.buffer.line_grapheme_count(tmp_line).saturating_sub(1);
                                 } else {
                                     end_line = self.cursor.line;
                                     end_col = self.cursor.col;
@@ -5692,18 +5715,21 @@ impl AppState {
                     }
 
                     self.cursor = orig_cursor;
-                    
+
                     let end_char = self.buffer.char_idx_at(end_line, end_col);
                     let (sc, ec) = if start_char <= end_char {
                         let mut ec = end_char;
                         if is_inclusive {
-                            ec = self.buffer.char_idx_at(end_line, end_col + 1).min(self.buffer.len_chars());
+                            ec = self
+                                .buffer
+                                .char_idx_at(end_line, end_col + 1)
+                                .min(self.buffer.len_chars());
                         }
                         (start_char, ec)
                     } else {
                         (end_char, start_char)
                     };
-                    
+
                     return Some(SelectionRange {
                         start_char: sc,
                         end_char: ec,
@@ -5717,7 +5743,10 @@ impl AppState {
                 let mut end_line = self.cursor.line;
                 let mut end_col = self.cursor.col;
 
-                if end_line > start_line && matches!(motion, Motion::WordForward | Motion::BigWordForward) && op != Operator::Change {
+                if end_line > start_line
+                    && matches!(motion, Motion::WordForward | Motion::BigWordForward)
+                    && op != Operator::Change
+                {
                     let is_first_non_blank = {
                         let line_str = self.buffer.line_str(end_line);
                         let mut fnb = 0;
@@ -5958,7 +5987,7 @@ impl AppState {
         register: Option<char>,
     ) {
         let count = count.max(1);
-        let mut actual_target = target;
+        let actual_target = target;
 
         if self.mode == Mode::VisualBlock
             && matches!(actual_target, OperatorTarget::VisualSelection)
@@ -5966,8 +5995,6 @@ impl AppState {
             self.apply_operator_visual_block(op, register);
             return;
         }
-
-
 
         let selection = match self.resolve_operator_range(actual_target, op, count) {
             Some(s) => s,
@@ -10505,10 +10532,11 @@ mod cw_dw_newline_tests {
     }
 
     #[test]
-
-    #[test]
     fn test_d3e_multiline() {
-        let mut app = AppState::new(Buffer::from_text("one two\nthree four", None), &Config::default());
+        let mut app = AppState::new(
+            Buffer::from_text("one two\nthree four", None),
+            &Config::default(),
+        );
         run_keys(&mut app, "d3e");
         assert_eq!(app.buffer.line_str(0), " four");
         assert_eq!(app.buffer.line_count(), 1);
@@ -10517,7 +10545,10 @@ mod cw_dw_newline_tests {
 
     #[test]
     fn test_c2w_multiline() {
-        let mut app = AppState::new(Buffer::from_text("one\ntwo three", None), &Config::default());
+        let mut app = AppState::new(
+            Buffer::from_text("one\ntwo three", None),
+            &Config::default(),
+        );
         run_keys(&mut app, "c2w");
         assert_eq!(app.buffer.line_str(0), " three");
         assert_eq!(app.buffer.line_count(), 1);
