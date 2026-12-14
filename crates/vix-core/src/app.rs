@@ -10150,20 +10150,21 @@ mod task2_git_tests {
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
         assert!(app.git.prompt.is_some());
         
-        // typing "feat: git test" + Enter via handle_key
-        for c in "feat: git test".chars() {
+        // typing "feat: quick jump commit" + Enter via handle_key
+        for c in "feat: quick jump commit".chars() {
             app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
         }
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
         assert!(app.git.prompt.is_none());
         
         // Enter on a diff line jumps out of Git
-        let expected_path = app.git.current_diff_location().unwrap().0;
+        let (expected_path, expected_line) = app.git.current_diff_location().unwrap();
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
         assert!(!app.git.active);
         assert_eq!(app.sidebar, SidebarKind::None);
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.buffer.path().unwrap(), expected_path);
+        assert_eq!(app.cursor.line, expected_line.saturating_sub(1));
         
         // Re-opening Git and pressing q (CloseGit) restores the user's untouched split panes
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
