@@ -295,7 +295,10 @@ impl AppState {
         }
 
         if self.syntax.is_none()
-            && let Some(lang) = self.buffer.path().and_then(crate::syntax::LanguageId::from_path)
+            && let Some(lang) = self
+                .buffer
+                .path()
+                .and_then(crate::syntax::LanguageId::from_path)
         {
             self.syntax = Some(crate::syntax::SyntaxState::new(lang));
         }
@@ -313,7 +316,10 @@ impl AppState {
         for doc_id in visible_doc_ids {
             if let Some(doc) = self.other_docs.get_mut(&doc_id) {
                 if doc.syntax.is_none()
-                    && let Some(lang) = doc.buffer.path().and_then(crate::syntax::LanguageId::from_path)
+                    && let Some(lang) = doc
+                        .buffer
+                        .path()
+                        .and_then(crate::syntax::LanguageId::from_path)
                 {
                     doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
                 }
