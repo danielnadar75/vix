@@ -222,6 +222,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::VisualBlock => " V-BLOCK ",
             Mode::Search => " SEARCH ",
             Mode::Picker => " PICKER ",
+            Mode::Explorer => " EXPLORER ",
         };
         let file_name = if state.buffer.display_name().is_empty() {
             "[No Name]".to_string()
@@ -305,6 +306,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 }
             }
             Mode::Picker => {}
+            Mode::Explorer => {}
         }
     }
 

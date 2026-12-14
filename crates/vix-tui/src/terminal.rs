@@ -94,6 +94,7 @@ impl TerminalGuard {
                     SetCursorStyle::SteadyBar
                 }
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
+                Mode::Explorer => SetCursorStyle::SteadyBlock,
             };
             queue!(self.terminal.backend_mut(), style)?;
             self.last_mode = Some(mode);

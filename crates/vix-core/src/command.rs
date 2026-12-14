@@ -210,6 +210,37 @@ pub enum Command {
     Quit {
         force: bool,
     },
+    FocusEditor,
+    ToggleExplorer,
+    CloseExplorer,
+    FocusExplorer,
+    ExplorerMove {
+        down: bool,
+        count: usize,
+    },
+    ExplorerJumpTop,
+    ExplorerJumpBottom,
+    ExplorerHalfPage {
+        down: bool,
+    },
+    ExplorerOpen {
+        split: Option<SplitAxis>,
+    },
+    ExplorerCollapseOrParent,
+    ExplorerToggleHidden,
+    ExplorerRefresh,
+    ExplorerStartCreate,
+    ExplorerStartRename,
+    ExplorerStartDelete,
+    ExplorerPromptChar(char),
+    ExplorerPromptBackspace,
+    ExplorerPromptDelete,
+    ExplorerPromptMoveLeft,
+    ExplorerPromptMoveRight,
+    ExplorerPromptHome,
+    ExplorerPromptEnd,
+    ExplorerPromptConfirm,
+    ExplorerPromptCancel,
     EnterVisual(VisualKind),
     ExitVisual,
     EnterSearch(SearchDirection),
@@ -308,6 +339,7 @@ pub enum Command {
 /// Parsed ex-command actions supported in Milestone 2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
+    Explorer,
     Help(Option<String>),
     Quit {
         force: bool,
@@ -487,6 +519,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "toggle" => Ok(ExCommand::SetSyntax(None)),
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
+            }
+        }
+        "Ex" | "ex" | "Explorer" | "explorer" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Explorer)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
         "h" | "help" => {

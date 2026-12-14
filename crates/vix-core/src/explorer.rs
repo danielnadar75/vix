@@ -209,6 +209,66 @@ impl ExplorerState {
         self.entries.get(self.selected)
     }
 
+    pub fn start_create(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            let parent = if entry.is_dir {
+                entry.path.clone()
+            } else {
+                entry
+                    .path
+                    .parent()
+                    .unwrap_or(std::path::Path::new(""))
+                    .to_path_buf()
+            };
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Create { parent_dir: parent },
+                prompt: crate::prompt::PromptState::new(),
+            });
+        } else {
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Create {
+                    parent_dir: self.root.clone(),
+                },
+                prompt: crate::prompt::PromptState::new(),
+            });
+        }
+    }
+
+    pub fn start_rename(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            let mut p = crate::prompt::PromptState::new();
+            if let Some(name) = entry.path.file_name() {
+                p.open(&name.to_string_lossy());
+            }
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Rename {
+                    target: entry.path.clone(),
+                    is_dir: entry.is_dir,
+                },
+                prompt: p,
+            });
+        }
+    }
+
+    pub fn start_delete(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            let name = entry
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Delete {
+                    target: entry.path.clone(),
+                    name,
+                    is_dir: entry.is_dir,
+                },
+                prompt: crate::prompt::PromptState::new(),
+            });
+        }
+    }
+
     pub fn toggle_expand_selected(&mut self) -> bool {
         if let Some(entry) = self.selected_entry().filter(|e| e.is_dir) {
             let path = entry.path.clone();

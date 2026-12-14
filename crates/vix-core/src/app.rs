@@ -128,6 +128,7 @@ pub struct AppState {
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
+    pub explorer: crate::explorer::ExplorerState,
     pub perf: crate::telemetry::PerfRecorder,
     pub log_path: Option<String>,
     dispatch_depth: usize,
@@ -136,6 +137,13 @@ pub struct AppState {
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    pub fn open_explorer_at(&mut self, dir: std::path::PathBuf) {
+        self.explorer = crate::explorer::ExplorerState::new(dir);
+        self.explorer.visible = true;
+        self.explorer.refresh();
+        self.mode = Mode::Explorer;
     }
 
     pub fn open_file_picker_in(&mut self, root: &Path) {
@@ -231,6 +239,9 @@ impl AppState {
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
+            explorer: crate::explorer::ExplorerState::new(
+                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            ),
             perf: crate::telemetry::PerfRecorder::new(),
             log_path: None,
             dispatch_depth: 0,
@@ -1028,6 +1039,262 @@ impl AppState {
         }
 
         match command {
+            Command::FocusEditor => {
+                self.explorer.prompt = None;
+                if self.mode == Mode::Explorer {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::ToggleExplorer => {
+                if !self.explorer.visible {
+                    self.explorer.visible = true;
+                    self.explorer.refresh();
+                    self.mode = Mode::Explorer;
+                } else if self.mode != Mode::Explorer {
+                    self.explorer.refresh();
+                    self.mode = Mode::Explorer;
+                } else {
+                    self.explorer.visible = false;
+                    self.explorer.prompt = None;
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::CloseExplorer => {
+                self.explorer.visible = false;
+                self.explorer.prompt = None;
+                if self.mode == Mode::Explorer {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::FocusExplorer => {
+                if self.explorer.visible {
+                    self.mode = Mode::Explorer;
+                }
+            }
+            Command::ExplorerMove { down, count } => {
+                if down {
+                    for _ in 0..count {
+                        self.explorer.move_down(1);
+                    }
+                } else {
+                    for _ in 0..count {
+                        self.explorer.move_up(1);
+                    }
+                }
+            }
+            Command::ExplorerJumpTop => {
+                self.explorer.selected = 0;
+            }
+            Command::ExplorerJumpBottom => {
+                if !self.explorer.entries.is_empty() {
+                    self.explorer.selected = self.explorer.entries.len() - 1;
+                }
+            }
+            Command::ExplorerHalfPage { down } => {
+                let amount = self.viewport.height.saturating_sub(2) / 2;
+                if down {
+                    for _ in 0..amount {
+                        self.explorer.move_down(1);
+                    }
+                } else {
+                    for _ in 0..amount {
+                        self.explorer.move_up(1);
+                    }
+                }
+            }
+            Command::ExplorerOpen { split } => {
+                if let Some(entry) = self.explorer.selected_entry().cloned() {
+                    if entry.is_dir {
+                        self.explorer.toggle_expand_selected();
+                    } else {
+                        match split {
+                            None => {
+                                let mut reuse_doc_id = None;
+                                for (doc_id, doc) in self.other_docs.iter() {
+                                    if let Some(p) = &doc.buffer.path()
+                                        && let Ok(c1) = p.canonicalize()
+                                        && let Ok(c2) = entry.path.canonicalize()
+                                        && c1 == c2
+                                    {
+                                        reuse_doc_id = Some(*doc_id);
+                                        break;
+                                    }
+                                }
+
+                                if let Some(p) = &self.buffer.path()
+                                    && let (Ok(c1), Ok(c2)) =
+                                        (p.canonicalize(), entry.path.canonicalize())
+                                    && c1 == c2
+                                {
+                                    reuse_doc_id = Some(self.active_doc);
+                                }
+
+                                if let Some(id) = reuse_doc_id {
+                                    if id != self.active_doc {
+                                        self.switch_to_doc(id);
+                                    }
+                                    self.mode = Mode::Normal;
+                                } else {
+                                    self.dispatch(Command::OpenFile {
+                                        path: entry.path,
+                                        force: false,
+                                    });
+                                    if !matches!(&self.message, Some(msg) if msg.kind == crate::app::MessageKind::Error)
+                                    {
+                                        self.mode = Mode::Normal;
+                                    }
+                                }
+                            }
+                            Some(axis) => {
+                                self.dispatch(Command::SplitPane {
+                                    axis,
+                                    path: Some(entry.path),
+                                });
+                                self.mode = Mode::Normal;
+                            }
+                        }
+                    }
+                }
+            }
+            Command::ExplorerCollapseOrParent => {
+                self.explorer.collapse_or_parent();
+            }
+            Command::ExplorerToggleHidden => {
+                self.explorer.show_hidden = !self.explorer.show_hidden;
+                self.explorer.refresh();
+            }
+            Command::ExplorerRefresh => {
+                self.explorer.refresh();
+            }
+            Command::ExplorerStartCreate => {
+                self.explorer.start_create();
+            }
+            Command::ExplorerStartRename => {
+                self.explorer.start_rename();
+            }
+            Command::ExplorerStartDelete => {
+                self.explorer.start_delete();
+            }
+            Command::ExplorerPromptChar(c) => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.push_char(c);
+                }
+            }
+            Command::ExplorerPromptBackspace => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.backspace();
+                }
+            }
+            Command::ExplorerPromptDelete => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.delete();
+                }
+            }
+            Command::ExplorerPromptMoveLeft => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.move_left();
+                }
+            }
+            Command::ExplorerPromptMoveRight => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.move_right();
+                }
+            }
+            Command::ExplorerPromptHome => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.move_home();
+                }
+            }
+            Command::ExplorerPromptEnd => {
+                if let Some(p) = &mut self.explorer.prompt {
+                    p.prompt.move_end();
+                }
+            }
+            Command::ExplorerPromptCancel => {
+                self.explorer.prompt = None;
+            }
+            Command::ExplorerPromptConfirm => {
+                if let Some(ref p) = self.explorer.prompt {
+                    match p.kind {
+                        crate::explorer::ExplorerPromptKind::Create { .. } => {
+                            match self.explorer.confirm_create() {
+                                Ok(name) => {
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Created {}", name.display()),
+                                        kind: crate::app::MessageKind::Info,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Error creating: {}", e),
+                                        kind: crate::app::MessageKind::Error,
+                                    });
+                                }
+                            }
+                        }
+                        crate::explorer::ExplorerPromptKind::Rename { .. } => {
+                            match self.explorer.confirm_rename() {
+                                Ok((old_path, new_path)) => {
+                                    if let Some(p) = &self.buffer.path() {
+                                        if let (Ok(c1), Ok(c2)) =
+                                            (p.canonicalize(), old_path.canonicalize())
+                                        {
+                                            if c1 == c2 {
+                                                self.buffer.set_path(Some(new_path.clone()));
+                                                self.syntax = None;
+                                            }
+                                        } else if p == &old_path {
+                                            self.buffer.set_path(Some(new_path.clone()));
+                                            self.syntax = None;
+                                        }
+                                    }
+                                    for doc in self.other_docs.values_mut() {
+                                        if let Some(p) = &doc.buffer.path() {
+                                            if let (Ok(c1), Ok(c2)) =
+                                                (p.canonicalize(), old_path.canonicalize())
+                                            {
+                                                if c1 == c2 {
+                                                    doc.buffer.set_path(Some(new_path.clone()));
+                                                    doc.syntax = None;
+                                                }
+                                            } else if p == &old_path {
+                                                doc.buffer.set_path(Some(new_path.clone()));
+                                                doc.syntax = None;
+                                            }
+                                        }
+                                    }
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Renamed to {}", new_path.display()),
+                                        kind: crate::app::MessageKind::Info,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Error renaming: {}", e),
+                                        kind: crate::app::MessageKind::Error,
+                                    });
+                                }
+                            }
+                        }
+                        crate::explorer::ExplorerPromptKind::Delete { .. } => {
+                            match self.explorer.confirm_delete() {
+                                Ok(name) => {
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Deleted {}", name.display()),
+                                        kind: crate::app::MessageKind::Info,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.message = Some(StatusMessage {
+                                        text: format!("Error deleting: {}", e),
+                                        kind: crate::app::MessageKind::Error,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Command::SetWrap(opt) => {
                 let current = self.wrap;
                 let new_val = match opt {
@@ -1469,6 +1736,9 @@ impl AppState {
                 }
                 Ok(ExCommand::Quit { force }) => {
                     return self.dispatch(Command::Quit { force });
+                }
+                Ok(ExCommand::Explorer) => {
+                    return self.dispatch(Command::ToggleExplorer);
                 }
                 Ok(ExCommand::NoHighlight) => {
                     return self.dispatch(Command::ClearSearchHighlight);
@@ -2094,6 +2364,21 @@ impl AppState {
                             }
                             self.refresh_search_preview();
                         }
+                        Mode::Explorer => {
+                            if let Some(p) = &mut self.explorer.prompt {
+                                match p.kind {
+                                    crate::explorer::ExplorerPromptKind::Create { .. }
+                                    | crate::explorer::ExplorerPromptKind::Rename { .. } => {
+                                        for c in normalized.chars() {
+                                            if c != '\n' {
+                                                p.prompt.push_char(c);
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         Mode::Picker => {
                             if let Some(picker) = &mut self.picker {
                                 for c in normalized.chars() {
@@ -2575,6 +2860,8 @@ impl AppState {
                     .unwrap_or_default();
                 if let Some(target) = self.layout.neighbor(current_rect, self.active_pane, dir) {
                     self.focus_pane(target);
+                } else if dir == Direction::Left && self.explorer.visible {
+                    self.mode = Mode::Explorer;
                 }
             }
             Command::FocusNextPane => {
@@ -3931,6 +4218,38 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DispatchOutcome {
+        if self.mode == Mode::Explorer && self.explorer.prompt.is_some() {
+            let p_kind = self.explorer.prompt.as_ref().unwrap().kind.clone();
+            match p_kind {
+                crate::explorer::ExplorerPromptKind::Delete { .. } => {
+                    if let crate::key::KeyCode::Char(c) = key.code
+                        && (c == 'y' || c == 'Y')
+                    {
+                        return self.dispatch(Command::ExplorerPromptConfirm);
+                    }
+                    return self.dispatch(Command::ExplorerPromptCancel);
+                }
+                crate::explorer::ExplorerPromptKind::Create { .. }
+                | crate::explorer::ExplorerPromptKind::Rename { .. } => {
+                    let cmd = match key.code {
+                        crate::key::KeyCode::Enter => Command::ExplorerPromptConfirm,
+                        crate::key::KeyCode::Esc => Command::ExplorerPromptCancel,
+                        crate::key::KeyCode::Backspace => Command::ExplorerPromptBackspace,
+                        crate::key::KeyCode::Delete => Command::ExplorerPromptDelete,
+                        crate::key::KeyCode::Left => Command::ExplorerPromptMoveLeft,
+                        crate::key::KeyCode::Right => Command::ExplorerPromptMoveRight,
+                        crate::key::KeyCode::Home => Command::ExplorerPromptHome,
+                        crate::key::KeyCode::End => Command::ExplorerPromptEnd,
+                        crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                            Command::ExplorerPromptChar(c)
+                        }
+                        _ => return DispatchOutcome::Continue,
+                    };
+                    return self.dispatch(cmd);
+                }
+            }
+        }
+
         let mode = self.mode;
         if let Some(cmd) = self.key_mapper.map(mode, key) {
             self.dispatch(cmd)
