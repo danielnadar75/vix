@@ -550,7 +550,6 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     #[test]
-    #[test]
     fn test_buffer_version_bump() {
         let mut buf = Buffer::from_text("hello", None);
         let v1 = buf.version();
@@ -568,6 +567,7 @@ mod tests {
         assert_eq!(v4, v3.wrapping_add(1));
     }
 
+    #[test]
     fn test_buffer_byte_helpers() {
         let mut buf = Buffer::from_text("hello\nworld\r\n!", None);
         let initial_v = buf.version();
