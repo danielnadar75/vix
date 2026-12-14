@@ -1332,13 +1332,13 @@ impl AppState {
                         self.mode = Mode::GitSidebar;
                     }
                 } else if self.mode == Mode::GitDiff {
-                    let is_comment = self
-                        .git
-                        .diff_rows
-                        .get(self.git.diff_cursor)
-                        .is_some_and(|r| {
-                            matches!(r.kind, crate::git::DiffDisplayRowKind::Comment { .. })
-                        });
+                    let is_comment =
+                        self.git
+                            .diff_rows
+                            .get(self.git.diff_cursor)
+                            .is_some_and(|r| {
+                                matches!(r.kind, crate::git::DiffDisplayRowKind::Comment { .. })
+                            });
                     if is_comment {
                         self.git.prepare_delete_current_comment();
                     } else if self.git.prepare_discard_hunk() {
@@ -10559,7 +10559,7 @@ mod task2_git_tests {
             },
         ));
         assert_eq!(app.mode, Mode::GitDiff);
-        
+
         // Jump to first hunk
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
@@ -10567,7 +10567,7 @@ mod task2_git_tests {
         // m (StartComment) opens AddComment popup
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
         assert!(app.git.prompt.is_some());
-        
+
         // type comment containing 'j', 'q', 'x' and enter
         for c in "j q x".chars() {
             app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
@@ -10578,7 +10578,7 @@ mod task2_git_tests {
 
         // Jump away
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('k')));
-        
+
         // ]m navigate to comment
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
