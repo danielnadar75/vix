@@ -17,6 +17,12 @@ cargo install --git https://github.com/danielnadar75/vix.git vix
 cargo install --git https://github.com/danielnadar75/vix.git --no-default-features vix
 ```
 
+**In-Place Self-Update (Zero Dependencies)**
+```bash
+vix --update          # Update to latest GitHub release
+vix --update 0.2.0    # Or update to a specific version
+```
+
 ### Build from Source & Install Man Page
 
 ```bash
@@ -76,6 +82,13 @@ man ./man/vix.1
 
 # Install the man page system-wide
 sudo cp man/vix.1 /usr/local/share/man/man1/ && sudo mandb
+
+# Launch vix with File Explorer open at a directory
+vix .
+vix path/to/project
+
+# Update vix in-place to latest GitHub release (or specific version)
+vix --update [version]
 
 # Enable opt-in JSONL Flight Recorder + Hang Watchdog (>2s freeze detector)
 vix --log /tmp/vix.jsonl [file ...]
@@ -203,6 +216,7 @@ Format: `[count][register][operator][motion|text-object]`
 | `:colorscheme <name>` | Change color theme (`:colo` alias) |
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
+| `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
 | `:syntax on|off|toggle` | Enable, disable, or toggle syntax highlighting |
 | `:set syntax|nosyntax` | Alias for `:syntax on|off` |
 | `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
@@ -236,10 +250,36 @@ Format: `[count][register][operator][motion|text-object]`
 | `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate results |
 | `Esc` | Close picker |
 
+### File Explorer Sidebar
+
+`vix` includes a built-in file explorer sidebar docked to the left of the workspace with support for navigation, split-opening, and floating modal CRUD operations:
+
+| Command / Key | Action |
+|---|---|
+| `vix <dir>` | Launch vix with file explorer opened and focused on `<dir>` |
+| `<leader>e` | Toggle file explorer sidebar |
+| `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
+| `Ctrl+h` / `Ctrl+l` | Switch focus between editor panes and file explorer |
+| `j` / `k` (or arrows) | Move cursor down / up (supports `[count]j` / `[count]k`) |
+| `gg` / `G` | Jump to top / bottom entry |
+| `Ctrl+d` / `Ctrl+u` | Scroll half-page down / up |
+| `Enter` / `l` / `Right` | Open file in active editor pane / expand or collapse directory |
+| `h` / `Left` | Collapse directory or navigate to parent directory |
+| `v` | Open selected file in a vertical split |
+| `s` | Open selected file in a horizontal split |
+| `.` | Toggle hidden files (dotfiles) |
+| `R` | Refresh file tree |
+| `a` | Create new file or folder (floating prompt; append `/` for directory) |
+| `r` | Rename selected file or folder (floating prompt) |
+| `d` | Delete selected file or folder (floating confirmation prompt) |
+| `q` / `Esc` | Close file explorer sidebar or return focus to editor |
+
+Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear centered over the workspace with interactive prompts, input handling, and validation.
+
 ## Not Yet Supported / Upcoming Roadmap
 
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
 - Macros (`q` / `@`), folding, mouse support
-- Built-in file tree, Git diff review & agent panels — **Milestone 7**
+- Git diff review & agent panels — **Milestone 7**
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

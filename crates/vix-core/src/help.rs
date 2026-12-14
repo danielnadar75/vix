@@ -4,6 +4,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "commands",
     "config",
     "editing",
+    "explorer",
     "modes",
     "motions",
     "options",
@@ -55,6 +56,30 @@ Visual paste: p/P replaces the visual selection
 *splits* *windows*
 :sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w ..., <leader>v/s/q
 
+*explorer*
+File Explorer:
+  <leader>e             Toggle file explorer sidebar
+  :Ex, :Explorer        Toggle or open file explorer
+  vix <dir>             Open vix with file explorer rooted at <dir>
+  Ctrl+h / Ctrl+l       Switch focus between editor splits and explorer
+
+  Navigation:
+    j / k               Move cursor down / up (supports [count])
+    gg / G              Jump to first / last entry
+    Ctrl+d / Ctrl+u     Half-page scroll down / up
+
+  Actions:
+    Enter, l            Open file in active split / expand or collapse directory
+    h                   Collapse directory or navigate to parent
+    v                   Open file in vertical split
+    s                   Open file in horizontal split
+    .                   Toggle hidden files
+    R                   Refresh file tree
+    a                   Add new file (end with / to create directory)
+    r                   Rename selected file or directory
+    d                   Delete selected file or directory (confirms)
+    q                   Close explorer sidebar
+
 *picker*
 <leader>ff, <leader>fb, Enter, Ctrl+v, Ctrl+s/Ctrl+x, Up/Down/Ctrl+p/Ctrl+n, Esc
 
@@ -74,7 +99,7 @@ Options:
 *commands*
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
-  :sp, :vsp, :only, :help (:h), :perf
+  :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer)
   :colorscheme (:colo), :source (:so), :reload
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
   :syntax on|off|toggle, :set syntax|nosyntax
@@ -124,6 +149,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "colo" => "colorscheme",
         "nowrap" => "wrap",
         "reload" | "so" => "config",
+        "ex" | "filetree" => "explorer",
         _ => "",
     };
 
@@ -152,7 +178,11 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 23);
+        assert_eq!(HELP_TOPICS.len(), 24);
+        assert!(
+            HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
+            "HELP_TOPICS must be strictly alphabetical"
+        );
         for topic in HELP_TOPICS {
             assert!(
                 find_help_topic_line(topic).is_some(),
@@ -185,6 +215,8 @@ mod tests {
             "nowrap",
             "reload",
             "so",
+            "ex",
+            "filetree",
         ];
         for alias in aliases {
             assert!(
@@ -193,6 +225,8 @@ mod tests {
                 alias
             );
         }
+
+        assert!(find_help_topic_line("explorer").is_some());
 
         assert!(find_help_topic_line("indent").is_some());
         assert!(find_help_topic_line("perf").is_some());
