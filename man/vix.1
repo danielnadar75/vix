@@ -36,13 +36,15 @@ v, V, Ctrl+v
 .SS Fuzzy Picker
 <leader>ff, <leader>fb
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :<line>, :noh, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
 .nf
 leader = " "
 relative_number = true
+syntax = true
+log_path = ""
 .fi
 .SH FILES
 .TP

@@ -74,6 +74,7 @@ pub struct Buffer {
     virtual_name: Option<String>,
     read_only: bool,
     line_ending: LineEnding,
+    version: u64,
 }
 
 impl Default for Buffer {
@@ -90,6 +91,7 @@ impl Buffer {
             virtual_name: None,
             read_only: false,
             line_ending: LineEnding::Lf,
+            version: 0,
         }
     }
 
@@ -114,6 +116,7 @@ impl Buffer {
             virtual_name: None,
             read_only: false,
             line_ending,
+            version: 0,
         }
     }
 
@@ -467,11 +470,15 @@ impl Buffer {
     }
 
     pub fn insert_chars(&mut self, char_idx: usize, text: &str) {
+        self.version = self.version.wrapping_add(1);
+
         let char_idx = char_idx.min(self.rope.len_chars());
         self.rope.insert(char_idx, text);
     }
 
     pub fn remove_chars(&mut self, start_char: usize, end_char: usize) {
+        self.version = self.version.wrapping_add(1);
+
         let start = start_char.min(self.rope.len_chars());
         let end = end_char.min(self.rope.len_chars()).max(start);
         self.rope.remove(start..end);
@@ -488,10 +495,102 @@ impl Buffer {
             }
         }
     }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn chunk_at_byte(&self, byte_idx: usize) -> &[u8] {
+        if byte_idx >= self.rope.len_bytes() {
+            return &[];
+        }
+        let (chunk, chunk_byte_idx, _, _) = self.rope.chunk_at_byte(byte_idx);
+        &chunk.as_bytes()[byte_idx - chunk_byte_idx..]
+    }
+
+    pub fn line_byte_range(&self, line_idx: usize) -> (usize, usize) {
+        if line_idx >= self.line_count() {
+            let len = self.rope.len_bytes();
+            return (len, len);
+        }
+        let start_byte = self.rope.line_to_byte(line_idx);
+        let end_byte = if line_idx + 1 < self.line_count() {
+            self.rope.line_to_byte(line_idx + 1)
+        } else {
+            self.rope.len_bytes()
+        };
+        let mut end = end_byte;
+        while end > start_byte {
+            let b = self.rope.byte(end - 1);
+            if b == b'\n' || b == b'\r' {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        (start_byte, end)
+    }
+
+    pub fn byte_slice(&self, start_byte: usize, end_byte: usize) -> std::borrow::Cow<'_, str> {
+        let len = self.rope.len_bytes();
+        let s = start_byte.min(len);
+        let e = end_byte.max(s).min(len);
+        let slice = self.rope.byte_slice(s..e);
+        if let Some(s_str) = slice.as_str() {
+            std::borrow::Cow::Borrowed(s_str)
+        } else {
+            std::borrow::Cow::Owned(slice.to_string())
+        }
+    }
+
+    pub fn rope(&self) -> &ropey::Rope {
+        &self.rope
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_buffer_version_bump() {
+        let mut buf = Buffer::from_text("hello", None);
+        let v1 = buf.version();
+        buf.insert_chars(0, "a");
+        let v2 = buf.version();
+        assert_eq!(v2, v1.wrapping_add(1));
+        buf.remove_chars(0, 1);
+        let v3 = buf.version();
+        assert_eq!(v3, v2.wrapping_add(1));
+        buf.apply_edit(&crate::history::EditOp::Insert {
+            char_idx: 0,
+            text: "b".to_string(),
+        });
+        let v4 = buf.version();
+        assert_eq!(v4, v3.wrapping_add(1));
+    }
+
+    #[test]
+    fn test_buffer_byte_helpers() {
+        let mut buf = Buffer::from_text("hello\nworld\r\n!", None);
+        let initial_v = buf.version();
+        buf.apply_edit(&crate::history::EditOp::Insert {
+            char_idx: 0,
+            text: "world".to_string(),
+        });
+        assert_eq!(buf.version(), initial_v.wrapping_add(1));
+
+        assert_eq!(buf.chunk_at_byte(0), b"worldhello\nworld\n!");
+        assert_eq!(buf.chunk_at_byte(100), b"");
+
+        assert_eq!(buf.line_byte_range(0), (0, 10));
+        assert_eq!(buf.line_byte_range(1), (11, 16));
+        assert_eq!(buf.line_byte_range(2), (17, 18));
+        assert_eq!(buf.line_byte_range(100), (18, 18));
+
+        assert_eq!(buf.byte_slice(0, 5), "world");
+        assert_eq!(buf.byte_slice(0, 100), "worldhello\nworld\n!");
+        assert_eq!(buf.byte_slice(100, 100), "");
+        assert_eq!(buf.byte_slice(100, 50), "");
+    }
+
     use super::*;
 
     #[test]

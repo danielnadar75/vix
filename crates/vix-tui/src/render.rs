@@ -110,9 +110,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         inner.text.width as usize,
                     )
                     .into_iter()
-                    .map(|seg| match seg.highlight {
-                        Some(k) => Span::styled(seg.text, theme.highlight_style(k)),
-                        None => Span::raw(seg.text),
+                    .map(|seg| {
+                        let style = theme.segment_style(seg.syntax, seg.highlight);
+                        if style == Style::default() {
+                            Span::raw(seg.text)
+                        } else {
+                            Span::styled(seg.text, style)
+                        }
                     })
                     .collect();
                 frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
@@ -1182,5 +1186,91 @@ mod tests {
             }
         }
         assert_eq!(m_count, 4, "Expected 'm', 'a', 'i', 'n' to be highlighted");
+    }
+
+    #[test]
+    fn test_segment_style_unconditionally() {
+        let theme = Theme::default();
+        use vix_core::SyntaxKind;
+        let s = theme.segment_style(Some(SyntaxKind::Keyword), Some(vix_core::HighlightKind::Selection));
+        assert_eq!(s.fg, Some(theme.syntax_keyword));
+        assert_eq!(s.bg, Some(theme.selection_bg));
+    }
+
+    #[test]
+    fn renders_rust_syntax_colors_and_composes_visual_selection_and_search() {
+        let buf = VixBuffer::from_text("fn main() { let s = \"hi\"; }", Some(PathBuf::from("main.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        
+        #[cfg(feature = "syntax")]
+        state.dispatch(vix_core::Command::SetSyntax(Some(true)));
+        state.ensure_syntax_ready();
+        
+        let theme = Theme::default();
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        
+        #[cfg(feature = "syntax")]
+        {
+            let mut x_f = 0;
+            let mut x_m = 0;
+            let mut x_quote = 0;
+            for x in 0..60 {
+                let sym = buffer.cell((x, 1)).unwrap().symbol();
+                if sym == "f" && x_f == 0 { x_f = x; }
+                if sym == "m" && x_m == 0 { x_m = x; }
+                if sym == "\"" && x_quote == 0 { x_quote = x; }
+            }
+            
+            let cell_f = buffer.cell((x_f, 1)).unwrap();
+            let cell_m = buffer.cell((x_m, 1)).unwrap();
+            let cell_quote = buffer.cell((x_quote, 1)).unwrap();
+            
+            assert_eq!(cell_f.fg, theme.syntax_keyword);
+            assert_eq!(cell_m.fg, theme.syntax_function);
+            assert_eq!(cell_quote.fg, theme.syntax_string);
+        }
+
+        // Enter Visual mode selecting "fn"
+        state.dispatch(Command::EnterVisual(vix_core::command::VisualKind::Char));
+        state.dispatch(Command::Move { dir: Direction::Right, count: 1 });
+        
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        
+        #[cfg(feature = "syntax")]
+        {
+            let mut x_f = 0;
+            for x in 0..60 {
+                if buffer.cell((x, 1)).unwrap().symbol() == "f" { x_f = x; break; }
+            }
+            let cell_f = buffer.cell((x_f, 1)).unwrap(); // 'f'
+            assert_eq!(cell_f.fg, theme.syntax_keyword);
+            assert_eq!(cell_f.bg, theme.selection_bg);
+        }
+
+        // Turn off syntax
+        state.dispatch(Command::CommandPushChar('s'));
+        state.dispatch(Command::CommandPushChar('y'));
+        state.dispatch(Command::CommandPushChar('n'));
+        state.dispatch(Command::CommandPushChar('t'));
+        state.dispatch(Command::CommandPushChar('a'));
+        state.dispatch(Command::CommandPushChar('x'));
+        state.dispatch(Command::CommandPushChar(' '));
+        state.dispatch(Command::CommandPushChar('o'));
+        state.dispatch(Command::CommandPushChar('f'));
+        state.dispatch(Command::CommandPushChar('f'));
+        state.dispatch(Command::ExecuteExCommand("syntax off".to_string()));
+        
+        let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 10);
+        
+        #[cfg(feature = "syntax")]
+        {
+            let mut x_f = 0;
+            for x in 0..60 {
+                if buffer.cell((x, 1)).unwrap().symbol() == "f" { x_f = x; break; }
+            }
+            let cell_f = buffer.cell((x_f, 1)).unwrap(); // 'f'
+            assert_eq!(cell_f.fg, ratatui::style::Color::Reset);
+        }
     }
 }

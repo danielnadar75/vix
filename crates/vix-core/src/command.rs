@@ -128,6 +128,7 @@ pub enum SubstituteRange {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     OpenHelp(Option<String>),
+    SetSyntax(Option<bool>),
     Move {
         dir: Direction,
         count: usize,
@@ -310,6 +311,7 @@ pub enum ExCommand {
         path: PathBuf,
         force: bool,
     },
+    SetSyntax(Option<bool>),
     Reload {
         force: bool,
     },
@@ -458,6 +460,25 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
     let rest = rest.trim();
 
     match cmd {
+        "syntax" | "syntax!" => {
+            let force = cmd.ends_with('!');
+            if rest.is_empty() {
+                if force {
+                    Ok(ExCommand::SetSyntax(None))
+                } else {
+                    Err(ExParseError::UnknownOption(
+                        "syntax requires on/off/toggle or !".to_string(),
+                    ))
+                }
+            } else {
+                match rest {
+                    "on" => Ok(ExCommand::SetSyntax(Some(true))),
+                    "off" => Ok(ExCommand::SetSyntax(Some(false))),
+                    "toggle" => Ok(ExCommand::SetSyntax(None)),
+                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                }
+            }
+        }
         "h" | "help" => {
             let topic = if rest.is_empty() {
                 None
@@ -572,6 +593,9 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "rnu" | "relativenumber" => Ok(ExCommand::SetRelativeNumber(Some(true))),
                     "nornu" | "norelativenumber" => Ok(ExCommand::SetRelativeNumber(Some(false))),
                     "rnu!" | "relativenumber!" => Ok(ExCommand::SetRelativeNumber(None)),
+                    "syntax" => Ok(ExCommand::SetSyntax(Some(true))),
+                    "nosyntax" => Ok(ExCommand::SetSyntax(Some(false))),
+                    "syntax!" => Ok(ExCommand::SetSyntax(None)),
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
             }
@@ -581,6 +605,36 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_ex_command_syntax() {
+        assert_eq!(
+            parse_ex_command("syntax on"),
+            Ok(ExCommand::SetSyntax(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("syntax off"),
+            Ok(ExCommand::SetSyntax(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("syntax toggle"),
+            Ok(ExCommand::SetSyntax(None))
+        );
+        assert_eq!(parse_ex_command("syntax!"), Ok(ExCommand::SetSyntax(None)));
+        assert_eq!(
+            parse_ex_command("set syntax"),
+            Ok(ExCommand::SetSyntax(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set nosyntax"),
+            Ok(ExCommand::SetSyntax(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set syntax!"),
+            Ok(ExCommand::SetSyntax(None))
+        );
+        assert!(parse_ex_command("syntax foo").is_err());
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -705,6 +759,9 @@ mod tests {
             Command::OpenPerf,
             Command::OpenHelp(None),
             Command::OpenHelp(Some("rnu".to_string())),
+            Command::SetSyntax(Some(true)),
+            Command::SetSyntax(Some(false)),
+            Command::SetSyntax(None),
             Command::Move {
                 dir: Direction::Left,
                 count: 1,

@@ -1,0 +1,13 @@
+# ~/.vixrc - Example configuration file for Vix
+
+# Set the leader key (default is space)
+# leader = " "
+
+# Enable hybrid relative line numbers (default is false)
+# relative_number = true
+
+# Enable Tree-sitter syntax highlighting (default is false)
+# syntax = true
+
+# Set path for flight recorder telemetry/performance log
+# log_path = "/tmp/vix_telemetry.jsonl"

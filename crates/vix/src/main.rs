@@ -37,6 +37,8 @@ OPTIONS & HELP:
     :set rnu         Enable relative line numbers
     :set nornu       Disable relative line numbers
     :set rnu!        Toggle relative line numbers
+    :syntax on|off|toggle
+                     Enable, disable, or toggle syntax highlighting
     :help [topic]    Open built-in help (supports Tab completion)
     :h [topic]       Alias for :help
     :perf            Open performance telemetry buffer
@@ -44,6 +46,8 @@ OPTIONS & HELP:
 CONFIGURATION (~/.vixrc):
     leader = \" \"
     relative_number = true
+    syntax = true
+    log_path = \"\"
 
 MANUAL:
     man ./man/vix.1 (or man vix once installed)",
@@ -107,6 +111,10 @@ fn main() {
         Ok(c) => c.clone(),
         Err(_) => Config::default(),
     };
+
+    if log_path.is_none() {
+        log_path = config.log_path.clone();
+    }
 
     let mut buffers = Vec::new();
     let mut new_buffers_count = 0;
