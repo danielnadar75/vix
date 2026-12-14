@@ -9,6 +9,9 @@
 # Enable soft line wrapping (default is true)
 # wrap = true
 
+# Show top buffer tabline (default is false; toggle with :set tabline / :set notabline / :set tabline!)
+# tabline = false
+
 # Set color theme (default is "default")
 # Available themes: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
 # theme = "default"
@@ -17,7 +20,9 @@
 # Available icons: "nerd", "ascii"
 # icons = "nerd"
 
-# Enable Tree-sitter syntax highlighting (default is false)
+# Enable Tree-sitter syntax highlighting (default is true)
+# Built-in languages (11): Rust, TypeScript/TSX, JavaScript/JSX, Go, JSON, Markdown,
+# YAML, TOML, Bash/Shell (including shebangs), C, and Python (including shebangs)
 # syntax = true
 
 # Set path for flight recorder telemetry/performance log

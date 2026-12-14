@@ -1,4 +1,4 @@
-.TH VIX 1 "2026-12-14" "vix 0.2.3" "User Commands"
+.TH VIX 1 "2026-12-14" "vix 0.2.4" "User Commands"
 .SH NAME
 vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH SYNOPSIS
@@ -10,8 +10,10 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
-soft line wrapping, 5 built-in color themes, and Tree-sitter syntax highlighting
-for 8 built-in languages (Rust, TypeScript/TSX, JavaScript/JSX, Go, JSON, Markdown, YAML, TOML).
+soft line wrapping, an opt-in buffer tabline, 5 built-in color themes with an
+interactive live-preview picker, and Tree-sitter syntax highlighting for 11 built-in
+languages (Rust, TypeScript/TSX, JavaScript/JSX, Go, JSON, Markdown, YAML, TOML,
+Bash/Shell with shebang detection, C, and Python with shebang detection).
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
@@ -21,13 +23,14 @@ Print help information
 Print version information
 .TP
 \fB\-\-update\fR [\fIVERSION\fR]
-Update vix in-place to latest release or specified VERSION (e.g. 0.2.0)
+Update vix in-place to latest release or specified VERSION (e.g. 0.2.4) with progress output on stderr, curl timeouts, and SHA-256 verification via sha256sum or shasum.
 .TP
 \fB\-\-log\fR \fIPATH\fR
 Enable JSONL telemetry logging to PATH (or via VIX_LOG)
 .SH MODES
 Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker, Explorer.
 Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
+Run :theme (or :colo / :colorscheme) with no arguments for an interactive live-preview theme picker (Enter applies, Ctrl+s saves to ~/.vixrc, Esc reverts), or pass a theme name with Tab completion.
 .SH KEYBINDINGS
 .SS Motions
 hjkl, w, b, {, }, gg, G, gj, gk (visual wrapped line navigation)
@@ -42,19 +45,21 @@ v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Splits & <leader>
 <leader>e (toggle file explorer), <leader>v, <leader>s, <leader>q
 .SS Fuzzy Picker
-<leader>ff, <leader>fb
+<leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes). Enter opens file/buffer or applies theme; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
 .SS File Explorer
 <leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u. Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh), a (create file or directory), r (rename), d (delete), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :colorscheme <name>, :colo <name>, :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
-(plus prompt editing & Tab completion)
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :theme [name], :colorscheme [name], :colo [name], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+(plus prompt editing & Tab completion for file paths, help topics, and theme names)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
 .nf
 leader = " "
 relative_number = true
 wrap = true
+tabline = true
 theme = "default"
+icons = "nerd"
 syntax = true
 log_path = ""
 .fi
@@ -91,8 +96,14 @@ Toggle soft line wrapping:
 .IP
 .B :set wrap!
 .PP
-Change color theme:
+Toggle top buffer tabline:
 .IP
+.B :set tabline!
+.PP
+Open interactive theme picker (or apply a theme directly):
+.IP
+.B :theme
+.br
 .B :colorscheme catppuccin-mocha
 .PP
 Reload configuration:

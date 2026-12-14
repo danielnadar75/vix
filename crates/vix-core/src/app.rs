@@ -95,6 +95,13 @@ pub enum SidebarKind {
     Git,
 }
 
+fn short_write_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -107,6 +114,7 @@ pub struct AppState {
     pub has_ever_edited: bool,
     pub syntax_enabled: bool,
     pub wrap: bool,
+    pub tabline: bool,
     pub theme_name: String,
     pub icon_style: String,
     pub sidebar: SidebarKind,
@@ -138,6 +146,7 @@ pub struct AppState {
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
+    pub theme_picker_original: Option<String>,
     pub explorer: crate::explorer::ExplorerState,
     pub perf: crate::telemetry::PerfRecorder,
     pub log_path: Option<String>,
@@ -147,6 +156,26 @@ pub struct AppState {
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    fn preview_theme_picker(&mut self) {
+        let is_themes = self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.kind == PickerKind::Themes);
+        if !is_themes {
+            return;
+        }
+        if let Some(label) = self
+            .picker
+            .as_ref()
+            .and_then(|p| p.selected_item())
+            .map(|item| item.label.clone())
+        {
+            self.theme_name = label;
+        } else if let Some(orig) = self.theme_picker_original.as_ref() {
+            self.theme_name = orig.clone();
+        }
     }
 
     pub fn open_explorer_at(&mut self, dir: std::path::PathBuf) {
@@ -189,6 +218,7 @@ impl AppState {
         }
 
         self.theme_name = config.theme.clone();
+        self.tabline = config.tabline;
 
         #[cfg(feature = "syntax")]
         {
@@ -218,6 +248,7 @@ impl AppState {
             has_ever_edited: false,
             syntax_enabled: config.syntax,
             wrap: config.wrap,
+            tabline: config.tabline,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
             sidebar: SidebarKind::None,
@@ -254,6 +285,7 @@ impl AppState {
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
+            theme_picker_original: None,
             explorer: crate::explorer::ExplorerState::new(
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             ),
@@ -353,13 +385,14 @@ impl AppState {
             return;
         }
 
-        if self.syntax.is_none()
-            && let Some(lang) = self
-                .buffer
-                .path()
-                .and_then(crate::syntax::LanguageId::from_path)
-        {
-            self.syntax = Some(crate::syntax::SyntaxState::new(lang));
+        if self.syntax.is_none() {
+            let first_line = self.buffer.line_str(0);
+            if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
+                self.buffer.path(),
+                Some(first_line.as_ref()),
+            ) {
+                self.syntax = Some(crate::syntax::SyntaxState::new(lang));
+            }
         }
         if let Some(ref mut syn) = self.syntax {
             syn.ensure_parsed(&self.buffer);
@@ -374,13 +407,14 @@ impl AppState {
 
         for doc_id in visible_doc_ids {
             if let Some(doc) = self.other_docs.get_mut(&doc_id) {
-                if doc.syntax.is_none()
-                    && let Some(lang) = doc
-                        .buffer
-                        .path()
-                        .and_then(crate::syntax::LanguageId::from_path)
-                {
-                    doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
+                if doc.syntax.is_none() {
+                    let first_line = doc.buffer.line_str(0);
+                    if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
+                        doc.buffer.path(),
+                        Some(first_line.as_ref()),
+                    ) {
+                        doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
+                    }
                 }
                 if let Some(ref mut syn) = doc.syntax {
                     syn.ensure_parsed(&doc.buffer);
@@ -1789,6 +1823,21 @@ impl AppState {
                     });
                 }
             }
+            Command::SetTabline(opt) => {
+                let new_val = match opt {
+                    Some(b) => b,
+                    None => !self.tabline,
+                };
+                self.tabline = new_val;
+                self.message = Some(StatusMessage {
+                    kind: MessageKind::Info,
+                    text: if new_val {
+                        "Tabline: on".to_string()
+                    } else {
+                        "Tabline: off".to_string()
+                    },
+                });
+            }
             Command::SetTheme(opt) => {
                 if let Some(name) = opt {
                     if crate::config::is_valid_theme(&name) {
@@ -1806,13 +1855,7 @@ impl AppState {
                         });
                     }
                 } else {
-                    self.message = Some(StatusMessage {
-                        kind: MessageKind::Info,
-                        text: format!(
-                            "Theme: {} (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)",
-                            self.theme_name
-                        ),
-                    });
+                    return self.dispatch(Command::OpenPicker(PickerKind::Themes));
                 }
             }
             Command::ReloadConfig(path_opt) => {
@@ -2097,29 +2140,27 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
                 let c = count.max(1);
-                for _ in 0..c {
-                    match dir {
-                        Direction::Up => {
-                            self.cursor.line = self.cursor.line.saturating_sub(1);
-                            self.clamp_cursor_col_and_restore_display_col();
-                        }
-                        Direction::Down => {
-                            if self.cursor.line + 1 < line_count {
-                                self.cursor.line += 1;
-                            }
-                            self.clamp_cursor_col_and_restore_display_col();
-                        }
-                        Direction::Left => {
-                            self.cursor.col = self.cursor.col.saturating_sub(1);
-                            self.update_desired_display_col();
-                        }
-                        Direction::Right => {
-                            let max_col = self.max_col_for_mode(self.cursor.line);
-                            if self.cursor.col < max_col {
-                                self.cursor.col += 1;
-                            }
-                            self.update_desired_display_col();
-                        }
+                match dir {
+                    Direction::Up => {
+                        self.cursor.line = self.cursor.line.saturating_sub(c);
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                    Direction::Down => {
+                        self.cursor.line = self
+                            .cursor
+                            .line
+                            .saturating_add(c)
+                            .min(line_count.saturating_sub(1));
+                        self.clamp_cursor_col_and_restore_display_col();
+                    }
+                    Direction::Left => {
+                        self.cursor.col = self.cursor.col.saturating_sub(c);
+                        self.update_desired_display_col();
+                    }
+                    Direction::Right => {
+                        let max_col = self.max_col_for_mode(self.cursor.line);
+                        self.cursor.col = self.cursor.col.saturating_add(c).min(max_col);
+                        self.update_desired_display_col();
                     }
                 }
                 self.ensure_cursor_visible();
@@ -2224,6 +2265,9 @@ impl AppState {
                 }
                 Ok(ExCommand::SetWrap(opt)) => {
                     return self.dispatch(Command::SetWrap(opt));
+                }
+                Ok(ExCommand::SetTabline(opt)) => {
+                    return self.dispatch(Command::SetTabline(opt));
                 }
                 Ok(ExCommand::SetTheme(opt)) => {
                     return self.dispatch(Command::SetTheme(opt));
@@ -2439,7 +2483,7 @@ impl AppState {
                             MessageKind::Info,
                             format!(
                                 "\"{}\" {}L, {}B written",
-                                info.path.display(),
+                                short_write_name(&info.path),
                                 info.lines,
                                 info.bytes
                             ),
@@ -2469,7 +2513,7 @@ impl AppState {
                             MessageKind::Info,
                             format!(
                                 "\"{}\" {}L, {}B written",
-                                self.buffer.display_name(),
+                                short_write_name(&info.path),
                                 info.lines,
                                 info.bytes
                             ),
@@ -2518,8 +2562,15 @@ impl AppState {
                             .take_while(|c| *c == ' ' || *c == '\t')
                             .collect();
 
+                        let is_last_line_without_nl = self.cursor.line + 1
+                            == self.buffer.line_count()
+                            && !self.buffer.ends_with_newline();
                         let char_idx = self.buffer.char_idx_at(self.cursor.line, line_len);
-                        let text = format!("\n{}", indent);
+                        let text = if is_last_line_without_nl {
+                            format!("\n{}\n", indent)
+                        } else {
+                            format!("\n{}", indent)
+                        };
                         self.buffer.insert_chars(char_idx, &text);
                         self.cursor.line += 1;
                         self.cursor.col = indent.chars().count();
@@ -2615,7 +2666,13 @@ impl AppState {
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
 
-                let text = format!("\n{}", indent);
+                let at_eof_without_nl =
+                    char_idx == self.buffer.len_chars() && !self.buffer.ends_with_newline();
+                let text = if at_eof_without_nl {
+                    format!("\n{}\n", indent)
+                } else {
+                    format!("\n{}", indent)
+                };
                 let before = self.cursor.clone();
                 self.buffer.insert_chars(char_idx, &text);
                 self.cursor.line += 1;
@@ -2870,6 +2927,7 @@ impl AppState {
                                     picker.push_char(c);
                                 }
                             }
+                            self.preview_theme_picker();
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
                             if let Some(p) = self.git.prompt.as_mut()
@@ -2962,11 +3020,14 @@ impl AppState {
                                     );
                                 }
 
-                                self.history.commit_group(self.cursor.clone());
                                 self.mode = Mode::Normal;
                                 self.visual_anchor = None;
-                                self.cursor.line = start_line;
-                                self.cursor.col = start_col;
+                                self.cursor.line =
+                                    start_line.min(self.buffer.line_count().saturating_sub(1));
+                                self.cursor.col =
+                                    start_col.min(self.max_col_for_mode(self.cursor.line));
+                                self.update_desired_display_col();
+                                self.history.commit_group(self.cursor.clone());
                                 self.ensure_cursor_visible();
                             }
                         }
@@ -3029,11 +3090,14 @@ impl AppState {
                                     );
                                 }
 
-                                self.history.commit_group(self.cursor.clone());
                                 self.mode = Mode::Normal;
                                 self.visual_anchor = None;
-                                self.cursor.line = min_line;
-                                self.cursor.col = min_col;
+                                self.cursor.line =
+                                    min_line.min(self.buffer.line_count().saturating_sub(1));
+                                self.cursor.col =
+                                    min_col.min(self.max_col_for_mode(self.cursor.line));
+                                self.update_desired_display_col();
+                                self.history.commit_group(self.cursor.clone());
                                 self.ensure_cursor_visible();
                             }
                         }
@@ -3581,6 +3645,9 @@ impl AppState {
                 }
             }
             Command::OpenPicker(kind) => {
+                if let Some(orig) = self.theme_picker_original.take() {
+                    self.theme_name = orig;
+                }
                 self.commit_transient_modes();
                 if self.mode != Mode::Normal {
                     self.mode = Mode::Normal;
@@ -3619,9 +3686,38 @@ impl AppState {
                         self.picker = Some(PickerState::new(PickerKind::Buffers, items));
                         self.mode = Mode::Picker;
                     }
+                    PickerKind::Themes => {
+                        self.theme_picker_original = Some(self.theme_name.clone());
+                        let items: Vec<PickerItem> = crate::config::VALID_THEMES
+                            .iter()
+                            .map(|&name| PickerItem {
+                                label: name.to_string(),
+                                path: None,
+                                doc_id: None,
+                                badge: if name.eq_ignore_ascii_case(&self.theme_name) {
+                                    "*".to_string()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect();
+                        let mut picker = PickerState::new(PickerKind::Themes, items);
+                        if let Some(pos) = picker.filtered().iter().position(|f| {
+                            picker
+                                .item(f.item_idx)
+                                .is_some_and(|it| it.label.eq_ignore_ascii_case(&self.theme_name))
+                        }) {
+                            picker.selected = pos;
+                        }
+                        self.picker = Some(picker);
+                        self.mode = Mode::Picker;
+                    }
                 }
             }
             Command::ClosePicker => {
+                if let Some(orig) = self.theme_picker_original.take() {
+                    self.theme_name = orig;
+                }
                 self.picker = None;
                 self.mode = Mode::Normal;
             }
@@ -3629,26 +3725,38 @@ impl AppState {
                 if let Some(p) = self.picker.as_mut() {
                     p.push_char(c);
                 }
+                self.preview_theme_picker();
             }
             Command::PickerBackspace => {
                 if let Some(p) = self.picker.as_mut() {
                     p.backspace();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerMoveUp => {
                 if let Some(p) = self.picker.as_mut() {
                     p.move_up();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerMoveDown => {
                 if let Some(p) = self.picker.as_mut() {
                     p.move_down();
                 }
+                self.preview_theme_picker();
             }
             Command::PickerSelect { split } => {
                 if let Some(p) = self.picker.take() {
                     self.mode = Mode::Normal;
-                    if let Some(item) = p.selected_item().cloned() {
+                    if p.kind == PickerKind::Themes {
+                        if let Some(item) = p.selected_item().cloned() {
+                            self.theme_picker_original = None;
+                            self.theme_name = item.label.clone();
+                            self.set_message(MessageKind::Info, format!("Theme: {}", item.label));
+                        } else if let Some(orig) = self.theme_picker_original.take() {
+                            self.theme_name = orig;
+                        }
+                    } else if let Some(item) = p.selected_item().cloned() {
                         let path = item.path;
                         let doc_id = item.doc_id;
                         if let Some(path) = path {
@@ -3684,6 +3792,52 @@ impl AppState {
                                 return self.dispatch(Command::SwitchBuffer(doc_id.0));
                             }
                         }
+                    }
+                }
+            }
+            Command::PickerPersist => {
+                let Some(kind) = self.picker.as_ref().map(|p| p.kind) else {
+                    return DispatchOutcome::Continue;
+                };
+                if matches!(kind, PickerKind::Files | PickerKind::Buffers) {
+                    return self.dispatch(Command::PickerSelect {
+                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                    });
+                }
+                let selected_label = self
+                    .picker
+                    .as_ref()
+                    .and_then(|p| p.selected_item())
+                    .map(|item| item.label.clone());
+                let Some(label) = selected_label else {
+                    return DispatchOutcome::Continue;
+                };
+                self.picker = None;
+                self.mode = Mode::Normal;
+                self.theme_picker_original = None;
+                self.theme_name = label.clone();
+                match crate::config::Config::default_config_path() {
+                    Some(path) => {
+                        match crate::config::Config::save_key_to_path(&path, "theme", &label) {
+                            Ok(()) => {
+                                self.set_message(
+                                    MessageKind::Info,
+                                    format!("Theme: {} (saved to ~/.vixrc)", label),
+                                );
+                            }
+                            Err(err) => {
+                                self.set_message(
+                                    MessageKind::Error,
+                                    format!("Theme: {} (failed to save ~/.vixrc: {})", label, err),
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        self.set_message(
+                            MessageKind::Error,
+                            format!("Theme: {} (failed to save ~/.vixrc: HOME not set)", label),
+                        );
                     }
                 }
             }
@@ -3967,45 +4121,42 @@ impl AppState {
                     }
                 } else {
                     let len = self.buffer.line_grapheme_count(self.cursor.line);
-                    if self.cursor.col + count <= len {
-                        let mut ops = Vec::new();
-                        let mut char_idxs = Vec::new();
-                        for i in 0..count {
-                            char_idxs.push(
-                                self.buffer
-                                    .char_idx_at(self.cursor.line, self.cursor.col + i),
-                            );
-                        }
-                        for &ch_idx in char_idxs.iter().rev() {
-                            let old_c = self.buffer.slice_chars(ch_idx, ch_idx + 1).to_string();
-                            let op_del = EditOp::Delete {
-                                char_idx: ch_idx,
-                                text: old_c,
-                            };
-                            let op_ins = EditOp::Insert {
-                                char_idx: ch_idx,
-                                text: ch.to_string(),
-                            };
-                            self.buffer.apply_edit(&op_del);
-                            self.buffer.apply_edit(&op_ins);
-                            ops.push(op_ins);
-                            ops.push(op_del);
-                        }
-                        ops.reverse();
+                    if self.cursor.col.saturating_add(count) <= len {
                         let cursor_before = self.cursor.clone();
                         self.history.begin_group(cursor_before.clone());
-                        for op in ops {
-                            self.history.record_op(
-                                op,
-                                cursor_before.clone(),
-                                cursor_before.clone(),
-                            );
+                        for i in (0..count).rev() {
+                            if let Some((start_char, end_char)) = self
+                                .buffer
+                                .grapheme_char_range(self.cursor.line, self.cursor.col + i)
+                            {
+                                let old_c = self.buffer.slice_chars(start_char, end_char);
+                                let op_del = EditOp::Delete {
+                                    char_idx: start_char,
+                                    text: old_c,
+                                };
+                                let op_ins = EditOp::Insert {
+                                    char_idx: start_char,
+                                    text: ch.to_string(),
+                                };
+                                self.buffer.apply_edit(&op_del);
+                                self.buffer.apply_edit(&op_ins);
+                                self.history.record_op(
+                                    op_del,
+                                    cursor_before.clone(),
+                                    cursor_before.clone(),
+                                );
+                                self.history.record_op(
+                                    op_ins,
+                                    cursor_before.clone(),
+                                    cursor_before.clone(),
+                                );
+                            }
                         }
-                        self.history.commit_group(self.cursor.clone());
                         self.cursor.col += count - 1;
                         self.cursor.col =
                             self.cursor.col.min(self.max_col_for_mode(self.cursor.line));
                         self.update_desired_display_col();
+                        self.history.commit_group(self.cursor.clone());
                     }
                 }
             }
@@ -4049,7 +4200,6 @@ impl AppState {
                     for op in &ops {
                         self.buffer.apply_edit(op);
                     }
-                    ops.reverse();
                     let cursor_before = self.cursor.clone();
                     self.history.begin_group(cursor_before.clone());
                     for op in ops {
@@ -4305,13 +4455,14 @@ impl AppState {
                 for &line_idx in target_lines.iter().rev() {
                     let mut char_indices = Vec::new();
                     {
+                        let line_start_char = self.buffer.rope().line_to_char(line_idx);
                         let line_str = self.buffer.line_str(line_idx);
                         if global {
                             let mut start = 0;
                             while let Some(idx) = line_str[start..].find(&pattern) {
                                 let byte_idx = start + idx;
-                                let char_col = line_str[..byte_idx].chars().count();
-                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
+                                let char_offset = line_str[..byte_idx].chars().count();
+                                char_indices.push(line_start_char + char_offset);
                                 start = byte_idx + pattern.len();
                                 if pattern.is_empty() {
                                     if start < line_str.len() {
@@ -4322,11 +4473,9 @@ impl AppState {
                                     }
                                 }
                             }
-                        } else {
-                            if let Some(idx) = line_str.find(&pattern) {
-                                let char_col = line_str[..idx].chars().count();
-                                char_indices.push(self.buffer.char_idx_at(line_idx, char_col));
-                            }
+                        } else if let Some(idx) = line_str.find(&pattern) {
+                            let char_offset = line_str[..idx].chars().count();
+                            char_indices.push(line_start_char + char_offset);
                         }
                     }
 
@@ -4454,15 +4603,17 @@ impl AppState {
                     }
                 }
 
-                self.history.commit_group(self.cursor.clone());
+                if visual {
+                    self.dispatch(Command::ExitVisual);
+                }
 
                 self.cursor.line = start_line;
                 self.cursor.col = self.buffer.line_first_non_blank_col(start_line);
                 self.update_desired_display_col();
+                self.history.commit_group(self.cursor.clone());
                 self.ensure_cursor_visible();
 
                 if visual {
-                    self.dispatch(Command::ExitVisual);
                     self.last_edit = Some(RecordedEdit {
                         initial: Command::IndentLines {
                             outdent,
@@ -4496,8 +4647,13 @@ impl AppState {
                     if exact_col {
                         self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
                     } else {
-                        self.cursor.col = self.buffer.line_first_non_blank_col(clamped_line);
+                        self.cursor.col = self
+                            .buffer
+                            .line_first_non_blank_col(clamped_line)
+                            .min(self.max_col_for_mode(clamped_line));
                     }
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
                 } else {
                     self.set_message(MessageKind::Error, "E20: Mark not set");
                 }
@@ -4520,16 +4676,18 @@ impl AppState {
                         let clamped_line = line.min(line_count.saturating_sub(1));
                         self.cursor.line = clamped_line;
                         self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                        self.update_desired_display_col();
+                        self.ensure_cursor_visible();
                     }
-                } else {
-                    if self.jump_list.index + 1 < self.jump_list.entries.len() {
-                        self.jump_list.index += 1;
-                        let (line, col) = self.jump_list.entries[self.jump_list.index];
-                        let line_count = self.buffer.line_count();
-                        let clamped_line = line.min(line_count.saturating_sub(1));
-                        self.cursor.line = clamped_line;
-                        self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
-                    }
+                } else if self.jump_list.index + 1 < self.jump_list.entries.len() {
+                    self.jump_list.index += 1;
+                    let (line, col) = self.jump_list.entries[self.jump_list.index];
+                    let line_count = self.buffer.line_count();
+                    let clamped_line = line.min(line_count.saturating_sub(1));
+                    self.cursor.line = clamped_line;
+                    self.cursor.col = col.min(self.max_col_for_mode(clamped_line));
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
                 }
             }
             Command::JumpToLine(line) => {
@@ -4537,7 +4695,12 @@ impl AppState {
                 let line_count = self.buffer.line_count();
                 let target_line = if line == 0 { 0 } else { line - 1 };
                 self.cursor.line = target_line.min(line_count.saturating_sub(1));
-                self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                self.cursor.col = self
+                    .buffer
+                    .line_first_non_blank_col(self.cursor.line)
+                    .min(self.max_col_for_mode(self.cursor.line));
+                self.update_desired_display_col();
+                self.ensure_cursor_visible();
             }
             Command::AdjustNumber { delta, count } => {
                 use unicode_segmentation::UnicodeSegmentation;
@@ -5004,6 +5167,7 @@ impl AppState {
 
         let c = count.unwrap_or(1).max(1);
         for _ in 0..c {
+            let prev_pos = (self.cursor.line, self.cursor.col);
             match motion {
                 Motion::LineStart => {
                     self.cursor.col = 0;
@@ -5376,6 +5540,9 @@ impl AppState {
                     self.cursor.col = grapheme_idx.min(self.max_col_for_mode(self.cursor.line));
                     self.update_desired_display_col();
                 }
+            }
+            if (self.cursor.line, self.cursor.col) == prev_pos {
+                break;
             }
         }
         self.ensure_cursor_visible();
@@ -9861,6 +10028,47 @@ mod task3_final_tests {
         app.dispatch(Command::SwitchBuffer(1));
         assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
     }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_shebang_extensionless_and_unsaved() {
+        // Extensionless script with Bash shebang
+        let mut app_bash = AppState::new(
+            Buffer::from_text(
+                "#!/usr/bin/env bash\nif true; then echo \"hi\"; fi",
+                Some(std::path::PathBuf::from("deploy")),
+            ),
+            &Config::default(),
+        );
+        app_bash.ensure_syntax_ready();
+        assert_eq!(
+            app_bash.syntax.as_ref().unwrap().language(),
+            crate::syntax::LanguageId::Bash
+        );
+        let bash_segs = app_bash.render_styled_line(1, 0, 100);
+        assert!(
+            bash_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword))
+        );
+
+        // Unsaved buffer (no path) with Python shebang
+        let mut app_py = AppState::new(
+            Buffer::from_text("#!/usr/bin/env python3\ndef foo():\n    return 42", None),
+            &Config::default(),
+        );
+        app_py.ensure_syntax_ready();
+        assert_eq!(
+            app_py.syntax.as_ref().unwrap().language(),
+            crate::syntax::LanguageId::Python
+        );
+        let py_segs = app_py.render_styled_line(1, 0, 100);
+        assert!(
+            py_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword) && s.text.trim() == "def")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10712,5 +10920,199 @@ mod cw_dw_newline_tests {
         assert_eq!(app.buffer.line_str(0), "foo ");
         assert_eq!(app.buffer.line_str(1), "baz");
         assert_eq!(app.mode, Mode::Normal);
+    }
+}
+
+#[cfg(test)]
+mod theme_picker_and_write_tests {
+    use super::*;
+    use crate::{Buffer, Config, SplitAxis, command::Command};
+
+    #[test]
+    fn test_theme_picker_open_live_preview_cancel_and_commit() {
+        let cfg = Config {
+            theme: "gruvbox".to_string(),
+            ..Config::default()
+        };
+        let mut app = AppState::new(Buffer::from_text("hello", None), &cfg);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // :theme with no argument opens PickerKind::Themes with active theme pre-selected & badged
+        app.dispatch(Command::ExecuteExCommand("theme".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        assert_eq!(app.theme_picker_original.as_deref(), Some("gruvbox"));
+        let picker = app.picker().expect("theme picker open");
+        assert_eq!(picker.kind(), PickerKind::Themes);
+        assert_eq!(picker.total_count(), crate::config::VALID_THEMES.len());
+        let selected = picker.selected_item().expect("active theme selected");
+        assert_eq!(selected.label, "gruvbox");
+        assert_eq!(selected.badge, "*");
+
+        // Move down live-previews next theme (tokyo-night in sorted order)
+        app.dispatch(Command::PickerMoveDown);
+        assert_eq!(app.theme_name, "tokyo-night");
+
+        // Move up live-previews back to gruvbox, then another up to default
+        app.dispatch(Command::PickerMoveUp);
+        assert_eq!(app.theme_name, "gruvbox");
+        app.dispatch(Command::PickerMoveUp);
+        assert_eq!(app.theme_name, "default");
+
+        // Typing filters and live-previews matching theme; 0 matches falls back to original
+        app.dispatch(Command::PickerPushChar('m'));
+        app.dispatch(Command::PickerPushChar('o'));
+        assert_eq!(app.theme_name, "catppuccin-mocha");
+
+        app.dispatch(Command::PickerPushChar('z'));
+        app.dispatch(Command::PickerPushChar('z'));
+        assert_eq!(app.picker().unwrap().filtered().len(), 0);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // Backspace restores live preview of matching theme
+        app.dispatch(Command::PickerBackspace);
+        app.dispatch(Command::PickerBackspace);
+        assert_eq!(app.theme_name, "catppuccin-mocha");
+
+        // Esc cancels and restores original theme
+        app.dispatch(Command::ClosePicker);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.theme_picker_original, None);
+        assert_eq!(app.theme_name, "gruvbox");
+
+        // Re-open via :colo, select catppuccin-latte, press Enter to commit
+        app.dispatch(Command::ExecuteExCommand("colo".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        for c in "latte".chars() {
+            app.dispatch(Command::PickerPushChar(c));
+        }
+        assert_eq!(app.theme_name, "catppuccin-latte");
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.theme_picker_original, None);
+        assert_eq!(app.theme_name, "catppuccin-latte");
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Theme: catppuccin-latte");
+    }
+
+    #[test]
+    fn test_picker_persist_horizontal_split_on_non_theme_picker() {
+        let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        assert_eq!(app.pane_count(), 1);
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        assert_eq!(app.mode, Mode::Picker);
+        app.dispatch(Command::PickerPersist);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.pane_count(), 2);
+        assert!(matches!(
+            app.layout,
+            SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_concise_write_and_wq_status_messages() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_test_concise_write_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let full_path = dir.join("nested_sample.rs");
+
+        let mut app = AppState::new(
+            Buffer::from_text("fn main() {}\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::SaveFile {
+            path: Some(full_path.clone()),
+        });
+        let w_msg = &app.message.as_ref().expect("write message").text;
+        assert!(
+            w_msg.starts_with("\"nested_sample.rs\" "),
+            "expected concise filename, got: {w_msg}"
+        );
+        assert!(w_msg.ends_with(" written"), "got: {w_msg}");
+        assert!(
+            !w_msg.contains(&dir.display().to_string()),
+            "message should not repeat full directory path: {w_msg}"
+        );
+
+        // :wq also uses concise filename
+        let outcome = app.dispatch(Command::SaveAndQuit {
+            path: Some(full_path.clone()),
+        });
+        assert_eq!(outcome, DispatchOutcome::Quit);
+        let wq_msg = &app.message.as_ref().expect("wq message").text;
+        assert!(
+            wq_msg.starts_with("\"nested_sample.rs\" "),
+            "expected concise filename, got: {wq_msg}"
+        );
+        assert!(wq_msg.ends_with(" written"), "got: {wq_msg}");
+        assert!(
+            !wq_msg.contains(&dir.display().to_string()),
+            "message should not repeat full directory path: {wq_msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tabline_config_apply_and_ex_commands() {
+        let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        assert!(!app.tabline);
+
+        // :set tabline enables tabline
+        app.dispatch(Command::ExecuteExCommand("set tabline".to_string()));
+        assert!(app.tabline);
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Tabline: on");
+
+        // :set notabline disables tabline
+        app.dispatch(Command::ExecuteExCommand("set notabline".to_string()));
+        assert!(!app.tabline);
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Tabline: off");
+
+        // :set tabline! toggles on then off
+        app.dispatch(Command::ExecuteExCommand("set tabline!".to_string()));
+        assert!(app.tabline);
+        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: on");
+        app.dispatch(Command::ExecuteExCommand("set tl!".to_string()));
+        assert!(!app.tabline);
+        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: off");
+
+        // :set tl / :set notl aliases
+        app.dispatch(Command::ExecuteExCommand("set tl".to_string()));
+        assert!(app.tabline);
+        app.dispatch(Command::ExecuteExCommand("set notl".to_string()));
+        assert!(!app.tabline);
+
+        // Config::tabline = true initializes AppState and apply_config updates it
+        let cfg_on = Config {
+            tabline: true,
+            ..Config::default()
+        };
+        let mut app_on = AppState::new(Buffer::empty(), &cfg_on);
+        assert!(app_on.tabline);
+
+        let cfg_off = Config {
+            tabline: false,
+            ..Config::default()
+        };
+        app_on.apply_config(&cfg_off);
+        assert!(!app_on.tabline);
     }
 }

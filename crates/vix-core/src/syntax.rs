@@ -13,23 +13,73 @@ pub enum LanguageId {
     Markdown,
     Yaml,
     Toml,
+    Bash,
+    C,
+    Python,
 }
 
 impl LanguageId {
     pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?.to_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "go" => Some(Self::Go),
-            "json" => Some(Self::Json),
-            "md" | "markdown" => Some(Self::Markdown),
-            "yml" | "yaml" => Some(Self::Yaml),
-            "toml" => Some(Self::Toml),
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lang = match ext.to_lowercase().as_str() {
+                "rs" => Some(Self::Rust),
+                "ts" | "mts" | "cts" => Some(Self::TypeScript),
+                "tsx" => Some(Self::Tsx),
+                "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
+                "go" => Some(Self::Go),
+                "json" => Some(Self::Json),
+                "md" | "markdown" => Some(Self::Markdown),
+                "yml" | "yaml" => Some(Self::Yaml),
+                "toml" => Some(Self::Toml),
+                "sh" | "bash" | "zsh" | "ksh" => Some(Self::Bash),
+                "c" | "h" => Some(Self::C),
+                "py" | "pyi" | "pyw" => Some(Self::Python),
+                _ => None,
+            };
+            if lang.is_some() {
+                return lang;
+            }
+        }
+
+        let file_name = path.file_name()?.to_str()?.to_lowercase();
+        match file_name.as_str() {
+            ".bashrc" | ".bash_profile" | ".bash_logout" | ".zshrc" | ".zshenv" | ".zprofile"
+            | ".profile" | "bashrc" | "zshrc" => Some(Self::Bash),
             _ => None,
         }
+    }
+
+    pub fn from_shebang(first_line: &str) -> Option<Self> {
+        let rest = first_line.strip_prefix("#!")?.trim();
+        let mut parts = rest.split_whitespace();
+        let first = parts.next()?;
+        let base = first.rsplit('/').next()?;
+
+        let interp = if base == "env" {
+            parts.find(|tok| !tok.starts_with('-') && !tok.contains('='))?
+        } else {
+            base
+        };
+
+        let interp_base = interp.rsplit('/').next()?.to_lowercase();
+        match interp_base.as_str() {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => Some(Self::Bash),
+            s if s == "python"
+                || s.strip_prefix("python").is_some_and(|suffix| {
+                    suffix.starts_with(|c: char| c.is_ascii_digit())
+                        && !suffix.ends_with('.')
+                        && suffix.chars().all(|c| c.is_ascii_digit() || c == '.')
+                }) =>
+            {
+                Some(Self::Python)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn from_path_and_first_line(path: Option<&Path>, first_line: Option<&str>) -> Option<Self> {
+        path.and_then(Self::from_path)
+            .or_else(|| first_line.and_then(Self::from_shebang))
     }
 }
 
@@ -116,10 +166,10 @@ fn capture_name_to_syntax_kind(name: &str) -> Option<SyntaxKind> {
     if name.starts_with("constant") || name.starts_with("boolean") {
         return Some(SyntaxKind::Constant);
     }
-    if name.starts_with("punctuation") {
+    if name.starts_with("punctuation") || name == "delimiter" {
         return Some(SyntaxKind::Punctuation);
     }
-    if name.starts_with("label") {
+    if name.starts_with("label") || name.starts_with("preproc") || name == "include" {
         return Some(SyntaxKind::Keyword);
     }
     if name == "text.title" || name.starts_with("markup.heading") {
@@ -300,6 +350,42 @@ fn compiled_toml() -> &'static CompiledLanguage {
 }
 
 #[cfg(feature = "syntax")]
+fn compiled_bash() -> &'static CompiledLanguage {
+    static CELL: OnceLock<CompiledLanguage> = OnceLock::new();
+    CELL.get_or_init(|| {
+        CompiledLanguage::new(
+            tree_sitter_bash::LANGUAGE.into(),
+            tree_sitter_bash::HIGHLIGHT_QUERY,
+        )
+        .unwrap()
+    })
+}
+
+#[cfg(feature = "syntax")]
+fn compiled_c() -> &'static CompiledLanguage {
+    static CELL: OnceLock<CompiledLanguage> = OnceLock::new();
+    CELL.get_or_init(|| {
+        CompiledLanguage::new(
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+        )
+        .unwrap()
+    })
+}
+
+#[cfg(feature = "syntax")]
+fn compiled_python() -> &'static CompiledLanguage {
+    static CELL: OnceLock<CompiledLanguage> = OnceLock::new();
+    CELL.get_or_init(|| {
+        CompiledLanguage::new(
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+        )
+        .unwrap()
+    })
+}
+
+#[cfg(feature = "syntax")]
 impl LanguageId {
     fn compiled(&self) -> &'static CompiledLanguage {
         match self {
@@ -312,6 +398,9 @@ impl LanguageId {
             Self::Markdown => compiled_md(),
             Self::Yaml => compiled_yaml(),
             Self::Toml => compiled_toml(),
+            Self::Bash => compiled_bash(),
+            Self::C => compiled_c(),
+            Self::Python => compiled_python(),
         }
     }
 }
@@ -819,5 +908,375 @@ mod tests {
         assert_eq!(yaml_cols[3], None); // ' '
         assert_eq!(yaml_cols[4], Some(SyntaxKind::String)); // '"'
         assert_eq!(yaml_cols[5], Some(SyntaxKind::String)); // 'ヴ'
+    }
+
+    #[test]
+    fn test_language_id_bash_c_python_from_path() {
+        // Bash extensions
+        assert_eq!(
+            LanguageId::from_path(Path::new("deploy.sh")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("DEPLOY.SH")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("script.bash")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("SCRIPT.BASH")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("prompt.zsh")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("PROMPT.ZSH")),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("old.ksh")),
+            Some(LanguageId::Bash)
+        );
+
+        // Bash dotfiles & shell rc names
+        for name in [
+            ".bashrc",
+            ".BASHRC",
+            "/home/user/.bashrc",
+            ".bash_profile",
+            ".bash_logout",
+            ".zshrc",
+            ".ZSHRC",
+            ".zshenv",
+            ".zprofile",
+            ".profile",
+            "bashrc",
+            "zshrc",
+        ] {
+            assert_eq!(
+                LanguageId::from_path(Path::new(name)),
+                Some(LanguageId::Bash),
+                "expected Bash for {name}"
+            );
+        }
+
+        // C extensions
+        assert_eq!(
+            LanguageId::from_path(Path::new("main.c")),
+            Some(LanguageId::C)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("MAIN.C")),
+            Some(LanguageId::C)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("types.h")),
+            Some(LanguageId::C)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("TYPES.H")),
+            Some(LanguageId::C)
+        );
+
+        // Python extensions
+        assert_eq!(
+            LanguageId::from_path(Path::new("app.py")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("APP.PY")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("stubs.pyi")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("STUBS.PYI")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("gui.pyw")),
+            Some(LanguageId::Python)
+        );
+    }
+
+    #[test]
+    fn test_language_id_from_shebang_and_precedence() {
+        // Bash shebangs
+        for line in [
+            "#!/bin/sh",
+            "#!/bin/bash",
+            "#!/bin/bash -euo pipefail",
+            "#!/bin/zsh",
+            "#!/bin/dash",
+            "#!/bin/ksh",
+            "#! /bin/sh",
+            "#!/usr/bin/env sh",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env zsh",
+            "#!/usr/bin/env -S bash",
+            "#!/usr/bin/env -S bash -e",
+            "#!/usr/bin/env -S FOO=1 bash",
+        ] {
+            assert_eq!(
+                LanguageId::from_shebang(line),
+                Some(LanguageId::Bash),
+                "expected Bash for shebang: {line}"
+            );
+        }
+
+        // Python shebangs
+        for line in [
+            "#!/usr/bin/python",
+            "#!/usr/bin/python3",
+            "#!/usr/bin/python3.11",
+            "#!/usr/local/bin/python3.12 -u",
+            "#!/usr/bin/env python",
+            "#!/usr/bin/env python3",
+            "#!/usr/bin/env python3.11",
+            "#!/usr/bin/env -S python3",
+            "#!/usr/bin/env -S FOO=1 python3.11 -u",
+        ] {
+            assert_eq!(
+                LanguageId::from_shebang(line),
+                Some(LanguageId::Python),
+                "expected Python for shebang: {line}"
+            );
+        }
+
+        // Non-shebang or unsupported interpreters
+        for line in [
+            "",
+            "# just a comment",
+            "echo hello",
+            "#!",
+            "#!   ",
+            "#!/usr/bin/env",
+            "#!/usr/bin/env -S",
+            "#!/usr/bin/perl",
+            "#!/usr/bin/env ruby",
+            "#!/usr/bin/pythonic",
+            "#!/usr/bin/python3.",
+        ] {
+            assert_eq!(
+                LanguageId::from_shebang(line),
+                None,
+                "expected None for line: {line}"
+            );
+        }
+
+        // from_path_and_first_line: fallback to shebang for extensionless or unsaved buffers
+        assert_eq!(
+            LanguageId::from_path_and_first_line(
+                Some(Path::new("deploy")),
+                Some("#!/usr/bin/env bash"),
+            ),
+            Some(LanguageId::Bash)
+        );
+        assert_eq!(
+            LanguageId::from_path_and_first_line(None, Some("#!/usr/bin/env python3")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path_and_first_line(Some(Path::new("README")), Some("plain text")),
+            None
+        );
+
+        // Extension takes precedence over shebang
+        assert_eq!(
+            LanguageId::from_path_and_first_line(Some(Path::new("script.py")), Some("#!/bin/bash"),),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(
+            LanguageId::from_path_and_first_line(
+                Some(Path::new("main.rs")),
+                Some("#!/usr/bin/env python3"),
+            ),
+            Some(LanguageId::Rust)
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_bash() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let src = "#!/usr/bin/env bash\n\
+                   # greet user\n\
+                   function greet() {\n\
+                     if [ -n \"$1\" ]; then\n\
+                       echo \"hello\" 2>&1\n\
+                     fi\n\
+                   }\n\
+                   echo \"界🚀\" # テスト";
+        let buffer = Buffer::from_text(src, None);
+        let mut state = SyntaxState::new(LanguageId::Bash);
+        state.ensure_parsed(&buffer);
+
+        // Line 0 & 1: shebang and comment
+        assert!(
+            state
+                .line_syntax_cols(&buffer, 0)
+                .contains(&Some(SyntaxKind::Comment))
+        );
+        assert!(
+            state
+                .line_syntax_cols(&buffer, 1)
+                .contains(&Some(SyntaxKind::Comment))
+        );
+
+        // Line 2: function greet() {
+        let cols2 = state.line_syntax_cols(&buffer, 2);
+        assert!(cols2.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols2.contains(&Some(SyntaxKind::Function)));
+
+        // Line 3: if [ -n "$1" ]; then
+        let cols3 = state.line_syntax_cols(&buffer, 3);
+        assert!(cols3.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols3.contains(&Some(SyntaxKind::String)));
+
+        // Line 4: echo "hello" 2>&1
+        let cols4 = state.line_syntax_cols(&buffer, 4);
+        assert!(cols4.contains(&Some(SyntaxKind::Function)));
+        assert!(cols4.contains(&Some(SyntaxKind::String)));
+        assert!(cols4.contains(&Some(SyntaxKind::Number)));
+
+        // Line 7: Unicode grapheme safety
+        let unicode_line = "echo \"界🚀\" # テスト";
+        let cols7 = state.line_syntax_cols(&buffer, 7);
+        assert_eq!(cols7.len(), unicode_line.graphemes(true).count());
+        assert!(cols7.contains(&Some(SyntaxKind::Function)));
+        assert!(cols7.contains(&Some(SyntaxKind::String)));
+        assert!(cols7.contains(&Some(SyntaxKind::Comment)));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_c() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let src = "#include <stdio.h>\n\
+                   // entry point\n\
+                   int main(void) {\n\
+                     const char *msg = \"hello\";\n\
+                     int count = 42;\n\
+                     printf(\"%s %d\\n\", msg, count);\n\
+                     return 0;\n\
+                   }\n\
+                   const char *u = \"界🚀\"; // テスト";
+        let buffer = Buffer::from_text(src, None);
+        let mut state = SyntaxState::new(LanguageId::C);
+        state.ensure_parsed(&buffer);
+
+        // Line 0: #include <stdio.h>
+        let cols0 = state.line_syntax_cols(&buffer, 0);
+        assert!(cols0.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols0.contains(&Some(SyntaxKind::String)));
+
+        // Line 1: // entry point
+        assert!(
+            state
+                .line_syntax_cols(&buffer, 1)
+                .contains(&Some(SyntaxKind::Comment))
+        );
+
+        // Line 2: int main(void) {
+        let cols2 = state.line_syntax_cols(&buffer, 2);
+        assert!(cols2.contains(&Some(SyntaxKind::Type)));
+        assert!(cols2.contains(&Some(SyntaxKind::Function)));
+
+        // Line 3: const char *msg = "hello";
+        let cols3 = state.line_syntax_cols(&buffer, 3);
+        assert!(cols3.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols3.contains(&Some(SyntaxKind::Type)));
+        assert!(cols3.contains(&Some(SyntaxKind::String)));
+        assert!(cols3.contains(&Some(SyntaxKind::Punctuation)));
+
+        // Line 4: int count = 42;
+        let cols4 = state.line_syntax_cols(&buffer, 4);
+        assert!(cols4.contains(&Some(SyntaxKind::Number)));
+
+        // Line 5: printf(...)
+        let cols5 = state.line_syntax_cols(&buffer, 5);
+        assert!(cols5.contains(&Some(SyntaxKind::Function)));
+        assert!(cols5.contains(&Some(SyntaxKind::String)));
+
+        // Line 6: return 0;
+        let cols6 = state.line_syntax_cols(&buffer, 6);
+        assert!(cols6.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols6.contains(&Some(SyntaxKind::Number)));
+
+        // Line 8: Unicode grapheme safety
+        let unicode_line = "const char *u = \"界🚀\"; // テスト";
+        let cols8 = state.line_syntax_cols(&buffer, 8);
+        assert_eq!(cols8.len(), unicode_line.graphemes(true).count());
+        assert!(cols8.contains(&Some(SyntaxKind::String)));
+        assert!(cols8.contains(&Some(SyntaxKind::Comment)));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_python() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let src = "#!/usr/bin/env python3\n\
+                   # compute greeting\n\
+                   def greet(name: str) -> str:\n\
+                       count = 42\n\
+                       ok = True\n\
+                       print(\"hello\", count)\n\
+                       return \"world\"\n\
+                   msg = \"界🚀\"  # テスト";
+        let buffer = Buffer::from_text(src, None);
+        let mut state = SyntaxState::new(LanguageId::Python);
+        state.ensure_parsed(&buffer);
+
+        // Line 0 & 1: shebang & comment
+        assert!(
+            state
+                .line_syntax_cols(&buffer, 0)
+                .contains(&Some(SyntaxKind::Comment))
+        );
+        assert!(
+            state
+                .line_syntax_cols(&buffer, 1)
+                .contains(&Some(SyntaxKind::Comment))
+        );
+
+        // Line 2: def greet(name: str) -> str:
+        let cols2 = state.line_syntax_cols(&buffer, 2);
+        assert!(cols2.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols2.contains(&Some(SyntaxKind::Function)));
+        assert!(cols2.contains(&Some(SyntaxKind::Type)));
+
+        // Line 3: count = 42
+        let cols3 = state.line_syntax_cols(&buffer, 3);
+        assert!(cols3.contains(&Some(SyntaxKind::Number)));
+
+        // Line 4: ok = True
+        let cols4 = state.line_syntax_cols(&buffer, 4);
+        assert!(cols4.contains(&Some(SyntaxKind::Constant)));
+
+        // Line 5: print("hello", count)
+        let cols5 = state.line_syntax_cols(&buffer, 5);
+        assert!(cols5.contains(&Some(SyntaxKind::Function)));
+        assert!(cols5.contains(&Some(SyntaxKind::String)));
+
+        // Line 6: return "world"
+        let cols6 = state.line_syntax_cols(&buffer, 6);
+        assert!(cols6.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols6.contains(&Some(SyntaxKind::String)));
+
+        // Line 7: Unicode grapheme safety
+        let unicode_line = "msg = \"界🚀\"  # テスト";
+        let cols7 = state.line_syntax_cols(&buffer, 7);
+        assert_eq!(cols7.len(), unicode_line.graphemes(true).count());
+        assert!(cols7.contains(&Some(SyntaxKind::String)));
+        assert!(cols7.contains(&Some(SyntaxKind::Comment)));
     }
 }

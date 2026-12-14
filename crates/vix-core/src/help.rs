@@ -31,7 +31,10 @@ Welcome to Vix!
 
 *modes* *colorscheme* *theme*
 Modes & Color Themes:
-  :colorscheme <name> (or :colo <name>)
+  :theme / :colorscheme / :colo          Open interactive theme picker (live preview)
+    Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel
+  :theme <name> / :colorscheme <name> / :colo <name>
+    Apply theme directly (supports Tab completion)
   Built-in themes: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox
 
 *motions*
@@ -82,35 +85,46 @@ File Explorer:
     q                   Close explorer sidebar
 
 *picker*
-<leader>ff, <leader>fb, Enter, Ctrl+v, Ctrl+s/Ctrl+x, Up/Down/Ctrl+p/Ctrl+n, Esc
+Fuzzy Picker:
+  <leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes)
+  Navigation: Up/Down/Ctrl+p/Ctrl+n, Esc (cancel)
+  Files/Buffers: Enter (open), Ctrl+v (vertical split), Ctrl+s / Ctrl+x (horizontal split)
+  Themes: Enter (apply), Ctrl+s (save to ~/.vixrc), Esc (revert & close)
 
 *options* *wrap* *rnu* *relativenumber* *config* *vixrc*
 Options:
   :set wrap, :set nowrap, :set wrap!   Toggle soft line wrapping
   :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
+  :set tabline (:set tl), :set notabline (:set notl), :set tabline! (:set tl!)
+                                       Toggle top buffer tabline (default: off)
   :source [file] (or :so [file], :reload) Reload ~/.vixrc configuration
   Configuration (~/.vixrc):
     leader = " "
     relative_number = true
     wrap = true
+    tabline = false
     theme = "default"
     syntax = true
+    icons = "nerd"
     log_path = "..."
 
 *commands*
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer)
-  :colorscheme (:colo), :source (:so), :reload
+  :theme (:colorscheme, :colo) [name], :source (:so), :reload
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
+  :set tabline|notabline|tabline! (or tl|notl|tl!)
   :syntax on|off|toggle, :set syntax|nosyntax
+  Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo)
 
 *perf* *telemetry*
 :perf (performance stats), --log <path> / VIX_LOG=<path> (Flight Recorder), >2s Hang Watchdog
 
 *syntax*
-Tree-sitter syntax highlighting is supported for 8 built-in languages:
-Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, Markdown, YAML, and TOML.
+Tree-sitter syntax highlighting is supported for 11 built-in languages:
+Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, Markdown, YAML,
+TOML, Bash/Shell (including shebangs & shell dotfiles), C, and Python (including shebangs).
 
 Commands:
   :syntax on        Enable syntax highlighting
@@ -121,7 +135,7 @@ Commands:
   :set nosyntax     Alias for :syntax off
 
 Configuration (~/.vixrc):
-  syntax = true     (default: false)
+  syntax = true     (default: true)
   log_path = "..."  Set a custom path for the debug log file (e.g. "~/.vix.log")
 
 ==============================================================================
@@ -208,6 +222,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "ff" | "fb" | "fuzzy" => "picker",
         "colo" => "colorscheme",
         "nowrap" => "wrap",
+        "tabline" | "tl" | "notabline" | "notl" => "options",
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
         "diff" | "g" | "review" => "git",

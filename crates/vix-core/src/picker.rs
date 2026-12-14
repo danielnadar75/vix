@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub enum PickerKind {
     Files,
     Buffers,
+    Themes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

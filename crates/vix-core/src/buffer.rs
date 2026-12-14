@@ -443,15 +443,14 @@ impl Buffer {
 
     pub fn line_first_non_blank_col(&self, line_idx: usize) -> usize {
         let line_str = self.line_str(line_idx);
-        let mut col = 0;
-        for g in line_str.graphemes(true) {
-            if g.chars().all(|c| c.is_whitespace() && c != '\n') {
-                col += Self::grapheme_display_width(g);
-            } else {
-                break;
+        let mut count = 0;
+        for (idx, g) in line_str.graphemes(true).enumerate() {
+            count = idx + 1;
+            if !g.chars().all(|c| c.is_whitespace() && c != '\n') {
+                return idx;
             }
         }
-        col
+        count.saturating_sub(1)
     }
 
     pub fn len_chars(&self) -> usize {
@@ -722,6 +721,10 @@ mod tests {
         assert_eq!(buf.grapheme_char_range(0, 3), None); // Out of grapheme bounds on that line
 
         assert_eq!(buf.line_first_non_blank_col(1), 2);
+        let tab_buf = Buffer::from_text("\t\tfoo\n    \n\n", None);
+        assert_eq!(tab_buf.line_first_non_blank_col(0), 2);
+        assert_eq!(tab_buf.line_first_non_blank_col(1), 3);
+        assert_eq!(tab_buf.line_first_non_blank_col(2), 0);
 
         buf.insert_chars(2, "X");
         assert_eq!(buf.line_str(0), "a界X👍");

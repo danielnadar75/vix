@@ -152,23 +152,52 @@ impl PromptState {
     }
 }
 
+const SET_OPTIONS: &[&str] = &[
+    "rnu",
+    "nornu",
+    "rnu!",
+    "relativenumber",
+    "norelativenumber",
+    "syntax",
+    "nosyntax",
+    "syntax!",
+    "wrap",
+    "nowrap",
+    "wrap!",
+    "tabline",
+    "notabline",
+    "tabline!",
+];
+
+fn complete_from_list(input: &str, candidates: &[&str]) -> Vec<String> {
+    let (cmd, _rest) = input.split_once(' ').unwrap();
+    let spaces: String = input[cmd.len()..]
+        .chars()
+        .take_while(|c| *c == ' ')
+        .collect();
+    let cmd_prefix = format!("{}{}", cmd, spaces);
+    let arg_prefix = input[cmd_prefix.len()..].to_lowercase();
+
+    candidates
+        .iter()
+        .filter(|item| item.starts_with(&arg_prefix))
+        .map(|item| format!("{}{}", cmd_prefix, item))
+        .collect()
+}
+
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     let lower_input = input.to_lowercase();
     if lower_input.starts_with("h ") || lower_input.starts_with("help ") {
-        let (cmd, _rest) = input.split_once(' ').unwrap();
-        let spaces = input[cmd.len()..]
-            .chars()
-            .take_while(|c| *c == ' ')
-            .collect::<String>();
-        let cmd_prefix = format!("{}{}", cmd, spaces);
-        let topic_prefix = input[cmd_prefix.len()..].to_lowercase();
-
-        let matches: Vec<String> = crate::help::HELP_TOPICS
-            .iter()
-            .filter(|t| t.starts_with(&topic_prefix))
-            .map(|t| format!("{}{}", cmd_prefix, t))
-            .collect();
-        return Some(matches);
+        return Some(complete_from_list(input, crate::help::HELP_TOPICS));
+    }
+    if lower_input.starts_with("theme ")
+        || lower_input.starts_with("colo ")
+        || lower_input.starts_with("colorscheme ")
+    {
+        return Some(complete_from_list(input, crate::config::VALID_THEMES));
+    }
+    if lower_input.starts_with("set ") {
+        return Some(complete_from_list(input, SET_OPTIONS));
     }
     complete_ex_path(input)
 }
@@ -347,6 +376,54 @@ mod tests {
 
         let c = complete_ex_command("help   o").unwrap();
         assert_eq!(c, vec!["help   options"]);
+    }
+
+    #[test]
+    fn test_complete_ex_command_theme_and_set() {
+        let all_themes = complete_ex_command("theme ").unwrap();
+        assert_eq!(all_themes.len(), crate::config::VALID_THEMES.len());
+        assert!(all_themes.contains(&"theme gruvbox".to_string()));
+        assert!(all_themes.contains(&"theme tokyo-night".to_string()));
+
+        assert_eq!(
+            complete_ex_command("theme cat").unwrap(),
+            vec!["theme catppuccin-mocha", "theme catppuccin-latte"]
+        );
+        assert_eq!(
+            complete_ex_command("colo  g").unwrap(),
+            vec!["colo  gruvbox"]
+        );
+        assert_eq!(
+            complete_ex_command("ColorScheme T").unwrap(),
+            vec!["ColorScheme tokyo-night"]
+        );
+
+        assert_eq!(
+            complete_ex_command("set rn").unwrap(),
+            vec!["set rnu", "set rnu!"]
+        );
+        assert_eq!(
+            complete_ex_command("SET   w").unwrap(),
+            vec!["SET   wrap", "SET   wrap!"]
+        );
+        assert_eq!(
+            complete_ex_command("set tab").unwrap(),
+            vec!["set tabline", "set tabline!"]
+        );
+        assert_eq!(
+            complete_ex_command("set syn").unwrap(),
+            vec!["set syntax", "set syntax!"]
+        );
+        assert_eq!(
+            complete_ex_command("set no").unwrap(),
+            vec![
+                "set nornu",
+                "set norelativenumber",
+                "set nosyntax",
+                "set nowrap",
+                "set notabline"
+            ]
+        );
     }
 
     #[test]

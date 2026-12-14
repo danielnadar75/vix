@@ -20,8 +20,9 @@ cargo install --git https://github.com/danielnadar75/vix.git --no-default-featur
 **In-Place Self-Update (Zero Dependencies)**
 ```bash
 vix --update          # Update to latest GitHub release
-vix --update 0.2.0    # Or update to a specific version
+vix --update 0.2.4    # Or update to a specific version
 ```
+`vix --update` prints step-by-step progress to `stderr`, enforces explicit `curl` connection/transfer timeouts, and verifies the tarball's SHA-256 digest via `sha256sum` or `shasum -a 256` before atomically replacing the binary.
 
 ### Build from Source & Install Man Page
 
@@ -58,11 +59,14 @@ relative_number = true
 # Toggle soft line wrapping (default is true)
 wrap = true
 
+# Show top buffer tabline (default is false; toggle with :set tabline)
+tabline = true
+
 # Set color theme (default is "default")
 # Available: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
 theme = "default"
 
-# Enable Tree-sitter syntax highlighting (default is false)
+# Enable Tree-sitter syntax highlighting (default is true)
 syntax = true
 
 # Set icons style for file explorer (default is "nerd")
@@ -123,7 +127,7 @@ The workspace is organized into three decoupled crates:
 | **Visual / V-Line / V-Block** | Blue status, blue selection bounds |
 | **Command / Search** | Amber status, bar cursor |
 
-`vix` supports 5 built-in color themes: `default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Switch themes at runtime with `:colorscheme <name>` or `:colo <name>`, or configure `theme = "<name>"` in `~/.vixrc`.
+`vix` supports 5 built-in color themes: `default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Run `:theme` (or `:colo` / `:colorscheme`) without arguments to open the interactive **Theme Picker** with live preview (`Enter` to apply, `Ctrl+s` to save to `~/.vixrc`, `Esc` to revert), pass a name directly with `Tab` completion (`:theme <name>` / `:colo <name>` / `:colorscheme <name>`), or configure `theme = "<name>"` in `~/.vixrc`.
 
 ### Motions
 | Category | Keys |
@@ -141,7 +145,7 @@ The workspace is organized into three decoupled crates:
 | **Lists & Marks** | `Ctrl+o` / `Ctrl+i` (jump list), `m<a-z>` / `'<a-z>` / `` `<a-z> `` (marks) |
 
 ### Syntax Highlighting
-Tree-sitter based syntax highlighting is supported for 8 built-in languages:
+Tree-sitter based syntax highlighting is supported for 11 built-in languages:
 - Rust
 - TypeScript / TSX
 - JavaScript / JSX
@@ -150,6 +154,9 @@ Tree-sitter based syntax highlighting is supported for 8 built-in languages:
 - Markdown
 - YAML
 - TOML
+- Bash / Shell (`.sh`, `.bash`, `.zsh`, `.ksh`, shell dotfiles, and `#!/...` shebang detection)
+- C (`.c`, `.h`)
+- Python (`.py`, `.pyi`, `.pyw`, and `#!/...python*` shebang detection)
 
 Toggle at runtime with `:syntax toggle` or `:set syntax`.
 
@@ -221,7 +228,8 @@ Format: `[count][register][operator][motion|text-object]`
 | `:<line>` | Jump to line |
 | `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
-| `:colorscheme <name>` | Change color theme (`:colo` alias) |
+| `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; opt-in buffer tabline) |
+| `:theme [name]` | Open interactive live-preview theme picker (no args) or apply `<name>` with `Tab` completion (`:colorscheme`, `:colo` aliases) |
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
@@ -230,7 +238,7 @@ Format: `[count][register][operator][motion|text-object]`
 | `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
-| **Autocomplete** | `Tab` / `Shift+Tab` file path autocomplete for `:e` / `:w` / `:wq` |
+| **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), and theme names (`:theme` / `:colorscheme` / `:colo`) |
 
 ### Workspace, Multi-Buffer & Split Panes
 | Command/Key | Action |
@@ -248,15 +256,17 @@ Format: `[count][register][operator][motion|text-object]`
 | `Ctrl+w` + `v`/`s`/`q`/`c`/`o` | Manage splits (or `<leader>q`, `:only`) |
 
 ### Fuzzy Picker
-| Key | Action |
+| Key / Command | Action |
 |---|---|
 | `<leader>ff` | Fuzzy find files in project |
 | `<leader>fb` | Fuzzy find active buffers |
-| `Enter` | Open in current pane |
-| `Ctrl+v` | Open in vertical split |
-| `Ctrl+s` / `Ctrl+x` | Open in horizontal split |
+| `:theme` / `:colo` | Interactive theme picker with live preview |
+| `Enter` | Open in current pane (Files/Buffers) or apply theme (Themes) |
+| `Ctrl+v` | Open in vertical split (Files/Buffers) |
+| `Ctrl+s` | Open in horizontal split (Files/Buffers); save chosen theme to `~/.vixrc` (`:theme`/`:colo` picker) |
+| `Ctrl+x` | Open in horizontal split (Files/Buffers) |
 | `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate results |
-| `Esc` | Close picker |
+| `Esc` | Close picker (reverts live preview in Themes picker) |
 
 
 ### Git Paired Workbench & Inline Diff Review
