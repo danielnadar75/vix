@@ -3,6 +3,10 @@ name = "vix-tui"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["syntax"]
+syntax = ["vix-core/syntax"]
+
 [dependencies]
 vix-core = { path = "../vix-core" }
 ratatui.workspace = true

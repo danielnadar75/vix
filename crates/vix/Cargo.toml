@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["syntax"]
+syntax = ["vix-core/syntax", "vix-tui/syntax"]
+
 [dependencies]
 vix-core = { path = "../vix-core" }
 vix-tui = { path = "../vix-tui" }
