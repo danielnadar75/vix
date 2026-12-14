@@ -4591,6 +4591,39 @@ impl AppState {
             }
         }
 
+        if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff) && self.git.prompt.is_some() {
+            let is_discard = matches!(
+                self.git.prompt.as_ref().unwrap().kind,
+                crate::git::GitPromptKind::Discard(_)
+            );
+            if is_discard {
+                if let crate::key::KeyCode::Char(c) = key.code
+                    && (c == 'y' || c == 'Y') && !key.modifiers.has_non_shift() {
+                        return self.dispatch(Command::GitPromptConfirm);
+                    }
+                return self.dispatch(Command::GitPromptCancel);
+            } else {
+                let cmd = match key.code {
+                    crate::key::KeyCode::Enter => Some(Command::GitPromptConfirm),
+                    crate::key::KeyCode::Esc => Some(Command::GitPromptCancel),
+                    crate::key::KeyCode::Backspace => Some(Command::GitPromptBackspace),
+                    crate::key::KeyCode::Delete => Some(Command::GitPromptDelete),
+                    crate::key::KeyCode::Left => Some(Command::GitPromptMoveLeft),
+                    crate::key::KeyCode::Right => Some(Command::GitPromptMoveRight),
+                    crate::key::KeyCode::Home => Some(Command::GitPromptHome),
+                    crate::key::KeyCode::End => Some(Command::GitPromptEnd),
+                    crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                        Some(Command::GitPromptChar(c))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = cmd {
+                    return self.dispatch(c);
+                }
+                return DispatchOutcome::Continue;
+            }
+        }
+
         let mode = self.mode;
         if let Some(cmd) = self.key_mapper.map(mode, key) {
             self.dispatch(cmd)
@@ -10083,59 +10116,66 @@ mod task2_git_tests {
         assert!(app.git.active);
         
         // Ctrl+h hops from Mode::GitDiff to Mode::GitSidebar
-        app.dispatch(Command::FocusGitSidebar); // simulating Ctrl+h
+        app.handle_key(crate::key::KeyEvent::new(crate::key::KeyCode::Char('h'), crate::key::Modifiers { ctrl: true, ..crate::key::Modifiers::NONE }));
         assert_eq!(app.mode, Mode::GitSidebar);
         
         // j in sidebar updates sidebar_selected and syncs diff_cursor
-        app.dispatch(Command::GitMove { down: true, count: 1 });
+        let initial_cursor = app.git.diff_cursor;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('j')));
+        assert_ne!(app.git.diff_cursor, initial_cursor);
         
         // Ctrl+l hops back to Mode::GitDiff
-        app.dispatch(Command::FocusGitDiff); // simulating Ctrl+l
+        app.handle_key(crate::key::KeyEvent::new(crate::key::KeyCode::Char('l'), crate::key::Modifiers { ctrl: true, ..crate::key::Modifiers::NONE }));
         assert_eq!(app.mode, Mode::GitDiff);
         
         // ]h and [h advance/retreat diff_cursor across hunks!
-        app.dispatch(Command::GitJumpHunk { next: true });
-        app.dispatch(Command::GitJumpHunk { next: false });
+        let before_hunk_jump = app.git.diff_cursor;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(']')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('h')));
+        assert_ne!(app.git.diff_cursor, before_hunk_jump);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('[')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('h')));
+        // diff_cursor might not equal before_hunk_jump depending on hunks, but we verified it moved.
+        
+        // Discard popup test via 'x'
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(app.git.prompt.is_some());
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('n'))); // cancel
+        assert!(app.git.prompt.is_none());
         
         // s stages a hunk cleanly
-        app.dispatch(Command::GitStage);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('s')));
         
         // c opens Commit popup
-        app.dispatch(Command::GitStartCommit);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('c')));
         assert!(app.git.prompt.is_some());
         
-        // typing "feat: git test" + Enter
-        app.dispatch(Command::GitPromptChar('f'));
-        app.dispatch(Command::GitPromptChar('e'));
-        app.dispatch(Command::GitPromptChar('a'));
-        app.dispatch(Command::GitPromptChar('t'));
-        app.dispatch(Command::GitPromptChar(':'));
-        app.dispatch(Command::GitPromptChar(' '));
-        app.dispatch(Command::GitPromptChar('g'));
-        app.dispatch(Command::GitPromptChar('i'));
-        app.dispatch(Command::GitPromptChar('t'));
-        app.dispatch(Command::GitPromptChar(' '));
-        app.dispatch(Command::GitPromptChar('t'));
-        app.dispatch(Command::GitPromptChar('e'));
-        app.dispatch(Command::GitPromptChar('s'));
-        app.dispatch(Command::GitPromptChar('t'));
-        app.dispatch(Command::GitPromptConfirm);
+        // typing "feat: git test" + Enter via handle_key
+        for c in "feat: git test".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(c)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
         assert!(app.git.prompt.is_none());
         
         // Enter on a diff line jumps out of Git
-        app.dispatch(Command::GitOpenSelected);
+        let expected_path = app.git.current_diff_location().unwrap().0;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
         assert!(!app.git.active);
         assert_eq!(app.sidebar, SidebarKind::None);
         assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.buffer.path().unwrap(), expected_path);
         
         // Re-opening Git and pressing q (CloseGit) restores the user's untouched split panes
-        app.dispatch(Command::ToggleGit);
-        app.dispatch(Command::CloseGit);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('q')));
         assert_eq!(app.other_panes.len(), 1); // pane_count == 2
         
         // <leader>e while in Git switches cleanly to SidebarKind::Files
-        app.dispatch(Command::ToggleGit);
-        app.dispatch(Command::ToggleExplorer);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
         assert_eq!(app.sidebar, SidebarKind::Files);
         assert!(!app.git.active);
         assert!(app.explorer.visible);
