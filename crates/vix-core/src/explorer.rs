@@ -568,4 +568,141 @@ mod tests {
         assert!(ExplorerState::validate_name("test\0").is_err());
         assert!(ExplorerState::validate_name("valid/path").is_ok());
     }
+
+    #[test]
+    fn test_scroll_clamping_and_movements() {
+        let root = setup_test_dir("scroll_clamping");
+        for i in 0..10 {
+            fs::File::create(root.join(format!("file_{:02}.txt", i))).unwrap();
+        }
+
+        let mut state = ExplorerState::new(root.clone());
+        assert_eq!(state.entries.len(), 10);
+        state.set_viewport_height(3);
+
+        // move_down
+        state.move_down(1);
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.scroll_top, 0);
+
+        state.move_down(2); // 3
+        assert_eq!(state.selected, 3);
+        assert_eq!(state.scroll_top, 1); // viewport is 3, selected is 3, 3 - 3 + 1 = 1
+
+        state.jump_bottom();
+        assert_eq!(state.selected, 9);
+        assert_eq!(state.scroll_top, 7); // 9 - 3 + 1 = 7
+
+        state.jump_top();
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.scroll_top, 0);
+
+        state.half_page(true); // viewport 3 / 2 = 1
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.scroll_top, 0);
+
+        state.half_page(false);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.scroll_top, 0);
+
+        state.set_viewport_height(4); // half = 2
+        state.half_page(true);
+        assert_eq!(state.selected, 2);
+        assert_eq!(state.scroll_top, 0);
+
+        state.move_up(1);
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.scroll_top, 0);
+    }
+
+    #[test]
+    fn test_collision_errors_create_rename() {
+        let root = setup_test_dir("collision");
+        fs::File::create(root.join("file1.txt")).unwrap();
+        fs::write(root.join("file2.txt"), b"content2").unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+
+        // Create collision
+        state.open_create_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("file1.txt");
+        let res = state.confirm_create();
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), "Path already exists");
+
+        // Rename collision
+        state.select_path(&root.join("file1.txt"));
+        state.open_rename_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("file2.txt");
+        let res = state.confirm_rename();
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err(), "Destination already exists");
+        assert_eq!(fs::read(root.join("file2.txt")).unwrap(), b"content2"); // Not clobbered
+    }
+
+    #[test]
+    fn test_renaming_expanded_directory() {
+        let root = setup_test_dir("rename_expanded");
+        fs::create_dir(root.join("dir1")).unwrap();
+        fs::create_dir(root.join("dir1").join("dir2")).unwrap();
+        fs::File::create(root.join("dir1").join("dir2").join("file.txt")).unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        state.select_path(&root.join("dir1"));
+        state.toggle_expand_selected();
+        state.select_path(&root.join("dir1").join("dir2"));
+        state.toggle_expand_selected();
+
+        assert!(state.expanded.contains(&root.join("dir1")));
+        assert!(state.expanded.contains(&root.join("dir1").join("dir2")));
+
+        state.select_path(&root.join("dir1"));
+        state.open_rename_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("dir_renamed");
+        state.confirm_rename().unwrap();
+
+        assert!(!state.expanded.contains(&root.join("dir1")));
+        assert!(state.expanded.contains(&root.join("dir_renamed")));
+        assert!(
+            state
+                .expanded
+                .contains(&root.join("dir_renamed").join("dir2"))
+        );
+
+        // Assert nested file is visible
+        let file_entry = state.entries.iter().find(|e| e.name == "file.txt");
+        assert!(file_entry.is_some());
+        assert_eq!(
+            file_entry.unwrap().path,
+            root.join("dir_renamed").join("dir2").join("file.txt")
+        );
+    }
+
+    #[test]
+    fn test_deleting_recursive_directory() {
+        let root = setup_test_dir("delete_recursive");
+        fs::create_dir(root.join("dir1")).unwrap();
+        fs::create_dir(root.join("dir1").join("dir2")).unwrap();
+        fs::File::create(root.join("dir1").join("dir2").join("file.txt")).unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        state.select_path(&root.join("dir1"));
+        state.toggle_expand_selected();
+        state.select_path(&root.join("dir1").join("dir2"));
+        state.toggle_expand_selected();
+
+        state.select_path(&root.join("dir1"));
+        state.open_delete_prompt();
+        state.confirm_delete().unwrap();
+
+        assert!(!root.join("dir1").exists());
+        assert!(!state.expanded.contains(&root.join("dir1")));
+        assert!(!state.expanded.contains(&root.join("dir1").join("dir2")));
+        assert!(
+            !state
+                .entries
+                .iter()
+                .any(|e| e.name == "dir1" || e.name == "dir2" || e.name == "file.txt")
+        );
+    }
 }
