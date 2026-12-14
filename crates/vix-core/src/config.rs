@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub leader: char,
     pub relative_number: bool,
+    pub syntax: bool,
+    pub log_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -11,6 +13,8 @@ impl Default for Config {
         Self {
             leader: ' ',
             relative_number: false,
+            syntax: true,
+            log_path: None,
         }
     }
 }
@@ -19,6 +23,8 @@ impl Default for Config {
 struct RawConfig {
     leader: Option<String>,
     relative_number: Option<bool>,
+    syntax: Option<bool>,
+    log_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -78,10 +84,21 @@ impl Config {
         };
 
         let relative_number = raw.relative_number.unwrap_or(false);
+        let syntax = raw.syntax.unwrap_or(true);
+        let log_path = raw.log_path.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(crate::buffer::expand_tilde(Path::new(t)))
+            }
+        });
 
         Ok(Config {
             leader,
             relative_number,
+            syntax,
+            log_path,
         })
     }
 
@@ -115,6 +132,29 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_config_syntax_and_log_path() {
+        let cfg = Config::default();
+        assert!(cfg.syntax);
+        assert_eq!(cfg.log_path, None);
+
+        let cfg_parsed = Config::parse_toml(
+            r#"syntax = false
+log_path = " ~/.vix.log ""#,
+        )
+        .unwrap();
+        assert!(!cfg_parsed.syntax);
+        assert_eq!(
+            cfg_parsed.log_path,
+            Some(crate::buffer::expand_tilde(std::path::Path::new(
+                "~/.vix.log"
+            )))
+        );
+
+        let cfg_parsed2 = Config::parse_toml(r#"log_path = " ""#).unwrap();
+        assert_eq!(cfg_parsed2.log_path, None);
+    }
+
     use super::*;
 
     #[test]
@@ -188,7 +228,9 @@ relative_number = true"#,
             loaded,
             Some(Config {
                 leader: ';',
-                relative_number: false
+                relative_number: false,
+                syntax: true,
+                log_path: None,
             })
         );
     }

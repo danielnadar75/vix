@@ -108,6 +108,10 @@ fn main() {
         Err(_) => Config::default(),
     };
 
+    if log_path.is_none() {
+        log_path = config.log_path.clone();
+    }
+
     let mut buffers = Vec::new();
     let mut new_buffers_count = 0;
 

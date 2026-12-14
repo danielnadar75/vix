@@ -34,7 +34,7 @@ pub use prompt::{PromptState, complete_ex_command, complete_ex_path};
 pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;
-pub use highlight::{HighlightKind, StyledSegment};
+pub use highlight::{HighlightKind, StyledSegment, SyntaxKind};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
 pub use picker::{

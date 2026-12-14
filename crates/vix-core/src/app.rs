@@ -502,6 +502,7 @@ impl AppState {
             segments.push(StyledSegment {
                 text: text_to_emit,
                 highlight,
+                syntax: None,
             });
         }
 
@@ -874,6 +875,8 @@ impl AppState {
                 }
                 return DispatchOutcome::Continue;
             }
+            Command::SetSyntax(_) => {}
+
             Command::OpenHelp(topic) => {
                 let target_line = match topic {
                     Some(ref t) => {
@@ -1092,6 +1095,8 @@ impl AppState {
                 Ok(ExCommand::NoHighlight) => {
                     return self.dispatch(Command::ClearSearchHighlight);
                 }
+                Ok(ExCommand::SetSyntax(_)) => {}
+
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
                     return self.dispatch(Command::OpenPerf);
@@ -6245,7 +6250,8 @@ mod task4_tests {
             segments_empty,
             vec![StyledSegment {
                 text: " ".to_string(),
-                highlight: Some(HighlightKind::Selection)
+                highlight: Some(HighlightKind::Selection),
+                syntax: None
             }]
         );
     }
@@ -6424,6 +6430,7 @@ impl AppState {
                 return vec![StyledSegment {
                     text: " ".to_string(),
                     highlight: Some(HighlightKind::Selection),
+                    syntax: None,
                 }];
             }
             return Vec::new();
@@ -6506,6 +6513,7 @@ impl AppState {
             segments.push(StyledSegment {
                 text: text_to_emit,
                 highlight,
+                syntax: None,
             });
         }
 
