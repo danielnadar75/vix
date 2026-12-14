@@ -101,6 +101,7 @@ pub struct AppState {
     pub syntax_enabled: bool,
     pub wrap: bool,
     pub theme_name: String,
+    pub icon_style: String,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
@@ -207,6 +208,7 @@ impl AppState {
             syntax_enabled: config.syntax,
             wrap: config.wrap,
             theme_name: config.theme.clone(),
+            icon_style: config.icons.clone(),
             syntax: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
@@ -512,7 +514,7 @@ impl AppState {
         if !self.wrap {
             for i in 0..height {
                 let line_idx = view.viewport.top_line + i;
-                if line_idx >= self.buffer.line_count() {
+                if line_idx >= view.buffer.line_count() {
                     break;
                 }
                 let segments =
@@ -527,8 +529,8 @@ impl AppState {
             let mut curr_line = view.viewport.top_line;
             let mut curr_sub_row = view.viewport.top_row_offset;
 
-            while rows.len() < height && curr_line < self.buffer.line_count() {
-                let spans = crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+            while rows.len() < height && curr_line < view.buffer.line_count() {
+                let spans = crate::wrap::wrap_line_grapheme_ranges(view.buffer, curr_line, width);
                 if curr_sub_row >= spans.len() {
                     curr_sub_row = 0;
                     curr_line += 1;
@@ -538,10 +540,17 @@ impl AppState {
                 let span = &spans[curr_sub_row];
                 let is_first_row = curr_sub_row == 0;
 
-                let left_col = self
+                let left_col = view
                     .buffer
                     .display_col_for_grapheme(curr_line, span.start_col);
-                let segments = self.render_pane_styled_line(pane_id, curr_line, left_col, width);
+
+                let render_width = if span.display_width > 0 {
+                    span.display_width.min(width)
+                } else {
+                    width
+                };
+                let segments =
+                    self.render_pane_styled_line(pane_id, curr_line, left_col, render_width);
 
                 rows.push(crate::wrap::VisualRow {
                     line_idx: curr_line,
@@ -9398,11 +9407,116 @@ hi
     }
 
     #[test]
+    fn test_inactive_pane_rendering_bugfix() {
+        let mut app = AppState::new(
+            Buffer::from_text("line 1\nline 2\nline 3\nline 4", None),
+            &Config::default(),
+        );
+
+        let pane1 = crate::layout_tree::PaneId(2);
+        let doc1 = crate::layout_tree::DocId(2);
+        let buf1 = Buffer::from_text(
+            &(0..50)
+                .map(|i| format!("server line {}", i))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None,
+        );
+        app.other_docs.insert(
+            doc1,
+            crate::workspace::Document {
+                id: doc1,
+                buffer: buf1,
+                history: crate::history::History::new(),
+                marks: std::collections::HashMap::new(),
+                has_ever_edited: false,
+                last_cursor: (0, 0),
+                syntax: None,
+            },
+        );
+        app.other_panes.insert(
+            pane1,
+            crate::workspace::Pane {
+                id: pane1,
+                doc_id: doc1,
+                cursor: crate::app::Cursor::default(),
+                viewport: crate::app::Viewport {
+                    top_line: 10,
+                    left_col: 0,
+                    width: 40,
+                    height: 15,
+                    top_row_offset: 0,
+                },
+                jump_list: crate::app::JumpList::default(),
+                visual_anchor: None,
+                last_visual: None,
+                last_visual_lines: None,
+            },
+        );
+
+        let pane2 = crate::layout_tree::PaneId(3);
+        let doc2 = crate::layout_tree::DocId(3);
+        let buf2 = Buffer::from_text(
+            &(0..30)
+                .map(|i| format!("data line {}", i))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None,
+        );
+        app.other_docs.insert(
+            doc2,
+            crate::workspace::Document {
+                id: doc2,
+                buffer: buf2,
+                history: crate::history::History::new(),
+                marks: std::collections::HashMap::new(),
+                has_ever_edited: false,
+                last_cursor: (0, 0),
+                syntax: None,
+            },
+        );
+        app.other_panes.insert(
+            pane2,
+            crate::workspace::Pane {
+                id: pane2,
+                doc_id: doc2,
+                cursor: crate::app::Cursor::default(),
+                viewport: crate::app::Viewport {
+                    top_line: 0,
+                    left_col: 0,
+                    width: 40,
+                    height: 15,
+                    top_row_offset: 0,
+                },
+                jump_list: crate::app::JumpList::default(),
+                visual_anchor: None,
+                last_visual: None,
+                last_visual_lines: None,
+            },
+        );
+
+        for wrap in [false, true] {
+            app.wrap = wrap;
+
+            let rows1 = app.render_pane_visual_rows(pane1, 40, 15);
+            assert_eq!(rows1.len(), 15);
+            assert_eq!(rows1[0].line_idx, 10);
+
+            let rows2 = app.render_pane_visual_rows(pane2, 40, 15);
+            assert_eq!(rows2.len(), 15);
+            assert_eq!(rows2[0].line_idx, 0);
+
+            let rows3 = app.render_pane_visual_rows(app.active_pane, 40, 15);
+            assert_eq!(rows3.len(), 4);
+        }
+    }
+
+    #[test]
     fn test_multi_pane_independent_wrapping_widths() {
         let mut app = AppState::new(test_buffer(&"a".repeat(80)), &Config::default());
         app.wrap = true;
         let pane1 = app.active_pane;
-        let pane2 = crate::layout_tree::PaneId(2);
+        let pane2 = crate::layout_tree::PaneId(3);
 
         app.other_panes.insert(
             pane2,

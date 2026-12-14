@@ -27,7 +27,7 @@ pub use command::{
     CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,
     SubstituteRange, TextObjectKind, TextObjectScope, ViewportAlign, parse_ex_command,
 };
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, VALID_ICON_STYLES, is_valid_icon_style};
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
