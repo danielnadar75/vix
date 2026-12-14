@@ -3260,6 +3260,178 @@ mod new_tests {
     }
 
     #[test]
+    fn test_keymapper_explorer() {
+        let mut km = KeyMapper::new(' ');
+
+        // <leader>e in Normal mode
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('e'))),
+            Some(Command::ToggleExplorer)
+        );
+
+        // Mode::Explorer
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char(' '))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('e'))),
+            Some(Command::CloseExplorer)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('q'))),
+            Some(Command::CloseExplorer)
+        );
+
+        // FocusEditor
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::FocusEditor)
+        );
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)
+            ),
+            Some(Command::FocusEditor)
+        );
+
+        // j/k
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::ExplorerMove {
+                down: true,
+                count: 1
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::ExplorerMove {
+                down: false,
+                count: 1
+            })
+        );
+
+        // counts 3j, 2k
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('3'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('j'))),
+            Some(Command::ExplorerMove {
+                down: true,
+                count: 3
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('2'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('k'))),
+            Some(Command::ExplorerMove {
+                down: false,
+                count: 2
+            })
+        );
+
+        // gg/G
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('g'))),
+            None
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('g'))),
+            Some(Command::ExplorerJumpTop)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('G'))),
+            Some(Command::ExplorerJumpBottom)
+        );
+
+        // half page
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL)
+            ),
+            Some(Command::ExplorerHalfPage { down: true })
+        );
+        assert_eq!(
+            km.map(
+                Mode::Explorer,
+                KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL)
+            ),
+            Some(Command::ExplorerHalfPage { down: false })
+        );
+
+        // open
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::ExplorerOpen { split: None })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('l'))),
+            Some(Command::ExplorerOpen { split: None })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Right)),
+            Some(Command::ExplorerOpen { split: None })
+        );
+
+        // collapse/parent
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('h'))),
+            Some(Command::ExplorerCollapseOrParent)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Left)),
+            Some(Command::ExplorerCollapseOrParent)
+        );
+
+        // splits
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('v'))),
+            Some(Command::ExplorerOpen {
+                split: Some(crate::layout_tree::SplitAxis::Vertical)
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('s'))),
+            Some(Command::ExplorerOpen {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal)
+            })
+        );
+
+        // other
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('.'))),
+            Some(Command::ExplorerToggleHidden)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('R'))),
+            Some(Command::ExplorerRefresh)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('a'))),
+            Some(Command::ExplorerStartCreate)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('r'))),
+            Some(Command::ExplorerStartRename)
+        );
+        assert_eq!(
+            km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('d'))),
+            Some(Command::ExplorerStartDelete)
+        );
+    }
+
+    #[test]
     fn test_keymapper_gj_gk() {
         let mut km = KeyMapper::new(' ');
 

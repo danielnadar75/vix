@@ -1245,6 +1245,14 @@ mod help_tests {
     use super::*;
 
     #[test]
+    fn test_explorer_ex_command_parsing() {
+        assert_eq!(parse_ex_command("Ex"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("ex"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("Explorer"), Ok(ExCommand::Explorer));
+        assert_eq!(parse_ex_command("explorer"), Ok(ExCommand::Explorer));
+    }
+
+    #[test]
     fn test_help_ex_command_parsing() {
         assert_eq!(parse_ex_command("h"), Ok(ExCommand::Help(None)));
         assert_eq!(parse_ex_command("help"), Ok(ExCommand::Help(None)));
