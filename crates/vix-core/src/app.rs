@@ -353,13 +353,14 @@ impl AppState {
             return;
         }
 
-        if self.syntax.is_none()
-            && let Some(lang) = self
-                .buffer
-                .path()
-                .and_then(crate::syntax::LanguageId::from_path)
-        {
-            self.syntax = Some(crate::syntax::SyntaxState::new(lang));
+        if self.syntax.is_none() {
+            let first_line = self.buffer.line_str(0);
+            if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
+                self.buffer.path(),
+                Some(first_line.as_ref()),
+            ) {
+                self.syntax = Some(crate::syntax::SyntaxState::new(lang));
+            }
         }
         if let Some(ref mut syn) = self.syntax {
             syn.ensure_parsed(&self.buffer);
@@ -374,13 +375,14 @@ impl AppState {
 
         for doc_id in visible_doc_ids {
             if let Some(doc) = self.other_docs.get_mut(&doc_id) {
-                if doc.syntax.is_none()
-                    && let Some(lang) = doc
-                        .buffer
-                        .path()
-                        .and_then(crate::syntax::LanguageId::from_path)
-                {
-                    doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
+                if doc.syntax.is_none() {
+                    let first_line = doc.buffer.line_str(0);
+                    if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
+                        doc.buffer.path(),
+                        Some(first_line.as_ref()),
+                    ) {
+                        doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
+                    }
                 }
                 if let Some(ref mut syn) = doc.syntax {
                     syn.ensure_parsed(&doc.buffer);
@@ -9860,6 +9862,47 @@ mod task3_final_tests {
 
         app.dispatch(Command::SwitchBuffer(1));
         assert!(app.syntax.as_ref().unwrap().language() == crate::syntax::LanguageId::Rust);
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_shebang_extensionless_and_unsaved() {
+        // Extensionless script with Bash shebang
+        let mut app_bash = AppState::new(
+            Buffer::from_text(
+                "#!/usr/bin/env bash\nif true; then echo \"hi\"; fi",
+                Some(std::path::PathBuf::from("deploy")),
+            ),
+            &Config::default(),
+        );
+        app_bash.ensure_syntax_ready();
+        assert_eq!(
+            app_bash.syntax.as_ref().unwrap().language(),
+            crate::syntax::LanguageId::Bash
+        );
+        let bash_segs = app_bash.render_styled_line(1, 0, 100);
+        assert!(
+            bash_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword))
+        );
+
+        // Unsaved buffer (no path) with Python shebang
+        let mut app_py = AppState::new(
+            Buffer::from_text("#!/usr/bin/env python3\ndef foo():\n    return 42", None),
+            &Config::default(),
+        );
+        app_py.ensure_syntax_ready();
+        assert_eq!(
+            app_py.syntax.as_ref().unwrap().language(),
+            crate::syntax::LanguageId::Python
+        );
+        let py_segs = app_py.render_styled_line(1, 0, 100);
+        assert!(
+            py_segs
+                .iter()
+                .any(|s| s.syntax == Some(SyntaxKind::Keyword) && s.text.trim() == "def")
+        );
     }
 }
 
