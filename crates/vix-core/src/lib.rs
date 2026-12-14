@@ -52,3 +52,5 @@ pub use workspace::{BufferSummary, Document, Pane, PaneView};
 
 pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
+pub mod git;
+pub use git::*;
