@@ -307,6 +307,10 @@ impl SyntaxState {
     pub fn line_syntax_cols(&self, buffer: &Buffer, line_idx: usize) -> Vec<Option<SyntaxKind>> {
         use unicode_segmentation::UnicodeSegmentation;
 
+        if line_idx >= buffer.line_count() {
+            return Vec::new();
+        }
+
         let tree = match &self.tree {
             Some(t) => t,
             None => return Vec::new(),
@@ -449,14 +453,49 @@ mod tests {
 
     #[cfg(feature = "syntax")]
     #[test]
+    fn test_syntax_tsx() {
+        let buffer = Buffer::from_text("const el = <div className=\"a\" />;", None);
+        let mut state = SyntaxState::new(LanguageId::Tsx);
+        state.ensure_parsed(&buffer);
+        let cols = state.line_syntax_cols(&buffer, 0);
+        assert!(cols.contains(&Some(SyntaxKind::Keyword)));
+        assert!(cols.contains(&Some(SyntaxKind::String)));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
     fn test_syntax_javascript() {
-        let buffer = Buffer::from_text("function greet() { return \"hello\"; }", None);
+        let buffer = Buffer::from_text(
+            "function greet() { return \"hello\"; }\nconst jsx = <span />;",
+            None,
+        );
         let mut state = SyntaxState::new(LanguageId::JavaScript);
         state.ensure_parsed(&buffer);
         let cols = state.line_syntax_cols(&buffer, 0);
         assert!(cols.contains(&Some(SyntaxKind::Keyword)));
         assert!(cols.contains(&Some(SyntaxKind::Function)));
         assert!(cols.contains(&Some(SyntaxKind::String)));
+
+        let cols_jsx = state.line_syntax_cols(&buffer, 1);
+        assert!(cols_jsx.contains(&Some(SyntaxKind::Keyword)));
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn test_syntax_oob_lines() {
+        let buffer = Buffer::empty();
+        let mut state = SyntaxState::new(LanguageId::Rust);
+        state.ensure_parsed(&buffer);
+        assert!(state.line_syntax_cols(&buffer, 0).is_empty());
+        assert!(state.line_syntax_cols(&buffer, 1).is_empty());
+        assert!(state.line_syntax_cols(&buffer, 999).is_empty());
+
+        let buffer2 = Buffer::from_text("fn main() {}", None);
+        let mut state2 = SyntaxState::new(LanguageId::Rust);
+        state2.ensure_parsed(&buffer2);
+        assert!(!state2.line_syntax_cols(&buffer2, 0).is_empty());
+        assert!(state2.line_syntax_cols(&buffer2, 1).is_empty());
+        assert!(state2.line_syntax_cols(&buffer2, 999).is_empty());
     }
 
     #[cfg(feature = "syntax")]
