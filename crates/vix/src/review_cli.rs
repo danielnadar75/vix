@@ -139,7 +139,11 @@ pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, Strin
             if let Some(repo_root) = store_path.parent().and_then(|p| p.parent()) {
                 let fp = repo_root.join(file);
                 if let Ok(content) = fs::read_to_string(&fp) {
-                    line_text = content.lines().nth(line.saturating_sub(1)).unwrap_or("").to_string();
+                    line_text = content
+                        .lines()
+                        .nth(line.saturating_sub(1))
+                        .unwrap_or("")
+                        .to_string();
                 }
             }
 
