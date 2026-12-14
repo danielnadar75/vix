@@ -480,6 +480,7 @@ mod tests {
         let buf = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::Move {
             dir: Direction::Right,
             count: 1,
@@ -518,6 +519,7 @@ mod tests {
         let buf = VixBuffer::from_text("", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::EnterCommandMode);
         state.dispatch(Command::CommandPushChar('q'));
 
@@ -538,6 +540,7 @@ mod tests {
         let buf = VixBuffer::from_text("a界b界c界", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.viewport.left_col = 2;
 
         let (buffer, _) = render_to_buffer_and_cursor(&state, 20, 8);
@@ -550,6 +553,7 @@ mod tests {
         let buf = VixBuffer::from_text("text", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let state = AppState::new(buf, &config);
+        // state.wrap = false; (immutable)
 
         let (buf4x2, _) = render_to_buffer_and_cursor(&state, 4, 2);
         assert_eq!(buf4x2.area.width, 4);
@@ -563,6 +567,7 @@ mod tests {
         let buf = VixBuffer::from_text("hi", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterInsertMode(InsertPosition::LineEnd));
         state.dispatch(Command::InsertChar('!'));
@@ -589,6 +594,7 @@ mod tests {
         let buf = VixBuffer::from_text("\t界abcd", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         // Move to 'c'
         state.dispatch(Command::Move {
@@ -624,6 +630,7 @@ mod tests {
         let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         // Send 'g' directly to handle_key to get a pending key
         use vix_core::{KeyCode, KeyEvent};
@@ -653,6 +660,7 @@ mod tests {
         let buf = VixBuffer::from_text("a界👍b\n\nc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::Move {
             dir: Direction::Right,
@@ -710,6 +718,7 @@ mod tests {
         let buf = VixBuffer::from_text("foo bar foo", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterSearch(SearchDirection::Forward));
         state.dispatch(Command::SearchPushChar('f'));
@@ -764,6 +773,7 @@ mod tests {
         let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('d')));
@@ -779,6 +789,7 @@ mod tests {
         let buf = VixBuffer::from_text("test", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.handle_key(KeyEvent::plain(KeyCode::Char('"')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('+')));
@@ -794,6 +805,7 @@ mod tests {
         let buf = VixBuffer::from_text("abcde\n12345\nVWXYZ", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::Move {
             dir: Direction::Right,
@@ -871,6 +883,7 @@ mod tests {
             ..Config::default()
         };
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
         state.dispatch(Command::Move {
             dir: Direction::Down,
             count: 2,
@@ -897,6 +910,7 @@ mod tests {
         let buf = VixBuffer::from_text("abc", Some(PathBuf::from("test.rs")));
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         state.dispatch(Command::EnterCommandMode);
         for c in "e 界b".chars() {
@@ -931,6 +945,7 @@ mod tests {
         let buf = VixBuffer::empty();
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         let (buffer, _) = render_to_buffer_and_cursor(&state, 60, 16);
         let screen = (0..16)
@@ -1208,6 +1223,7 @@ mod tests {
         );
         let config = Config::default();
         let mut state = AppState::new(buf, &config);
+        state.wrap = false;
 
         #[cfg(feature = "syntax")]
         state.dispatch(vix_core::Command::SetSyntax(Some(true)));

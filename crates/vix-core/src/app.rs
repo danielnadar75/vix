@@ -21,6 +21,7 @@ pub struct Cursor {
 pub struct Viewport {
     pub top_line: usize,
     pub left_col: usize,
+    pub top_row_offset: usize,
     pub width: usize,
     pub height: usize,
 }
@@ -481,6 +482,140 @@ impl AppState {
 
     pub fn set_workspace_area(&mut self, area: LayoutRect) {
         self.workspace_area = area;
+    }
+
+    pub fn render_pane_visual_rows(
+        &self,
+        pane_id: PaneId,
+        width: usize,
+        height: usize,
+    ) -> Vec<crate::wrap::VisualRow> {
+        let view = match self.pane_view(pane_id) {
+            Some(v) => v,
+            None => return Vec::new(),
+        };
+        let mut rows = Vec::new();
+        let width = width.max(1);
+        let height = height.max(1);
+
+        if !self.wrap {
+            for i in 0..height {
+                let line_idx = view.viewport.top_line + i;
+                if line_idx >= self.buffer.line_count() {
+                    break;
+                }
+                let segments =
+                    self.render_pane_styled_line(pane_id, line_idx, view.viewport.left_col, width);
+                rows.push(crate::wrap::VisualRow {
+                    line_idx,
+                    is_first_row: true,
+                    segments,
+                });
+            }
+        } else {
+            let mut curr_line = view.viewport.top_line;
+            let mut curr_sub_row = view.viewport.top_row_offset;
+
+            while rows.len() < height && curr_line < self.buffer.line_count() {
+                let spans = crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                if curr_sub_row >= spans.len() {
+                    curr_sub_row = 0;
+                    curr_line += 1;
+                    continue;
+                }
+
+                let span = &spans[curr_sub_row];
+                let is_first_row = curr_sub_row == 0;
+
+                let left_col = self
+                    .buffer
+                    .display_col_for_grapheme(curr_line, span.start_col);
+                let segments = self.render_pane_styled_line(pane_id, curr_line, left_col, width);
+
+                rows.push(crate::wrap::VisualRow {
+                    line_idx: curr_line,
+                    is_first_row,
+                    segments,
+                });
+
+                curr_sub_row += 1;
+                if curr_sub_row >= spans.len() {
+                    curr_sub_row = 0;
+                    curr_line += 1;
+                }
+            }
+        }
+        rows
+    }
+
+    pub fn pane_cursor_screen_pos(
+        &self,
+        pane_id: PaneId,
+        width: usize,
+        height: usize,
+    ) -> Option<(u16, u16)> {
+        if pane_id != self.active_pane {
+            return None;
+        }
+        let view = self.pane_view(pane_id)?;
+        if !self.wrap {
+            if self.cursor.line < view.viewport.top_line
+                || self.cursor.line >= view.viewport.top_line + view.viewport.height
+            {
+                return None;
+            }
+            let screen_row = (self.cursor.line - view.viewport.top_line) as u16;
+
+            let start_col = self
+                .buffer
+                .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+            if start_col < view.viewport.left_col
+                || start_col >= view.viewport.left_col + view.viewport.width
+            {
+                return None;
+            }
+            let screen_col = (start_col - view.viewport.left_col) as u16;
+            Some((screen_col, screen_row))
+        } else {
+            let width = width.max(1);
+            let height = height.max(1);
+            let (cur_sub_row, cur_screen_col) = crate::wrap::cursor_visual_pos(
+                &self.buffer,
+                self.cursor.line,
+                self.cursor.col,
+                width,
+            );
+
+            if (self.cursor.line, cur_sub_row)
+                < (view.viewport.top_line, view.viewport.top_row_offset)
+            {
+                return None;
+            }
+
+            let mut rows_from_top = 0;
+            let mut curr_line = view.viewport.top_line;
+            let mut curr_sub_row = view.viewport.top_row_offset;
+
+            while (curr_line, curr_sub_row) < (self.cursor.line, cur_sub_row) {
+                rows_from_top += 1;
+                let spans = crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                if curr_sub_row + 1 < spans.len() {
+                    curr_sub_row += 1;
+                } else {
+                    curr_line += 1;
+                    curr_sub_row = 0;
+                }
+                if rows_from_top >= height {
+                    return None;
+                }
+            }
+
+            if rows_from_top < height {
+                Some((cur_screen_col as u16, rows_from_top as u16))
+            } else {
+                None
+            }
+        }
     }
 
     pub fn render_pane_styled_line(
@@ -971,8 +1106,73 @@ impl AppState {
                 }
             }
             Command::MoveVisualLine { down, count } => {
-                let dir = if down { Direction::Down } else { Direction::Up };
-                self.dispatch(Command::Move { dir, count });
+                if !self.wrap {
+                    let dir = if down { Direction::Down } else { Direction::Up };
+                    self.dispatch(Command::Move { dir, count });
+                } else {
+                    let width = self.viewport.width.max(1);
+                    let (mut sub_row, screen_col) = crate::wrap::cursor_visual_pos(
+                        &self.buffer,
+                        self.cursor.line,
+                        self.cursor.col,
+                        width,
+                    );
+
+                    let target_screen_col = screen_col;
+
+                    let mut curr_line = self.cursor.line;
+                    let mut remaining = count.max(1);
+
+                    while remaining > 0 {
+                        let spans =
+                            crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                        if down {
+                            if sub_row + 1 < spans.len() {
+                                sub_row += 1;
+                                remaining -= 1;
+                            } else if curr_line + 1 < self.buffer.line_count() {
+                                curr_line += 1;
+                                sub_row = 0;
+                                remaining -= 1;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            if sub_row > 0 {
+                                sub_row -= 1;
+                                remaining -= 1;
+                            } else if curr_line > 0 {
+                                curr_line -= 1;
+                                let prev_spans = crate::wrap::wrap_line_grapheme_ranges(
+                                    &self.buffer,
+                                    curr_line,
+                                    width,
+                                );
+                                sub_row = prev_spans.len().saturating_sub(1);
+                                remaining -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    self.cursor.line = curr_line;
+                    self.cursor.col = crate::wrap::col_for_visual_pos(
+                        &self.buffer,
+                        curr_line,
+                        sub_row,
+                        target_screen_col,
+                        width,
+                    );
+
+                    let max_col = self.max_col_for_mode(self.cursor.line);
+                    if self.cursor.col > max_col {
+                        self.cursor.col = max_col;
+                    }
+
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                }
             }
             Command::OpenPerf => {
                 let active_lines = self.buffer.line_count();
@@ -3757,33 +3957,100 @@ impl AppState {
     }
 
     fn ensure_cursor_visible(&mut self) {
-        if self.viewport.height > 0 {
-            if self.cursor.line < self.viewport.top_line {
-                self.viewport.top_line = self.cursor.line;
-            } else if self.cursor.line >= self.viewport.top_line + self.viewport.height {
-                self.viewport.top_line = self.cursor.line - self.viewport.height + 1;
+        if !self.wrap {
+            self.viewport.top_row_offset = 0;
+            if self.viewport.height > 0 {
+                if self.cursor.line < self.viewport.top_line {
+                    self.viewport.top_line = self.cursor.line;
+                } else if self.cursor.line >= self.viewport.top_line + self.viewport.height {
+                    self.viewport.top_line = self.cursor.line - self.viewport.height + 1;
+                }
             }
-        }
 
-        if self.viewport.width > 0 {
-            let start_col = self
-                .buffer
-                .display_col_for_grapheme(self.cursor.line, self.cursor.col);
-            let glyph_w = self
-                .buffer
-                .grapheme_width_at(self.cursor.line, self.cursor.col)
-                .max(1);
+            if self.viewport.width > 0 {
+                let start_col = self
+                    .buffer
+                    .display_col_for_grapheme(self.cursor.line, self.cursor.col);
+                let glyph_w = self
+                    .buffer
+                    .grapheme_width_at(self.cursor.line, self.cursor.col)
+                    .max(1);
 
-            if start_col < self.viewport.left_col {
-                self.viewport.left_col = start_col;
-            } else if start_col + glyph_w > self.viewport.left_col + self.viewport.width {
-                self.viewport.left_col = (start_col + glyph_w)
-                    .saturating_sub(self.viewport.width)
-                    .min(start_col);
+                if start_col < self.viewport.left_col {
+                    self.viewport.left_col = start_col;
+                } else if start_col + glyph_w > self.viewport.left_col + self.viewport.width {
+                    self.viewport.left_col = (start_col + glyph_w)
+                        .saturating_sub(self.viewport.width)
+                        .min(start_col);
+                }
+            }
+        } else {
+            self.viewport.left_col = 0;
+            let width = self.viewport.width.max(1);
+            let height = self.viewport.height.max(1);
+
+            let (cur_sub_row, _) = crate::wrap::cursor_visual_pos(
+                &self.buffer,
+                self.cursor.line,
+                self.cursor.col,
+                width,
+            );
+
+            if (self.cursor.line, cur_sub_row)
+                < (self.viewport.top_line, self.viewport.top_row_offset)
+            {
+                self.viewport.top_line = self.cursor.line;
+                self.viewport.top_row_offset = cur_sub_row;
+            } else {
+                let mut rows_from_top = 0;
+                let mut curr_line = self.viewport.top_line;
+                let mut curr_sub_row = self.viewport.top_row_offset;
+
+                while (curr_line, curr_sub_row) < (self.cursor.line, cur_sub_row) {
+                    rows_from_top += 1;
+                    let spans =
+                        crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
+                    if curr_sub_row + 1 < spans.len() {
+                        curr_sub_row += 1;
+                    } else {
+                        curr_line += 1;
+                        curr_sub_row = 0;
+                    }
+                }
+
+                if rows_from_top >= height {
+                    let mut rows_to_advance = rows_from_top - height + 1;
+                    while rows_to_advance > 0 {
+                        let spans = crate::wrap::wrap_line_grapheme_ranges(
+                            &self.buffer,
+                            self.viewport.top_line,
+                            width,
+                        );
+                        if self.viewport.top_row_offset + 1 < spans.len() {
+                            self.viewport.top_row_offset += 1;
+                        } else {
+                            self.viewport.top_line += 1;
+                            self.viewport.top_row_offset = 0;
+                        }
+                        rows_to_advance -= 1;
+                    }
+                }
+            }
+
+            if self.viewport.top_line < self.buffer.line_count() {
+                let spans = crate::wrap::wrap_line_grapheme_ranges(
+                    &self.buffer,
+                    self.viewport.top_line,
+                    width,
+                );
+                if self.viewport.top_row_offset >= spans.len() {
+                    self.viewport.top_row_offset = spans.len().saturating_sub(1);
+                }
+            } else {
+                self.viewport.top_row_offset = 0;
             }
         }
     }
-
     pub fn visual_selection_line_range(&self, line_idx: usize) -> Option<(usize, usize)> {
         if !matches!(
             self.mode,
@@ -5441,6 +5708,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut app = AppState::new(test_buffer(&text), &Config::default());
+        app.wrap = false;
 
         app.dispatch(Command::SetViewportSize {
             width: 5,
@@ -5492,6 +5760,7 @@ mod tests {
     fn wide_char_at_right_edge_scrolls_viewport_so_full_glyph_fits() {
         // Line "abc界d", viewport width 4: 'a'(0), 'b'(1), 'c'(2), '界'(3..5)
         let mut app = AppState::new(test_buffer("abc界d"), &Config::default());
+        app.wrap = false;
         app.dispatch(Command::SetViewportSize {
             width: 4,
             height: 10,
@@ -5596,6 +5865,7 @@ mod tests {
     #[test]
     fn ensure_cursor_visible_when_glyph_wider_than_viewport() {
         let mut app = AppState::new(test_buffer("\tabc"), &Config::default());
+        app.wrap = false;
         app.dispatch(Command::SetViewportSize {
             width: 2,
             height: 10,
