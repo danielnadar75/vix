@@ -8,6 +8,16 @@ pub struct Config {
     pub log_path: Option<PathBuf>,
     pub wrap: bool,
     pub theme: String,
+    pub icons: String,
+}
+
+pub const VALID_ICON_STYLES: &[&str] = &["nerd", "ascii"];
+
+pub fn is_valid_icon_style(s: &str) -> bool {
+    let s = s.trim();
+    VALID_ICON_STYLES
+        .iter()
+        .any(|style| style.eq_ignore_ascii_case(s))
 }
 
 pub const VALID_THEMES: &[&str] = &[
@@ -32,6 +42,7 @@ impl Default for Config {
             log_path: None,
             wrap: true,
             theme: "default".to_string(),
+            icons: "nerd".to_string(),
         }
     }
 }
@@ -44,6 +55,7 @@ struct RawConfig {
     log_path: Option<String>,
     wrap: Option<bool>,
     theme: Option<String>,
+    icons: Option<String>,
 }
 
 #[derive(Debug)]
@@ -52,6 +64,7 @@ pub enum ConfigError {
     Parse(String),
     InvalidLeader(String),
     InvalidTheme(String),
+    InvalidIconStyle(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -60,6 +73,9 @@ impl std::fmt::Display for ConfigError {
             ConfigError::Io(err) => write!(f, "config I/O error: {err}"),
             ConfigError::Parse(msg) => write!(f, "config parse error: {msg}"),
             ConfigError::InvalidLeader(leader) => write!(f, "invalid leader key: {leader}"),
+            ConfigError::InvalidIconStyle(style) => {
+                write!(f, "invalid icon style '{style}' (available: nerd, ascii)")
+            }
             ConfigError::InvalidTheme(theme) => write!(
                 f,
                 "invalid theme '{theme}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
@@ -117,6 +133,12 @@ impl Config {
             return Err(ConfigError::InvalidTheme(theme));
         }
 
+        let icons = raw.icons.unwrap_or_else(|| "nerd".to_string());
+        let icons_normalized = icons.trim().to_lowercase();
+        if !is_valid_icon_style(&icons_normalized) {
+            return Err(ConfigError::InvalidIconStyle(icons));
+        }
+
         let log_path = raw.log_path.and_then(|s| {
             let t = s.trim();
             if t.is_empty() {
@@ -133,6 +155,7 @@ impl Config {
             log_path,
             wrap,
             theme: theme_normalized,
+            icons: icons_normalized,
         })
     }
 
@@ -208,6 +231,21 @@ log_path = " ~/.vix.log ""#,
 
         let cfg_parsed2 = Config::parse_toml(r#"log_path = " ""#).unwrap();
         assert_eq!(cfg_parsed2.log_path, None);
+    }
+
+    #[test]
+    fn test_config_icons() {
+        let cfg = Config::default();
+        assert_eq!(cfg.icons, "nerd");
+
+        let cfg_parsed = Config::parse_toml(r#"icons = "ascii""#).unwrap();
+        assert_eq!(cfg_parsed.icons, "ascii");
+
+        let cfg_parsed2 = Config::parse_toml(r#"icons = "NERD""#).unwrap();
+        assert_eq!(cfg_parsed2.icons, "nerd");
+
+        let err = Config::parse_toml(r#"icons = "invalid-icon""#).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidIconStyle(_)));
     }
 
     use super::*;
@@ -288,6 +326,7 @@ relative_number = true"#,
                 log_path: None,
                 wrap: true,
                 theme: "default".to_string(),
+                icons: "nerd".to_string(),
             })
         );
     }
