@@ -6,6 +6,7 @@ pub mod app;
 pub mod buffer;
 pub mod command;
 pub mod config;
+pub mod explorer;
 pub mod help;
 pub mod history;
 pub mod key;
@@ -38,6 +39,8 @@ pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;
 pub use highlight::{HighlightKind, StyledSegment, SyntaxKind};
+
+pub use explorer::{ExplorerEntry, ExplorerPrompt, ExplorerPromptKind, ExplorerState};
 
 pub use syntax::{LanguageId, SyntaxState};
 

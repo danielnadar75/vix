@@ -1,0 +1,571 @@
+use crate::prompt::PromptState;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExplorerPromptKind {
+    Create {
+        parent_dir: PathBuf,
+    },
+    Rename {
+        target: PathBuf,
+        is_dir: bool,
+    },
+    Delete {
+        target: PathBuf,
+        name: String,
+        is_dir: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplorerPrompt {
+    pub kind: ExplorerPromptKind,
+    pub prompt: PromptState,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplorerState {
+    pub root: PathBuf,
+    pub visible: bool,
+    pub show_hidden: bool,
+    pub entries: Vec<ExplorerEntry>,
+    pub selected: usize,
+    pub scroll_top: usize,
+    pub viewport_height: usize,
+    pub prompt: Option<ExplorerPrompt>,
+    pub expanded: HashSet<PathBuf>,
+}
+
+impl ExplorerState {
+    pub fn new(root: PathBuf) -> Self {
+        let mut state = Self {
+            root,
+            visible: false,
+            show_hidden: false,
+            entries: Vec::new(),
+            selected: 0,
+            scroll_top: 0,
+            viewport_height: 10,
+            prompt: None,
+            expanded: HashSet::new(),
+        };
+        state.refresh();
+        state
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.root = root;
+        self.expanded.clear();
+        self.selected = 0;
+        self.scroll_top = 0;
+        self.refresh();
+    }
+
+    pub fn refresh(&mut self) {
+        let previous_path = self.selected_entry().map(|e| e.path.clone());
+        self.entries.clear();
+
+        fn visit(
+            dir: &Path,
+            depth: usize,
+            entries: &mut Vec<ExplorerEntry>,
+            expanded: &HashSet<PathBuf>,
+            show_hidden: bool,
+        ) {
+            let Ok(read_dir) = fs::read_dir(dir) else {
+                return;
+            };
+
+            let mut children: Vec<_> = read_dir
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name_str = name.to_string_lossy();
+                    show_hidden || !name_str.starts_with('.') || name_str == "." || name_str == ".."
+                })
+                .collect();
+
+            children.sort_by(|a, b| {
+                let a_is_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let b_is_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                if a_is_dir != b_is_dir {
+                    return b_is_dir.cmp(&a_is_dir); // true > false, so dirs first
+                }
+                let a_name = a.file_name().to_string_lossy().to_string();
+                let b_name = b.file_name().to_string_lossy().to_string();
+                (a_name.to_lowercase(), a_name).cmp(&(b_name.to_lowercase(), b_name))
+            });
+
+            for child in children {
+                let path = child.path();
+                let name = child.file_name().to_string_lossy().to_string();
+                // Filter out "." and ".." just in case
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let is_dir = child.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                let is_expanded = expanded.contains(&path);
+
+                entries.push(ExplorerEntry {
+                    path: path.clone(),
+                    name,
+                    is_dir,
+                    depth,
+                    expanded: is_expanded,
+                });
+
+                if is_dir && is_expanded {
+                    visit(&path, depth + 1, entries, expanded, show_hidden);
+                }
+            }
+        }
+
+        visit(
+            &self.root,
+            0,
+            &mut self.entries,
+            &self.expanded,
+            self.show_hidden,
+        );
+
+        if let Some(prev) = previous_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == prev) {
+                self.selected = idx;
+            } else {
+                self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            }
+        } else {
+            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+        }
+
+        self.ensure_selected_visible();
+    }
+
+    pub fn set_viewport_height(&mut self, height: usize) {
+        self.viewport_height = height;
+        self.ensure_selected_visible();
+    }
+
+    pub fn ensure_selected_visible(&mut self) {
+        if self.entries.is_empty() {
+            self.scroll_top = 0;
+            return;
+        }
+        if self.selected < self.scroll_top {
+            self.scroll_top = self.selected;
+        } else if self.selected >= self.scroll_top + self.viewport_height {
+            self.scroll_top = self
+                .selected
+                .saturating_sub(self.viewport_height.saturating_sub(1));
+        }
+    }
+
+    pub fn move_down(&mut self, count: usize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + count).min(self.entries.len() - 1);
+        self.ensure_selected_visible();
+    }
+
+    pub fn move_up(&mut self, count: usize) {
+        self.selected = self.selected.saturating_sub(count);
+        self.ensure_selected_visible();
+    }
+
+    pub fn jump_top(&mut self) {
+        self.selected = 0;
+        self.ensure_selected_visible();
+    }
+
+    pub fn jump_bottom(&mut self) {
+        if !self.entries.is_empty() {
+            self.selected = self.entries.len() - 1;
+        }
+        self.ensure_selected_visible();
+    }
+
+    pub fn half_page(&mut self, down: bool) {
+        let half = self.viewport_height / 2;
+        if down {
+            self.move_down(half.max(1));
+        } else {
+            self.move_up(half.max(1));
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&ExplorerEntry> {
+        self.entries.get(self.selected)
+    }
+
+    pub fn toggle_expand_selected(&mut self) -> bool {
+        if let Some(entry) = self.selected_entry().filter(|e| e.is_dir) {
+            let path = entry.path.clone();
+            if self.expanded.contains(&path) {
+                self.expanded.remove(&path);
+            } else {
+                self.expanded.insert(path);
+            }
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
+    pub fn collapse_or_parent(&mut self) {
+        if let Some(entry) = self.selected_entry() {
+            if entry.is_dir && entry.expanded {
+                let path = entry.path.clone();
+                self.expanded.remove(&path);
+                self.refresh();
+            } else {
+                let parent = entry.path.parent().map(|p| p.to_path_buf());
+                if let Some(parent) = parent {
+                    if parent != self.root && parent.starts_with(&self.root) {
+                        self.select_path(&parent);
+                    } else if parent == self.root {
+                        self.select_path(&parent); // Handle root case
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.refresh();
+    }
+
+    pub fn select_path(&mut self, path: &Path) {
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+            self.selected = idx;
+            self.ensure_selected_visible();
+        }
+    }
+
+    pub fn target_parent_dir(&self) -> PathBuf {
+        if let Some(entry) = self.selected_entry() {
+            if entry.is_dir {
+                entry.path.clone()
+            } else {
+                entry.path.parent().unwrap_or(&self.root).to_path_buf()
+            }
+        } else {
+            self.root.clone()
+        }
+    }
+
+    pub fn open_create_prompt(&mut self) {
+        let parent_dir = self.target_parent_dir();
+        let mut prompt = PromptState::new();
+        prompt.open("");
+        self.prompt = Some(ExplorerPrompt {
+            kind: ExplorerPromptKind::Create { parent_dir },
+            prompt,
+        });
+    }
+
+    pub fn open_rename_prompt(&mut self) -> bool {
+        if let Some(entry) = self.selected_entry() {
+            let target = entry.path.clone();
+            let is_dir = entry.is_dir;
+            let mut prompt = PromptState::new();
+            prompt.open(&entry.name);
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Rename { target, is_dir },
+                prompt,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_delete_prompt(&mut self) -> bool {
+        if let Some(entry) = self.selected_entry() {
+            let target = entry.path.clone();
+            let name = entry.name.clone();
+            let is_dir = entry.is_dir;
+            let mut prompt = PromptState::new();
+            prompt.open("");
+            self.prompt = Some(ExplorerPrompt {
+                kind: ExplorerPromptKind::Delete {
+                    target,
+                    name,
+                    is_dir,
+                },
+                prompt,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.prompt = None;
+    }
+
+    fn validate_name(name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Name cannot be empty".into());
+        }
+        if name == "." || name == ".." {
+            return Err("Invalid name".into());
+        }
+        if name.contains('\0') {
+            return Err("Name cannot contain NUL bytes".into());
+        }
+        if name.starts_with('/') || name.starts_with('\\') {
+            return Err("Name cannot start with a slash".into());
+        }
+        let p = Path::new(name);
+        for comp in p.components() {
+            match comp {
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err("Invalid path component".into());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn confirm_create(&mut self) -> Result<PathBuf, String> {
+        let prompt = self.prompt.take().ok_or("No prompt active")?;
+        let ExplorerPromptKind::Create { parent_dir } = prompt.kind else {
+            return Err("Not a create prompt".into());
+        };
+
+        let input = prompt.prompt.input().to_string();
+        let input = input.trim();
+        Self::validate_name(input)?;
+
+        let is_dir = input.ends_with('/') || input.ends_with('\\');
+        let new_path = parent_dir.join(input);
+
+        if new_path.exists() {
+            return Err("Path already exists".into());
+        }
+
+        if is_dir {
+            fs::create_dir_all(&new_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = new_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&new_path)
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Expand intermediate dirs
+        let mut curr = new_path.parent();
+        while let Some(p) = curr {
+            if p == self.root || p.starts_with(&self.root) {
+                self.expanded.insert(p.to_path_buf());
+            }
+            if p == self.root {
+                break;
+            }
+            curr = p.parent();
+        }
+
+        self.refresh();
+        self.select_path(&new_path);
+        Ok(new_path)
+    }
+
+    pub fn confirm_rename(&mut self) -> Result<(PathBuf, PathBuf), String> {
+        let prompt = self.prompt.take().ok_or("No prompt active")?;
+        let ExplorerPromptKind::Rename { target, is_dir } = prompt.kind else {
+            return Err("Not a rename prompt".into());
+        };
+
+        let input = prompt.prompt.input().to_string();
+        let input = input.trim();
+        Self::validate_name(input)?;
+
+        if input.contains('/') || input.contains('\\') {
+            return Err("Rename cannot contain slashes".into());
+        }
+
+        let parent = target.parent().unwrap_or(&self.root);
+        let new_path = parent.join(input);
+
+        if new_path != target && new_path.exists() {
+            return Err("Destination already exists".into());
+        }
+
+        fs::rename(&target, &new_path).map_err(|e| e.to_string())?;
+
+        if is_dir {
+            // Update expanded set
+            let mut new_expanded = HashSet::new();
+            for p in self.expanded.drain() {
+                if p == target {
+                    new_expanded.insert(new_path.clone());
+                } else if let Ok(stripped) = p.strip_prefix(&target) {
+                    new_expanded.insert(new_path.join(stripped));
+                } else {
+                    new_expanded.insert(p);
+                }
+            }
+            self.expanded = new_expanded;
+        }
+
+        self.refresh();
+        self.select_path(&new_path);
+        Ok((target, new_path))
+    }
+
+    pub fn confirm_delete(&mut self) -> Result<PathBuf, String> {
+        let prompt = self.prompt.take().ok_or("No prompt active")?;
+        let ExplorerPromptKind::Delete { target, is_dir, .. } = prompt.kind else {
+            return Err("Not a delete prompt".into());
+        };
+
+        if is_dir {
+            fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+            // Remove target and subdirectories from expanded
+            self.expanded
+                .retain(|p| !(p == &target || p.starts_with(&target)));
+        } else {
+            fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
+
+        self.refresh();
+        Ok(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+
+    fn setup_test_dir(name: &str) -> PathBuf {
+        let mut path = env::temp_dir();
+        path.push(format!("vix_explorer_test_{}", name));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_sorting_and_hidden() {
+        let root = setup_test_dir("sorting");
+        fs::create_dir(root.join("B_dir")).unwrap();
+        fs::create_dir(root.join("a_dir")).unwrap();
+        fs::File::create(root.join("Z_file")).unwrap();
+        fs::File::create(root.join("y_file")).unwrap();
+        fs::File::create(root.join(".hidden")).unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        assert_eq!(state.entries.len(), 4);
+        assert_eq!(state.entries[0].name, "a_dir");
+        assert_eq!(state.entries[1].name, "B_dir");
+        assert_eq!(state.entries[2].name, "y_file");
+        assert_eq!(state.entries[3].name, "Z_file");
+
+        state.toggle_hidden();
+        assert_eq!(state.entries.len(), 5);
+        // Exact order: a_dir, B_dir, .hidden, y_file, Z_file
+        assert_eq!(state.entries[0].name, "a_dir");
+        assert_eq!(state.entries[1].name, "B_dir");
+        assert_eq!(state.entries[2].name, ".hidden");
+        assert_eq!(state.entries[3].name, "y_file");
+        assert_eq!(state.entries[4].name, "Z_file");
+    }
+
+    #[test]
+    fn test_expand_collapse_and_movement() {
+        let root = setup_test_dir("expand");
+        fs::create_dir(root.join("dir1")).unwrap();
+        fs::File::create(root.join("dir1").join("file1")).unwrap();
+        fs::File::create(root.join("file2")).unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        assert_eq!(state.entries.len(), 2);
+
+        // Select dir1
+        state.selected = 0;
+        assert!(state.toggle_expand_selected());
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.entries[1].name, "file1");
+        assert_eq!(state.entries[1].depth, 1);
+
+        // Move down to file1
+        state.move_down(1);
+        assert_eq!(state.selected, 1);
+
+        // Collapse or parent from file1 -> jumps to dir1
+        state.collapse_or_parent();
+        assert_eq!(state.selected, 0);
+
+        // Collapse or parent from dir1 -> collapses dir1
+        state.collapse_or_parent();
+        assert_eq!(state.entries.len(), 2);
+        assert!(!state.expanded.contains(&root.join("dir1")));
+    }
+
+    #[test]
+    fn test_create_rename_delete() {
+        let root = setup_test_dir("crud");
+        let mut state = ExplorerState::new(root.clone());
+
+        // Create file
+        state.open_create_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("test.txt");
+        let path = state.confirm_create().unwrap();
+        assert!(path.exists());
+        assert!(path.is_file());
+
+        // Create nested dir
+        state.open_create_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("nested/dir/");
+        let path = state.confirm_create().unwrap();
+        assert!(path.exists());
+        assert!(path.is_dir());
+
+        // Rename file
+        state.select_path(&root.join("test.txt"));
+        state.open_rename_prompt();
+        state.prompt.as_mut().unwrap().prompt.open("renamed.txt");
+        let (_, new_path) = state.confirm_rename().unwrap();
+        assert!(new_path.exists());
+        assert_eq!(new_path.file_name().unwrap(), "renamed.txt");
+
+        // Delete file
+        state.select_path(&root.join("renamed.txt"));
+        state.open_delete_prompt();
+        state.confirm_delete().unwrap();
+        assert!(!root.join("renamed.txt").exists());
+    }
+
+    #[test]
+    fn test_path_validation() {
+        assert!(ExplorerState::validate_name("").is_err());
+        assert!(ExplorerState::validate_name(".").is_err());
+        assert!(ExplorerState::validate_name("..").is_err());
+        assert!(ExplorerState::validate_name("../test").is_err());
+        assert!(ExplorerState::validate_name("/etc/passwd").is_err());
+        assert!(ExplorerState::validate_name("test\0").is_err());
+        assert!(ExplorerState::validate_name("valid/path").is_ok());
+    }
+}
