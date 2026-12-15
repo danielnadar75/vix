@@ -1,0 +1,4 @@
+# Default code owner for all files in the repository.
+# Protects `main` so every PR requires review/approval from the maintainer once
+# "Require review from Code Owners" is enabled in the branch ruleset.
+* @danielnadar75

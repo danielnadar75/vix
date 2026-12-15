@@ -1,0 +1,213 @@
+name: PR Merge Command
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  merge-on-command:
+    name: Handle [merge] / [squash] command
+    if: >-
+      github.event.issue.pull_request != null &&
+      github.event.comment.author_association == 'OWNER' &&
+      github.event.comment.user.login == 'danielnadar75' &&
+      (contains(github.event.comment.body, '[merge]') || contains(github.event.comment.body, '[squash]'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate and merge PR
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const body = (context.payload.comment.body || '').trim();
+            const cmdMatch = body.match(/^\[(merge|squash)\]$/i);
+            if (!cmdMatch) {
+              core.info('Comment is not an exact [merge] or [squash] command; ignoring.');
+              return;
+            }
+            const command = cmdMatch[1].toLowerCase();
+            const { owner, repo } = context.repo;
+            const pull_number = context.issue.number;
+            const comment_id = context.payload.comment.id;
+
+            const fail = async (reason) => {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pull_number,
+                body: `⚠️ \`[${command}]\` aborted: ${reason}`,
+              });
+              core.setFailed(reason);
+            };
+
+            // Fetch PR (retry once if GitHub is still computing mergeability)
+            let { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number });
+            if (pr.mergeable === null) {
+              await new Promise((r) => setTimeout(r, 2000));
+              ({ data: pr } = await github.rest.pulls.get({ owner, repo, pull_number }));
+            }
+
+            if (pr.state !== 'open') {
+              return await fail(`PR #${pull_number} is not open (state: \`${pr.state}\`).`);
+            }
+            if (pr.draft) {
+              return await fail(`PR #${pull_number} is still a draft.`);
+            }
+            if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
+              return await fail(`PR #${pull_number} has merge conflicts.`);
+            }
+
+            // Conventional Commit sanity check
+            const ccRegex = /^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)(\([a-z0-9._/,-]+\))?!?: .+/;
+            if (command === 'squash') {
+              if (!ccRegex.test(pr.title)) {
+                return await fail(
+                  `PR title \`${pr.title}\` does not follow Conventional Commits (e.g. \`feat(vix-core): ...\`).`
+                );
+              }
+            } else {
+              const commits = await github.paginate(github.rest.pulls.listCommits, {
+                owner,
+                repo,
+                pull_number,
+                per_page: 100,
+              });
+              const mergeCommits = commits.filter((c) => c.parents && c.parents.length > 1);
+              if (mergeCommits.length > 0) {
+                const shas = mergeCommits.map((c) => `\`${c.sha.slice(0, 7)}\``).join(', ');
+                return await fail(
+                  `branch contains merge commit(s) (${shas}), which blocks linear-history rebase merge. Rebase onto \`main\` or comment \`[squash]\`.`
+                );
+              }
+              const badCommits = commits.filter((c) => {
+                const subject = (c.commit.message || '').split('\n')[0].trim();
+                return !ccRegex.test(subject);
+              });
+              if (badCommits.length > 0) {
+                const list = badCommits
+                  .map((c) => `\`${c.sha.slice(0, 7)}\` (${(c.commit.message || '').split('\n')[0].trim()})`)
+                  .join(', ');
+                return await fail(
+                  `non-Conventional Commit subject(s) found: ${list}. Fix commit messages or comment \`[squash]\`.`
+                );
+              }
+            }
+
+            // Verify latest run of required CI check passed and no latest check runs failed on HEAD
+            const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+              owner,
+              repo,
+              ref: pr.head.sha,
+              per_page: 100,
+            });
+            const selfCheckName = 'Handle [merge] / [squash] command';
+            const latestByName = new Map();
+            for (const run of checkRuns) {
+              if (run.name === selfCheckName) continue;
+              const prev = latestByName.get(run.name);
+              if (!prev || run.id > prev.id) {
+                latestByName.set(run.name, run);
+              }
+            }
+            const latestChecks = Array.from(latestByName.values());
+            const requiredCheckName = 'Format, Clippy, Tests & Zero-C-Grammar Check';
+            const requiredCheck = latestByName.get(requiredCheckName);
+            if (!requiredCheck || requiredCheck.status !== 'completed' || requiredCheck.conclusion !== 'success') {
+              const state = requiredCheck
+                ? `${requiredCheck.status}/${requiredCheck.conclusion || 'pending'}`
+                : 'missing';
+              return await fail(`required CI check \`${requiredCheckName}\` is not green (${state}).`);
+            }
+            const failedChecks = latestChecks.filter((r) =>
+              r.status === 'completed' &&
+              ['failure', 'timed_out', 'action_required', 'cancelled'].includes(r.conclusion)
+            );
+            if (failedChecks.length > 0) {
+              const names = failedChecks.map((r) => `\`${r.name}\` (${r.conclusion})`).join(', ');
+              return await fail(`failing check(s) on \`${pr.head.sha.slice(0, 7)}\`: ${names}.`);
+            }
+
+            // Verify zero unresolved review threads (paginated)
+            let unresolved = 0;
+            let cursor = null;
+            for (;;) {
+              const res = await github.graphql(
+                `query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      reviewThreads(first: 100, after: $cursor) {
+                        nodes { isResolved }
+                        pageInfo { hasNextPage endCursor }
+                      }
+                    }
+                  }
+                }`,
+                { owner, repo, number: pull_number, cursor }
+              );
+              const conn = res.repository.pullRequest.reviewThreads;
+              unresolved += conn.nodes.filter((t) => !t.isResolved).length;
+              if (!conn.pageInfo.hasNextPage) break;
+              cursor = conn.pageInfo.endCursor;
+            }
+            if (unresolved > 0) {
+              return await fail(`${unresolved} unresolved review thread(s) remain.`);
+            }
+
+            // Execute merge locked to the verified HEAD SHA
+            const mergeParams =
+              command === 'squash'
+                ? {
+                    owner,
+                    repo,
+                    pull_number,
+                    sha: pr.head.sha,
+                    merge_method: 'squash',
+                    commit_title: `${pr.title} (#${pull_number})`,
+                  }
+                : {
+                    owner,
+                    repo,
+                    pull_number,
+                    sha: pr.head.sha,
+                    merge_method: 'rebase',
+                  };
+
+            await github.rest.pulls.merge(mergeParams);
+
+            // Auto-delete head branch when it lives in this repository (never delete base/main)
+            let branchDeleted = false;
+            if (
+              pr.head.repo &&
+              pr.base.repo &&
+              pr.head.repo.full_name === pr.base.repo.full_name &&
+              pr.head.ref !== pr.base.ref &&
+              pr.head.ref !== 'main'
+            ) {
+              try {
+                await github.rest.git.deleteRef({
+                  owner,
+                  repo,
+                  ref: `heads/${pr.head.ref}`,
+                });
+                branchDeleted = true;
+              } catch (err) {
+                core.info(`Branch cleanup skipped (may already be deleted): ${err.message}`);
+              }
+            }
+
+            await github.rest.reactions.createForIssueComment({
+              owner,
+              repo,
+              comment_id,
+              content: 'rocket',
+            });
+            core.info(
+              `Merged PR #${pull_number} via ${mergeParams.merge_method}` +
+                (branchDeleted ? ` and deleted branch ${pr.head.ref}` : '')
+            );
