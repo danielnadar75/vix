@@ -378,7 +378,7 @@ impl TerminalSession {
         let mut outcome = PollOutcome {
             dirty: true,
             attention_toast: None,
-            exited: self.meta.exited,
+            exited: None,
         };
 
         // Process slices bounded by OSC terminators (BEL `0x07`, 7-bit ST `\x1b\\`,

@@ -959,14 +959,23 @@ impl AppState {
         self.buffer = Buffer::from_read_only_virtual(&text, title);
         self.syntax = None;
         self.language_override = None;
+        let last_line = self.buffer.line_count().saturating_sub(1);
         if jump_to_bottom {
-            let last_line = self.buffer.line_count().saturating_sub(1);
             self.cursor.line = last_line;
             let max_col = self.buffer.line_grapheme_count(last_line).saturating_sub(1);
             self.cursor.col = cursor_col.min(max_col);
             self.update_desired_display_col();
             self.search.recompute_confirmed(&self.buffer);
             self.ensure_cursor_visible();
+        } else {
+            self.cursor.line = self.cursor.line.min(last_line);
+            let max_col = self
+                .buffer
+                .line_grapheme_count(self.cursor.line)
+                .saturating_sub(1);
+            self.cursor.col = self.cursor.col.min(max_col);
+            self.update_desired_display_col();
+            self.search.recompute_confirmed(&self.buffer);
         }
     }
 
@@ -1036,10 +1045,12 @@ impl AppState {
                     self.buffer.set_virtual_name(title);
                 }
             }
+            let mut synced_buffer = false;
             if let Some(code) = outcome.exited {
                 any_dirty = true;
                 if self.mode == Mode::Terminal {
                     self.sync_terminal_scrollback_buffer(true);
+                    synced_buffer = true;
                     self.mode = Mode::Normal;
                     self.key_mapper.clear_pending();
                     self.set_message(
@@ -1047,8 +1058,10 @@ impl AppState {
                         format!("Process exited (code {code}) — read-only scrollback"),
                     );
                 }
-            } else if outcome.dirty && is_exited {
-                // Final PTY bytes drained after child exit (before reader EOF):
+            }
+            if !synced_buffer && is_exited && (outcome.dirty || outcome.exited.is_some()) {
+                // Active terminal either exited while already in Mode::Normal, or drained
+                // trailing PTY bytes after child exit (before reader EOF):
                 // refresh read-only scrollback so fast-exiting commands never drop output.
                 let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
                 self.sync_terminal_scrollback_buffer(was_at_bottom);
@@ -1059,6 +1072,7 @@ impl AppState {
         for (&doc_id, doc) in &mut self.other_docs {
             if let Some(session) = doc.terminal.as_mut() {
                 let outcome = session.poll();
+                let is_exited = session.meta.exited.is_some();
                 if outcome.dirty {
                     any_dirty = true;
                     let title = session.meta.display_title();
@@ -1068,6 +1082,13 @@ impl AppState {
                 }
                 if outcome.exited.is_some() {
                     any_dirty = true;
+                }
+                if is_exited && (outcome.dirty || outcome.exited.is_some()) {
+                    let title = session.meta.display_title();
+                    let text = session.scrollback_text();
+                    doc.buffer = Buffer::from_read_only_virtual(&text, title);
+                    doc.syntax = None;
+                    doc.language_override = None;
                 }
                 if let Some(msg) = outcome.attention_toast {
                     any_dirty = true;
@@ -1174,6 +1195,14 @@ impl AppState {
         self.last_visual = new_pane.last_visual;
         self.last_visual_lines = new_pane.last_visual_lines;
 
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|t| t.meta.exited.is_some())
+        {
+            self.sync_terminal_scrollback_buffer(false);
+        }
+
         let line_count = self.buffer.line_count();
         if self.cursor.line >= line_count {
             self.cursor.line = line_count.saturating_sub(1);
@@ -1223,6 +1252,14 @@ impl AppState {
         self.last_visual = None;
         self.last_visual_lines = None;
         self.jump_list = JumpList::default();
+
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|t| t.meta.exited.is_some())
+        {
+            self.sync_terminal_scrollback_buffer(false);
+        }
 
         let line_count = self.buffer.line_count();
         if self.cursor.line >= line_count {
@@ -2379,11 +2416,17 @@ impl AppState {
                 let perf_buf = Buffer::from_read_only_virtual(&report, "[Perf]");
 
                 let mut existing_perf_doc_id = None;
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Perf]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Perf]"
+                {
                     existing_perf_doc_id = Some(self.active_doc);
                 } else {
                     for (id, doc) in &self.other_docs {
-                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Perf]" {
+                        if doc.terminal.is_none()
+                            && doc.buffer.is_virtual()
+                            && doc.buffer.display_name() == "[Perf]"
+                        {
                             existing_perf_doc_id = Some(*id);
                             break;
                         }
@@ -2465,11 +2508,17 @@ impl AppState {
                 };
 
                 let mut existing_help_doc_id = None;
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Help]"
+                {
                     existing_help_doc_id = Some(self.active_doc);
                 } else {
                     for (id, doc) in &self.other_docs {
-                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Help]" {
+                        if doc.terminal.is_none()
+                            && doc.buffer.is_virtual()
+                            && doc.buffer.display_name() == "[Help]"
+                        {
                             existing_help_doc_id = Some(*id);
                             break;
                         }
@@ -2489,7 +2538,10 @@ impl AppState {
                     }
                 };
 
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Help]"
+                {
                     // Already active, just jump
                 } else {
                     let mut existing_help_pane_id = None;
@@ -3929,6 +3981,14 @@ impl AppState {
                         self.last_visual = next_pane.last_visual;
                         self.last_visual_lines = next_pane.last_visual_lines;
 
+                        if self
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|t| t.meta.exited.is_some())
+                        {
+                            self.sync_terminal_scrollback_buffer(false);
+                        }
+
                         let line_count = self.buffer.line_count();
                         if self.cursor.line >= line_count {
                             self.cursor.line = line_count.saturating_sub(1);
@@ -4063,6 +4123,13 @@ impl AppState {
                 self.visual_anchor = None;
                 self.last_visual = None;
                 self.last_visual_lines = None;
+                if self
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.meta.exited.is_some())
+                {
+                    self.sync_terminal_scrollback_buffer(false);
+                }
                 self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
                 self.ensure_cursor_visible();
@@ -12961,5 +13028,162 @@ mod theme_picker_and_write_tests {
         assert_ne!(app.active_doc, ex_term_doc);
         assert!(!app.other_docs.contains_key(&ex_term_doc));
         assert!(app.terminal.is_none());
+    }
+
+    #[test]
+    fn terminal_post_exit_trailing_bytes_and_normal_mode_exit_sync() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        // 1. Deterministic simulation of trailing PTY bytes arriving AFTER child exit:
+        let mut app = AppState::new(Buffer::from_text("file.txt", None), &Config::default());
+        let mut session = TerminalSession::new_headless(80, 10, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"line_one\r\nline_two");
+        let _term_doc = app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 1);
+
+        // Simulate child already exited before final bytes drain through PTY reader
+        app.terminal.as_mut().unwrap().meta.exited = Some(0);
+        let feed_out = app
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\ntrailing_final_line");
+        assert!(feed_out.dirty);
+        assert_eq!(
+            feed_out.exited, None,
+            "feed_bytes must not report a synthetic exit transition"
+        );
+
+        // poll_terminals must refresh self.buffer with the trailing bytes!
+        assert!(app.poll_terminals());
+        let buf_text = app.buffer.slice_chars(0, app.buffer.len_chars());
+        assert!(
+            buf_text.contains("trailing_final_line"),
+            "expected post-exit trailing bytes in buffer, got: {buf_text:?}"
+        );
+        assert_eq!(app.cursor.line, 2);
+
+        // When user scrolled up (not at bottom) and another trailing chunk arrives,
+        // buffer refreshes while clamping cursor safely and recomputing search matches.
+        app.cursor.line = 0;
+        app.cursor.col = 50; // deliberately beyond line length to verify clamping
+        app.search.query = "final_chunk".to_string();
+        app.search.highlighted = true;
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\nfinal_chunk");
+        assert!(app.poll_terminals());
+        assert_eq!(app.cursor.line, 0);
+        assert!(app.cursor.col < app.buffer.line_grapheme_count(0));
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("final_chunk")
+        );
+        assert_eq!(app.search.matches.len(), 1);
+
+        // 2. Real PTY: active terminal exits while user is ALREADY in Mode::Normal
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"sleep 0.05; printf 'exited_while_normal\\n'\"".to_string(),
+        ));
+        assert_eq!(app.mode, Mode::Terminal);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!app.has_live_terminals());
+        assert_eq!(app.mode, Mode::Normal);
+        let normal_exit_text = app.buffer.slice_chars(0, app.buffer.len_chars());
+        assert!(
+            normal_exit_text.contains("exited_while_normal"),
+            "expected active terminal exiting in Mode::Normal to sync scrollback, got: {normal_exit_text:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_background_exit_syncs_scrollback_and_virtual_name_guards() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("work.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Spawn a real PTY command and immediately switch back to the file buffer
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"printf 'bg_pty_line\\n'\"".to_string(),
+        ));
+        let bg_doc = app.active_doc;
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!app.has_live_terminals());
+
+        // Background doc.buffer must already be synced with the final scrollback
+        let bg_buf = &app.other_docs.get(&bg_doc).unwrap().buffer;
+        let bg_text = bg_buf.slice_chars(0, bg_buf.len_chars());
+        assert!(
+            bg_text.contains("bg_pty_line"),
+            "expected background doc.buffer to contain 'bg_pty_line', got: {bg_text:?}"
+        );
+
+        // Focusing the background-exited terminal displays its full output in Normal mode
+        app.dispatch(Command::SwitchBuffer(bg_doc.0));
+        assert_eq!(app.active_doc, bg_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("bg_pty_line")
+        );
+
+        // Also test headless background terminal renamed to "[Help]" / "[Perf]" is never clobbered
+        let s_help = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let help_term_doc = app.attach_terminal_session(s_help, None);
+        app.dispatch(Command::RenameSession {
+            doc_id: Some(help_term_doc),
+            name: "[Help]".to_string(),
+        });
+        let s_perf = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let perf_term_doc = app.attach_terminal_session(s_perf, None);
+        app.dispatch(Command::RenameSession {
+            doc_id: Some(perf_term_doc),
+            name: "[Perf]".to_string(),
+        });
+
+        app.dispatch(Command::OpenHelp(None));
+        assert_ne!(app.active_doc, help_term_doc);
+        assert!(app.terminal.is_none());
+        assert!(
+            app.other_docs
+                .get(&help_term_doc)
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+
+        app.dispatch(Command::OpenPerf);
+        assert_ne!(app.active_doc, perf_term_doc);
+        assert!(app.terminal.is_none());
+        assert!(
+            app.other_docs
+                .get(&perf_term_doc)
+                .unwrap()
+                .terminal
+                .is_some()
+        );
     }
 }

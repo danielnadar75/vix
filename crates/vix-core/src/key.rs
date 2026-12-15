@@ -1564,11 +1564,19 @@ impl KeyMapper {
                         None
                     }
                     '[' => {
+                        if self.pending_op.is_some() {
+                            self.clear_pending();
+                            return None;
+                        }
                         self.pending_state = PendingState::BracketOpen;
                         self.refresh_display();
                         None
                     }
                     ']' => {
+                        if self.pending_op.is_some() {
+                            self.clear_pending();
+                            return None;
+                        }
                         self.pending_state = PendingState::BracketClose;
                         self.refresh_display();
                         None
@@ -4532,6 +4540,14 @@ mod new_tests {
             km.map(Mode::Normal, plain('c')),
             Some(Command::JumpPromptZone { next: false })
         );
+
+        // Pending operator + '[' or ']' cancels cleanly instead of entering bracket mode
+        assert_eq!(km.map(Mode::Normal, plain('d')), None);
+        assert_eq!(km.map(Mode::Normal, plain('[')), None);
+        assert_eq!(km.pending_keys(), None);
+        assert_eq!(km.map(Mode::Normal, plain('d')), None);
+        assert_eq!(km.map(Mode::Normal, plain(']')), None);
+        assert_eq!(km.pending_keys(), None);
 
         // Mode::Normal <leader>t opens a terminal
         assert_eq!(km.map(Mode::Normal, plain(' ')), None);
