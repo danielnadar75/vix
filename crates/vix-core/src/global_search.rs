@@ -39,6 +39,14 @@ const MAX_MATCHED_TEXT_BYTES: usize = 128;
 const PREVIEW_CONTEXT_LINES: usize = 6;
 /// Maximum bytes read around `line_byte_offset` when building a disk-file preview.
 const PREVIEW_DISK_READ_BYTES: usize = 6 * 1024;
+/// Maximum per-line heap buffer allowed in `grep-searcher` (4 MiB) to prevent OOM on
+/// multi-GB single-line files without NUL bytes.
+const SEARCHER_HEAP_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+/// Line byte-length threshold above which `DiskHitSink::matched` slices a bounded UTF-8 window
+/// around the match instead of allocating a lossy string over the entire line.
+const BOUNDED_LINE_WINDOW_THRESHOLD: usize = 4096;
+/// Byte context retained on each side of a match when slicing huge lines before UTF-8 conversion.
+const BOUNDED_LINE_CONTEXT_BYTES: usize = 512;
 
 /// Scope filter controlling which sources participate in unified global search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -855,6 +863,7 @@ fn execute_search(
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .memory_map(MmapChoice::never())
+                .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
                 .line_number(true)
                 .build();
 
@@ -916,7 +925,17 @@ fn execute_search(
                     aborted: &aborted,
                 };
 
-                let _ = searcher.search_path(&*matcher, path, &mut sink);
+                let Ok(file) = File::open(path) else {
+                    return WalkState::Continue;
+                };
+                let reader = CancellableReader {
+                    inner: file,
+                    req_gen,
+                    generation: Arc::clone(&generation),
+                    aborted: Arc::clone(&aborted),
+                };
+
+                let _ = searcher.search_reader(&*matcher, reader, &mut sink);
 
                 if aborted.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != req_gen
                 {
@@ -1003,6 +1022,27 @@ impl Drop for BatchFlusher {
     }
 }
 
+struct CancellableReader<R> {
+    inner: R,
+    req_gen: u64,
+    generation: Arc<AtomicU64>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl<R: Read> Read for CancellableReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.aborted.load(Ordering::Relaxed)
+            || self.generation.load(Ordering::Relaxed) != self.req_gen
+        {
+            self.aborted.store(true, Ordering::Relaxed);
+            // Note: do NOT use `ErrorKind::Interrupted` here — `grep-searcher` retries
+            // `Interrupted` errors in a loop instead of aborting the read.
+            return Err(io::Error::other("search cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 struct DiskHitSink<'a> {
     path: &'a Path,
     rel_path: &'a str,
@@ -1026,10 +1066,7 @@ impl Sink for DiskHitSink<'_> {
         }
 
         let raw_bytes = strip_line_endings(mat.bytes());
-        let line_cow = String::from_utf8_lossy(raw_bytes);
-        let line_str: &str = line_cow.as_ref();
-
-        let (m_start, m_end) = match self.matcher.find(line_str.as_bytes()) {
+        let (m_start, m_end) = match self.matcher.find(raw_bytes) {
             Ok(Some(m)) => (m.start(), m.end()),
             Ok(None) | Err(_) => (0, 0),
         };
@@ -1040,9 +1077,8 @@ impl Sink for DiskHitSink<'_> {
             return Ok(false);
         }
 
-        let (line_text, snippet_byte_offset, match_byte_range) =
-            window_line_snippet(line_str, m_start, m_end, MAX_SNIPPET_BYTES);
-        let matched_text = extract_matched_text(line_str, m_start, m_end);
+        let (line_text, snippet_byte_offset, match_byte_range, matched_text) =
+            extract_bounded_hit_snippet(raw_bytes, m_start, m_end);
         let line_0based = mat.line_number().unwrap_or(1).saturating_sub(1) as usize;
 
         let hit = GlobalSearchHit {
@@ -1066,6 +1102,71 @@ impl Sink for DiskHitSink<'_> {
 
         Ok(true)
     }
+}
+
+/// Extract a bounded UTF-8 display snippet and matched excerpt from raw line bytes without
+/// allocating a full-line `String::from_utf8_lossy` on huge (e.g. multi-MB minified) lines.
+fn extract_bounded_hit_snippet(
+    raw_bytes: &[u8],
+    m_start: usize,
+    m_end: usize,
+) -> (String, usize, (usize, usize), String) {
+    if raw_bytes.len() <= BOUNDED_LINE_WINDOW_THRESHOLD {
+        let line_cow = String::from_utf8_lossy(raw_bytes);
+        let line_str = line_cow.as_ref();
+        let (line_text, snippet_byte_offset, match_byte_range) =
+            window_line_snippet(line_str, m_start, m_end, MAX_SNIPPET_BYTES);
+        let matched_text = extract_matched_text(line_str, m_start, m_end);
+        return (
+            line_text,
+            snippet_byte_offset,
+            match_byte_range,
+            matched_text,
+        );
+    }
+
+    let ms = m_start.min(raw_bytes.len());
+    let me = m_end.max(ms).min(raw_bytes.len());
+    let bounded_me = me.min(ms.saturating_add(MAX_SNIPPET_BYTES.max(MAX_MATCHED_TEXT_BYTES)));
+
+    let mut slice_start = ms.saturating_sub(BOUNDED_LINE_CONTEXT_BYTES);
+    let mut left_steps = 0usize;
+    while slice_start < ms
+        && left_steps < 3
+        && (raw_bytes[slice_start] & 0b1100_0000) == 0b1000_0000
+    {
+        slice_start += 1;
+        left_steps += 1;
+    }
+
+    let mut slice_end = bounded_me
+        .saturating_add(BOUNDED_LINE_CONTEXT_BYTES)
+        .min(raw_bytes.len());
+    let mut right_steps = 0usize;
+    while slice_end < raw_bytes.len()
+        && slice_end > bounded_me
+        && right_steps < 3
+        && (raw_bytes[slice_end] & 0b1100_0000) == 0b1000_0000
+    {
+        slice_end -= 1;
+        right_steps += 1;
+    }
+
+    let slice_cow = String::from_utf8_lossy(&raw_bytes[slice_start..slice_end]);
+    let slice_str = slice_cow.as_ref();
+    let rel_ms = ms.saturating_sub(slice_start);
+    let rel_me = bounded_me.saturating_sub(slice_start);
+
+    let (line_text, sub_offset, match_byte_range) =
+        window_line_snippet(slice_str, rel_ms, rel_me, MAX_SNIPPET_BYTES);
+    let matched_text = extract_matched_text(slice_str, rel_ms, rel_me);
+
+    (
+        line_text,
+        slice_start.saturating_add(sub_offset),
+        match_byte_range,
+        matched_text,
+    )
 }
 
 struct Phase1Ctx<'a> {
@@ -1884,6 +1985,122 @@ mod tests {
             .match_byte_range
             .expect("match highlight range should be present");
         assert_eq!(&match_line.text[rs..re], "MINIFIED_NEEDLE");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellable_reader_aborts_mid_read_immediately_when_generation_changes() {
+        struct CountingChunkReader {
+            chunks_left: usize,
+            reads_performed: Arc<AtomicUsize>,
+            cancel_gen: Arc<AtomicU64>,
+        }
+
+        impl Read for CountingChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.chunks_left == 0 {
+                    return Ok(0);
+                }
+                self.chunks_left -= 1;
+                let count = self.reads_performed.fetch_add(1, Ordering::SeqCst) + 1;
+                // Cancel the search right after delivering the first chunk.
+                if count == 1 {
+                    self.cancel_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                let fill = buf.len().min(4096);
+                buf[..fill].fill(b'a');
+                if fill > 0 {
+                    buf[fill - 1] = b'\n';
+                }
+                Ok(fill)
+            }
+        }
+
+        let reads_performed = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicU64::new(7));
+        let aborted = Arc::new(AtomicBool::new(false));
+        let inner = CountingChunkReader {
+            chunks_left: 1000,
+            reads_performed: Arc::clone(&reads_performed),
+            cancel_gen: Arc::clone(&generation),
+        };
+        let reader = CancellableReader {
+            inner,
+            req_gen: 7,
+            generation: Arc::clone(&generation),
+            aborted: Arc::clone(&aborted),
+        };
+
+        let matcher = build_matcher("NEVER_MATCHES", false, SearchCaseMode::Sensitive).unwrap();
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .memory_map(MmapChoice::never())
+            .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
+            .line_number(true)
+            .build();
+
+        struct NoopSink;
+        impl Sink for NoopSink {
+            type Error = io::Error;
+            fn matched(&mut self, _: &Searcher, _: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        let res = searcher.search_reader(&matcher, reader, NoopSink);
+        assert!(res.is_err(), "cancelled reader should abort search_reader");
+        assert!(aborted.load(Ordering::SeqCst));
+        assert_eq!(
+            reads_performed.load(Ordering::SeqCst),
+            1,
+            "must abort on the very next read after generation bump"
+        );
+    }
+
+    #[test]
+    fn huge_single_line_and_over_heap_limit_file_are_handled_safely() {
+        let dir = make_temp_dir("huge_and_heap_limit");
+
+        // 1. >80 KB single-line file with multi-byte UTF-8 and a match deep past 64 KB.
+        let prefix = "a界👍".repeat(9_000); // 9_000 * 8 = 72_000 bytes
+        let suffix = "z世🚀".repeat(2_000);
+        let huge_ok = format!("{prefix}DEEP_BOUNDED_NEEDLE{suffix}\n");
+        let expected_offset = prefix.len();
+        fs::write(dir.join("a_huge_ok.txt"), &huge_ok).unwrap();
+
+        // 2. Single-line file strictly larger than SEARCHER_HEAP_LIMIT_BYTES (no \n, no \0).
+        let mut over_limit = vec![b'x'; SEARCHER_HEAP_LIMIT_BYTES + 16 * 1024];
+        let token = b"DEEP_BOUNDED_NEEDLE";
+        let mid = over_limit.len() / 2;
+        over_limit[mid..mid + token.len()].copy_from_slice(token);
+        fs::write(dir.join("b_over_limit.txt"), &over_limit).unwrap();
+
+        // 3. Normal file after the over-limit file to verify the searcher recovers cleanly.
+        fs::write(dir.join("c_after.txt"), "clean DEEP_BOUNDED_NEEDLE line\n").unwrap();
+
+        let res = run_search_sync(base_request(dir.clone(), "DEEP_BOUNDED_NEEDLE"));
+        assert!(res.error.is_none());
+        // Must find both `a_huge_ok.txt` and `c_after.txt`, while skipping `b_over_limit.txt` safely!
+        assert_eq!(res.hits.len(), 2);
+
+        let huge_hit = res
+            .hits
+            .iter()
+            .find(|h| matches!(&h.target, SearchTarget::DiskFile { rel_path, .. } if rel_path == "a_huge_ok.txt"))
+            .expect("huge_ok hit should be found");
+        assert!(huge_hit.line_text.len() <= MAX_SNIPPET_BYTES);
+        let (rs, re) = huge_hit.match_byte_range;
+        assert_eq!(&huge_hit.line_text[rs..re], "DEEP_BOUNDED_NEEDLE");
+        assert_eq!(huge_hit.orig_match_byte_start(), expected_offset);
+        assert_eq!(huge_hit.matched_text, "DEEP_BOUNDED_NEEDLE");
+
+        assert!(
+            res.hits
+                .iter()
+                .any(|h| matches!(&h.target, SearchTarget::DiskFile { rel_path, .. } if rel_path == "c_after.txt")),
+            "subsequent files must still be searched after an over-heap_limit file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

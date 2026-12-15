@@ -16513,4 +16513,76 @@ mod theme_picker_and_write_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn global_search_autowrap_without_newlines_eviction_adjusts_terminal_jump() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_app_gs_autowrap_evict_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Small scrollback ring buffer (cols=10, rows=4, scrollback_limit=5 -> 9 total rows).
+        // Fill scrollback exactly to limit with TARGET_ROW at abs_phys_row 5 (Line(0)).
+        let mut session = TerminalSession::new_headless_with_scrollback(
+            10,
+            4,
+            5,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        session.feed_bytes(b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nTARGET_ROW\r\nL6\r\nL7\r\nL8");
+        assert_eq!(session.history_size(), 5);
+        assert_eq!(session.evicted_rows(), 0);
+        let term_doc = app.attach_terminal_session(session, None);
+
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.open_global_search_in(dir.clone(), Some("TARGET_ROW".to_string()));
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+
+        // Emit a 38-byte chunk with ZERO `\n` bytes starting at col 2 of the bottom row.
+        // At width 10, this wraps across 3 additional rows and evicts 3 oldest history rows (L0..L2),
+        // shifting TARGET_ROW from abs_phys_row 5 -> 2.
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDD");
+        assert_eq!(
+            app.other_docs
+                .get(&term_doc)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .evicted_rows(),
+            3,
+            "autowrap without newlines must increment evicted_rows accurately"
+        );
+
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        let jumped = app.terminal.as_ref().unwrap();
+        assert_eq!(jumped.vi_cursor_abs_pos(), (2, 0));
+        let snap = jumped.snapshot();
+        let (vis_row, _) = snap.vi_cursor.expect("vi cursor visible on jumped row");
+        let row_text: String = snap.cells[vis_row].iter().take(10).map(|c| c.ch).collect();
+        assert_eq!(row_text, "TARGET_ROW");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
