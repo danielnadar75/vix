@@ -8653,6 +8653,57 @@ impl AppState {
 
         segments
     }
+
+    pub fn active_matching_brackets(&self) -> Option<((usize, usize), (usize, usize))> {
+        use unicode_segmentation::UnicodeSegmentation;
+        const MAX_LINE_SPAN: usize = 2000;
+
+        match self.mode {
+            Mode::Normal => {
+                let pos = (self.cursor.line, self.cursor.col);
+                crate::motion::find_matching_bracket_bounded(
+                    &self.buffer,
+                    pos.0,
+                    pos.1,
+                    MAX_LINE_SPAN,
+                )
+                .map(|partner| (pos, partner))
+            }
+            Mode::Insert => {
+                let line = self.cursor.line;
+                let col = self.cursor.col;
+                let is_bracket_at_cursor = line < self.buffer.line_count()
+                    && self
+                        .buffer
+                        .line_str(line)
+                        .graphemes(true)
+                        .nth(col)
+                        .is_some_and(|g| matches!(g, "(" | ")" | "[" | "]" | "{" | "}"));
+                if is_bracket_at_cursor {
+                    let pos = (line, col);
+                    crate::motion::find_matching_bracket_bounded(
+                        &self.buffer,
+                        pos.0,
+                        pos.1,
+                        MAX_LINE_SPAN,
+                    )
+                    .map(|partner| (pos, partner))
+                } else if col > 0 {
+                    let pos = (line, col - 1);
+                    crate::motion::find_matching_bracket_bounded(
+                        &self.buffer,
+                        pos.0,
+                        pos.1,
+                        MAX_LINE_SPAN,
+                    )
+                    .map(|partner| (pos, partner))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11984,5 +12035,76 @@ mod theme_picker_and_write_tests {
         app.dispatch(Command::SelectBufferByIndex(9));
         assert_eq!(app.active_doc, DocId(1));
         assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+    }
+
+    #[test]
+    fn active_matching_brackets_normal_insert_and_other_modes() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn foo(x: [u8; 1]) {\n  bar()\n}", None),
+            &Config::default(),
+        );
+
+        // Normal mode on non-bracket -> None
+        app.mode = Mode::Normal;
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), None);
+
+        // Normal mode on '(' at (0, 6) -> matches ')' at (0, 17)
+        app.cursor.col = 6;
+        assert_eq!(app.active_matching_brackets(), Some(((0, 6), (0, 17))));
+
+        // Normal mode on '}' at (2, 0) -> matches '{' at (0, 19)
+        app.cursor.line = 2;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), Some(((2, 0), (0, 19))));
+
+        // Insert mode directly on '(' at (1, 5)
+        app.mode = Mode::Insert;
+        app.cursor.line = 1;
+        app.cursor.col = 5;
+        assert_eq!(app.active_matching_brackets(), Some(((1, 5), (1, 6))));
+
+        // Insert mode immediately after ')' at (1, 7) (EOL after typing ')') -> checks col - 1
+        app.cursor.line = 1;
+        app.cursor.col = 7;
+        assert_eq!(app.active_matching_brackets(), Some(((1, 6), (1, 5))));
+
+        // Insert mode on non-bracket 'x' at (0, 7), with '(' at col - 1 = 6 -> checks col - 1
+        app.cursor.line = 0;
+        app.cursor.col = 7;
+        assert_eq!(app.active_matching_brackets(), Some(((0, 6), (0, 17))));
+
+        // Insert mode at col 0 on non-bracket -> None (no underflow)
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), None);
+
+        // Insert mode on an unmatched bracket does not fall back to col - 1
+        let mut app_unmatched = AppState::new(Buffer::from_text("()(", None), &Config::default());
+        app_unmatched.mode = Mode::Insert;
+        app_unmatched.cursor.line = 0;
+        app_unmatched.cursor.col = 2; // on unmatched '('
+        assert_eq!(app_unmatched.active_matching_brackets(), None);
+
+        // Inactive in Visual, VisualLine, Command, Search modes
+        app.cursor.line = 0;
+        app.cursor.col = 6;
+        for mode in [
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::Command,
+            Mode::Search,
+            Mode::Picker,
+            Mode::Explorer,
+        ] {
+            app.mode = mode;
+            assert_eq!(
+                app.active_matching_brackets(),
+                None,
+                "expected None in mode {mode:?}"
+            );
+        }
     }
 }

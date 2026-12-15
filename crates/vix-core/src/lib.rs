@@ -38,7 +38,8 @@ pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
 pub use motion::{
-    line_last_non_blank_col, paragraph_backward, paragraph_forward, word_under_cursor,
+    find_matching_bracket_bounded, line_last_non_blank_col, paragraph_backward, paragraph_forward,
+    word_under_cursor,
 };
 pub use prompt::{PromptState, complete_ex_command, complete_ex_path};
 pub use register::{RegisterContent, Registers, TextRange};

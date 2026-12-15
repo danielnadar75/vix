@@ -361,6 +361,67 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
     frame.render_widget(Paragraph::new(Line::from(spans)), tab_rect);
 }
 
+fn push_segment_with_match_paren(
+    spans: &mut Vec<Span<'static>>,
+    seg: &vix_core::StyledSegment,
+    seg_x: usize,
+    targets: &[usize],
+    base_style: Style,
+    match_paren_style: Style,
+) {
+    if seg.highlight.is_some() || targets.is_empty() {
+        if base_style == Style::default() {
+            spans.push(Span::raw(seg.text.clone()));
+        } else {
+            spans.push(Span::styled(seg.text.clone(), base_style));
+        }
+        return;
+    }
+
+    let seg_w = unicode_width::UnicodeWidthStr::width(seg.text.as_str());
+    if !targets.iter().any(|&tx| tx >= seg_x && tx < seg_x + seg_w) {
+        if base_style == Style::default() {
+            spans.push(Span::raw(seg.text.clone()));
+        } else {
+            spans.push(Span::styled(seg.text.clone(), base_style));
+        }
+        return;
+    }
+
+    let mut last_split = 0usize;
+    for (byte_idx, ch) in seg.text.char_indices() {
+        if !matches!(ch, '(' | ')' | '[' | ']' | '{' | '}') {
+            continue;
+        }
+        let cell_x = seg_x + unicode_width::UnicodeWidthStr::width(&seg.text[..byte_idx]);
+        if targets.contains(&cell_x) {
+            if byte_idx > last_split {
+                let before = seg.text[last_split..byte_idx].to_string();
+                if base_style == Style::default() {
+                    spans.push(Span::raw(before));
+                } else {
+                    spans.push(Span::styled(before, base_style));
+                }
+            }
+            let end_idx = byte_idx + ch.len_utf8();
+            spans.push(Span::styled(
+                seg.text[byte_idx..end_idx].to_string(),
+                match_paren_style,
+            ));
+            last_split = end_idx;
+        }
+    }
+
+    if last_split < seg.text.len() {
+        let rest = seg.text[last_split..].to_string();
+        if base_style == Style::default() {
+            spans.push(Span::raw(rest));
+        } else {
+            spans.push(Span::styled(rest, base_style));
+        }
+    }
+}
+
 pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let area = frame.area();
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
@@ -749,10 +810,54 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 inner.text.height as usize,
             );
 
+            let active_brackets = if view.is_active && inner.text.width > 0 {
+                state.active_matching_brackets()
+            } else {
+                None
+            };
+            let match_paren_style = theme.match_paren_style();
+            let bracket_targets: [Option<(usize, usize, usize)>; 2] =
+                if let Some((b1, b2)) = active_brackets {
+                    let text_w = inner.text.width as usize;
+                    let map_pos = |(bl, bc): (usize, usize)| -> Option<(usize, usize, usize)> {
+                        if state.wrap {
+                            let (sub_row, screen_col) =
+                                vix_core::wrap::cursor_visual_pos(view.buffer, bl, bc, text_w);
+                            if screen_col < text_w {
+                                Some((bl, sub_row, screen_col))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let disp_col = view.buffer.display_col_for_grapheme(bl, bc);
+                            let left_col = view.viewport.left_col;
+                            if disp_col >= left_col && disp_col < left_col + text_w {
+                                Some((bl, 0, disp_col - left_col))
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    [map_pos(b1), map_pos(b2)]
+                } else {
+                    [None, None]
+                };
+
+            let mut curr_sub_row = 0usize;
             for i in 0..inner.text.height {
                 let y = inner.text.y + i;
 
                 if let Some(row) = visual_rows.get(i as usize) {
+                    if state.wrap {
+                        if row.is_first_row {
+                            curr_sub_row = 0;
+                        } else if i == 0 {
+                            curr_sub_row = view.viewport.top_row_offset;
+                        } else {
+                            curr_sub_row += 1;
+                        }
+                    }
+
                     if inner.gutter.width > 0 {
                         let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
                         if row.is_first_row {
@@ -805,18 +910,39 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
                     if inner.text.width > 0 {
                         let text_rect = Rect::new(inner.text.x, y, inner.text.width, 1);
-                        let spans: Vec<Span> = row
-                            .segments
-                            .iter()
-                            .map(|seg| {
-                                let style = theme.segment_style(seg.syntax, seg.highlight);
-                                if style == Style::default() {
-                                    Span::raw(seg.text.clone())
+                        let mut row_targets = [0usize; 2];
+                        let mut row_target_len = 0usize;
+                        for target in bracket_targets.iter().flatten() {
+                            if target.0 == row.line_idx && (!state.wrap || target.1 == curr_sub_row)
+                            {
+                                row_targets[row_target_len] = target.2;
+                                row_target_len += 1;
+                            }
+                        }
+                        let targets = &row_targets[..row_target_len];
+                        let mut spans: Vec<Span<'static>> =
+                            Vec::with_capacity(row.segments.len() + row_target_len * 2);
+                        let mut seg_x = 0usize;
+                        for seg in &row.segments {
+                            let base_style = theme.segment_style(seg.syntax, seg.highlight);
+                            if targets.is_empty() {
+                                if base_style == Style::default() {
+                                    spans.push(Span::raw(seg.text.clone()));
                                 } else {
-                                    Span::styled(seg.text.clone(), style)
+                                    spans.push(Span::styled(seg.text.clone(), base_style));
                                 }
-                            })
-                            .collect();
+                            } else {
+                                push_segment_with_match_paren(
+                                    &mut spans,
+                                    seg,
+                                    seg_x,
+                                    targets,
+                                    base_style,
+                                    match_paren_style,
+                                );
+                                seg_x += unicode_width::UnicodeWidthStr::width(seg.text.as_str());
+                            }
+                        }
                         frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
                     }
                 } else {
@@ -3892,6 +4018,166 @@ mod tests {
         assert!(
             rows.iter().any(|r| r.contains("[Commit abc1234]")),
             "expected [Commit <short_sha>] header badge: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn test_matching_bracket_highlight_non_wrapped_and_wrapped() {
+        let theme = Theme::default();
+
+        // 1. Non-wrapped (wrap = false), single-line & multi-line brackets + unrelated bracket
+        let buf = VixBuffer::from_text("fn f(a) {\n  let x = [1];\n}", None);
+        let config = Config {
+            wrap: false,
+            ..Default::default()
+        };
+        let mut state = AppState::new(buf, &config);
+        state.mode = Mode::Normal;
+        state.cursor.line = 0;
+        state.cursor.col = 8; // on '{' -> partner is '}' at (2, 0)
+
+        let area = Rect::new(0, 0, 40, 12);
+        crate::terminal::sync_viewport(&mut state, area);
+        let (rendered, _) = render_to_buffer_and_cursor(&mut state, 40, 12);
+
+        let pane_inner = compute_pane_layout(Rect::new(0, 0, 40, 10), 3);
+        let tx = pane_inner.text.x;
+        let ty = pane_inner.text.y;
+
+        let open_cell = rendered.cell((tx + 8, ty)).unwrap();
+        assert_eq!(open_cell.symbol(), "{");
+        assert_eq!(open_cell.fg, theme.match_paren_fg);
+        assert_eq!(open_cell.bg, theme.match_paren_bg);
+        assert!(open_cell.modifier.contains(Modifier::BOLD));
+        assert!(open_cell.modifier.contains(Modifier::UNDERLINED));
+
+        let close_cell = rendered.cell((tx, ty + 2)).unwrap();
+        assert_eq!(close_cell.symbol(), "}");
+        assert_eq!(close_cell.fg, theme.match_paren_fg);
+        assert_eq!(close_cell.bg, theme.match_paren_bg);
+        assert!(close_cell.modifier.contains(Modifier::BOLD));
+        assert!(close_cell.modifier.contains(Modifier::UNDERLINED));
+
+        // Unrelated '(' at (0, 4) must NOT receive match_paren_bg
+        let unrelated_cell = rendered.cell((tx + 4, ty)).unwrap();
+        assert_eq!(unrelated_cell.symbol(), "(");
+        assert_ne!(unrelated_cell.bg, theme.match_paren_bg);
+
+        // 2. Non-wrapped with horizontal scroll (left_col > 0)
+        state.cursor.line = 0;
+        state.cursor.col = 4; // '(' at col 4, ')' at col 6
+        state.viewport.left_col = 3; // screen col for '(' is 1, ')' is 3
+        let (scrolled, _) = render_to_buffer_and_cursor(&mut state, 40, 12);
+        let s_open = scrolled.cell((tx + 1, ty)).unwrap();
+        assert_eq!(s_open.symbol(), "(");
+        assert_eq!(s_open.bg, theme.match_paren_bg);
+        let s_close = scrolled.cell((tx + 3, ty)).unwrap();
+        assert_eq!(s_close.symbol(), ")");
+        assert_eq!(s_close.bg, theme.match_paren_bg);
+
+        // 3. Wrapped (wrap = true): long line wrapping '(' on sub-row 0 and ')' on sub-row 1
+        let wrapped_text = "(abcdefghijklmno)";
+        let buf_w = VixBuffer::from_text(wrapped_text, None);
+        let config_w = Config {
+            wrap: true,
+            ..Default::default()
+        };
+        let mut state_w = AppState::new(buf_w, &config_w);
+        state_w.mode = Mode::Insert;
+        state_w.cursor.line = 0;
+        state_w.cursor.col = wrapped_text.len(); // right after ')' in Insert mode
+
+        // Total width 20: border 2, gutter 6 (" 1 │ " -> 5 or 6), text width ~12 so 17 chars wrap onto 2 rows
+        let area_w = Rect::new(0, 0, 20, 10);
+        crate::terminal::sync_viewport(&mut state_w, area_w);
+        let pane_w = compute_pane_layout(Rect::new(0, 0, 20, 8), 1);
+        let text_w = pane_w.text.width as usize;
+        assert!(
+            text_w < wrapped_text.len(),
+            "expected line to wrap; text_w={text_w}"
+        );
+        let (rendered_w, _) = render_to_buffer_and_cursor(&mut state_w, 20, 10);
+
+        let w_open = rendered_w.cell((pane_w.text.x, pane_w.text.y)).unwrap();
+        assert_eq!(w_open.symbol(), "(");
+        assert_eq!(w_open.fg, theme.match_paren_fg);
+        assert_eq!(w_open.bg, theme.match_paren_bg);
+        assert!(
+            w_open
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+
+        let (close_sub_row, close_col) =
+            vix_core::wrap::cursor_visual_pos(&state_w.buffer, 0, wrapped_text.len() - 1, text_w);
+        assert_eq!(close_sub_row, 1, "expected ')' to wrap to sub-row 1");
+        let w_close = rendered_w
+            .cell((
+                pane_w.text.x + close_col as u16,
+                pane_w.text.y + close_sub_row as u16,
+            ))
+            .unwrap();
+        assert_eq!(w_close.symbol(), ")");
+        assert_eq!(w_close.fg, theme.match_paren_fg);
+        assert_eq!(w_close.bg, theme.match_paren_bg);
+        assert!(
+            w_close
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+
+        // 4. Active search match takes precedence over matching bracket highlight
+        state_w.mode = Mode::Normal;
+        state_w.cursor.col = 0;
+        state_w.search.highlighted = true;
+        state_w.search.matches = vec![vix_core::SearchMatch {
+            line: 0,
+            start_col: 0,
+            end_col: 1,
+        }];
+        state_w.search.current_match = Some(0);
+        let (rendered_search, _) = render_to_buffer_and_cursor(&mut state_w, 20, 10);
+        let search_open = rendered_search
+            .cell((pane_w.text.x, pane_w.text.y))
+            .unwrap();
+        assert_eq!(search_open.symbol(), "(");
+        assert_eq!(search_open.bg, theme.search_current_bg);
+        assert_ne!(search_open.bg, theme.match_paren_bg);
+        // Partner ')' (not under search match) still gets match_paren highlight
+        let search_close = rendered_search
+            .cell((
+                pane_w.text.x + close_col as u16,
+                pane_w.text.y + close_sub_row as u16,
+            ))
+            .unwrap();
+        assert_eq!(search_close.symbol(), ")");
+        assert_eq!(search_close.bg, theme.match_paren_bg);
+
+        // 5. Inactive split pane viewing same doc must NOT render match_paren highlight
+        let buf_split = VixBuffer::from_text("(xy)", None);
+        let mut state_split = AppState::new(buf_split, &Config::default());
+        state_split.dispatch(vix_core::Command::SplitPane {
+            axis: vix_core::SplitAxis::Vertical,
+            path: None,
+        });
+        state_split.mode = Mode::Normal;
+        state_split.cursor.line = 0;
+        state_split.cursor.col = 0;
+        let area_s = Rect::new(0, 0, 40, 10);
+        crate::terminal::sync_viewport(&mut state_split, area_s);
+        let (rendered_split, _) = render_to_buffer_and_cursor(&mut state_split, 40, 10);
+        let mut match_paren_cells = 0usize;
+        for y in 0..10 {
+            for x in 0..40 {
+                let c = rendered_split.cell((x, y)).unwrap();
+                if c.bg == theme.match_paren_bg && matches!(c.symbol(), "(" | ")") {
+                    match_paren_cells += 1;
+                }
+            }
+        }
+        assert_eq!(
+            match_paren_cells, 2,
+            "only the active pane's pair of brackets should have match_paren highlight"
         );
     }
 }

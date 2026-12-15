@@ -14,6 +14,8 @@ pub struct Theme {
     pub search_match_bg: Color,
     pub search_current_bg: Color,
     pub search_current_fg: Color,
+    pub match_paren_bg: Color,
+    pub match_paren_fg: Color,
     pub syntax_keyword: Color,
     pub syntax_type: Color,
     pub syntax_function: Color,
@@ -53,6 +55,8 @@ impl Default for Theme {
             search_match_bg: Color::Rgb(100, 80, 0),
             search_current_bg: Color::Rgb(200, 150, 0),
             search_current_fg: Color::Black,
+            match_paren_bg: Color::Rgb(45, 75, 105),
+            match_paren_fg: Color::Rgb(160, 230, 255),
             syntax_keyword: Color::Rgb(187, 154, 247),
             syntax_type: Color::Rgb(224, 175, 104),
             syntax_function: Color::Rgb(122, 162, 247),
@@ -105,6 +109,8 @@ impl Theme {
             search_match_bg: Color::Rgb(88, 91, 112),      // Surface2
             search_current_bg: Color::Rgb(249, 226, 175),  // Yellow
             search_current_fg: Color::Rgb(17, 17, 27),     // Crust
+            match_paren_bg: Color::Rgb(70, 74, 102),       // Muted Surface
+            match_paren_fg: Color::Rgb(250, 179, 135),     // Peach
             syntax_keyword: Color::Rgb(203, 166, 247),     // Mauve
             syntax_type: Color::Rgb(249, 226, 175),        // Yellow
             syntax_function: Color::Rgb(137, 180, 250),    // Blue
@@ -144,6 +150,8 @@ impl Theme {
             search_match_bg: Color::Rgb(188, 192, 204), // Surface2
             search_current_bg: Color::Rgb(223, 142, 29), // Yellow
             search_current_fg: Color::Black,    // Black text on yellow background
+            match_paren_bg: Color::Rgb(232, 218, 204), // Soft Peach Surface
+            match_paren_fg: Color::Rgb(204, 72, 10), // Deep Peach
             syntax_keyword: Color::Rgb(136, 57, 239), // Mauve
             syntax_type: Color::Rgb(223, 142, 29), // Yellow
             syntax_function: Color::Rgb(30, 102, 245), // Blue
@@ -183,6 +191,8 @@ impl Theme {
             search_match_bg: Color::Rgb(61, 89, 161),      // Search
             search_current_bg: Color::Rgb(255, 158, 100),  // Orange
             search_current_fg: Color::Rgb(26, 27, 38),     // Background
+            match_paren_bg: Color::Rgb(54, 65, 98),        // MatchParen bg
+            match_paren_fg: Color::Rgb(255, 158, 100),     // Orange
             syntax_keyword: Color::Rgb(187, 154, 247),     // Purple
             syntax_type: Color::Rgb(42, 203, 213),         // Cyan
             syntax_function: Color::Rgb(122, 162, 247),    // Blue
@@ -222,6 +232,8 @@ impl Theme {
             search_match_bg: Color::Rgb(102, 92, 84),      // bg3
             search_current_bg: Color::Rgb(250, 189, 47),   // bright yellow
             search_current_fg: Color::Rgb(40, 40, 40),     // bg
+            match_paren_bg: Color::Rgb(92, 83, 74),        // bg3/4 warm surface
+            match_paren_fg: Color::Rgb(254, 128, 25),      // bright orange
             syntax_keyword: Color::Rgb(251, 73, 52),       // bright red
             syntax_type: Color::Rgb(250, 189, 47),         // bright yellow
             syntax_function: Color::Rgb(184, 187, 38),     // bright green
@@ -332,6 +344,13 @@ impl Theme {
             None => {}
         }
         style
+    }
+
+    pub fn match_paren_style(&self) -> Style {
+        Style::default()
+            .fg(self.match_paren_fg)
+            .bg(self.match_paren_bg)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     }
 }
 
