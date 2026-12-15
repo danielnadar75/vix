@@ -890,10 +890,24 @@ impl TerminalSession {
                     | ViMotion::Bracket => 1,
                     _ => count.min(self.term.grid().total_lines().saturating_mul(8).max(64)),
                 };
-                for _ in 0..repeats {
+                for step_idx in 0..repeats {
                     let before = self.term.vi_mode_cursor.point;
                     self.term.vi_motion(vi_motion);
-                    if self.term.vi_mode_cursor.point == before {
+                    let is_paragraph =
+                        matches!(vi_motion, ViMotion::ParagraphUp | ViMotion::ParagraphDown);
+                    let stalled = if is_paragraph {
+                        self.term.vi_mode_cursor.point.line == before.line
+                    } else {
+                        self.term.vi_mode_cursor.point == before
+                    };
+                    if stalled {
+                        if is_paragraph && self.is_alt_screen() && self.term.selection.is_none() {
+                            let remaining = repeats - step_idx;
+                            self.forward_alt_screen_scroll(
+                                vi_motion == ViMotion::ParagraphUp,
+                                remaining.saturating_mul(3),
+                            )?;
+                        }
                         break;
                     }
                 }
@@ -3193,18 +3207,61 @@ mod tests {
             vec![b"\x1b[<64;15;7M".to_vec()]
         );
 
+        // `{` (ParagraphBackward) and `}` (ParagraphForward) jump locally within visible screen,
+        // then forward 3 SGR wheel ticks per remaining count once at top/bottom edge.
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 1)
+            .unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 2)
+            .unwrap();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphForward, 1)
+            .unwrap();
+        let para_writes = session.drain_captured_pty_writes();
+        assert_eq!(
+            para_writes,
+            vec![
+                b"\x1b[<64;40;10M".repeat(3),
+                b"\x1b[<64;40;10M".repeat(6),
+                b"\x1b[<65;40;10M".repeat(3),
+            ]
+        );
+
         // Active Visual selection protects the viewport from scrolling out from under the selection.
         session.vi_apply_motion(Motion::FileStart, 1).unwrap();
         session.vi_start_selection(VisualKind::Line);
         session.vi_move_dir(Direction::Up, 3).unwrap();
         session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
         session.vi_apply_motion(Motion::PageDown, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 1)
+            .unwrap();
         assert_eq!(
             session.handle_mouse_event(MouseKind::ScrollUp, 15, 7, Modifiers::NONE, false),
             Ok(false)
         );
         assert!(session.drain_captured_pty_writes().is_empty());
         session.vi_clear_selection();
+
+        // Primary-screen `{` / `}` scrolls across paragraphs into scrollback history.
+        let mut primary = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        for p in 0..10 {
+            primary.feed_bytes(format!("para_{p}_a\r\npara_{p}_b\r\n\r\n").as_bytes());
+        }
+        primary.enter_vi_mode();
+        assert_eq!(primary.display_offset(), 0);
+        primary
+            .vi_apply_motion(Motion::ParagraphBackward, 4)
+            .unwrap();
+        assert!(primary.display_offset() > 0);
+        let offset_up = primary.display_offset();
+        primary
+            .vi_apply_motion(Motion::ParagraphForward, 4)
+            .unwrap();
+        assert!(primary.display_offset() < offset_up);
 
         // ALTERNATE_SCROLL fallback (alt-screen with mouse tracking off) emits Up/Down arrows (respecting DECCKM).
         session.feed_bytes(b"\x1b[?1000l\x1b[?1006l\x1b[?1007h\x1b[?1h");

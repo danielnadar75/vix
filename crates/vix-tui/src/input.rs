@@ -40,9 +40,13 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
             if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 return None;
             }
-            let modifiers = map_modifiers(k.modifiers);
+            let mut modifiers = map_modifiers(k.modifiers);
 
             let code = match k.code {
+                crossterm::event::KeyCode::Null | crossterm::event::KeyCode::Char('\0') => {
+                    modifiers.ctrl = true;
+                    KeyCode::Char(' ')
+                }
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
                 crossterm::event::KeyCode::Enter => KeyCode::Enter,
                 crossterm::event::KeyCode::Esc => KeyCode::Esc,
@@ -115,6 +119,28 @@ mod tests {
         let mut release_event = CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty());
         release_event.kind = KeyEventKind::Release;
         assert_eq!(map_crossterm_event(Event::Key(release_event)), None);
+
+        // Legacy terminals sending NUL (`KeyCode::Null` or `Char('\0')`) for Ctrl+Space
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Null,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                Modifiers::CTRL
+            )))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('\0'),
+                KeyModifiers::CONTROL
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                Modifiers::CTRL
+            )))
+        );
 
         assert_eq!(
             map_crossterm_event(Event::Key(CTKeyEvent::new(

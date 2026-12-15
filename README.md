@@ -290,9 +290,9 @@ Format: `[count][register][operator][motion|text-object]`
 | `<leader>t` / `:term [cmd]` | Open a live terminal buffer in the active pane (`:terminal` alias) |
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a live terminal buffer in a vertical / horizontal split |
 | `:agent [cmd]` | Launch an AI agent buffer (`claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
-| `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Enter colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
-| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
-| `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
+| `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Toggle between live `Mode::Terminal` and colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
+| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `{`/`}`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `Ctrl+b`/`Ctrl+f`, `PageUp`/`PageDown`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
+| `Ctrl+Space` / `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
 | Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
 | `<leader>a` / `:Agents` | Toggle the unified **Agents & Terminals** sidebar (Blocked-first urgency sorting) |

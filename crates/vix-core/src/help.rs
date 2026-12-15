@@ -241,7 +241,7 @@ Spawning Terminals & Agents:
     :rename <name>      Rename the active terminal or agent session
 
 Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
-    Ctrl+Space          Enter colored grid-native Terminal Vi Copy Mode (full colors preserved)
+    Ctrl+Space          Toggle between live Mode::Terminal and colored Vi Copy Mode
     Ctrl+\ Ctrl+n       Standard Vim terminal-normal escape into colored Vi Copy Mode
     i / Enter           Snap to live bottom and return from Vi Copy Mode to Mode::Terminal
     ]c / [c             Jump to next / previous shell prompt zone (OSC 133;A)
@@ -250,9 +250,9 @@ Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     Mouse Wheel / Click Forwards SGR 1006 mouse wheel & clicks to alt-screen agents (π, claude,
                         codex, htop), supports Alternate Scroll (?1007h), scrolls primary-screen
                         terminals, file panes, Git Diff, and sidebars, and focuses splits on click
-    In colored Vi Copy Mode, Vim motions (hjkl, w/b/e, gg/G, Ctrl+d/Ctrl+u), Visual selection
+    In colored Vi Copy Mode, Vim motions (hjkl, w/b/e, {/}, gg/G, Ctrl+d/Ctrl+u), Visual selection
     (v, V, Ctrl+v), yanking (y, yy, "+y), and / search highlights operate directly on the
-    colored terminal grid across full scrollback history.
+    colored terminal grid across full scrollback history (and forward scroll to alt-screen agents).
 
 Agents & Terminals Sidebar:
     <leader>a / :Agents Toggle the unified Agents & Terminals sidebar

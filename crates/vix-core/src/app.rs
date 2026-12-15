@@ -1827,6 +1827,7 @@ impl AppState {
                 )
             )
         {
+            self.key_mapper.clear_pending();
             return self.dispatch(Command::EnterTerminalMode);
         }
 
@@ -6720,12 +6721,29 @@ impl AppState {
             }
         }
 
+        if matches!(
+            self.mode,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) && self.terminal.is_some()
+            && key.modifiers.ctrl
+            && !key.modifiers.alt
+            && !key.modifiers.super_key
+            && matches!(
+                key.code,
+                crate::key::KeyCode::Char(' ') | crate::key::KeyCode::Char('\0')
+            )
+        {
+            self.key_mapper.clear_pending();
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
         if self.mode == Mode::Normal
             && self.terminal.is_some()
             && self.key_mapper.pending_keys().is_none()
             && key.code == crate::key::KeyCode::Enter
             && !key.modifiers.has_non_shift()
         {
+            self.key_mapper.clear_pending();
             return self.dispatch(Command::EnterTerminalMode);
         }
 
@@ -15360,5 +15378,26 @@ mod theme_picker_and_write_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
         assert_eq!(app.mode, Mode::Terminal);
         assert!(!app.agents_panel.entries[0].needs_attention);
+
+        // Ctrl+Space toggles BOTH ways on a terminal buffer: Terminal -> Normal -> Terminal (and Visual -> Terminal)
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // From Visual mode on a terminal buffer, Ctrl+Space also toggles back into live Mode::Terminal
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // On a regular file buffer, Ctrl+Space stays a harmless no-op in Normal mode
+        let mut file_app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        file_app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(file_app.mode, Mode::Normal);
     }
 }

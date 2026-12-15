@@ -491,7 +491,7 @@ impl KeyMapper {
                     return Some(Command::SendTerminalKey(event));
                 }
 
-                if is_ctrl_only && event.code == KeyCode::Char(' ') {
+                if is_ctrl_only && matches!(event.code, KeyCode::Char(' ') | KeyCode::Char('\0')) {
                     return Some(Command::ExitTerminalMode);
                 }
                 if is_ctrl_only && event.code == KeyCode::Char('\\') {
