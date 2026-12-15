@@ -2,6 +2,7 @@
 .superpowers/
 .worktrees/
 .dan/
+.envrc
 *.swp
 *.swo
 *~
