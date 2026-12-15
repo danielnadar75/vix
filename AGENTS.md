@@ -21,6 +21,8 @@
 
 ## Git & Commit Style
 - Use descriptive **Conventional Commits** (`feat(vix-core): ...`, `fix(vix-tui): ...`, `perf(git): ...`, `chore(ci): ...`, `docs: ...`).
+- Keep PRs small and single-purpose (one feature or fix per PR) so history stays clean, searchable, and debuggable.
+- Always rebase PR branches onto `origin/main` (`git rebase origin/main`) rather than creating merge commits, so linear history and Rebase & Merge stay unlocked.
 - Never push directly to `main`; always open a PR and ensure CI passes before merging.
 
 ## Required Verification Commands
