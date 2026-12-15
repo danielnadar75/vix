@@ -103,7 +103,7 @@ impl TerminalGuard {
         if self.last_mode != Some(mode) {
             let style = match mode {
                 Mode::Normal => SetCursorStyle::SteadyBlock,
-                Mode::Command | Mode::Insert | Mode::Search | Mode::Picker => {
+                Mode::Command | Mode::Insert | Mode::Search | Mode::Picker | Mode::GlobalSearch => {
                     SetCursorStyle::SteadyBar
                 }
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
