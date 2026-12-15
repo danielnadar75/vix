@@ -12,23 +12,57 @@ fn truncate_to_width(s: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
     }
-    if unicode_width::UnicodeWidthStr::width(s) <= max_w {
-        return s.to_string();
+    let clusters = iter_display_clusters(s);
+    let total_w: usize = clusters.iter().map(|&(_, _, w, _)| w).sum();
+    if total_w <= max_w {
+        let mut out = String::with_capacity(s.len());
+        for (_, _, w, cl) in clusters {
+            if w == 0 && cl.chars().all(char::is_control) {
+                continue;
+            }
+            if cl == "\t" {
+                out.push(' ');
+            } else {
+                out.push_str(cl);
+            }
+        }
+        return out;
     }
     let trimmed = s.trim_end();
-    if unicode_width::UnicodeWidthStr::width(trimmed) <= max_w {
-        return trimmed.to_string();
+    if trimmed.len() < s.len() {
+        let trimmed_clusters = iter_display_clusters(trimmed);
+        let trimmed_w: usize = trimmed_clusters.iter().map(|&(_, _, w, _)| w).sum();
+        if trimmed_w <= max_w {
+            let mut out = String::with_capacity(trimmed.len());
+            for (_, _, w, cl) in trimmed_clusters {
+                if w == 0 && cl.chars().all(char::is_control) {
+                    continue;
+                }
+                if cl == "\t" {
+                    out.push(' ');
+                } else {
+                    out.push_str(cl);
+                }
+            }
+            return out;
+        }
     }
     let mut out = String::new();
     let mut cur_w = 0usize;
     let limit = max_w.saturating_sub(1);
-    for c in s.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    for (_, _, w, cl) in clusters {
+        if w == 0 && cl.chars().all(char::is_control) {
+            continue;
+        }
         if cur_w + w > limit {
             break;
         }
         cur_w += w;
-        out.push(c);
+        if cl == "\t" {
+            out.push(' ');
+        } else {
+            out.push_str(cl);
+        }
     }
     out.push('…');
     out
@@ -41,8 +75,17 @@ fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
     let mut iter = s.char_indices().peekable();
     while let Some((start, c)) = iter.next() {
         let mut end = start + c.len_utf8();
+        if c.is_control() {
+            let cluster = &s[start..end];
+            let w = usize::from(c == '\t');
+            out.push((start, end, w, cluster));
+            continue;
+        }
         let mut prev_was_zwj = c == '\u{200d}';
         while let Some(&(next_idx, nc)) = iter.peek() {
+            if nc.is_control() {
+                break;
+            }
             let nw = unicode_width::UnicodeWidthChar::width(nc).unwrap_or(0);
             if prev_was_zwj {
                 iter.next();
@@ -52,7 +95,7 @@ fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
                 iter.next();
                 end = next_idx + nc.len_utf8();
                 prev_was_zwj = true;
-            } else if nw == 0 && !nc.is_control() {
+            } else if nw == 0 {
                 iter.next();
                 end = next_idx + nc.len_utf8();
             } else {
@@ -60,13 +103,7 @@ fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
             }
         }
         let cluster = &s[start..end];
-        let w = if cluster == "\t" {
-            1
-        } else if cluster.chars().all(char::is_control) {
-            0
-        } else {
-            unicode_width::UnicodeWidthStr::width(cluster)
-        };
+        let w = unicode_width::UnicodeWidthStr::width(cluster);
         out.push((start, end, w, cluster));
     }
     out
@@ -76,11 +113,23 @@ fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
 /// single line without raw control characters.
 fn sanitize_single_line(s: &str) -> String {
     s.lines()
-        .map(str::trim)
+        .map(|l| {
+            l.chars()
+                .filter_map(|c| {
+                    if c == '\t' {
+                        Some(' ')
+                    } else if c.is_control() {
+                        None
+                    } else {
+                        Some(c)
+                    }
+                })
+                .collect::<String>()
+        })
+        .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
-        .replace('\t', " ")
 }
 
 /// Truncate a sequence of styled spans to `max_w` display columns, preserving styles and never
@@ -94,11 +143,13 @@ fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<
         .flat_map(|sp| iter_display_clusters(sp.content.as_ref()))
         .map(|(_, _, w, _)| w)
         .sum();
-    if total_w <= max_w {
-        return spans;
-    }
+    let needs_ellipsis = total_w > max_w;
+    let limit = if needs_ellipsis {
+        max_w.saturating_sub(1)
+    } else {
+        max_w
+    };
 
-    let limit = max_w.saturating_sub(1);
     let mut out = Vec::new();
     let mut used_w = 0usize;
     let mut ellipsis_style = Style::default();
@@ -127,7 +178,9 @@ fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<
             out.push(Span::styled(buf, sp.style));
         }
     }
-    out.push(Span::styled("…".to_string(), ellipsis_style));
+    if needs_ellipsis {
+        out.push(Span::styled("…".to_string(), ellipsis_style));
+    }
     out
 }
 
@@ -1167,8 +1220,11 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 Style::default()
             };
 
+            let file_badge_style = if is_selected { Style::default() } else { muted };
             let (badge, badge_style, target_label) = match &hit.target {
-                SearchTarget::DiskFile { rel_path, .. } => ("[FILE]", muted, rel_path.as_str()),
+                SearchTarget::DiskFile { rel_path, .. } => {
+                    ("[FILE]", file_badge_style, rel_path.as_str())
+                }
                 SearchTarget::OpenBuffer {
                     display_name,
                     is_dirty: true,
@@ -1254,12 +1310,13 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 if !snippet.is_empty() && after_loc > 2 {
                     spans.push(Span::raw("  "));
                     let snippet_w = after_loc - 2;
+                    let snippet_normal_style = if is_selected { Style::default() } else { muted };
                     push_highlighted_truncated_spans(
                         &mut spans,
                         snippet,
                         Some(adj_range),
                         snippet_w,
-                        muted,
+                        snippet_normal_style,
                         match_style,
                     );
                 }
@@ -1329,10 +1386,11 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     let num_str = format!("{:>width$} ", pl.line_num, width = num_w);
                     let prefix_w = 1 + 1 + num_str.len();
 
+                    let num_style = if pl.is_match { Style::default() } else { muted };
                     let mut spans: Vec<Span<'static>> = vec![
                         Span::raw(" "),
                         Span::styled(ind.to_string(), ind_style),
-                        Span::styled(num_str, muted),
+                        Span::styled(num_str, num_style),
                     ];
                     let text_w = pw.saturating_sub(prefix_w);
                     if text_w > 0 {
@@ -6047,6 +6105,7 @@ mod tests {
                     phys_col: 0,
                     history_at_capture: 20,
                     evicted_at_capture: 0,
+                    in_alt_screen: false,
                 },
                 line: 9,
                 match_byte_range: (6, 12),
@@ -6063,6 +6122,7 @@ mod tests {
                     phys_col: 0,
                     history_at_capture: 5,
                     evicted_at_capture: 0,
+                    in_alt_screen: false,
                 },
                 line: 3,
                 match_byte_range: (5, 11),
@@ -6164,9 +6224,11 @@ mod tests {
         assert_eq!(cy, prompt_y);
         assert_eq!(cx, modal_x + 1 + 2 + 6); // inner.x + "> " + "needle"
 
-        // All 5 source badges present with distinct theme colors
+        // All 5 source badges present with distinct theme colors.
+        // Hit #0 ([FILE]) is selected (uses default terminal fg over selection_bg for contrast);
+        // unselected [FILE] rows use muted gutter_fg.
         for (badge, expected_fg) in [
-            ("[FILE]", theme.gutter_fg),
+            ("[FILE]", ratatui::style::Color::Reset),
             ("[BUF+]", theme.command_accent),
             ("[BUF]", theme.normal_accent),
             ("[AGNT]", theme.agents_accent),
@@ -6193,10 +6255,20 @@ mod tests {
             );
         }
 
-        // First hit snippet highlights "needle" in search_current_bg / search_current_fg
+        // First hit (selected): non-match snippet text uses default fg (not muted gutter_fg) over
+        // selection_bg, while "needle" uses search_current_bg / search_current_fg
         let first_hit_y = modal_y + 3;
         let first_hit_row = get_line(&buf, first_hit_y);
         assert!(first_hit_row.contains("> [FILE] src/main.rs:42"));
+        let let_byte = first_hit_row.find("let ").expect("let in hit snippet");
+        let let_x = unicode_width::UnicodeWidthStr::width(&first_hit_row[..let_byte]) as u16;
+        let let_cell = buf.cell((let_x, first_hit_y)).unwrap();
+        assert_eq!(let_cell.bg, theme.selection_bg);
+        assert_eq!(
+            let_cell.fg,
+            ratatui::style::Color::Reset,
+            "selected hit snippet non-match text must not use low-contrast gutter_fg on selection_bg"
+        );
         let left_needle_byte = first_hit_row.find("needle").expect("needle in hit snippet");
         let left_needle_x =
             unicode_width::UnicodeWidthStr::width(&first_hit_row[..left_needle_byte]) as u16;
@@ -6204,7 +6276,22 @@ mod tests {
         assert_eq!(hit_cell.bg, theme.search_current_bg);
         assert_eq!(hit_cell.fg, theme.search_current_fg);
 
-        // Side-by-side preview pane (right side): title, ▸ match line, line number in gutter_fg, match highlight
+        // Moving selection off hit #0 restores muted gutter_fg on unselected [FILE] badge
+        state.global_search.as_mut().unwrap().selected = 1;
+        let (buf_unsel, _) = render_to_buffer_and_cursor(&mut state, 120, 35);
+        let unsel_file_row = get_line(&buf_unsel, first_hit_y);
+        let file_badge_byte = unsel_file_row.find("[FILE]").expect("[FILE] badge");
+        let file_badge_x =
+            unicode_width::UnicodeWidthStr::width(&unsel_file_row[..file_badge_byte]) as u16;
+        assert_eq!(
+            buf_unsel.cell((file_badge_x, first_hit_y)).unwrap().fg,
+            theme.gutter_fg,
+            "unselected [FILE] badge should use muted gutter_fg"
+        );
+        state.global_search.as_mut().unwrap().selected = 0;
+
+        // Side-by-side preview pane (right side): title, ▸ match line (default fg line num over
+        // selection_bg), muted gutter_fg on context line numbers, and match highlight
         assert!(
             full.contains("▸42"),
             "expected preview ▸42 match indicator:\n{full}"
@@ -6216,8 +6303,14 @@ mod tests {
                 let ind_x = unicode_width::UnicodeWidthStr::width(&row[..ind_byte]) as u16;
                 assert_eq!(
                     buf.cell((ind_x + 1, y)).unwrap().fg,
+                    ratatui::style::Color::Reset,
+                    "preview match line number over selection_bg should use default fg for contrast"
+                );
+                assert_eq!(buf.cell((ind_x + 1, y)).unwrap().bg, theme.selection_bg);
+                assert_eq!(
+                    buf.cell((ind_x + 1, y - 1)).unwrap().fg,
                     theme.gutter_fg,
-                    "preview line number should use muted gutter_fg"
+                    "non-match context preview line number should use muted gutter_fg"
                 );
                 let after = &row[ind_byte..];
                 let rel_needle = after.find("needle").expect("needle in preview match line");
@@ -6502,5 +6595,66 @@ mod tests {
                 "theme {name}: expected modal border in command_accent"
             );
         }
+    }
+
+    #[test]
+    fn truncate_to_width_preserves_zwj_and_combining_clusters_at_all_widths() {
+        let label = "目录/cafe\u{0301}_👨‍👩‍👧‍👦.rs:8";
+        // Exact display width: 2+2+1+4+1+2+5 = 17 (ZWJ family emoji measures width 2, not 8)
+        assert_eq!(truncate_to_width(label, 17), label);
+
+        for max_w in 0..=20 {
+            let truncated = truncate_to_width(label, max_w);
+            let w = unicode_width::UnicodeWidthStr::width(truncated.as_str());
+            assert!(
+                w <= max_w,
+                "max_w={max_w}: truncated={truncated:?} has width {w}"
+            );
+            assert!(
+                !truncated.ends_with("\u{200d}…") && !truncated.ends_with('\u{200d}'),
+                "max_w={max_w}: broken trailing ZWJ in {truncated:?}"
+            );
+            if truncated.contains('👨') {
+                assert!(
+                    truncated.contains("👨‍👩‍👧‍👦"),
+                    "max_w={max_w}: split ZWJ family cluster in {truncated:?}"
+                );
+            }
+            if truncated.contains("caf") && truncated.ends_with("e…") {
+                panic!("max_w={max_w}: split combining accent from 'e' in {truncated:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_cluster_and_sanitization_helpers_strip_control_chars_and_tabs() {
+        // Control char followed by combining mark stays standalone so control is stripped cleanly
+        let c1 = iter_display_clusters("\x1b\u{0301}");
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c1[0].3, "\x1b");
+        assert_eq!(c1[0].2, 0);
+        assert_eq!(c1[1].3, "\u{0301}");
+
+        // ZWJ followed by control char must not swallow the control char
+        let c2 = iter_display_clusters("a\u{200d}\x1b");
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c2[0].3, "a\u{200d}");
+        assert_eq!(c2[1].3, "\x1b");
+        assert_eq!(c2[1].2, 0);
+
+        // sanitize_single_line replaces tabs with space and strips C0/C1 control chars
+        let clean = sanitize_single_line("\x1b[31merr\tmsg\x07\n  line2\u{009b}ok");
+        assert_eq!(clean, "[31merr msg line2ok");
+        assert!(!clean.chars().any(char::is_control));
+
+        // truncate_spans_to_width sanitizes tabs and raw control chars even when total_w <= max_w
+        let short_spans = vec![Span::raw("a\tb\x1bc"), Span::raw("\u{0007}d\u{009b}e")];
+        let sanitized = truncate_spans_to_width(short_spans, 40);
+        let joined: String = sanitized.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "a bcde");
+        assert!(!joined.chars().any(char::is_control));
+
+        // truncate_to_width also sanitizes tabs and control chars on non-truncated strings
+        assert_eq!(truncate_to_width("foo\t\x1bbar", 20), "foo bar");
     }
 }

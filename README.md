@@ -364,7 +364,6 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 | `vix <dir>` | Launch vix with file explorer opened and focused on `<dir>` |
 | `<leader>e` | Toggle file explorer sidebar |
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
-| `:Rg [query]` / `:Grep [query]` | Open Unified Global Search across files, open buffers, agents & terminals (`:rg`, `:grep` aliases) |
 | `Ctrl+h` / `Ctrl+l` | Switch focus between editor panes and file explorer |
 | `j` / `k` (or arrows) | Move cursor down / up (supports `[count]j` / `[count]k`) |
 | `gg` / `G` | Jump to top / bottom entry |
