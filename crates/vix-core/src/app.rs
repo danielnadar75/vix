@@ -1272,6 +1272,9 @@ impl AppState {
 
         self.clear_attention_for_active_doc();
         self.ensure_cursor_visible();
+        if self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
     }
 
     fn switch_to_doc(&mut self, target_doc: DocId) {
@@ -13948,5 +13951,52 @@ mod theme_picker_and_write_tests {
         app.dispatch(Command::KillTerminal {
             doc_id: Some(pty_doc),
         });
+    }
+
+    #[test]
+    fn focus_pane_refreshes_agents_panel_active_and_attention() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let first_pane = app.active_pane;
+
+        // Attach a blocked agent into a vertical split
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+        let agent_doc = app.attach_terminal_session(s_agent, Some(SplitAxis::Vertical));
+        let agent_pane = app.active_pane;
+        assert_ne!(first_pane, agent_pane);
+
+        // Switch focus back to first_pane and re-flag attention on background agent
+        app.focus_pane(first_pane);
+        if let Some(doc) = app.other_docs.get_mut(&agent_doc)
+            && let Some(term) = doc.terminal.as_mut()
+        {
+            term.meta.needs_attention = true;
+        }
+
+        // Open Agents sidebar (starts in Mode::AgentsSidebar, sidebar == Agents)
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        let entry_before = app
+            .agents_panel
+            .entries
+            .iter()
+            .find(|e| e.doc_id == agent_doc)
+            .unwrap();
+        assert!(!entry_before.is_active);
+        assert!(entry_before.needs_attention);
+
+        // Focusing the agent split must immediately sync is_active & clear needs_attention
+        app.focus_pane(agent_pane);
+        let entry_after = app
+            .agents_panel
+            .entries
+            .iter()
+            .find(|e| e.doc_id == agent_doc)
+            .unwrap();
+        assert!(entry_after.is_active);
+        assert!(!entry_after.needs_attention);
     }
 }
