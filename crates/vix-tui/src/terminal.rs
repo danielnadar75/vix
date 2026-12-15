@@ -43,6 +43,7 @@ fn restore_terminal() {
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     last_mode: Option<Mode>,
+    kitty_enabled: bool,
 }
 
 impl TerminalGuard {
@@ -58,6 +59,7 @@ impl TerminalGuard {
         )?;
 
         let kitty_enabled = supports_keyboard_enhancement().unwrap_or(false);
+        KITTY_ENABLED.store(false, Ordering::SeqCst);
         if kitty_enabled {
             execute!(
                 stdout,
@@ -82,7 +84,12 @@ impl TerminalGuard {
         Ok(Self {
             terminal,
             last_mode: None,
+            kitty_enabled,
         })
+    }
+
+    pub fn kitty_enabled(&self) -> bool {
+        self.kitty_enabled
     }
 
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {

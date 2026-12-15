@@ -910,8 +910,10 @@ impl TerminalSession {
                 if start < cols && is_spacer(start) {
                     start += 1;
                 }
-                // Repeating `t` (`;`) or reversing `T` (`,`) skips an adjacent target so it advances.
+                // Repeating `t` (`;`) or reversing `T` (`,`) skips an adjacent target only on a
+                // single repeat (`count == 1`) so counted repeats still count adjacent targets.
                 if is_repeat
+                    && remaining == 1
                     && kind == CharFindKind::TillForward
                     && start < cols
                     && !is_spacer(start)
@@ -943,8 +945,9 @@ impl TerminalSession {
             }
             CharFindKind::FindBackward | CharFindKind::TillBackward => {
                 let mut end = cur_col;
-                // Repeating `T` (`;`) or reversing `t` (`,`) skips an adjacent target so it advances.
-                if is_repeat && kind == CharFindKind::TillBackward && end > 0 {
+                // Repeating `T` (`;`) or reversing `t` (`,`) skips an adjacent target only on a
+                // single repeat (`count == 1`) so counted repeats still count adjacent targets.
+                if is_repeat && remaining == 1 && kind == CharFindKind::TillBackward && end > 0 {
                     let mut adj = end - 1;
                     while adj > 0 && is_spacer(adj) {
                         adj -= 1;
@@ -997,10 +1000,42 @@ impl TerminalSession {
         self.ensure_vi_mode();
         let orig_point = self.term.vi_mode_cursor.point;
         let orig_offset = self.term.grid().display_offset();
-        self.vi_start_selection(VisualKind::Char);
         let found = self.vi_char_find(kind, target, count, is_repeat);
         let text = if found {
-            self.vi_yank_selection()
+            let dest_point = self.term.vi_mode_cursor.point;
+            let is_backward = matches!(
+                kind,
+                CharFindKind::FindBackward | CharFindKind::TillBackward
+            );
+            if is_backward {
+                // Backward character-wise motions (`F`, `T`, backward `;`/`,`) are exclusive of
+                // the origin cell in Vim.
+                if dest_point.column.0 < orig_point.column.0 {
+                    let mut end_col = orig_point.column.0 - 1;
+                    let row = &self.term.grid()[orig_point.line];
+                    if end_col > 0 && row[Column(end_col)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        end_col -= 1;
+                    }
+                    let mut sel = Selection::new(
+                        SelectionType::Simple,
+                        Point::new(orig_point.line, Column(end_col)),
+                        Side::Right,
+                    );
+                    sel.update(dest_point, Side::Left);
+                    sel.include_all();
+                    self.term.selection = Some(sel);
+                    self.vi_yank_selection()
+                } else {
+                    self.vi_clear_selection();
+                    None
+                }
+            } else {
+                let mut sel = Selection::new(SelectionType::Simple, orig_point, Side::Left);
+                sel.update(dest_point, Side::Right);
+                sel.include_all();
+                self.term.selection = Some(sel);
+                self.vi_yank_selection()
+            }
         } else {
             self.vi_clear_selection();
             None
@@ -3606,6 +3641,52 @@ mod tests {
         assert_eq!(
             y3.trim_end_matches('\n'),
             "FIRST_LINE_123\nSECOND_LINE_45\nTHIRD"
+        );
+    }
+
+    #[test]
+    fn vi_char_find_counted_till_repeats_and_exclusive_backward_yank() {
+        // Indices: 0:a 1:a 2:_ 3:b 4:b 5:_ 6:c 7:c 8:_ 9:d 10:d
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/zsh", BufferKind::Terminal);
+        session.feed_bytes(b"aa_bb_cc_dd");
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::LineStart, 1).unwrap();
+
+        // `0t_` -> col 1 (adjacent to `_` at col 2)
+        assert!(session.vi_char_find(CharFindKind::TillForward, '_', 1, false));
+        assert_eq!(session.vi_cursor_abs_pos().1, 1);
+
+        // `2;` counts the adjacent `_` at col 2 as #1 and `_` at col 5 as #2 -> col 4
+        assert!(session.vi_char_find(CharFindKind::TillForward, '_', 2, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 4);
+
+        // Single `;` skips adjacent `_` at col 5 -> col 7 (before `_` at col 8)
+        assert!(session.vi_char_find(CharFindKind::TillForward, '_', 1, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 7);
+
+        // Single `,` reverses to TillBackward from col 7 -> col 6 (just after `_` at col 5)
+        assert!(session.vi_char_find(CharFindKind::TillBackward, '_', 1, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 6);
+
+        // `2,` from col 6 (adjacent to `_` at col 5) counts col 5 as #1 and col 2 as #2 -> col 3
+        assert!(session.vi_char_find(CharFindKind::TillBackward, '_', 2, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 3);
+
+        // Backward repeat yank excludes origin cell: `0f_;y,` copies `"_bb"` (cols 2..5), not `"_bb_"`
+        session.vi_apply_motion(Motion::LineStart, 1).unwrap();
+        assert!(session.vi_char_find(CharFindKind::FindForward, '_', 1, false));
+        assert!(session.vi_char_find(CharFindKind::FindForward, '_', 1, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 5);
+        assert_eq!(
+            session.vi_yank_char_find(CharFindKind::FindBackward, '_', 1, true),
+            Some(("_bb".to_string(), false))
+        );
+        // Backward till yank from col 8 (`_`) via `yT_` copies `"cc"` (cols 6..8)
+        assert!(session.vi_char_find(CharFindKind::FindForward, '_', 1, true));
+        assert_eq!(session.vi_cursor_abs_pos().1, 8);
+        assert_eq!(
+            session.vi_yank_char_find(CharFindKind::TillBackward, '_', 1, false),
+            Some(("cc".to_string(), false))
         );
     }
 }
