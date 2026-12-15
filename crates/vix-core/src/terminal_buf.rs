@@ -286,7 +286,7 @@ enum VtBoundaryAction {
     FlushBefore,
     FlushAfter {
         is_clear_viewport: bool,
-        is_private_mode: bool,
+        is_alt_screen_mode: bool,
         is_ris: bool,
     },
 }
@@ -295,7 +295,11 @@ enum VtBoundaryAction {
 struct VtSliceScanner {
     state: VtScanState,
     first_param: u16,
+    cur_param: u16,
+    param_slots: u8,
     in_first_param: bool,
+    in_subparam: bool,
+    saw_alt_screen_param: bool,
     at_csi_entry: bool,
     has_question_prefix: bool,
     has_other_prefix: bool,
@@ -308,7 +312,11 @@ impl VtSliceScanner {
         Self {
             state: VtScanState::Ground,
             first_param: 0,
+            cur_param: 0,
+            param_slots: 1,
             in_first_param: true,
+            in_subparam: false,
+            saw_alt_screen_param: false,
             at_csi_entry: true,
             has_question_prefix: false,
             has_other_prefix: false,
@@ -319,7 +327,11 @@ impl VtSliceScanner {
 
     fn reset_csi(&mut self) {
         self.first_param = 0;
+        self.cur_param = 0;
+        self.param_slots = 1;
         self.in_first_param = true;
+        self.in_subparam = false;
+        self.saw_alt_screen_param = false;
         self.at_csi_entry = true;
         self.has_question_prefix = false;
         self.has_other_prefix = false;
@@ -355,7 +367,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
-                        is_private_mode: false,
+                        is_alt_screen_mode: false,
                         is_ris: true,
                     }
                 }
@@ -401,11 +413,12 @@ impl VtSliceScanner {
                 0x30..=0x39 => {
                     if self.saw_intermediate {
                         self.csi_invalid = true;
-                    } else if self.in_first_param {
-                        self.first_param = self
-                            .first_param
-                            .saturating_mul(10)
-                            .saturating_add(u16::from(b - b'0'));
+                    } else {
+                        let d = u16::from(b - b'0');
+                        self.cur_param = self.cur_param.saturating_mul(10).saturating_add(d);
+                        if self.in_first_param {
+                            self.first_param = self.cur_param;
+                        }
                     }
                     self.at_csi_entry = false;
                     VtBoundaryAction::None
@@ -414,6 +427,16 @@ impl VtSliceScanner {
                     if self.saw_intermediate {
                         self.csi_invalid = true;
                     }
+                    if b == b';' {
+                        if !self.in_subparam && matches!(self.cur_param, 47 | 1047 | 1049) {
+                            self.saw_alt_screen_param = true;
+                        }
+                        self.cur_param = 0;
+                        self.in_subparam = false;
+                    } else {
+                        self.in_subparam = true;
+                    }
+                    self.param_slots = self.param_slots.saturating_add(1);
                     self.in_first_param = false;
                     self.at_csi_entry = false;
                     VtBoundaryAction::None
@@ -432,23 +455,30 @@ impl VtSliceScanner {
                     VtBoundaryAction::None
                 }
                 0x40..=0x7e => {
+                    // vte 0.15 enforces a 32-slot parameter cap (including subparameters).
+                    let within_vte_params = self.param_slots <= 32;
                     let clean_csi = !self.csi_invalid
+                        && within_vte_params
                         && !self.has_question_prefix
                         && !self.has_other_prefix
                         && !self.saw_intermediate;
                     let is_clear_viewport = clean_csi && b == b'J' && self.first_param == 2;
-                    let is_ed = !self.csi_invalid && b == b'J';
-                    let is_private_mode = !self.csi_invalid
+                    let is_ed = !self.csi_invalid && within_vte_params && b == b'J';
+                    let final_is_alt =
+                        !self.in_subparam && matches!(self.cur_param, 47 | 1047 | 1049);
+                    let is_alt_screen_mode = !self.csi_invalid
+                        && within_vte_params
                         && self.has_question_prefix
                         && !self.saw_intermediate
-                        && matches!(b, b'h' | b'l');
+                        && matches!(b, b'h' | b'l')
+                        && (self.saw_alt_screen_param || final_is_alt);
                     let is_cursor_move =
                         clean_csi && matches!(b, b'H' | b'f' | b'A' | b'B' | b'd' | b'E' | b'F');
                     self.state = VtScanState::Ground;
-                    if is_ed || is_private_mode || is_cursor_move {
+                    if is_ed || is_alt_screen_mode || is_cursor_move {
                         VtBoundaryAction::FlushAfter {
                             is_clear_viewport,
-                            is_private_mode,
+                            is_alt_screen_mode,
                             is_ris: false,
                         }
                     } else {
@@ -462,7 +492,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
-                        is_private_mode: false,
+                        is_alt_screen_mode: false,
                         is_ris: false,
                     }
                 }
@@ -477,8 +507,16 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
-                        is_private_mode: false,
+                        is_alt_screen_mode: false,
                         is_ris: false,
+                    }
+                }
+                b'c' => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::FlushAfter {
+                        is_clear_viewport: false,
+                        is_alt_screen_mode: false,
+                        is_ris: true,
                     }
                 }
                 b'[' => {
@@ -520,6 +558,14 @@ impl VtSliceScanner {
                 b'\\' | 0x18 | 0x1a => {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::None
+                }
+                b'c' => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::FlushAfter {
+                        is_clear_viewport: false,
+                        is_alt_screen_mode: false,
+                        is_ris: true,
+                    }
                 }
                 b'[' => {
                     self.reset_csi();
@@ -1661,13 +1707,13 @@ impl TerminalSession {
                 }
                 VtBoundaryAction::FlushAfter {
                     is_clear_viewport,
-                    is_private_mode,
+                    is_alt_screen_mode,
                     is_ris,
                 } => {
                     self.feed_slice(
                         &bytes[start..=idx],
                         is_clear_viewport,
-                        is_private_mode,
+                        is_alt_screen_mode,
                         is_ris,
                         &mut outcome,
                     );
@@ -1686,7 +1732,7 @@ impl TerminalSession {
         &mut self,
         slice: &[u8],
         is_clear_viewport: bool,
-        is_private_mode: bool,
+        is_alt_screen_mode: bool,
         is_ris: bool,
         outcome: &mut PollOutcome,
     ) {
@@ -1696,9 +1742,9 @@ impl TerminalSession {
         let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
         let screen_lines = self.term.grid().screen_lines();
 
-        if !in_alt_before && is_private_mode && !self.prompt_phys_rows.is_empty() {
-            // Refresh primary logical prompt indices before a private-mode toggle that may
-            // swap into alt-screen, in case earlier text wrapped above an existing prompt row.
+        if !in_alt_before && is_alt_screen_mode && !self.prompt_phys_rows.is_empty() {
+            // Refresh primary logical prompt indices only before an alt-screen mode switch
+            // (47/1047/1049), skipping unrelated private modes like `CSI ?25h`.
             self.sync_primary_prompt_lines();
         }
 
@@ -1810,7 +1856,7 @@ impl TerminalSession {
                 },
                 OscEvent::PromptZone(zone) => match zone {
                     PromptZone::PromptStart => {
-                        if !self.is_alt_screen() {
+                        if !is_ris && !self.is_alt_screen() {
                             let grid = self.term.grid();
                             let phys_row = grid
                                 .history_size()
@@ -4464,5 +4510,47 @@ mod tests {
         assert_eq!(combined.prompt_phys_rows, before);
         assert_eq!(combined.prompt_phys_rows, split.prompt_phys_rows);
         assert_eq!(combined.meta.prompt_lines, split.meta.prompt_lines);
+
+        // 5. Non-alt-screen private modes (`CSI ?25h`) must NOT trigger alt-screen rescan,
+        // while compound `CSI ?1049;2004h` MUST.
+        let mut scanner = VtSliceScanner::new();
+        let actions_cursor: Vec<VtBoundaryAction> =
+            b"\x1b[?25h".iter().map(|&b| scanner.step(b)).collect();
+        assert!(actions_cursor.iter().all(|a| !matches!(
+            a,
+            VtBoundaryAction::FlushAfter {
+                is_alt_screen_mode: true,
+                ..
+            }
+        )));
+        let actions_compound: Vec<VtBoundaryAction> = b"\x1b[?1049;2004h"
+            .iter()
+            .map(|&b| scanner.step(b))
+            .collect();
+        assert!(actions_compound.iter().any(|a| matches!(
+            a,
+            VtBoundaryAction::FlushAfter {
+                is_alt_screen_mode: true,
+                ..
+            }
+        )));
+
+        // 6. Over-limit CSI (>32 param slots) is ignored by vte 0.15 and must NOT rebase prompts.
+        let mut sat_over = make_sat();
+        let over_before = sat_over.prompt_phys_rows.clone();
+        let over_limit = format!("\x1b[2{}J", ";0".repeat(32));
+        sat_over.feed_bytes(over_limit.as_bytes());
+        assert_eq!(sat_over.prompt_phys_rows, over_before);
+
+        // 7. RIS terminating an OSC or DCS string from alt-screen clears stale primary prompts.
+        for seq in [b"\x1b]2;title\x1bc".as_slice(), b"\x1bP1$q\x1bc".as_slice()] {
+            let mut s = TerminalSession::new_headless(30, 6, "/bin/sh", BufferKind::Terminal);
+            s.feed_bytes(b"\x1b]133;A\x07$ p0\r\n\x1b[?1049h");
+            assert!(s.is_alt_screen());
+            s.feed_bytes(seq);
+            assert!(!s.is_alt_screen());
+            assert!(s.prompt_phys_rows.is_empty());
+            assert!(s.meta.prompt_lines.is_empty());
+        }
     }
 }
