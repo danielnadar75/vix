@@ -159,6 +159,7 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     state.set_workspace_area(ws_rect);
 
     let pane_rects = state.layout.compute_rects(ws_rect);
+    let mut pane_inner_sizes = Vec::with_capacity(pane_rects.len());
     for (pane_id, lr) in pane_rects {
         let line_count = state
             .pane_view(pane_id)
@@ -167,7 +168,13 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         let inner =
             crate::compute_pane_layout(Rect::new(lr.x, lr.y, lr.width, lr.height), line_count);
         state.set_pane_viewport_size(pane_id, inner.text.width, inner.text.height);
+        pane_inner_sizes.push((
+            pane_id,
+            lr.width.saturating_sub(2),
+            lr.height.saturating_sub(2),
+        ));
     }
+    state.sync_terminal_sizes(&pane_inner_sizes);
 }
 
 #[cfg(test)]
@@ -226,5 +233,34 @@ mod tests {
         assert_eq!(state.viewport.height, 20);
         assert_eq!(state.workspace_area.y, 0);
         assert_eq!(state.workspace_area.height, 22);
+    }
+
+    #[test]
+    fn sync_viewport_resizes_terminals_and_agents_panel() {
+        let buffer = Buffer::empty();
+        let config = Config::default();
+        let mut state = AppState::new(buffer, &config);
+
+        let session = vix_core::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            vix_core::BufferKind::Terminal,
+        );
+        state.attach_terminal_session(session, None);
+
+        // Full 100x30 terminal: workspace is 100x28, pane inner is 98x26
+        sync_viewport(&mut state, Rect::new(0, 0, 100, 30));
+        let term = state.terminal.as_ref().unwrap();
+        assert_eq!(term.cols(), 98);
+        assert_eq!(term.rows(), 26);
+
+        // Open Agents sidebar (30 cols wide): workspace becomes 70x28, pane inner is 68x26
+        state.dispatch(Command::ToggleAgentsPanel);
+        sync_viewport(&mut state, Rect::new(0, 0, 100, 30));
+        assert_eq!(state.agents_panel.viewport_height, 26);
+        let term = state.terminal.as_ref().unwrap();
+        assert_eq!(term.cols(), 68);
+        assert_eq!(term.rows(), 26);
     }
 }

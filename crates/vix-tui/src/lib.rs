@@ -19,8 +19,76 @@ pub use terminal::{TerminalGuard, sync_viewport};
 pub use theme::Theme;
 
 use ratatui::layout::Rect;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use vix_core::{AppState, DispatchOutcome};
+
+const LIVE_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
+
+fn handle_tui_input(
+    state: &mut AppState,
+    tui_input: TuiInput,
+    recorder: Option<&FlightRecorder>,
+) -> bool {
+    match tui_input {
+        TuiInput::Key(k) => {
+            let op_label = format!("{:?}", k);
+            let mode_str = format!("{:?}", state.mode);
+            let recent = state
+                .perf
+                .recent_commands()
+                .iter()
+                .map(|c| c.command.clone())
+                .collect::<Vec<_>>();
+            if let Some(r) = recorder {
+                r.begin_op(&op_label, &mode_str, &recent);
+            }
+            let t0 = Instant::now();
+
+            let outcome = state.handle_key(k);
+
+            if let Some(r) = recorder {
+                r.end_op(
+                    &op_label,
+                    state.perf.last_command().map(|c| c.command.as_str()),
+                    t0.elapsed().as_micros() as u64,
+                );
+            }
+
+            if let Some(clip) = state.take_pending_clipboard_write() {
+                let mut stdout = std::io::stdout();
+                let _ = clipboard::write_osc52(&mut stdout, &clip);
+            }
+            outcome == DispatchOutcome::Quit
+        }
+        TuiInput::Paste(text) => {
+            let op_label = "PasteText(...)".to_string();
+            let mode_str = format!("{:?}", state.mode);
+            let recent = state
+                .perf
+                .recent_commands()
+                .iter()
+                .map(|c| c.command.clone())
+                .collect::<Vec<_>>();
+            if let Some(r) = recorder {
+                r.begin_op(&op_label, &mode_str, &recent);
+            }
+            let t0 = Instant::now();
+
+            let outcome = state.dispatch(vix_core::Command::PasteText(text));
+
+            if let Some(r) = recorder {
+                r.end_op(
+                    &op_label,
+                    state.perf.last_command().map(|c| c.command.as_str()),
+                    t0.elapsed().as_micros() as u64,
+                );
+            }
+
+            outcome == DispatchOutcome::Quit
+        }
+        TuiInput::Resize { .. } => false,
+    }
+}
 
 pub fn run(state: AppState) -> std::io::Result<()> {
     run_with_log(state, None)
@@ -44,86 +112,45 @@ pub fn run_with_log(
         None
     };
 
-    loop {
-        let sz = guard.terminal_mut().size()?;
-        sync_viewport(&mut state, Rect::new(0, 0, sz.width, sz.height));
+    let mut needs_redraw = true;
 
-        let t0 = Instant::now();
-        state.ensure_syntax_ready();
-        let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
-        guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
-        let render_us = t0.elapsed().as_micros() as u64;
-        state.record_render_us(render_us);
-        if let Some(r) = &recorder {
-            r.log_render(&format!("{:?}", state.mode), state.pane_count(), render_us);
+    loop {
+        if needs_redraw {
+            let sz = guard.terminal_mut().size()?;
+            sync_viewport(&mut state, Rect::new(0, 0, sz.width, sz.height));
+
+            let t0 = Instant::now();
+            state.ensure_syntax_ready();
+            let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
+            guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
+            let render_us = t0.elapsed().as_micros() as u64;
+            state.record_render_us(render_us);
+            if let Some(r) = &recorder {
+                r.log_render(&format!("{:?}", state.mode), state.pane_count(), render_us);
+            }
+            needs_redraw = false;
         }
 
-        let event = crossterm::event::read()?;
-        if let Some(tui_input) = map_crossterm_event(event) {
-            match tui_input {
-                TuiInput::Key(k) => {
-                    let op_label = format!("{:?}", k);
-                    let mode_str = format!("{:?}", state.mode);
-                    let recent = state
-                        .perf
-                        .recent_commands()
-                        .iter()
-                        .map(|c| c.command.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(r) = &recorder {
-                        r.begin_op(&op_label, &mode_str, &recent);
-                    }
-                    let t0 = Instant::now();
-
-                    let outcome = state.handle_key(k);
-
-                    if let Some(r) = &recorder {
-                        r.end_op(
-                            &op_label,
-                            state.perf.last_command().map(|c| c.command.as_str()),
-                            t0.elapsed().as_micros() as u64,
-                        );
-                    }
-
-                    if let Some(clip) = state.take_pending_clipboard_write() {
-                        let mut stdout = std::io::stdout();
-                        let _ = clipboard::write_osc52(&mut stdout, &clip);
-                    }
-                    if outcome == DispatchOutcome::Quit {
+        if !state.has_live_terminals() {
+            let event = crossterm::event::read()?;
+            if let Some(tui_input) = map_crossterm_event(event) {
+                if handle_tui_input(&mut state, tui_input, recorder.as_ref()) {
+                    break;
+                }
+                needs_redraw = true;
+            }
+        } else {
+            if crossterm::event::poll(LIVE_TERMINAL_POLL_INTERVAL)? {
+                let event = crossterm::event::read()?;
+                if let Some(tui_input) = map_crossterm_event(event) {
+                    if handle_tui_input(&mut state, tui_input, recorder.as_ref()) {
                         break;
                     }
+                    needs_redraw = true;
                 }
-                TuiInput::Paste(text) => {
-                    let op_label = "PasteText(...)".to_string();
-                    let mode_str = format!("{:?}", state.mode);
-                    let recent = state
-                        .perf
-                        .recent_commands()
-                        .iter()
-                        .map(|c| c.command.clone())
-                        .collect::<Vec<_>>();
-                    if let Some(r) = &recorder {
-                        r.begin_op(&op_label, &mode_str, &recent);
-                    }
-                    let t0 = Instant::now();
-
-                    let outcome = state.dispatch(vix_core::Command::PasteText(text));
-
-                    if let Some(r) = &recorder {
-                        r.end_op(
-                            &op_label,
-                            state.perf.last_command().map(|c| c.command.as_str()),
-                            t0.elapsed().as_micros() as u64,
-                        );
-                    }
-
-                    if outcome == DispatchOutcome::Quit {
-                        break;
-                    }
-                }
-                TuiInput::Resize { .. } => {
-                    continue;
-                }
+            }
+            if state.poll_terminals() {
+                needs_redraw = true;
             }
         }
     }
