@@ -1876,6 +1876,26 @@ impl TerminalSession {
             0
         };
 
+        // Capture a lightweight row-hash anchor of the newest history rows ONLY when this slice
+        // could possibly fill or overflow `scrollback_limit` (zero overhead during normal output).
+        let pre_anchor: Option<Vec<u64>> = if !in_alt_before
+            && self.scrollback_limit > 0
+            && hist_before > 0
+            && hist_before.saturating_add(slice.len().max(clear_viewport_scroll))
+                >= self.scrollback_limit
+        {
+            let grid = self.term.grid();
+            let cols = grid.columns();
+            let anchor_len = hist_before.min(16);
+            let mut hashes = Vec::with_capacity(anchor_len);
+            for offset in 1..=anchor_len {
+                hashes.push(hash_grid_row(grid, Line(-(offset as i32)), cols));
+            }
+            Some(hashes)
+        } else {
+            None
+        };
+
         self.processor.advance(&mut self.term, slice);
         self.output_rev = self.output_rev.wrapping_add(1);
         let in_alt_after = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -1916,14 +1936,55 @@ impl TerminalSession {
                 }
             } else if self.scrollback_limit > 0 && hist_after == self.scrollback_limit {
                 let grew = hist_after.saturating_sub(hist_before);
+                let grid = self.term.grid();
+                let cols = grid.columns();
                 let newlines = slice.iter().filter(|&&b| b == b'\n').count();
                 let headroom = screen_lines
                     .saturating_sub(1)
                     .saturating_sub(cursor_line_before);
-                let scrolled = newlines
-                    .saturating_sub(headroom)
-                    .saturating_add(clear_viewport_scroll);
-                let evicted = scrolled.saturating_sub(grew);
+                let evicted = if let Some(anchor) = pre_anchor.as_deref() {
+                    // Find the exact number of rows scrolled into history by locating the
+                    // immutable pre-advance history anchor inside `Line(-1)..=Line(-limit)`.
+                    // This accurately captures `\n`, automatic line-wraps without `\n`,
+                    // `CSI S`, and `CSI 2J`, while reporting 0 for DECSTBM sub-region scrolls.
+                    let mut matched_shift: Option<usize> = None;
+                    for shift in grew..self.scrollback_limit {
+                        let check_len = anchor.len().min(self.scrollback_limit - shift);
+                        let matches = (0..check_len).all(|idx| {
+                            let line = Line(-((shift + idx + 1) as i32));
+                            hash_grid_row(grid, line, cols) == anchor[idx]
+                        });
+                        if matches {
+                            matched_shift = Some(shift);
+                            break;
+                        }
+                    }
+                    let anchor_evicted = match matched_shift {
+                        Some(shift) => shift.saturating_sub(grew),
+                        None => self.scrollback_limit.saturating_sub(grew),
+                    };
+                    // Fallback only if every anchor row had an identical hash (e.g. all blank lines)
+                    // and `shift == grew` couldn't distinguish scrolling identical blank lines.
+                    let all_identical = anchor
+                        .first()
+                        .is_some_and(|first| anchor.iter().all(|h| h == first));
+                    if anchor_evicted == 0 && all_identical {
+                        newlines
+                            .saturating_sub(headroom)
+                            .saturating_add(clear_viewport_scroll)
+                            .saturating_sub(grew)
+                    } else {
+                        anchor_evicted
+                    }
+                } else {
+                    // `hist_before == 0` and this single slice overflowed `scrollback_limit`.
+                    let estimated_wraps = slice.len().checked_div(cols).unwrap_or(0);
+                    newlines
+                        .max(estimated_wraps)
+                        .saturating_sub(headroom)
+                        .saturating_add(clear_viewport_scroll)
+                        .saturating_sub(grew)
+                };
                 if evicted > 0 {
                     self.evicted_rows = self.evicted_rows.saturating_add(evicted);
                     if !self.prompt_phys_rows.is_empty() {
@@ -2871,6 +2932,31 @@ fn encode_function_key(n: u8, mod_bits: u8, xterm_mod: u8) -> Option<Vec<u8>> {
         12 => Some(encode_csi_tilde(24, mod_bits, xterm_mod)),
         _ => None,
     }
+}
+
+fn hash_grid_row(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: Line,
+    cols: usize,
+) -> u64 {
+    // 64-bit FNV-1a over each cell's character, flags, and zero-width combining code points.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let row = &grid[line];
+    for col_idx in 0..cols {
+        let cell = &row[Column(col_idx)];
+        mix(&mut hash, cell.c as u64);
+        mix(&mut hash, u64::from(cell.flags.bits()));
+        if let Some(zw) = cell.zerowidth() {
+            for &extra in zw {
+                mix(&mut hash, extra as u64);
+            }
+        }
+    }
+    hash
 }
 
 fn row_wraps(
