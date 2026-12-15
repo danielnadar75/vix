@@ -166,6 +166,80 @@ pub struct TermSnapshot {
     pub vi_cursor: Option<(usize, usize)>,
 }
 
+/// Maps a contiguous byte slice of a logical terminal line back to its physical row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermRowSegment {
+    /// Start byte offset (inclusive) within `TermLogicalLine::text`.
+    pub byte_start: usize,
+    /// End byte offset (exclusive) within `TermLogicalLine::text`.
+    pub byte_end: usize,
+    /// 0-based absolute physical row index from `topmost_line()` (`0..total_lines`).
+    pub abs_phys_row: usize,
+    /// Sparse `(rel_byte_offset, phys_col)` table populated only when this physical row
+    /// contains multi-byte UTF-8, `Flags::WIDE_CHAR`, or `zerowidth()` combining code points.
+    /// `None` activates the zero-allocation ASCII fast path (`col = byte_offset - byte_start`).
+    pub col_map: Option<Vec<(usize, u16)>>,
+}
+
+impl TermRowSegment {
+    /// Map a byte offset within `TermLogicalLine::text` to its 0-based physical column in O(log N).
+    pub fn byte_offset_to_col(&self, line_byte_offset: usize) -> usize {
+        let rel = line_byte_offset.saturating_sub(self.byte_start);
+        match &self.col_map {
+            None => rel,
+            Some(map) => {
+                if map.is_empty() {
+                    return 0;
+                }
+                match map.binary_search_by_key(&rel, |&(b, _)| b) {
+                    Ok(idx) => map[idx].1 as usize,
+                    Err(0) => map[0].1 as usize,
+                    Err(idx) => map[idx - 1].1 as usize,
+                }
+            }
+        }
+    }
+}
+
+/// One unwrapped logical line in a terminal/agent session (joining consecutive `Flags::WRAPLINE` rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermLogicalLine {
+    /// 0-based logical line index within the snapshot.
+    pub logical_idx: usize,
+    /// Unwrapped UTF-8 text (trailing spaces trimmed from the final physical row).
+    pub text: String,
+    /// Physical row segments covering `0..text.len()`, sorted by `byte_start`.
+    pub segments: Vec<TermRowSegment>,
+}
+
+impl TermLogicalLine {
+    /// Map a byte offset in `self.text` back to `(abs_phys_row, phys_col)` in O(log N).
+    pub fn byte_offset_to_abs_pos(&self, byte_offset: usize) -> (usize, usize) {
+        if self.segments.is_empty() {
+            return (0, 0);
+        }
+        let seg_idx = match self
+            .segments
+            .binary_search_by_key(&byte_offset, |s| s.byte_start)
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => i - 1,
+        };
+        let seg = &self.segments[seg_idx];
+        (seg.abs_phys_row, seg.byte_offset_to_col(byte_offset))
+    }
+}
+
+/// Immutable, `output_rev`-tagged logical-line snapshot of a `TerminalSession` for unified search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSearchSnapshot {
+    pub output_rev: u64,
+    pub history_size: usize,
+    pub cols: usize,
+    pub lines: Vec<TermLogicalLine>,
+}
+
 /// Outcome returned by `feed_bytes` / `poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PollOutcome {
@@ -604,6 +678,7 @@ pub struct TerminalSession {
     pub meta: TerminalMeta,
     cols: u16,
     rows: u16,
+    output_rev: u64,
     scrollback_limit: usize,
     prompt_phys_rows: Vec<usize>,
     primary_logical_prompts: Vec<usize>,
@@ -750,6 +825,7 @@ impl TerminalSession {
             meta: TerminalMeta::new(display_cmd, kind, cwd.map(Path::to_path_buf)),
             cols,
             rows,
+            output_rev: 0,
             scrollback_limit: Self::DEFAULT_SCROLLBACK,
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
@@ -801,6 +877,7 @@ impl TerminalSession {
             meta: TerminalMeta::new(command, kind, None),
             cols,
             rows,
+            output_rev: 0,
             scrollback_limit,
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
@@ -1596,6 +1673,28 @@ impl TerminalSession {
         self.search_query = None;
     }
 
+    /// Jump the Vi cursor and viewport directly to an absolute physical row (`0..total_lines`)
+    /// and column (`0..cols`), optionally activating Vi search highlighting.
+    pub fn vi_goto_abs_pos(&mut self, abs_phys_row: usize, col: usize, highlight: Option<&str>) {
+        self.ensure_vi_mode();
+        self.term.selection = None;
+        let grid = self.term.grid();
+        let total_lines = grid.total_lines();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let clamped_row = abs_phys_row.min(total_lines.saturating_sub(1));
+        let clamped_col = col.min(cols.saturating_sub(1));
+        let target_line = Line(top.saturating_add(clamped_row.min(i32::MAX as usize) as i32));
+        self.term
+            .vi_goto_point(Point::new(target_line, Column(clamped_col)));
+        self.vi_set_search_highlight(highlight);
+    }
+
+    /// Monotonically increasing revision bumped on every PTY output chunk and grid resize.
+    pub fn output_rev(&self) -> u64 {
+        self.output_rev
+    }
+
     /// Jump Vi cursor and viewport to the next (`next == true`) or previous (`next == false`)
     /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
     pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
@@ -1769,6 +1868,7 @@ impl TerminalSession {
         };
 
         self.processor.advance(&mut self.term, slice);
+        self.output_rev = self.output_rev.wrapping_add(1);
         let in_alt_after = self.term.mode().contains(TermMode::ALT_SCREEN);
 
         if is_ris {
@@ -2031,6 +2131,7 @@ impl TerminalSession {
         self.rows = rows;
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         self.term.resize(dims);
+        self.output_rev = self.output_rev.wrapping_add(1);
         if in_alt {
             // Do not read alt-screen grid dimensions into primary prompt tracking;
             // alacritty_terminal reflowed the hidden primary grid, so defer remapping
@@ -2382,6 +2483,137 @@ impl TerminalSession {
         prompt_lines.dedup();
 
         (logical_lines.join("\n"), prompt_lines)
+    }
+
+    /// Capture an unwrapped logical-line snapshot of scrollback + visible screen (or alt-screen)
+    /// with O(log N) byte-offset-to-`(abs_phys_row, phys_col)` mapping for unified search.
+    pub fn search_snapshot(&self) -> TerminalSearchSnapshot {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let history_size = grid.history_size();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cursor_line = grid.cursor.point.line;
+
+        let mut lines: Vec<TermLogicalLine> = Vec::new();
+        let mut current_text = String::new();
+        let mut current_segments: Vec<TermRowSegment> = Vec::new();
+        let mut cursor_logical_idx: usize = 0;
+
+        let finalize_line =
+            |lines: &mut Vec<TermLogicalLine>,
+             current_text: &mut String,
+             current_segments: &mut Vec<TermRowSegment>| {
+                let trimmed_len = current_text.trim_end_matches(' ').len();
+                current_text.truncate(trimmed_len);
+
+                let mut kept_segments = Vec::with_capacity(current_segments.len());
+                for (idx, mut seg) in current_segments.drain(..).enumerate() {
+                    if seg.byte_start < trimmed_len {
+                        seg.byte_end = seg.byte_end.min(trimmed_len);
+                        let seg_len = seg.byte_end - seg.byte_start;
+                        if let Some(ref mut map) = seg.col_map {
+                            map.retain(|&(rel_b, _)| rel_b < seg_len);
+                        }
+                        kept_segments.push(seg);
+                    } else if idx == 0 {
+                        seg.byte_start = 0;
+                        seg.byte_end = 0;
+                        seg.col_map = None;
+                        kept_segments.push(seg);
+                    }
+                }
+
+                let logical_idx = lines.len();
+                lines.push(TermLogicalLine {
+                    logical_idx,
+                    text: std::mem::take(current_text),
+                    segments: kept_segments,
+                });
+            };
+
+        for line_idx in top..=bottom {
+            let line = Line(line_idx);
+            let abs_phys_row = (line_idx - top).max(0) as usize;
+            let row = &grid[line];
+            let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let cur_logical = lines.len();
+
+            let seg_byte_start = current_text.len();
+            let mut col_map: Option<Vec<(usize, u16)>> = None;
+
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                let flags = cell.flags;
+                if flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let zw = if cell.c == '\0' {
+                    None
+                } else {
+                    cell.zerowidth().filter(|z| !z.is_empty())
+                };
+                let rel_byte = current_text.len() - seg_byte_start;
+                let needs_map = col_map.is_some()
+                    || col_idx != rel_byte
+                    || ch.len_utf8() > 1
+                    || flags.contains(Flags::WIDE_CHAR)
+                    || zw.is_some();
+                if needs_map {
+                    let map = col_map.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(cols);
+                        for i in 0..rel_byte {
+                            v.push((i, i.min(u16::MAX as usize) as u16));
+                        }
+                        v
+                    });
+                    map.push((rel_byte, col_idx.min(u16::MAX as usize) as u16));
+                }
+
+                current_text.push(ch);
+                if let Some(extra_chars) = zw {
+                    for &extra in extra_chars {
+                        current_text.push(extra);
+                    }
+                }
+            }
+
+            let seg_byte_end = current_text.len();
+            current_segments.push(TermRowSegment {
+                byte_start: seg_byte_start,
+                byte_end: seg_byte_end,
+                abs_phys_row,
+                col_map,
+            });
+
+            if line == cursor_line {
+                cursor_logical_idx = cur_logical;
+            }
+
+            if !wraps {
+                finalize_line(&mut lines, &mut current_text, &mut current_segments);
+            }
+        }
+
+        if !current_segments.is_empty() {
+            finalize_line(&mut lines, &mut current_text, &mut current_segments);
+        }
+
+        while lines.len() > cursor_logical_idx + 1
+            && lines.last().is_some_and(|l| l.text.is_empty())
+        {
+            lines.pop();
+        }
+
+        TerminalSearchSnapshot {
+            output_rev: self.output_rev,
+            history_size,
+            cols,
+            lines,
+        }
     }
 
     /// Gracefully terminate any running PTY child process and release PTY handles.
@@ -4552,5 +4784,77 @@ mod tests {
             assert!(s.prompt_phys_rows.is_empty());
             assert!(s.meta.prompt_lines.is_empty());
         }
+    }
+
+    #[test]
+    fn output_rev_search_snapshot_wrapline_unicode_alt_screen_and_vi_goto_abs_pos() {
+        let mut session = TerminalSession::new_headless(10, 4, "/bin/sh", BufferKind::Terminal);
+        assert_eq!(session.output_rev(), 0);
+
+        // Empty feed and no-op resize do NOT bump output_rev.
+        session.feed_bytes(b"");
+        assert_eq!(session.output_rev(), 0);
+        session.resize(10, 4);
+        assert_eq!(session.output_rev(), 0);
+
+        // Wrapped ASCII line across 2 physical rows (width 10):
+        // row 0: "0123456789" (WRAPLINE)
+        // row 1: "WRAP_TOKEN"
+        // row 2: "a界e\u{0301}Z" (wide CJK + combining mark)
+        // plus scrollback push so row 0 scrolls into history.
+        session.feed_bytes("0123456789WRAP_TOKEN\r\na界e\u{0301}Z\r\nL3\r\nL4\r\nL5".as_bytes());
+        let rev_after_feed = session.output_rev();
+        assert!(rev_after_feed > 0);
+
+        let snap = session.search_snapshot();
+        assert_eq!(snap.output_rev, rev_after_feed);
+        assert!(snap.history_size > 0);
+
+        // Logical line 0 joined across 2 ASCII physical rows using zero-alloc fast path (`col_map: None`)
+        assert_eq!(snap.lines[0].text, "0123456789WRAP_TOKEN");
+        assert_eq!(snap.lines[0].segments.len(), 2);
+        assert!(snap.lines[0].segments[0].col_map.is_none());
+        assert!(snap.lines[0].segments[1].col_map.is_none());
+        // Byte offset 10 ("WRAP_TOKEN") maps to (abs_phys_row=1, col=0), offset 15 ("TOKEN") -> (1, 5)
+        assert_eq!(snap.lines[0].byte_offset_to_abs_pos(10), (1, 0));
+        assert_eq!(snap.lines[0].byte_offset_to_abs_pos(15), (1, 5));
+
+        // Logical line 1 has wide CJK `界` (cols 1..=2) + combining `e\u{0301}` (col 3) + `Z` (col 4)
+        assert_eq!(snap.lines[1].text, "a界e\u{0301}Z");
+        assert!(snap.lines[1].segments[0].col_map.is_some());
+        let z_byte = snap.lines[1].text.find('Z').unwrap();
+        assert_eq!(snap.lines[1].byte_offset_to_abs_pos(z_byte), (2, 4));
+
+        // `vi_goto_abs_pos` jumps directly to wrapped row 1, col 5 with highlight active
+        session.vi_goto_abs_pos(1, 5, Some("TOKEN"));
+        assert!(session.is_vi_mode());
+        assert_eq!(session.vi_cursor_abs_pos(), (1, 5));
+        let rendered = session.snapshot();
+        assert!(rendered.cells.iter().flatten().any(|c| c.search_match));
+
+        // Out-of-bounds clamping never panics
+        session.vi_goto_abs_pos(999_999, 999_999, None);
+        assert!(session.is_vi_mode());
+
+        // Resize bumps output_rev
+        session.resize(12, 4);
+        assert!(session.output_rev() > rev_after_feed);
+
+        // Alt-screen agent (`history_size == 0`) works identically
+        let mut agent = TerminalSession::new_headless(20, 4, "claude", BufferKind::Agent);
+        agent.feed_bytes(b"\x1b[?1049h\x1b[2;1Halt_agent_match");
+        assert!(agent.is_alt_screen());
+        let alt_snap = agent.search_snapshot();
+        assert_eq!(alt_snap.history_size, 0);
+        let hit_line = alt_snap
+            .lines
+            .iter()
+            .find(|l| l.text.contains("alt_agent_match"))
+            .expect("alt-screen line should appear in snapshot");
+        let off = hit_line.text.find("match").unwrap();
+        let (r, c) = hit_line.byte_offset_to_abs_pos(off);
+        assert_eq!((r, c), (1, 10));
+        agent.vi_goto_abs_pos(r, c, Some("match"));
+        assert_eq!(agent.vi_cursor_abs_pos(), (1, 10));
     }
 }
