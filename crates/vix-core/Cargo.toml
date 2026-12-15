@@ -31,6 +31,10 @@ unicode-width = { workspace = true }
 alacritty_terminal = { workspace = true }
 portable-pty = { workspace = true }
 vte = { workspace = true }
+ignore = { workspace = true }
+grep-searcher = { workspace = true }
+grep-regex = { workspace = true }
+grep-matcher = { workspace = true }
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
