@@ -281,14 +281,16 @@ fn push_highlighted_truncated_spans(
         avail_after_lead
     };
 
-    // On tiny widths (e.g. max_w == 2 or 3 with a wide char at start_idx), if reserving both
-    // leading and trailing `…` leaves no room for the first cluster, prefer showing the cluster
-    // after leading `…` over emitting an empty `……`.
-    if leading_ellipsis
-        && trailing_ellipsis
-        && let Some(&(_, _, first_w, _)) = visible.get(start_idx)
+    // On tiny widths (e.g. max_w == 2 with a 2-col matching wide char at start_idx, or max_w == 3
+    // with leading `…` + a 2-col wide char), if reserving trailing `…` leaves zero room for the
+    // first cluster (which itself fits in `avail_after_lead`), prefer showing the cluster over an
+    // empty `…` / `……`.
+    if trailing_ellipsis
+        && let Some(&(first_s, first_e, first_w, _)) = visible.get(start_idx)
         && first_w > content_limit
         && first_w <= avail_after_lead
+        && (leading_ellipsis
+            || match_range.is_some_and(|(ms, me)| ms < me && first_s < me && first_e > ms))
     {
         trailing_ellipsis = false;
         content_limit = avail_after_lead;
@@ -1156,7 +1158,7 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         ),
         muted,
     ));
-    if gs.searching {
+    if gs.needs_poll() {
         top_spans.push(Span::styled(" [scanning…]".to_string(), active_pill_style));
     }
     top_spans.push(Span::raw(" "));
@@ -1282,7 +1284,7 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         if gs.error.is_none() && list_rect.height > 0 && list_rect.width > 0 {
             let empty_msg = if gs.query().is_empty() {
                 "  Type to search files, open buffers, agents & terminals..."
-            } else if gs.searching {
+            } else if gs.needs_poll() {
                 "  Searching…"
             } else {
                 "  No matches found"
@@ -1366,9 +1368,34 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
             let rem = row_w.saturating_sub(prefix_w);
 
             if rem > 0 {
-                let trimmed_start = hit.line_text.trim_start();
-                let lead_bytes = hit.line_text.len().saturating_sub(trimmed_start.len());
-                let snippet = trimmed_start.trim_end();
+                let trim_cap = if hit.match_byte_range.0 < hit.match_byte_range.1 {
+                    hit.match_byte_range.0.min(hit.line_text.len())
+                } else {
+                    hit.line_text.len()
+                };
+                let lead_bytes = hit
+                    .line_text
+                    .char_indices()
+                    .take_while(|&(idx, c)| idx < trim_cap && c.is_whitespace())
+                    .map(|(idx, c)| idx + c.len_utf8())
+                    .last()
+                    .unwrap_or(0);
+                let rest = &hit.line_text[lead_bytes..];
+                let trail_floor = hit
+                    .match_byte_range
+                    .1
+                    .saturating_sub(lead_bytes)
+                    .min(rest.len());
+                let trimmed_end = rest.trim_end();
+                let snippet = if trimmed_end.len() >= trail_floor {
+                    trimmed_end
+                } else {
+                    let mut end = trail_floor;
+                    while end < rest.len() && !rest.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    &rest[..end]
+                };
                 let adj_range = (
                     hit.match_byte_range
                         .0
@@ -6899,5 +6926,85 @@ mod tests {
             buf.cell((p_needle_col, modal_y + 5)).unwrap().bg,
             theme.search_current_bg
         );
+
+        // 6. Tiny width max_w == 2 with a 2-col matching wide char at start_idx keeps "界" visible
+        let mut wide2_spans = Vec::new();
+        push_highlighted_truncated_spans(
+            &mut wide2_spans,
+            "界ab",
+            Some((0, "界".len())),
+            2,
+            normal,
+            hl,
+        );
+        assert_eq!(wide2_spans.len(), 1);
+        assert_eq!(wide2_spans[0].content.as_ref(), "界");
+        assert_eq!(wide2_spans[0].style, hl);
+    }
+
+    #[test]
+    fn renders_global_search_debounce_searching_state_and_leading_whitespace_match() {
+        use vix_core::{GlobalSearchHit, SearchTarget};
+
+        let theme = Theme::default();
+
+        // 1. During 45ms debounce (before worker starts), show "Searching…" + "[scanning…]"
+        //    instead of flashing "No matches found"
+        let mut state = make_test_global_search_state(Vec::new(), None);
+        {
+            let gs = state.global_search.as_mut().unwrap();
+            gs.prompt.open("typing_query");
+            gs.schedule_debounced();
+            assert!(!gs.searching);
+            assert!(gs.needs_poll());
+        }
+        let (buf_deb, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_deb: String = (0..24)
+            .map(|y| get_line(&buf_deb, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_deb.contains("[scanning…]") && full_deb.contains("Searching…"),
+            "expected pending debounce to show [scanning…] and Searching…:\n{full_deb}"
+        );
+        assert!(
+            !full_deb.contains("No matches found"),
+            "debounce must not flash 'No matches found':\n{full_deb}"
+        );
+
+        // 2. Leading whitespace inside match_byte_range (e.g. regex `^ +`) is preserved & highlighted
+        let indent_hit = GlobalSearchHit {
+            target: SearchTarget::DiskFile {
+                path: PathBuf::from("src/indent.rs"),
+                rel_path: "src/indent.rs".to_string(),
+                line_byte_offset: 0,
+            },
+            line: 0,
+            match_byte_range: (0, 4),
+            line_text: "    target".to_string(),
+            snippet_byte_offset: 0,
+            matched_text: "    ".to_string(),
+        };
+        let mut indent_state = make_test_global_search_state(vec![indent_hit], None);
+        let (buf_ind, _) = render_to_buffer_and_cursor(&mut indent_state, 100, 24);
+        let modal_h = (24usize * 4 / 5).clamp(10, 34).min(24) as u16;
+        let modal_y = (24 - modal_h) / 2;
+        let hit_y = modal_y + 3;
+        let hit_row = get_line(&buf_ind, hit_y);
+        assert!(
+            hit_row.contains("src/indent.rs:1      target"),
+            "expected 4-space matched indentation preserved after 2-space separator, got: {hit_row:?}"
+        );
+        let target_byte = hit_row.find("target").expect("target in snippet");
+        let target_x = unicode_width::UnicodeWidthStr::width(&hit_row[..target_byte]) as u16;
+        // All 4 spaces immediately before "target" must carry the match highlight
+        for offset in 1..=4u16 {
+            let cell = buf_ind.cell((target_x - offset, hit_y)).unwrap();
+            assert_eq!(cell.symbol(), " ");
+            assert_eq!(
+                cell.bg, theme.search_current_bg,
+                "matched indentation space -{offset} should be highlighted"
+            );
+        }
     }
 }
