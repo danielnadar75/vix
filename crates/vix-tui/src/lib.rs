@@ -31,7 +31,11 @@ fn handle_tui_input(
 ) -> bool {
     match tui_input {
         TuiInput::Key(k) => {
-            let op_label = format!("{:?}", k);
+            let op_label = if state.mode == vix_core::Mode::Terminal {
+                "TerminalKey".to_string()
+            } else {
+                format!("{:?}", k)
+            };
             let mode_str = format!("{:?}", state.mode);
             let recent = state
                 .perf
@@ -160,4 +164,59 @@ pub fn run_with_log(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vix_core::{Buffer, BufferKind, Config, KeyCode, KeyEvent, Mode, TerminalSession};
+
+    #[test]
+    fn flight_recorder_redacts_terminal_keys_and_paste_payloads() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = std::env::temp_dir().join(format!("vix_flight_redact_{ts}.jsonl"));
+
+        let mut state = AppState::new(Buffer::empty(), &Config::default());
+        let session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        state.attach_terminal_session(session, None);
+        assert_eq!(state.mode, Mode::Terminal);
+
+        {
+            let recorder = FlightRecorder::open(&log_path, DEFAULT_HANG_THRESHOLD).unwrap();
+            handle_tui_input(
+                &mut state,
+                TuiInput::Key(KeyEvent::plain(KeyCode::Char('Q'))),
+                Some(&recorder),
+            );
+            handle_tui_input(
+                &mut state,
+                TuiInput::Paste("TOP_SECRET_TOKEN_999".to_string()),
+                Some(&recorder),
+            );
+            recorder.log_session_end(&state.perf.stats());
+        }
+
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_file(&log_path);
+
+        assert!(
+            content.contains("\"input\":\"TerminalKey\""),
+            "expected redacted TerminalKey input in flight log: {content}"
+        );
+        assert!(
+            content.contains("\"cmd\":\"SendTerminalKey\""),
+            "expected redacted SendTerminalKey cmd in flight log: {content}"
+        );
+        assert!(
+            content.contains("\"cmd\":\"PasteText(20B)\""),
+            "expected redacted PasteText(20B) cmd in flight log: {content}"
+        );
+        assert!(
+            !content.contains("Char('Q')") && !content.contains("TOP_SECRET_TOKEN_999"),
+            "secret terminal input leaked into flight log: {content}"
+        );
+    }
 }

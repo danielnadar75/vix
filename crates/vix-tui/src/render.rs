@@ -324,11 +324,7 @@ fn render_terminal_snapshot(
                 continue;
             }
             let ch_width = unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1);
-            let ch = if ch_width > 1 && col_idx + 1 >= inner.width as usize {
-                ' '
-            } else {
-                tcell.ch
-            };
+            let clip_wide = ch_width > 1 && col_idx + 1 >= inner.width as usize;
 
             let mut style = Style::default()
                 .fg(map_term_color(tcell.fg))
@@ -351,8 +347,19 @@ fn render_terminal_snapshot(
 
             let x = inner.x + col_idx as u16;
             if let Some(cell) = buf.cell_mut((x, y)) {
-                let mut utf8 = [0u8; 4];
-                cell.set_symbol(ch.encode_utf8(&mut utf8));
+                if clip_wide {
+                    cell.set_symbol(" ");
+                } else if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
+                    let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
+                    sym.push(tcell.ch);
+                    for &extra in zw {
+                        sym.push(extra);
+                    }
+                    cell.set_symbol(&sym);
+                } else {
+                    let mut utf8 = [0u8; 4];
+                    cell.set_symbol(tcell.ch.encode_utf8(&mut utf8));
+                }
                 cell.set_style(style);
             }
         }
@@ -574,17 +581,21 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
         .agents_panel
         .scroll
         .min(visual_rows.len().saturating_sub(1));
-    if selected_first_row < start_row {
+    if selected_last_row - selected_first_row + 1 > vis_h {
         start_row = selected_first_row;
-    }
-    if selected_last_row >= start_row + vis_h {
-        start_row = selected_last_row + 1 - vis_h;
-    }
-    if start_row > 0
-        && visual_rows[start_row - 1].0.is_none()
-        && selected_last_row < start_row - 1 + vis_h
-    {
-        start_row -= 1;
+    } else {
+        if selected_first_row < start_row {
+            start_row = selected_first_row;
+        }
+        if selected_last_row >= start_row + vis_h {
+            start_row = selected_last_row + 1 - vis_h;
+        }
+        if start_row > 0
+            && visual_rows[start_row - 1].0.is_none()
+            && selected_last_row < start_row - 1 + vis_h
+        {
+            start_row -= 1;
+        }
     }
 
     let lines: Vec<Line<'static>> = visual_rows
@@ -5095,5 +5106,50 @@ mod tests {
 
         // Tiny terminal safety (toast skipped cleanly, no panic)
         let _ = render_to_buffer_and_cursor(&mut state, 12, 4);
+    }
+
+    #[test]
+    fn renders_combining_characters_in_live_terminal_snapshot() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes("e\u{0301}x".as_bytes());
+        state.attach_terminal_session(session, None);
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 24, 8);
+        assert_eq!(buf.cell((1, 1)).unwrap().symbol(), "e\u{0301}");
+        assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "x");
+    }
+
+    #[test]
+    fn renders_selected_session_title_in_one_row_agents_sidebar() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        let file_doc = state.active_doc;
+
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Preview details\x07");
+        s_agent.meta.title = Some("claude-one".to_string());
+        state.attach_terminal_session(s_agent, None);
+
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        state.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        // Total height 5 => workspace height 3 => sidebar block inner height = 1 row!
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 80, 5);
+        let inner_row = get_line(&buf, 1);
+        assert!(
+            inner_row.contains("claude-one"),
+            "expected selected session title in 1-row sidebar, got: {inner_row:?}"
+        );
+        assert!(
+            !inner_row.contains("Preview details"),
+            "1-row sidebar should anchor on title row, not preview row: {inner_row:?}"
+        );
     }
 }
