@@ -1060,17 +1060,65 @@ impl AppState {
             target_dir
         };
 
+        use std::io::Write;
         use std::sync::atomic::{AtomicUsize, Ordering};
         static EXPORT_COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = EXPORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let tmp_path = target_dir.join(format!(".vix-export-{}-{}", std::process::id(), id));
 
-        let atomic =
-            std::fs::write(&tmp_path, &text).and_then(|_| std::fs::rename(&tmp_path, &target_path));
-        if atomic.is_err() {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        const MAX_TMP_ATTEMPTS: usize = 16;
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let id = EXPORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let candidate = target_dir.join(format!(".vix-export-{}-{}", std::process::id(), id));
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to export to '{}': {e}",
+                        target_path.display()
+                    ));
+                }
+            }
+        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            let err = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "could not allocate unique temp file".to_string());
+            format!("Failed to export to '{}': {err}", target_path.display())
+        })?;
+
+        let write_res = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            std::fs::write(&target_path, &text)
-                .map_err(|e| format!("Failed to export to '{}': {e}", target_path.display()))?;
+            return Err(format!(
+                "Failed to export to '{}': {e}",
+                target_path.display()
+            ));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to export to '{}': {e}",
+                target_path.display()
+            ));
         }
         Ok((target_path, lines, bytes))
     }
@@ -1215,31 +1263,53 @@ impl AppState {
         any_dirty
     }
 
+    fn handle_terminal_write_error(&mut self, err: String) {
+        let already_exited = self
+            .terminal
+            .as_ref()
+            .is_some_and(|s| s.meta.exited.is_some());
+        if !already_exited {
+            self.poll_terminals();
+        }
+        if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
+            if self.mode == Mode::Terminal {
+                self.sync_terminal_scrollback_buffer(true);
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+                self.set_message(
+                    MessageKind::Info,
+                    format!("Process exited (code {code}) — read-only scrollback"),
+                );
+            }
+        } else {
+            self.set_message(MessageKind::Error, err);
+        }
+    }
+
     /// Resize each visible pane's `TerminalSession` to match its inner pane `(cols, rows)`.
+    ///
+    /// Deduplicates by `DocId` so a terminal shown in multiple panes is resized at most once,
+    /// preferring the active pane's nonzero dimensions and falling back to an inactive pane.
     pub fn sync_terminal_sizes(&mut self, pane_sizes: &[(PaneId, u16, u16)]) {
-        // Resize non-active panes first so the active pane's dimensions take precedence
-        // if multiple panes display the same terminal document.
+        let mut target_sizes: BTreeMap<DocId, (u16, u16)> = BTreeMap::new();
         for &(pane_id, cols, rows) in pane_sizes {
-            if cols == 0 || rows == 0 || pane_id == self.active_pane {
+            if cols == 0 || rows == 0 {
                 continue;
             }
-            if let Some(doc_id) = self.other_panes.get(&pane_id).map(|p| p.doc_id) {
-                if doc_id == self.active_doc {
-                    if let Some(session) = self.terminal.as_mut() {
-                        session.resize(cols, rows);
-                    }
-                } else if let Some(doc) = self.other_docs.get_mut(&doc_id)
-                    && let Some(session) = doc.terminal.as_mut()
-                {
-                    session.resize(cols, rows);
-                }
+            if pane_id == self.active_pane {
+                target_sizes.insert(self.active_doc, (cols, rows));
+            } else if let Some(doc_id) = self.other_panes.get(&pane_id).map(|p| p.doc_id) {
+                target_sizes.entry(doc_id).or_insert((cols, rows));
             }
         }
-        for &(pane_id, cols, rows) in pane_sizes {
-            if cols == 0 || rows == 0 || pane_id != self.active_pane {
-                continue;
-            }
-            if let Some(session) = self.terminal.as_mut() {
+        for (doc_id, (cols, rows)) in target_sizes {
+            if doc_id == self.active_doc {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.resize(cols, rows);
+                }
+            } else if let Some(doc) = self.other_docs.get_mut(&doc_id)
+                && let Some(session) = doc.terminal.as_mut()
+            {
                 session.resize(cols, rows);
             }
         }
@@ -3515,12 +3585,28 @@ impl AppState {
                     if !text.is_empty()
                         && let Some(session) = self.terminal.as_mut()
                     {
+                        if let Some(code) = session.meta.exited {
+                            self.sync_terminal_scrollback_buffer(true);
+                            self.mode = Mode::Normal;
+                            self.key_mapper.clear_pending();
+                            self.set_message(
+                                MessageKind::Info,
+                                format!("Process exited (code {code}) — read-only scrollback"),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
                         let payload = crate::terminal_buf::encode_paste_for_pty(
                             text,
                             session.bracketed_paste_mode(),
                         );
-                        let _ = session.write_bytes(&payload);
-                        self.clear_attention_for_active_doc();
+                        match session.write_bytes(&payload) {
+                            Ok(()) => {
+                                self.clear_attention_for_active_doc();
+                            }
+                            Err(err) => {
+                                self.handle_terminal_write_error(err);
+                            }
+                        }
                     }
                     return DispatchOutcome::Continue;
                 }
@@ -5780,7 +5866,6 @@ impl AppState {
                 }
             }
             Command::SendTerminalKey(event) => {
-                self.clear_attention_for_active_doc();
                 if let Some(session) = self.terminal.as_mut() {
                     if let Some(code) = session.meta.exited {
                         self.sync_terminal_scrollback_buffer(true);
@@ -5795,17 +5880,14 @@ impl AppState {
                     let app_cursor = session.app_cursor_mode();
                     if let Some(bytes) =
                         crate::terminal_buf::encode_key_for_pty_with_mode(event, app_cursor)
-                        && session.write_bytes(&bytes).is_err()
                     {
-                        let outcome = session.poll();
-                        if let Some(code) = outcome.exited {
-                            self.sync_terminal_scrollback_buffer(true);
-                            self.mode = Mode::Normal;
-                            self.key_mapper.clear_pending();
-                            self.set_message(
-                                MessageKind::Info,
-                                format!("Process exited (code {code}) — read-only scrollback"),
-                            );
+                        match session.write_bytes(&bytes) {
+                            Ok(()) => {
+                                self.clear_attention_for_active_doc();
+                            }
+                            Err(err) => {
+                                self.handle_terminal_write_error(err);
+                            }
                         }
                     }
                 }
@@ -14343,5 +14425,154 @@ mod theme_picker_and_write_tests {
         );
         app.dispatch(Command::AgentsPromptBackspace);
         assert_eq!(app.agents_panel.prompt.as_ref().unwrap().prompt.input(), "");
+    }
+
+    #[test]
+    fn sync_terminal_sizes_deduplicates_shared_doc_and_prefers_active_pane() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        // Zero scrollback so any transient shrink to 10 cols would permanently evict row 0.
+        let mut session = TerminalSession::new_headless_with_scrollback(
+            60,
+            2,
+            0,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        session.feed_bytes(b"KEEP_LINE_0_01234567890123456789\r\nLINE_1");
+        let term_doc = app.attach_terminal_session(session, None);
+        let first_pane = app.active_pane;
+
+        // Exit terminal mode and open a vertical split viewing the exact same terminal DocId.
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::ExecuteExCommand("vsp".to_string()));
+        let active_pane = app.active_pane;
+        assert_ne!(active_pane, first_pane);
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.other_panes.get(&first_pane).unwrap().doc_id, term_doc);
+
+        // Inactive narrow pane appears BEFORE active wide pane: must NOT transiently shrink to 10x2.
+        app.sync_terminal_sizes(&[(first_pane, 10, 2), (active_pane, 60, 2)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 60);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 2);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("KEEP_LINE_0_01234567890123456789"),
+            "transient resize to inactive pane width should never occur"
+        );
+
+        // Active pane wins regardless of tuple ordering when resizing to new unequal sizes.
+        app.sync_terminal_sizes(&[(first_pane, 24, 6), (active_pane, 48, 8)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 48);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 8);
+
+        app.sync_terminal_sizes(&[(active_pane, 52, 9), (first_pane, 20, 5)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 52);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 9);
+
+        // When active pane has zero dimension, fall back to inactive pane's nonzero dimensions.
+        app.sync_terminal_sizes(&[(active_pane, 0, 9), (first_pane, 26, 7)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 26);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 7);
+    }
+
+    #[test]
+    fn terminal_write_error_reports_without_leaking_payload_and_preserves_attention() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(1);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Fill the 1-slot bounded writer queue.
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'a',
+        ))));
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+
+        // Next key enqueue fails with Full -> attention stays true and error is reported without key payload.
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'Z',
+        ))));
+        assert!(app.terminal.as_ref().unwrap().meta.needs_attention);
+        let key_msg = app.message.as_ref().expect("error message on full queue");
+        assert_eq!(key_msg.kind, MessageKind::Error);
+        assert_eq!(key_msg.text, "Terminal input buffer full");
+
+        // Next paste enqueue also fails with Full -> attention stays true and secret paste is never leaked.
+        app.dispatch(Command::PasteText("SUPER_SECRET_PASTE_PAYLOAD".to_string()));
+        assert!(app.terminal.as_ref().unwrap().meta.needs_attention);
+        let paste_msg = app.message.as_ref().expect("error message on failed paste");
+        assert_eq!(paste_msg.kind, MessageKind::Error);
+        assert_eq!(paste_msg.text, "Terminal input buffer full");
+        assert!(!paste_msg.text.contains("SUPER_SECRET_PASTE_PAYLOAD"));
+
+        // Draining the queue lets the next paste succeed and clear attention.
+        assert_eq!(rx.try_recv().unwrap(), b"a".to_vec());
+        app.dispatch(Command::PasteText("ok".to_string()));
+        assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+        assert_eq!(rx.try_recv().unwrap(), b"ok".to_vec());
+    }
+
+    #[test]
+    fn terminal_export_uses_0600_and_cleans_up_on_rename_failure() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"secret transcript line");
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_term_export_0600_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let export_path = dir.join("private_transcript.txt");
+        app.export_terminal_scrollback(&export_path)
+            .expect("export succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "secret transcript line"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&export_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "exported transcript must be owner-only 0600");
+        }
+
+        // Exporting over an existing directory must fail cleanly without leaving temp files behind.
+        let blocking_dir = dir.join("existing_dir");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        let err = app
+            .export_terminal_scrollback(&blocking_dir)
+            .expect_err("rename over directory must fail without direct-write fallback");
+        assert!(err.contains("Failed to export"));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".vix-export-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed export must clean up sibling temp file, found {leftover_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

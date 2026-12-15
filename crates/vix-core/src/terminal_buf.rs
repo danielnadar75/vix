@@ -425,7 +425,7 @@ impl TerminalSession {
         Self::new_headless_with_scrollback(cols, rows, Self::DEFAULT_SCROLLBACK, command, kind)
     }
 
-    fn new_headless_with_scrollback(
+    pub(crate) fn new_headless_with_scrollback(
         cols: u16,
         rows: u16,
         scrollback_limit: usize,
@@ -1097,14 +1097,18 @@ pub fn encode_paste_for_pty(text: &str, bracketed: bool) -> Vec<u8> {
     if !bracketed {
         return text.as_bytes().to_vec();
     }
-    let mut sanitized = text.to_string();
-    while sanitized.contains("\x1b[201~") {
-        sanitized = sanitized.replace("\x1b[201~", "");
+    const START_MARKER: &[u8] = b"\x1b[200~";
+    const END_MARKER: &[u8] = b"\x1b[201~";
+    let mut out = Vec::with_capacity(text.len() + START_MARKER.len() + END_MARKER.len());
+    out.extend_from_slice(START_MARKER);
+    let body_start = out.len();
+    for &b in text.as_bytes() {
+        out.push(b);
+        if out.len() - body_start >= END_MARKER.len() && out.ends_with(END_MARKER) {
+            out.truncate(out.len() - END_MARKER.len());
+        }
     }
-    let mut out = Vec::with_capacity(sanitized.len() + 12);
-    out.extend_from_slice(b"\x1b[200~");
-    out.extend_from_slice(sanitized.as_bytes());
-    out.extend_from_slice(b"\x1b[201~");
+    out.extend_from_slice(END_MARKER);
     out
 }
 
@@ -1791,6 +1795,12 @@ mod tests {
         assert_eq!(
             encode_paste_for_pty("a\x1b[20\x1b[201~1~b", true),
             b"\x1b[200~ab\x1b[201~".to_vec()
+        );
+        // Deeply nested breakout attempts collapse in a single linear pass
+        let deeply_nested = format!("{}{}", "\x1b[20".repeat(200), "1~".repeat(200));
+        assert_eq!(
+            encode_paste_for_pty(&deeply_nested, true),
+            b"\x1b[200~\x1b[201~".to_vec()
         );
 
         session.feed_bytes(b"\x1b[?2004l");
