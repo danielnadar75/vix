@@ -540,6 +540,56 @@ fn cat4_adversarial_malformed_unterminated_and_oversized_osc_fuzzing() {
 // 5. Real-PTY Smoke Test & Clean Child Kill + Reap on Drop
 // ============================================================================
 
+fn extract_pid_line(text: &str) -> Option<u32> {
+    text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("PID=")
+            .and_then(|s| s.parse().ok())
+    })
+}
+
+fn assert_pid_reaped(pid: u32, ctx: &str) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        #[cfg(target_os = "linux")]
+        {
+            let status_path = format!("/proc/{pid}/status");
+            match std::fs::read_to_string(&status_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(contents) => {
+                    let state = contents
+                        .lines()
+                        .find(|l| l.starts_with("State:"))
+                        .unwrap_or("State: unknown");
+                    if Instant::now() >= deadline {
+                        panic!("[{ctx}] expected PID {pid} to be reaped, still present ({state})");
+                    }
+                }
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        panic!("[{ctx}] failed checking {status_path}: {err}");
+                    }
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("run ps to inspect child PID");
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || stat.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("[{ctx}] expected PID {pid} to be reaped, still present (stat={stat:?})");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
     // 5a. Short-lived command attached to AppState drains output, exits 0, and flips to Normal mode
@@ -579,42 +629,63 @@ fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
         app.terminal.as_ref().unwrap().scrollback_text()
     );
 
-    // 5b. Interactive `cat` PTY echoes written bytes and reaps cleanly on Drop with no hang
-    let mut cat_session = TerminalSession::spawn(
-        Some("/bin/sh -c \"exec cat\""),
+    // 5b. Interactive child verifies full stdin->child->stdout round-trip (non-echo `REPLY:` prefix)
+    // and confirms the child PID is genuinely killed and reaped (not a zombie) on `Drop`.
+    let mut interactive = TerminalSession::spawn(
+        Some(
+            "/bin/sh -c 'printf \"PID=%d\\n\" $$; read line; printf \"REPLY:%s\\n\" \"$line\"; exec sleep 30'",
+        ),
         None,
         80,
         24,
         BufferKind::Terminal,
     )
-    .expect("spawn cat PTY");
-    cat_session
-        .write_bytes(b"ping_vix_pty\n")
-        .expect("write to cat PTY");
+    .expect("spawn interactive PTY");
 
-    let echo_deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_echo = false;
-    while Instant::now() < echo_deadline {
-        cat_session.poll();
-        if cat_session.scrollback_text().contains("ping_vix_pty") {
-            saw_echo = true;
+    let pid_deadline = Instant::now() + Duration::from_secs(5);
+    let mut interactive_pid = None;
+    while Instant::now() < pid_deadline {
+        interactive.poll();
+        if let Some(pid) = extract_pid_line(&interactive.scrollback_text()) {
+            interactive_pid = Some(pid);
             break;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert!(saw_echo, "expected cat to echo written input");
-    assert!(cat_session.is_live());
+    let interactive_pid = interactive_pid.expect("expected interactive child to print PID");
+
+    interactive
+        .write_bytes(b"ping_vix_pty\n")
+        .expect("write to interactive PTY");
+
+    let reply_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_reply = false;
+    while Instant::now() < reply_deadline {
+        interactive.poll();
+        if interactive.scrollback_text().contains("REPLY:ping_vix_pty") {
+            saw_reply = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_reply,
+        "expected child-transformed REPLY:ping_vix_pty (not just local echo), got: {:?}",
+        interactive.scrollback_text()
+    );
+    assert!(interactive.is_live());
 
     let drop_start = Instant::now();
-    drop(cat_session);
+    drop(interactive);
     assert!(
         drop_start.elapsed() < Duration::from_secs(2),
-        "Drop on live cat PTY should kill and reap promptly without hanging"
+        "Drop on live interactive PTY should kill and reap promptly without hanging"
     );
+    assert_pid_reaped(interactive_pid, "Drop interactive PTY");
 
-    // 5c. Long-lived sleeping PTY killed via Command::KillTerminal reaps promptly
+    // 5c. Long-lived sleeping PTY killed via Command::KillTerminal is killed and reaped (no zombie)
     let sleep_session = TerminalSession::spawn(
-        Some("/bin/sh -c \"exec sleep 30\""),
+        Some("/bin/sh -c 'printf \"PID=%d\\n\" $$; exec sleep 30'"),
         None,
         80,
         24,
@@ -622,6 +693,23 @@ fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
     )
     .expect("spawn sleeping PTY");
     let sleep_doc = app.attach_terminal_session(sleep_session, None);
+
+    let sleep_pid_deadline = Instant::now() + Duration::from_secs(5);
+    let mut sleep_pid = None;
+    while Instant::now() < sleep_pid_deadline {
+        app.poll_terminals();
+        if let Some(pid) = app
+            .terminal
+            .as_ref()
+            .and_then(|s| extract_pid_line(&s.scrollback_text()))
+        {
+            sleep_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let sleep_pid = sleep_pid.expect("expected sleeping child to print PID");
+
     let kill_start = Instant::now();
     app.dispatch(Command::KillTerminal {
         doc_id: Some(sleep_doc),
@@ -632,6 +720,7 @@ fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
     );
     assert!(!app.other_docs.contains_key(&sleep_doc));
     assert_ne!(app.active_doc, sleep_doc);
+    assert_pid_reaped(sleep_pid, "KillTerminal sleeping PTY");
 }
 
 // ============================================================================
