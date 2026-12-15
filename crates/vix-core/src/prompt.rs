@@ -29,6 +29,31 @@ impl PromptState {
         }
     }
 
+    pub fn with_history(history: Vec<String>) -> Self {
+        let len = history.len();
+        Self {
+            input: String::new(),
+            cursor: 0,
+            history,
+            history_idx: len,
+            draft: String::new(),
+        }
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn record_history_entry(&mut self, entry: &str) {
+        if !entry.is_empty() && (self.history.is_empty() || self.history.last().unwrap() != entry) {
+            self.history.push(entry.to_string());
+            if self.history.len() > 100 {
+                self.history.remove(0);
+            }
+        }
+        self.history_idx = self.history.len();
+    }
+
     pub fn open(&mut self, initial: &str) {
         self.input = initial.to_string();
         self.cursor = self.input.graphemes(true).count();
@@ -256,7 +281,19 @@ fn complete_from_list(input: &str, candidates: &[&str]) -> Vec<String> {
         .collect()
 }
 
+const EX_SEARCH_COMMANDS: &[&str] = &["Rg", "rg", "Grep", "grep"];
+
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
+    if !input.is_empty() && !input.contains(' ') {
+        let matches: Vec<String> = EX_SEARCH_COMMANDS
+            .iter()
+            .filter(|cmd| cmd.starts_with(input))
+            .map(|cmd| (*cmd).to_string())
+            .collect();
+        if !matches.is_empty() {
+            return Some(matches);
+        }
+    }
     let lower_input = input.to_lowercase();
     if lower_input.starts_with("h ") || lower_input.starts_with("help ") {
         return Some(complete_from_list(input, crate::help::HELP_TOPICS));
@@ -587,6 +624,14 @@ mod tests {
             vec!["Tabs all", "Tabs agents"]
         );
         assert_eq!(complete_ex_command("TABS  F").unwrap(), vec!["TABS  files"]);
+    }
+
+    #[test]
+    fn test_complete_ex_command_global_search() {
+        assert_eq!(complete_ex_command("R").unwrap(), vec!["Rg"]);
+        assert_eq!(complete_ex_command("r").unwrap(), vec!["rg"]);
+        assert_eq!(complete_ex_command("Gr").unwrap(), vec!["Grep"]);
+        assert_eq!(complete_ex_command("gr").unwrap(), vec!["grep"]);
     }
 
     #[test]

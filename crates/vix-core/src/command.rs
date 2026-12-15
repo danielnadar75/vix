@@ -459,6 +459,32 @@ pub enum Command {
     AgentsPromptBackspace,
     SetTablineFilter(TablineFilter),
     PickerCycleFilter,
+    OpenGlobalSearch {
+        initial_query: Option<String>,
+    },
+    CloseGlobalSearch,
+    GlobalSearchPushChar(char),
+    GlobalSearchBackspace,
+    GlobalSearchDelete,
+    GlobalSearchCursorLeft,
+    GlobalSearchCursorRight,
+    GlobalSearchCursorHome,
+    GlobalSearchCursorEnd,
+    GlobalSearchHistoryPrev,
+    GlobalSearchHistoryNext,
+    GlobalSearchMoveUp,
+    GlobalSearchMoveDown,
+    GlobalSearchPageUp,
+    GlobalSearchPageDown,
+    GlobalSearchCycleFilter {
+        reverse: bool,
+    },
+    GlobalSearchCycleCase,
+    GlobalSearchToggleRegex,
+    GlobalSearchToggleHidden,
+    GlobalSearchSelect {
+        split: Option<SplitAxis>,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -521,6 +547,7 @@ pub enum ExCommand {
     RenameSession(String),
     Agents,
     SetTablineFilter(TablineFilter),
+    GlobalSearch(Option<String>),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -879,6 +906,14 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
             } else {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
+        }
+        "Rg" | "rg" | "Grep" | "grep" => {
+            let query = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::GlobalSearch(query))
         }
         cmd if cmd.eq_ignore_ascii_case("tabs") => {
             if rest.is_empty() {
@@ -1837,5 +1872,61 @@ mod help_tests {
         );
         assert!(parse_ex_command("tabs").is_err());
         assert!(parse_ex_command("tabs invalid").is_err());
+    }
+
+    #[test]
+    fn parse_ex_command_and_serde_global_search() {
+        assert_eq!(parse_ex_command("Rg"), Ok(ExCommand::GlobalSearch(None)));
+        assert_eq!(parse_ex_command("rg"), Ok(ExCommand::GlobalSearch(None)));
+        assert_eq!(parse_ex_command("Grep"), Ok(ExCommand::GlobalSearch(None)));
+        assert_eq!(parse_ex_command("grep"), Ok(ExCommand::GlobalSearch(None)));
+        assert_eq!(
+            parse_ex_command("Rg foo bar"),
+            Ok(ExCommand::GlobalSearch(Some("foo bar".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("grep   needle"),
+            Ok(ExCommand::GlobalSearch(Some("needle".to_string())))
+        );
+
+        let cmds = vec![
+            Command::OpenGlobalSearch {
+                initial_query: None,
+            },
+            Command::OpenGlobalSearch {
+                initial_query: Some("needle".to_string()),
+            },
+            Command::CloseGlobalSearch,
+            Command::GlobalSearchPushChar('x'),
+            Command::GlobalSearchBackspace,
+            Command::GlobalSearchDelete,
+            Command::GlobalSearchCursorLeft,
+            Command::GlobalSearchCursorRight,
+            Command::GlobalSearchCursorHome,
+            Command::GlobalSearchCursorEnd,
+            Command::GlobalSearchHistoryPrev,
+            Command::GlobalSearchHistoryNext,
+            Command::GlobalSearchMoveUp,
+            Command::GlobalSearchMoveDown,
+            Command::GlobalSearchPageUp,
+            Command::GlobalSearchPageDown,
+            Command::GlobalSearchCycleFilter { reverse: false },
+            Command::GlobalSearchCycleFilter { reverse: true },
+            Command::GlobalSearchCycleCase,
+            Command::GlobalSearchToggleRegex,
+            Command::GlobalSearchToggleHidden,
+            Command::GlobalSearchSelect { split: None },
+            Command::GlobalSearchSelect {
+                split: Some(SplitAxis::Vertical),
+            },
+            Command::GlobalSearchSelect {
+                split: Some(SplitAxis::Horizontal),
+            },
+        ];
+        for cmd in cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            let roundtrip: Command = serde_json::from_str(&json).unwrap();
+            assert_eq!(cmd, roundtrip);
+        }
     }
 }

@@ -1988,6 +1988,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::VisualBlock => " V-BLOCK ",
             Mode::Search => " SEARCH ",
             Mode::Picker => " PICKER ",
+            Mode::GlobalSearch => " GREP ",
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
             Mode::GitDiff => " GIT DIFF ",
@@ -2514,7 +2515,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
             }
-            Mode::Picker => {}
+            Mode::Picker | Mode::GlobalSearch => {}
         }
     }
 

@@ -279,7 +279,9 @@ impl Theme {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 Style::default().fg(self.visual_accent)
             }
-            Mode::Search | Mode::Picker => Style::default().fg(self.command_accent),
+            Mode::Search | Mode::Picker | Mode::GlobalSearch => {
+                Style::default().fg(self.command_accent)
+            }
             Mode::Explorer => Style::default().fg(self.syntax_property),
             Mode::GitSidebar => Style::default().fg(self.syntax_keyword),
             Mode::GitDiff => Style::default().fg(self.syntax_property),
@@ -296,7 +298,7 @@ impl Theme {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 Style::default().bg(self.visual_accent).fg(self.pill_fg)
             }
-            Mode::Search | Mode::Picker => {
+            Mode::Search | Mode::Picker | Mode::GlobalSearch => {
                 Style::default().bg(self.command_accent).fg(self.pill_fg)
             }
             Mode::Explorer => Style::default().bg(self.syntax_property).fg(self.pill_fg),

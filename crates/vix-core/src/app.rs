@@ -1,4 +1,5 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
+use crate::global_search::{GlobalSearchState, OpenBufferInput, SearchTarget, TerminalInput};
 use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
 use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
 use crate::prompt::{PromptState, complete_ex_command};
@@ -178,6 +179,8 @@ pub struct AppState {
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
+    pub global_search: Option<GlobalSearchState>,
+    pub global_search_history: Vec<String>,
     pub theme_picker_original: Option<String>,
     pub explorer: crate::explorer::ExplorerState,
     pub perf: crate::telemetry::PerfRecorder,
@@ -188,6 +191,266 @@ pub struct AppState {
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    pub fn global_search(&self) -> Option<&GlobalSearchState> {
+        self.global_search.as_ref()
+    }
+
+    /// Open the unified global search modal rooted at `root`, optionally pre-seeding `initial_query`
+    /// and launching an immediate (0 ms debounce) search when non-empty.
+    pub fn open_global_search_in(&mut self, root: PathBuf, initial_query: Option<String>) {
+        self.commit_transient_modes();
+        if self.mode == Mode::Terminal {
+            self.sync_terminal_scrollback_buffer(true);
+        }
+        let mut prompt = PromptState::with_history(self.global_search_history.clone());
+        let seed = initial_query.unwrap_or_default();
+        if !seed.is_empty() {
+            prompt.open(&seed);
+        }
+        let gs = GlobalSearchState::new(root, prompt);
+        self.global_search = Some(gs);
+        self.mode = Mode::GlobalSearch;
+        if !seed.is_empty() {
+            self.dispatch_global_search_now();
+        }
+    }
+
+    fn close_global_search(&mut self, record_history: bool) {
+        if let Some(mut gs) = self.global_search.take() {
+            if record_history {
+                let q = gs.query().to_string();
+                gs.prompt.record_history_entry(&q);
+            }
+            self.global_search_history = gs.prompt.history().to_vec();
+        }
+        if self.mode == Mode::GlobalSearch {
+            self.mode = Mode::Normal;
+        }
+    }
+
+    fn collect_global_search_inputs(&mut self) -> (Vec<OpenBufferInput>, Vec<TerminalInput>) {
+        let Some(root) = self.global_search.as_ref().map(|gs| gs.root.clone()) else {
+            return (Vec::new(), Vec::new());
+        };
+        let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+
+        let mut open_buffers = Vec::new();
+        let mut live_term_ids = std::collections::HashSet::new();
+
+        let make_display_name = |buf: &Buffer| -> (Option<PathBuf>, String) {
+            if let Some(p) = buf.path() {
+                let canon = std::fs::canonicalize(p).ok();
+                let rel = canon
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix(&canon_root).ok())
+                    .or_else(|| p.strip_prefix(&root).ok())
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| buf.display_name());
+                (canon, rel)
+            } else {
+                (None, buf.display_name())
+            }
+        };
+
+        if self.terminal.is_some() {
+            live_term_ids.insert(self.active_doc);
+        } else {
+            let (canon_path, display_name) = make_display_name(&self.buffer);
+            open_buffers.push(OpenBufferInput {
+                doc_id: self.active_doc,
+                display_name,
+                path: self.buffer.path().map(Path::to_path_buf),
+                canon_path,
+                is_dirty: self.is_dirty(),
+                rope: self.buffer.rope().clone(),
+            });
+        }
+
+        for (&doc_id, doc) in &self.other_docs {
+            if doc.terminal.is_some() {
+                live_term_ids.insert(doc_id);
+            } else {
+                let (canon_path, display_name) = make_display_name(&doc.buffer);
+                open_buffers.push(OpenBufferInput {
+                    doc_id,
+                    display_name,
+                    path: doc.buffer.path().map(Path::to_path_buf),
+                    canon_path,
+                    is_dirty: doc.is_dirty(),
+                    rope: doc.buffer.rope().clone(),
+                });
+            }
+        }
+
+        let mut terminals = Vec::new();
+        if let Some(gs) = self.global_search.as_mut() {
+            gs.prune_terminal_cache(&live_term_ids);
+            if let Some(session) = self.terminal.as_ref() {
+                let snap = gs.cached_terminal_snapshot(self.active_doc, session);
+                terminals.push(TerminalInput {
+                    doc_id: self.active_doc,
+                    kind: session.meta.kind,
+                    title: session.meta.display_title(),
+                    snapshot: snap,
+                });
+            }
+            for (&doc_id, doc) in &self.other_docs {
+                if let Some(session) = doc.terminal.as_ref() {
+                    let snap = gs.cached_terminal_snapshot(doc_id, session);
+                    terminals.push(TerminalInput {
+                        doc_id,
+                        kind: session.meta.kind,
+                        title: session.meta.display_title(),
+                        snapshot: snap,
+                    });
+                }
+            }
+        }
+
+        (open_buffers, terminals)
+    }
+
+    fn dispatch_global_search_now(&mut self) {
+        if self.global_search.is_none() {
+            return;
+        }
+        let (open_buffers, terminals) = self.collect_global_search_inputs();
+        if let Some(gs) = self.global_search.as_mut() {
+            gs.dispatch_now(open_buffers, terminals);
+        }
+    }
+
+    fn refresh_global_search_preview(&mut self) {
+        let active_doc = self.active_doc;
+        let active_buffer = &self.buffer;
+        let other_docs = &self.other_docs;
+        if let Some(gs) = self.global_search.as_mut() {
+            gs.refresh_preview(|doc_id| {
+                if doc_id == active_doc {
+                    Some(active_buffer)
+                } else {
+                    other_docs.get(&doc_id).map(|d| &d.buffer)
+                }
+            });
+        }
+    }
+
+    /// Returns `true` when global search has an active background scan or pending typing debounce.
+    pub fn has_active_global_search(&self) -> bool {
+        self.global_search
+            .as_ref()
+            .is_some_and(GlobalSearchState::needs_poll)
+    }
+
+    /// Advance typing debounce and drain ready streaming search hits/preview non-blockingly.
+    ///
+    /// Returns `true` when visible search state changed and the UI should redraw.
+    pub fn poll_global_search(&mut self) -> bool {
+        let should_dispatch = self
+            .global_search
+            .as_ref()
+            .is_some_and(GlobalSearchState::debounce_ready);
+        let mut dirty = false;
+        if should_dispatch {
+            self.dispatch_global_search_now();
+            dirty = true;
+        }
+        if let Some(gs) = self.global_search.as_mut()
+            && gs.poll_messages()
+        {
+            dirty = true;
+        }
+        if dirty {
+            self.refresh_global_search_preview();
+        }
+        dirty
+    }
+
+    /// Returns `true` when any background subsystem (live terminals or active global search)
+    /// requires periodic event-loop polling. Returns `false` when idle.
+    pub fn needs_background_poll(&self) -> bool {
+        self.has_live_terminals() || self.has_active_global_search()
+    }
+
+    /// Poll all background subsystems (terminals + streaming global search).
+    ///
+    /// Returns `true` if any subsystem produced state changes requiring a redraw.
+    pub fn poll_background(&mut self) -> bool {
+        let term_dirty = self.poll_terminals();
+        let search_dirty = self.poll_global_search();
+        term_dirty || search_dirty
+    }
+
+    fn split_to_existing_doc(&mut self, axis: crate::layout_tree::SplitAxis, doc_id: DocId) {
+        let new_pane_id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+
+        let mut new_pane = Pane::new(new_pane_id, doc_id);
+        if doc_id == self.active_doc {
+            new_pane.cursor = self.cursor.clone();
+            new_pane.viewport = self.viewport.clone();
+        } else if let Some(doc) = self.other_docs.get(&doc_id) {
+            new_pane.cursor = Cursor {
+                line: doc.last_cursor.0,
+                col: doc.last_cursor.1,
+                desired_display_col: doc.last_cursor.1,
+            };
+        }
+
+        self.other_panes.insert(new_pane_id, new_pane);
+        self.layout.split(self.active_pane, axis, new_pane_id);
+        self.focus_pane(new_pane_id);
+    }
+
+    fn finish_global_search_file_jump(
+        &mut self,
+        hit_line: usize,
+        orig_byte_start: usize,
+        highlight_str: String,
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let line_count = self.buffer.line_count();
+        let target_line = hit_line.min(line_count.saturating_sub(1));
+        let line_cow = self.buffer.line_str(target_line);
+        let line_str: &str = line_cow.as_ref();
+        let clamped_byte = orig_byte_start.min(line_str.len());
+        let mut grapheme_col = 0usize;
+        for (idx, g) in line_str.grapheme_indices(true) {
+            if idx + g.len() > clamped_byte {
+                break;
+            }
+            grapheme_col += 1;
+        }
+        drop(line_cow);
+
+        let max_col = self.max_col_for_mode(target_line);
+        self.cursor.line = target_line;
+        self.cursor.col = grapheme_col.min(max_col);
+        self.update_desired_display_col();
+        let _ = self.dispatch(Command::AlignViewport(
+            crate::command::ViewportAlign::Center,
+        ));
+        self.ensure_cursor_visible();
+
+        if !highlight_str.is_empty() {
+            self.search.query = highlight_str;
+            self.search.direction = crate::search::SearchDirection::Forward;
+            self.search.active_direction = crate::search::SearchDirection::Forward;
+            self.search.highlighted = true;
+            self.search.whole_word = false;
+            self.search.recompute_confirmed(&self.buffer);
+            if let Some(jump) = self.search.find_from(
+                self.cursor.line,
+                self.cursor.col,
+                crate::search::SearchDirection::Forward,
+                true,
+            ) {
+                self.search.current_match = Some(jump.match_idx);
+            }
+        }
     }
 
     fn preview_theme_picker(&mut self) {
@@ -323,6 +586,8 @@ impl AppState {
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
+            global_search: None,
+            global_search_history: Vec::new(),
             theme_picker_original: None,
             explorer: crate::explorer::ExplorerState::new(
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -348,6 +613,10 @@ impl AppState {
         match self.mode {
             Mode::Command => self.command_prompt.cursor_display_width(),
             Mode::Search => self.search_prompt.cursor_display_width(),
+            Mode::GlobalSearch => self
+                .global_search
+                .as_ref()
+                .map_or(0, |gs| gs.prompt.cursor_display_width()),
             _ => 0,
         }
     }
@@ -1032,8 +1301,10 @@ impl AppState {
     /// Returns `true` when any modal picker, command/search prompt, or sidebar popup prompt is open
     /// and should block mouse clicks/scrolls from leaking into underlying panes.
     pub fn has_modal_prompt(&self) -> bool {
-        matches!(self.mode, Mode::Picker | Mode::Command | Mode::Search)
-            || self.agents_panel.prompt.is_some()
+        matches!(
+            self.mode,
+            Mode::Picker | Mode::GlobalSearch | Mode::Command | Mode::Search
+        ) || self.agents_panel.prompt.is_some()
             || self.explorer.prompt.is_some()
             || self.git.prompt.is_some()
     }
@@ -3337,6 +3608,9 @@ impl AppState {
                 Ok(ExCommand::SetTablineFilter(filter)) => {
                     return self.dispatch(Command::SetTablineFilter(filter));
                 }
+                Ok(ExCommand::GlobalSearch(initial_query)) => {
+                    return self.dispatch(Command::OpenGlobalSearch { initial_query });
+                }
 
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -4131,6 +4405,21 @@ impl AppState {
                                 }
                             }
                             self.preview_theme_picker();
+                        }
+                        Mode::GlobalSearch => {
+                            if let Some(gs) = self.global_search.as_mut() {
+                                let mut pushed = false;
+                                for c in normalized.chars() {
+                                    if c == '\n' {
+                                        continue;
+                                    }
+                                    gs.prompt.push_char(c);
+                                    pushed = true;
+                                }
+                                if pushed {
+                                    gs.schedule_debounced();
+                                }
+                            }
                         }
                         Mode::GitSidebar | Mode::GitDiff => {
                             if let Some(p) = self.git.prompt.as_mut()
@@ -5142,6 +5431,238 @@ impl AppState {
                                 return self.dispatch(Command::SwitchBuffer(doc_id.0));
                             }
                         }
+                    }
+                }
+            }
+            Command::OpenGlobalSearch { initial_query } => {
+                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                self.open_global_search_in(root, initial_query);
+            }
+            Command::CloseGlobalSearch => {
+                self.close_global_search(false);
+            }
+            Command::GlobalSearchPushChar(c) => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.push_char(c);
+                    gs.schedule_debounced();
+                }
+            }
+            Command::GlobalSearchBackspace => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.backspace();
+                    gs.schedule_debounced();
+                }
+            }
+            Command::GlobalSearchDelete => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.delete();
+                    gs.schedule_debounced();
+                }
+            }
+            Command::GlobalSearchCursorLeft => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.move_left();
+                }
+            }
+            Command::GlobalSearchCursorRight => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.move_right();
+                }
+            }
+            Command::GlobalSearchCursorHome => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.move_home();
+                }
+            }
+            Command::GlobalSearchCursorEnd => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.prompt.move_end();
+                }
+            }
+            Command::GlobalSearchHistoryPrev => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    let before = gs.prompt.input().to_string();
+                    gs.prompt.history_prev();
+                    if gs.prompt.input() != before {
+                        gs.schedule_debounced();
+                    }
+                }
+            }
+            Command::GlobalSearchHistoryNext => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    let before = gs.prompt.input().to_string();
+                    gs.prompt.history_next();
+                    if gs.prompt.input() != before {
+                        gs.schedule_debounced();
+                    }
+                }
+            }
+            Command::GlobalSearchMoveUp => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.move_up();
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchMoveDown => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.move_down();
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchPageUp => {
+                let step = (self.workspace_area.height as usize / 2).max(5);
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.page_up(step);
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchPageDown => {
+                let step = (self.workspace_area.height as usize / 2).max(5);
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.page_down(step);
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchCycleFilter { reverse } => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.cycle_filter(reverse);
+                }
+                self.dispatch_global_search_now();
+            }
+            Command::GlobalSearchCycleCase => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.cycle_case();
+                }
+                self.dispatch_global_search_now();
+            }
+            Command::GlobalSearchToggleRegex => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.toggle_regex();
+                }
+                self.dispatch_global_search_now();
+            }
+            Command::GlobalSearchToggleHidden => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.toggle_hidden();
+                }
+                self.dispatch_global_search_now();
+            }
+            Command::GlobalSearchSelect { split } => {
+                let Some((hit, query, was_regex)) = self.global_search.as_ref().and_then(|gs| {
+                    gs.selected_hit()
+                        .cloned()
+                        .map(|h| (h, gs.query().to_string(), gs.regex_mode))
+                }) else {
+                    return DispatchOutcome::Continue;
+                };
+
+                self.close_global_search(true);
+
+                // Seed literal highlight string: prefer exact literal query when it matches the
+                // hit text, otherwise use the hit's concrete matched_text (e.g. regex or smart-case).
+                let file_highlight = if !was_regex && !query.is_empty() && hit.matched_text == query
+                {
+                    query.clone()
+                } else if !hit.matched_text.is_empty() {
+                    hit.matched_text.clone()
+                } else {
+                    query.clone()
+                };
+                let term_highlight = if !was_regex && !query.is_empty() {
+                    query
+                } else if !hit.matched_text.is_empty() {
+                    hit.matched_text.clone()
+                } else {
+                    query
+                };
+
+                match hit.target.clone() {
+                    SearchTarget::DiskFile { path, .. } => {
+                        self.record_jump();
+                        self.message = None;
+                        if let Some(axis) = split {
+                            let _ = self.dispatch(Command::SplitPane {
+                                axis,
+                                path: Some(path),
+                            });
+                        } else {
+                            let _ = self.dispatch(Command::OpenFile { path, force: false });
+                        }
+                        if self
+                            .message
+                            .as_ref()
+                            .is_some_and(|m| m.kind == MessageKind::Error)
+                        {
+                            return DispatchOutcome::Continue;
+                        }
+                        self.finish_global_search_file_jump(
+                            hit.line,
+                            hit.orig_match_byte_start(),
+                            file_highlight,
+                        );
+                    }
+                    SearchTarget::OpenBuffer { doc_id, .. } => {
+                        if doc_id != self.active_doc && !self.other_docs.contains_key(&doc_id) {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E86: Buffer {} does not exist", doc_id.0),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
+                        self.record_jump();
+                        if let Some(axis) = split {
+                            self.split_to_existing_doc(axis, doc_id);
+                        } else if doc_id != self.active_doc {
+                            self.switch_to_doc(doc_id);
+                        }
+                        self.finish_global_search_file_jump(
+                            hit.line,
+                            hit.orig_match_byte_start(),
+                            file_highlight,
+                        );
+                    }
+                    SearchTarget::Terminal {
+                        doc_id,
+                        abs_phys_row,
+                        phys_col,
+                        history_at_capture,
+                        ..
+                    } => {
+                        if doc_id != self.active_doc && !self.other_docs.contains_key(&doc_id) {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E86: Buffer {} does not exist", doc_id.0),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
+                        if let Some(axis) = split {
+                            self.split_to_existing_doc(axis, doc_id);
+                        } else if doc_id != self.active_doc {
+                            self.switch_to_doc(doc_id);
+                        }
+                        // Always stay in Normal (colored Vi Copy Mode), NOT live Mode::Terminal.
+                        self.mode = Mode::Normal;
+                        self.key_mapper.clear_pending();
+                        if let Some(session) = self.terminal.as_mut() {
+                            let current_history = session.history_size();
+                            let adjusted_row = abs_phys_row
+                                .saturating_sub(history_at_capture.saturating_sub(current_history));
+                            let hl = if term_highlight.is_empty() {
+                                None
+                            } else {
+                                Some(term_highlight.as_str())
+                            };
+                            session.vi_goto_abs_pos(adjusted_row, phys_col, hl);
+                        }
+                        if !term_highlight.is_empty() {
+                            self.search.query = term_highlight;
+                            self.search.direction = crate::search::SearchDirection::Forward;
+                            self.search.active_direction = crate::search::SearchDirection::Forward;
+                            self.search.highlighted = true;
+                            self.search.whole_word = false;
+                        }
+                        self.sync_cursor_from_terminal_vi();
+                        self.clear_attention_for_active_doc();
                     }
                 }
             }
@@ -15617,5 +16138,234 @@ mod theme_picker_and_write_tests {
             "unexpected error: {:?}",
             app.message
         );
+    }
+
+    fn drain_global_search(app: &mut AppState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.has_active_global_search() && std::time::Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Final drain in case completion message landed right before loop exit.
+        app.poll_background();
+    }
+
+    #[test]
+    fn global_search_disk_file_jump_maps_wide_unicode_seeds_search_and_splits() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_app_gs_unicode_{}_{}", std::process::id(), ts));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("unicode.txt");
+        // Line 0: header
+        // Line 1: "a界👍needle tail" -> grapheme indices: 0:'a', 1:'界', 2:'👍', 3:'n'
+        // Line 2: "second needle here"
+        std::fs::write(&file, "header\na界👍needle tail\nsecond needle here\n").unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.viewport.height = 10;
+        app.viewport.width = 40;
+        assert!(!app.needs_background_poll());
+
+        app.open_global_search_in(dir.clone(), Some("needle".to_string()));
+        assert_eq!(app.mode, Mode::GlobalSearch);
+        assert!(app.has_modal_prompt());
+
+        drain_global_search(&mut app);
+        assert!(!app.needs_background_poll());
+        let gs = app.global_search().unwrap();
+        assert_eq!(gs.hits.len(), 2);
+        assert!(gs.preview.is_some());
+
+        // Select first hit (line 1, "a界👍needle tail") -> grapheme col 3!
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.global_search().is_none());
+        assert!(!app.needs_background_poll());
+        assert_eq!(app.cursor.line, 1);
+        assert_eq!(app.cursor.col, 3);
+
+        // `/` search is seeded with "needle" and highlighted so `n` jumps to line 2 and `:noh` clears!
+        assert!(app.search.highlighted);
+        assert_eq!(app.search.query, "needle");
+        assert_eq!(app.search.matches.len(), 2);
+
+        app.dispatch(Command::SearchNext { reverse: false });
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.cursor.col, 7);
+
+        app.dispatch(Command::ExecuteExCommand("noh".to_string()));
+        assert!(!app.search.highlighted);
+
+        // Re-open with vertical split select
+        app.open_global_search_in(dir.clone(), Some("needle".to_string()));
+        drain_global_search(&mut app);
+        app.dispatch(Command::GlobalSearchSelect {
+            split: Some(crate::layout_tree::SplitAxis::Vertical),
+        });
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_dirty_buffer_dedup_and_terminal_wrapline_vi_jump() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_app_gs_term_{}_{}", std::process::id(), ts));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_file = dir.join("code.rs");
+        std::fs::write(&disk_file, "stale_disk_only\ncommon_sym\n").unwrap();
+
+        let mut app = AppState::new(Buffer::from_file(&disk_file).unwrap(), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Dirty the open file buffer without saving -> live buffer replaces disk copy.
+        app.dispatch(Command::EnterInsertMode(InsertPosition::LineEnd));
+        for c in " live_dirty_sym".chars() {
+            app.dispatch(Command::InsertChar(c));
+        }
+        app.dispatch(Command::ExitInsertMode);
+        assert!(app.is_dirty());
+
+        // Attach a headless agent session with a WRAPLINE match & pending attention flag.
+        let mut agent = TerminalSession::new_headless(10, 4, "claude", BufferKind::Agent);
+        agent.feed_bytes(b"0123456789WRAP_AGENT\r\nline2\r\nline3\r\nline4\r\nline5");
+        let agent_doc = app.attach_terminal_session(agent, None);
+        if let Some(s) = app.terminal.as_mut() {
+            s.meta.needs_attention = true;
+        }
+
+        // Switch back to file buffer, then open global search.
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.active_doc, file_doc);
+
+        // 1. Live dirty edit is found, stale disk copy is NOT duplicated!
+        app.open_global_search_in(dir.clone(), Some("common_sym".to_string()));
+        drain_global_search(&mut app);
+        let hits = &app.global_search().unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert!(matches!(
+            hits[0].target,
+            crate::global_search::SearchTarget::OpenBuffer {
+                doc_id,
+                is_dirty: true,
+                ..
+            } if doc_id == file_doc
+        ));
+        app.dispatch(Command::CloseGlobalSearch);
+
+        // 2. Search for wrapped token in Agent session, filter to Agents, and jump!
+        app.open_global_search_in(dir.clone(), Some("WRAP_AGENT".to_string()));
+        app.dispatch(Command::GlobalSearchCycleFilter { reverse: false }); // Files
+        app.dispatch(Command::GlobalSearchCycleFilter { reverse: false }); // Buffers
+        app.dispatch(Command::GlobalSearchCycleFilter { reverse: false }); // Agents
+        assert_eq!(
+            app.global_search().unwrap().filter,
+            crate::global_search::GlobalSearchFilter::Agents
+        );
+        drain_global_search(&mut app);
+        let hits = &app.global_search().unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert!(matches!(
+            hits[0].target,
+            crate::global_search::SearchTarget::Terminal {
+                doc_id,
+                kind: BufferKind::Agent,
+                abs_phys_row: 1,
+                phys_col: 0,
+                ..
+            } if doc_id == agent_doc
+        ));
+
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        // MUST switch to agent doc staying in Mode::Normal (colored Vi Copy Mode), NOT Mode::Terminal!
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        let session = app.terminal.as_ref().expect("agent terminal active");
+        assert!(session.is_vi_mode());
+        assert_eq!(session.vi_cursor_abs_pos(), (1, 0));
+        assert!(!session.meta.needs_attention);
+        assert!(
+            session
+                .snapshot()
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.search_match),
+            "expected search highlight on jumped terminal cells"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_polling_idle_toggles_paste_invalid_regex_and_history() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_app_gs_misc_{}_{}", std::process::id(), ts));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "Alpha\nalpha\n").unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        assert!(!app.needs_background_poll());
+
+        // Opening empty modal stays idle (needs_background_poll == false).
+        app.open_global_search_in(dir.clone(), None);
+        assert!(!app.needs_background_poll());
+
+        // PasteText schedules debounced search -> needs_background_poll becomes true until drained.
+        app.dispatch(Command::PasteText("Alpha\n".to_string()));
+        assert_eq!(app.global_search().unwrap().query(), "Alpha");
+        assert!(app.needs_background_poll());
+        drain_global_search(&mut app);
+        assert!(!app.needs_background_poll());
+        assert_eq!(app.global_search().unwrap().hits.len(), 1); // Smart-case with 'A' -> Sensitive
+
+        // Cycle case: Smart -> Sensitive -> Insensitive (immediate 0ms dispatch)
+        app.dispatch(Command::GlobalSearchCycleCase);
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+        app.dispatch(Command::GlobalSearchCycleCase);
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 2);
+
+        // Select hit to record "Alpha" in history, then reopen and verify history_prev restores it.
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.needs_background_poll());
+
+        app.open_global_search_in(dir.clone(), None);
+        app.dispatch(Command::GlobalSearchHistoryPrev);
+        assert_eq!(app.global_search().unwrap().query(), "Alpha");
+
+        // Toggle regex mode with invalid regex -> graceful error, no panic.
+        app.dispatch(Command::GlobalSearchToggleRegex);
+        for _ in 0..5 {
+            app.dispatch(Command::GlobalSearchBackspace);
+        }
+        app.dispatch(Command::GlobalSearchPushChar('['));
+        drain_global_search(&mut app);
+        assert!(app.global_search().unwrap().error.is_some());
+        assert!(!app.needs_background_poll());
+
+        app.dispatch(Command::CloseGlobalSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(!app.has_modal_prompt());
+        assert!(!app.needs_background_poll());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
