@@ -26,7 +26,8 @@ pub mod wrap;
 pub use wrap::VisualRow;
 
 pub use app::{
-    AppState, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage, Viewport,
+    AppState, AttentionToast, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage,
+    Viewport,
 };
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{

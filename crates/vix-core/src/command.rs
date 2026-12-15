@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::layout_tree::SplitAxis;
+use crate::key::KeyEvent;
+use crate::layout_tree::{DocId, SplitAxis};
 use crate::picker::PickerKind;
 use crate::search::SearchDirection;
 
@@ -393,6 +394,25 @@ pub enum Command {
         count: usize,
     },
     OpenPerf,
+    OpenTerminal {
+        command: Option<String>,
+        as_agent: bool,
+        split: Option<SplitAxis>,
+    },
+    EnterTerminalMode,
+    ExitTerminalMode,
+    SendTerminalKey(KeyEvent),
+    KillTerminal {
+        doc_id: Option<DocId>,
+    },
+    RenameSession {
+        doc_id: Option<DocId>,
+        name: String,
+    },
+    JumpPromptZone {
+        next: bool,
+    },
+    DismissAttentionToast,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -447,6 +467,12 @@ pub enum ExCommand {
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
+    OpenTerminal {
+        command: Option<String>,
+        as_agent: bool,
+        split: Option<SplitAxis>,
+    },
+    RenameSession(String),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -741,6 +767,63 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Some(crate::expand_tilde(std::path::Path::new(rest)))
             };
             Ok(ExCommand::ReloadConfig(path))
+        }
+        "term" | "terminal" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: None,
+            })
+        }
+        "vterm" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: Some(SplitAxis::Vertical),
+            })
+        }
+        "sterm" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        }
+        "agent" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: true,
+                split: None,
+            })
+        }
+        "rename" => {
+            if rest.is_empty() {
+                Err(ExParseError::MissingArgument {
+                    command: cmd.to_string(),
+                })
+            } else {
+                Ok(ExCommand::RenameSession(rest.to_string()))
+            }
         }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
@@ -1512,6 +1595,112 @@ mod help_tests {
             Command::GitPromptEnd,
             Command::GitPromptConfirm,
             Command::GitPromptCancel,
+        ];
+        for cmd in cmds {
+            let serialized = serde_json::to_string(&cmd).unwrap();
+            let deserialized: Command = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(cmd, deserialized);
+        }
+    }
+
+    #[test]
+    fn parse_ex_command_terminal_and_rename() {
+        assert_eq!(
+            parse_ex_command("term"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("terminal ls -la"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("ls -la".to_string()),
+                as_agent: false,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("vterm htop"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("htop".to_string()),
+                as_agent: false,
+                split: Some(SplitAxis::Vertical),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("sterm"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("sterm echo hi"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("echo hi".to_string()),
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("agent"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: true,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("agent claude --resume"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("claude --resume".to_string()),
+                as_agent: true,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("rename Build Watch"),
+            Ok(ExCommand::RenameSession("Build Watch".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("rename"),
+            Err(ExParseError::MissingArgument {
+                command: "rename".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn serde_terminal_commands_roundtrip() {
+        use crate::key::{KeyCode, Modifiers};
+        let cmds = vec![
+            Command::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: None,
+            },
+            Command::OpenTerminal {
+                command: Some("claude --resume".to_string()),
+                as_agent: true,
+                split: Some(SplitAxis::Vertical),
+            },
+            Command::EnterTerminalMode,
+            Command::ExitTerminalMode,
+            Command::SendTerminalKey(KeyEvent::new(KeyCode::Char('c'), Modifiers::CTRL)),
+            Command::KillTerminal { doc_id: None },
+            Command::KillTerminal {
+                doc_id: Some(DocId(4)),
+            },
+            Command::RenameSession {
+                doc_id: Some(DocId(2)),
+                name: "Refactor".to_string(),
+            },
+            Command::JumpPromptZone { next: true },
+            Command::JumpPromptZone { next: false },
+            Command::DismissAttentionToast,
         ];
         for cmd in cmds {
             let serialized = serde_json::to_string(&cmd).unwrap();

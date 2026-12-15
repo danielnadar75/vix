@@ -96,6 +96,7 @@ impl TerminalGuard {
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
                 Mode::Explorer => SetCursorStyle::SteadyBlock,
                 Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
+                Mode::Terminal => SetCursorStyle::SteadyBlock,
             };
             queue!(self.terminal.backend_mut(), style)?;
             self.last_mode = Some(mode);

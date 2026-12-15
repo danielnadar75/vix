@@ -95,6 +95,14 @@ pub enum SidebarKind {
     Git,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttentionToast {
+    pub doc_id: DocId,
+    pub title: String,
+    pub message: String,
+    pub kind: crate::osc::AttentionKind,
+}
+
 fn short_write_name(path: &Path) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -121,6 +129,8 @@ pub struct AppState {
     pub git: crate::git::GitState,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub language_override: Option<Option<crate::syntax::LanguageId>>,
+    pub terminal: Option<crate::terminal_buf::TerminalSession>,
+    pub attention_toast: Option<AttentionToast>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -256,6 +266,8 @@ impl AppState {
             git: crate::git::GitState::default(),
             syntax: None,
             language_override: None,
+            terminal: None,
+            attention_toast: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -350,6 +362,7 @@ impl AppState {
     pub fn show_welcome(&self) -> bool {
         self.mode == Mode::Normal
             && !self.has_ever_edited
+            && self.terminal.is_none()
             && self.buffer.path().is_none()
             && self.buffer.line_count() == 1
             && self.buffer.line_str(0).is_empty()
@@ -463,20 +476,76 @@ impl AppState {
 
     pub fn buffer_summaries(&self) -> Vec<BufferSummary> {
         let mut summaries = Vec::new();
+        let (active_name, active_kind, active_agent_status, active_needs_attention, active_exited) =
+            if let Some(session) = self.terminal.as_ref() {
+                let kind = session.meta.kind;
+                let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                    Some(session.meta.status)
+                } else {
+                    None
+                };
+                (
+                    session.meta.display_title(),
+                    kind,
+                    agent_status,
+                    session.meta.needs_attention,
+                    session.meta.exited,
+                )
+            } else {
+                (
+                    self.buffer.display_name(),
+                    crate::terminal_buf::BufferKind::File,
+                    None,
+                    false,
+                    None,
+                )
+            };
         summaries.push(BufferSummary {
             id: self.active_doc,
-            display_name: self.buffer.display_name(),
+            display_name: active_name,
             is_dirty: self.is_dirty(),
             is_active: true,
             is_read_only: self.buffer.is_read_only(),
+            kind: active_kind,
+            agent_status: active_agent_status,
+            needs_attention: active_needs_attention,
+            exited: active_exited,
         });
         for (id, doc) in &self.other_docs {
+            let (name, kind, agent_status, needs_attention, exited) =
+                if let Some(session) = doc.terminal.as_ref() {
+                    let kind = session.meta.kind;
+                    let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                        Some(session.meta.status)
+                    } else {
+                        None
+                    };
+                    (
+                        session.meta.display_title(),
+                        kind,
+                        agent_status,
+                        session.meta.needs_attention,
+                        session.meta.exited,
+                    )
+                } else {
+                    (
+                        doc.buffer.display_name(),
+                        crate::terminal_buf::BufferKind::File,
+                        None,
+                        false,
+                        None,
+                    )
+                };
             summaries.push(BufferSummary {
                 id: *id,
-                display_name: doc.buffer.display_name(),
+                display_name: name,
                 is_dirty: doc.is_dirty(),
                 is_active: false,
                 is_read_only: doc.buffer.is_read_only(),
+                kind,
+                agent_status,
+                needs_attention,
+                exited,
             });
         }
         summaries.sort_by_key(|s| s.id);
@@ -502,15 +571,21 @@ impl AppState {
                 is_dirty: self.is_dirty(),
                 is_active: true,
                 show_welcome: self.show_welcome(),
+                terminal: self.terminal.as_ref(),
             })
         } else {
             let pane = self.other_panes.get(&id)?;
             let is_active_doc = pane.doc_id == self.active_doc;
-            let (buffer, is_dirty, show_welcome) = if is_active_doc {
-                (&self.buffer, self.is_dirty(), self.show_welcome())
+            let (buffer, is_dirty, show_welcome, terminal) = if is_active_doc {
+                (
+                    &self.buffer,
+                    self.is_dirty(),
+                    self.show_welcome(),
+                    self.terminal.as_ref(),
+                )
             } else {
                 let doc = self.other_docs.get(&pane.doc_id)?;
-                (&doc.buffer, doc.is_dirty(), false)
+                (&doc.buffer, doc.is_dirty(), false, doc.terminal.as_ref())
             };
             Some(PaneView {
                 id,
@@ -521,6 +596,7 @@ impl AppState {
                 is_dirty,
                 is_active: false,
                 show_welcome,
+                terminal,
             })
         }
     }
@@ -835,9 +911,221 @@ impl AppState {
         }
     }
 
+    fn save_active_doc(&mut self) {
+        let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
+        old_doc.history = std::mem::replace(&mut self.history, History::new());
+        old_doc.marks = std::mem::take(&mut self.marks);
+        old_doc.has_ever_edited = self.has_ever_edited;
+        old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+        old_doc.syntax = self.syntax.take();
+        old_doc.language_override = self.language_override.take();
+        old_doc.terminal = self.terminal.take();
+        self.other_docs.insert(self.active_doc, old_doc);
+    }
+
+    fn restore_active_doc(&mut self, new_doc: Document) -> (usize, usize) {
+        let last_cursor = new_doc.last_cursor;
+        self.active_doc = new_doc.id;
+        self.buffer = new_doc.buffer;
+        self.history = new_doc.history;
+        self.marks = new_doc.marks;
+        self.has_ever_edited = new_doc.has_ever_edited;
+        self.syntax = new_doc.syntax;
+        self.language_override = new_doc.language_override;
+        self.terminal = new_doc.terminal;
+        last_cursor
+    }
+
+    fn clear_attention_for_active_doc(&mut self) {
+        if let Some(session) = self.terminal.as_mut() {
+            session.meta.needs_attention = false;
+        }
+        if self
+            .attention_toast
+            .as_ref()
+            .is_some_and(|t| t.doc_id == self.active_doc)
+        {
+            self.attention_toast = None;
+        }
+    }
+
+    fn sync_terminal_scrollback_buffer(&mut self, jump_to_bottom: bool) {
+        let Some(session) = self.terminal.as_ref() else {
+            return;
+        };
+        let title = session.meta.display_title();
+        let text = session.scrollback_text();
+        let cursor_col = session.snapshot().cursor.1;
+        self.buffer = Buffer::from_read_only_virtual(&text, title);
+        self.syntax = None;
+        self.language_override = None;
+        if jump_to_bottom {
+            let last_line = self.buffer.line_count().saturating_sub(1);
+            self.cursor.line = last_line;
+            let max_col = self.buffer.line_grapheme_count(last_line).saturating_sub(1);
+            self.cursor.col = cursor_col.min(max_col);
+            self.update_desired_display_col();
+            self.search.recompute_confirmed(&self.buffer);
+            self.ensure_cursor_visible();
+        }
+    }
+
+    /// Attach a pre-constructed `TerminalSession` (spawned or headless) as a new workspace buffer.
+    pub fn attach_terminal_session(
+        &mut self,
+        mut session: crate::terminal_buf::TerminalSession,
+        split: Option<crate::layout_tree::SplitAxis>,
+    ) -> DocId {
+        session.meta.needs_attention = false;
+        let is_live = session.meta.exited.is_none();
+        let title = session.meta.display_title();
+        let text = session.scrollback_text();
+        let buf = Buffer::from_read_only_virtual(&text, title);
+
+        let new_doc_id = DocId(self.next_doc_id);
+        self.next_doc_id += 1;
+        let mut doc = Document::new(new_doc_id, buf);
+        doc.terminal = Some(session);
+        doc.has_ever_edited = true;
+
+        if let Some(axis) = split {
+            self.other_docs.insert(new_doc_id, doc);
+            let new_pane_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            let new_pane = Pane::new(new_pane_id, new_doc_id);
+            self.other_panes.insert(new_pane_id, new_pane);
+            self.layout.split(self.active_pane, axis, new_pane_id);
+            self.focus_pane(new_pane_id);
+        } else {
+            self.commit_transient_modes();
+            self.other_docs.insert(new_doc_id, doc);
+            self.switch_to_doc(new_doc_id);
+        }
+
+        if is_live {
+            self.mode = Mode::Terminal;
+        }
+        self.key_mapper.clear_pending();
+        self.clear_attention_for_active_doc();
+        new_doc_id
+    }
+
+    /// Returns `true` if the active document or any background document has a live `TerminalSession`.
+    pub fn has_live_terminals(&self) -> bool {
+        if self.terminal.as_ref().is_some_and(|t| t.is_live()) {
+            return true;
+        }
+        self.other_docs
+            .values()
+            .any(|doc| doc.terminal.as_ref().is_some_and(|t| t.is_live()))
+    }
+
+    /// Poll all active and background `TerminalSession`s non-blockingly.
+    ///
+    /// Returns `true` if any terminal produced new output or state changes requiring a redraw.
+    pub fn poll_terminals(&mut self) -> bool {
+        let mut any_dirty = false;
+
+        if let Some(session) = self.terminal.as_mut() {
+            let outcome = session.poll();
+            let is_exited = session.meta.exited.is_some();
+            if outcome.dirty {
+                any_dirty = true;
+                let title = session.meta.display_title();
+                if self.buffer.display_name() != title {
+                    self.buffer.set_virtual_name(title);
+                }
+            }
+            if let Some(code) = outcome.exited {
+                any_dirty = true;
+                if self.mode == Mode::Terminal {
+                    self.sync_terminal_scrollback_buffer(true);
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                    self.set_message(
+                        MessageKind::Info,
+                        format!("Process exited (code {code}) — read-only scrollback"),
+                    );
+                }
+            } else if outcome.dirty && is_exited {
+                // Final PTY bytes drained after child exit (before reader EOF):
+                // refresh read-only scrollback so fast-exiting commands never drop output.
+                let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+                self.sync_terminal_scrollback_buffer(was_at_bottom);
+            }
+        }
+
+        let mut new_toast: Option<AttentionToast> = None;
+        for (&doc_id, doc) in &mut self.other_docs {
+            if let Some(session) = doc.terminal.as_mut() {
+                let outcome = session.poll();
+                if outcome.dirty {
+                    any_dirty = true;
+                    let title = session.meta.display_title();
+                    if doc.buffer.display_name() != title {
+                        doc.buffer.set_virtual_name(title);
+                    }
+                }
+                if outcome.exited.is_some() {
+                    any_dirty = true;
+                }
+                if let Some(msg) = outcome.attention_toast {
+                    any_dirty = true;
+                    new_toast = Some(AttentionToast {
+                        doc_id,
+                        title: session.meta.display_title(),
+                        message: msg,
+                        kind: session
+                            .meta
+                            .attention_kind
+                            .unwrap_or(crate::osc::AttentionKind::Notification),
+                    });
+                }
+            }
+        }
+
+        if let Some(toast) = new_toast {
+            self.attention_toast = Some(toast);
+        }
+
+        any_dirty
+    }
+
+    /// Resize each visible pane's `TerminalSession` to match its inner pane `(cols, rows)`.
+    pub fn sync_terminal_sizes(&mut self, pane_sizes: &[(PaneId, u16, u16)]) {
+        // Resize non-active panes first so the active pane's dimensions take precedence
+        // if multiple panes display the same terminal document.
+        for &(pane_id, cols, rows) in pane_sizes {
+            if cols == 0 || rows == 0 || pane_id == self.active_pane {
+                continue;
+            }
+            if let Some(doc_id) = self.other_panes.get(&pane_id).map(|p| p.doc_id) {
+                if doc_id == self.active_doc {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.resize(cols, rows);
+                    }
+                } else if let Some(doc) = self.other_docs.get_mut(&doc_id)
+                    && let Some(session) = doc.terminal.as_mut()
+                {
+                    session.resize(cols, rows);
+                }
+            }
+        }
+        for &(pane_id, cols, rows) in pane_sizes {
+            if cols == 0 || rows == 0 || pane_id != self.active_pane {
+                continue;
+            }
+            if let Some(session) = self.terminal.as_mut() {
+                session.resize(cols, rows);
+            }
+        }
+    }
+
     fn commit_transient_modes(&mut self) {
         if self.mode == Mode::Insert {
             let _ = self.dispatch(Command::ExitInsertMode);
+        } else if self.mode == Mode::Terminal {
+            let _ = self.dispatch(Command::ExitTerminalMode);
         } else if self.mode != Mode::Normal {
             if matches!(
                 self.mode,
@@ -873,23 +1161,9 @@ impl AppState {
         self.active_pane = target;
 
         if new_pane.doc_id != self.active_doc {
-            let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-            old_doc.history = std::mem::replace(&mut self.history, History::new());
-            old_doc.marks = std::mem::take(&mut self.marks);
-            old_doc.has_ever_edited = self.has_ever_edited;
-            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-            old_doc.syntax = self.syntax.take();
-            old_doc.language_override = self.language_override.take();
-            self.other_docs.insert(self.active_doc, old_doc);
-
+            self.save_active_doc();
             let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
-            self.active_doc = new_doc.id;
-            self.buffer = new_doc.buffer;
-            self.history = new_doc.history;
-            self.marks = new_doc.marks;
-            self.has_ever_edited = new_doc.has_ever_edited;
-            self.syntax = new_doc.syntax;
-            self.language_override = new_doc.language_override;
+            let _ = self.restore_active_doc(new_doc);
             self.search.recompute_confirmed(&self.buffer);
         }
 
@@ -909,37 +1183,42 @@ impl AppState {
             self.cursor.col = line_len.saturating_sub(1);
         }
 
+        self.clear_attention_for_active_doc();
         self.ensure_cursor_visible();
     }
 
     fn switch_to_doc(&mut self, target_doc: DocId) {
         if target_doc == self.active_doc {
+            self.clear_attention_for_active_doc();
             return;
         }
         if !self.other_docs.contains_key(&target_doc) {
             return;
         }
 
-        let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-        old_doc.history = std::mem::replace(&mut self.history, History::new());
-        old_doc.marks = std::mem::take(&mut self.marks);
-        old_doc.has_ever_edited = self.has_ever_edited;
-        old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-        old_doc.syntax = self.syntax.take();
-        old_doc.language_override = self.language_override.take();
-        self.other_docs.insert(self.active_doc, old_doc);
+        let was_terminal_mode = self.mode == Mode::Terminal;
+        if was_terminal_mode && self.terminal.is_some() {
+            self.sync_terminal_scrollback_buffer(true);
+        }
+
+        self.save_active_doc();
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
-        self.active_doc = new_doc.id;
-        self.buffer = new_doc.buffer;
-        self.history = new_doc.history;
-        self.marks = new_doc.marks;
-        self.has_ever_edited = new_doc.has_ever_edited;
-        self.syntax = new_doc.syntax;
-        self.language_override = new_doc.language_override;
+        let last_cursor = self.restore_active_doc(new_doc);
 
-        self.cursor.line = new_doc.last_cursor.0;
-        self.cursor.col = new_doc.last_cursor.1;
+        if was_terminal_mode
+            && (self.terminal.is_none()
+                || self
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.meta.exited.is_some()))
+        {
+            self.mode = Mode::Normal;
+            self.key_mapper.clear_pending();
+        }
+
+        self.cursor.line = last_cursor.0;
+        self.cursor.col = last_cursor.1;
         self.visual_anchor = None;
         self.last_visual = None;
         self.last_visual_lines = None;
@@ -954,6 +1233,7 @@ impl AppState {
             self.cursor.col = line_len.saturating_sub(1);
         }
 
+        self.clear_attention_for_active_doc();
         self.search.recompute_confirmed(&self.buffer);
         self.ensure_cursor_visible();
     }
@@ -985,6 +1265,20 @@ impl AppState {
     }
 
     fn dispatch_inner(&mut self, command: Command) -> DispatchOutcome {
+        if self.terminal.is_some()
+            && matches!(
+                command,
+                Command::EnterInsertMode(
+                    InsertPosition::BeforeCursor
+                        | InsertPosition::AfterCursor
+                        | InsertPosition::LineStartNonBlank
+                        | InsertPosition::LineEnd
+                )
+            )
+        {
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
         match &command {
             Command::EnterInsertMode(_)
             | Command::VisualBlockInsert { .. }
@@ -2394,6 +2688,20 @@ impl AppState {
                 Ok(ExCommand::ReloadConfig(opt)) => {
                     return self.dispatch(Command::ReloadConfig(opt));
                 }
+                Ok(ExCommand::OpenTerminal {
+                    command,
+                    as_agent,
+                    split,
+                }) => {
+                    return self.dispatch(Command::OpenTerminal {
+                        command,
+                        as_agent,
+                        split,
+                    });
+                }
+                Ok(ExCommand::RenameSession(name)) => {
+                    return self.dispatch(Command::RenameSession { doc_id: None, name });
+                }
 
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -2464,7 +2772,9 @@ impl AppState {
                     match Buffer::open_or_new(&path) {
                         Ok((buf, is_new)) => {
                             let mut is_scratch = false;
-                            if self.buffer.path().is_none()
+                            if self.terminal.is_none()
+                                && !self.buffer.is_virtual()
+                                && self.buffer.path().is_none()
                                 && !self.is_dirty()
                                 && !self.has_ever_edited
                                 && self.buffer.line_count() == 1
@@ -2486,6 +2796,7 @@ impl AppState {
                                 self.buffer = buf;
                                 self.syntax = None;
                                 self.language_override = None;
+                                self.terminal = None;
                                 self.history = History::new();
                                 self.marks.clear();
                                 self.has_ever_edited = true;
@@ -2498,26 +2809,22 @@ impl AppState {
                                 self.last_visual_lines = None;
                                 self.search.recompute_confirmed(&self.buffer);
                             } else {
+                                if self.mode == Mode::Terminal {
+                                    self.sync_terminal_scrollback_buffer(true);
+                                    self.mode = Mode::Normal;
+                                    self.key_mapper.clear_pending();
+                                }
+
                                 let new_id = DocId(self.next_doc_id);
                                 self.next_doc_id += 1;
 
-                                let mut old_doc = Document::new(
-                                    self.active_doc,
-                                    std::mem::take(&mut self.buffer),
-                                );
-                                old_doc.history =
-                                    std::mem::replace(&mut self.history, History::new());
-                                old_doc.marks = std::mem::take(&mut self.marks);
-                                old_doc.has_ever_edited = self.has_ever_edited;
-                                old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-                                old_doc.syntax = self.syntax.take();
-                                old_doc.language_override = self.language_override.take();
-                                self.other_docs.insert(self.active_doc, old_doc);
+                                self.save_active_doc();
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
                                 self.syntax = None;
                                 self.language_override = None;
+                                self.terminal = None;
                                 self.history = History::new();
                                 self.marks = std::collections::HashMap::new();
                                 self.has_ever_edited = true;
@@ -2972,6 +3279,15 @@ impl AppState {
                 self.apply_paste(before, count, register, move_cursor_after);
             }
             Command::PasteText(ref text) => {
+                if self.mode == Mode::Terminal {
+                    if !text.is_empty()
+                        && let Some(session) = self.terminal.as_mut()
+                    {
+                        let _ = session.write_bytes(text.as_bytes());
+                        self.clear_attention_for_active_doc();
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 use unicode_segmentation::UnicodeSegmentation;
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 if !normalized.is_empty() {
@@ -3259,6 +3575,7 @@ impl AppState {
                                 self.ensure_cursor_visible();
                             }
                         }
+                        Mode::Terminal => {}
                     }
                 }
             }
@@ -3599,24 +3916,9 @@ impl AppState {
                         self.active_pane = next_pane_id;
 
                         if next_pane.doc_id != self.active_doc {
-                            let mut old_doc =
-                                Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-                            old_doc.history = std::mem::replace(&mut self.history, History::new());
-                            old_doc.marks = std::mem::take(&mut self.marks);
-                            old_doc.has_ever_edited = self.has_ever_edited;
-                            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-                            old_doc.syntax = self.syntax.take();
-                            old_doc.language_override = self.language_override.take();
-                            self.other_docs.insert(self.active_doc, old_doc);
-
+                            self.save_active_doc();
                             let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
-                            self.active_doc = new_doc.id;
-                            self.buffer = new_doc.buffer;
-                            self.history = new_doc.history;
-                            self.marks = new_doc.marks;
-                            self.has_ever_edited = new_doc.has_ever_edited;
-                            self.syntax = new_doc.syntax;
-                            self.language_override = new_doc.language_override;
+                            let _ = self.restore_active_doc(new_doc);
                             self.search.recompute_confirmed(&self.buffer);
                         }
 
@@ -3637,6 +3939,7 @@ impl AppState {
                         {
                             self.cursor.col = line_len.saturating_sub(1);
                         }
+                        self.clear_attention_for_active_doc();
                         self.ensure_cursor_visible();
                     }
                 } else {
@@ -3713,6 +4016,21 @@ impl AppState {
                 }
 
                 let deleted_id = self.active_doc;
+                if let Some(mut term) = self.terminal.take() {
+                    term.kill();
+                }
+                if self
+                    .attention_toast
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == deleted_id)
+                {
+                    self.attention_toast = None;
+                }
+                if self.mode == Mode::Terminal {
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                }
+
                 let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
                     first_id
                 } else {
@@ -3737,13 +4055,7 @@ impl AppState {
                 }
 
                 let new_doc = self.other_docs.remove(&fallback_id).unwrap();
-                self.active_doc = new_doc.id;
-                self.buffer = new_doc.buffer;
-                self.history = new_doc.history;
-                self.marks = new_doc.marks;
-                self.has_ever_edited = new_doc.has_ever_edited;
-                self.syntax = new_doc.syntax;
-                self.language_override = new_doc.language_override;
+                let _ = self.restore_active_doc(new_doc);
                 self.cursor = Cursor::default();
                 self.viewport.top_line = 0;
                 self.viewport.left_col = 0;
@@ -3751,6 +4063,7 @@ impl AppState {
                 self.visual_anchor = None;
                 self.last_visual = None;
                 self.last_visual_lines = None;
+                self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
                 self.ensure_cursor_visible();
             }
@@ -5102,6 +5415,217 @@ impl AppState {
                     });
                 }
             }
+            Command::OpenTerminal {
+                command,
+                as_agent,
+                split,
+            } => {
+                let cols = if self.viewport.width > 0 {
+                    self.viewport.width.min(u16::MAX as usize) as u16
+                } else {
+                    80
+                };
+                let rows = if self.viewport.height > 0 {
+                    self.viewport.height.min(u16::MAX as usize) as u16
+                } else {
+                    24
+                };
+                let cwd = if self.explorer.root.is_dir() {
+                    Some(self.explorer.root.as_path())
+                } else {
+                    None
+                };
+                let kind = if as_agent {
+                    crate::terminal_buf::BufferKind::Agent
+                } else {
+                    crate::terminal_buf::BufferKind::Terminal
+                };
+                match crate::terminal_buf::TerminalSession::spawn(
+                    command.as_deref(),
+                    cwd,
+                    cols,
+                    rows,
+                    kind,
+                ) {
+                    Ok(session) => {
+                        self.attach_terminal_session(session, split);
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, e);
+                    }
+                }
+            }
+            Command::EnterTerminalMode => {
+                if let Some(session) = self.terminal.as_ref() {
+                    if let Some(code) = session.meta.exited {
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Process exited (code {code}) — read-only scrollback"),
+                        );
+                    } else {
+                        self.mode = Mode::Terminal;
+                        self.visual_anchor = None;
+                        self.key_mapper.clear_pending();
+                        self.clear_attention_for_active_doc();
+                    }
+                }
+            }
+            Command::ExitTerminalMode => {
+                self.key_mapper.clear_pending();
+                if self.terminal.is_some() {
+                    self.sync_terminal_scrollback_buffer(true);
+                    self.mode = Mode::Normal;
+                } else if self.mode == Mode::Terminal {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::SendTerminalKey(event) => {
+                self.clear_attention_for_active_doc();
+                if let Some(session) = self.terminal.as_mut() {
+                    if let Some(code) = session.meta.exited {
+                        self.sync_terminal_scrollback_buffer(true);
+                        self.mode = Mode::Normal;
+                        self.key_mapper.clear_pending();
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Process exited (code {code}) — read-only scrollback"),
+                        );
+                        return DispatchOutcome::Continue;
+                    }
+                    if let Some(bytes) = crate::terminal_buf::encode_key_for_pty(event)
+                        && session.write_bytes(&bytes).is_err()
+                    {
+                        let outcome = session.poll();
+                        if let Some(code) = outcome.exited {
+                            self.sync_terminal_scrollback_buffer(true);
+                            self.mode = Mode::Normal;
+                            self.key_mapper.clear_pending();
+                            self.set_message(
+                                MessageKind::Info,
+                                format!("Process exited (code {code}) — read-only scrollback"),
+                            );
+                        }
+                    }
+                }
+            }
+            Command::KillTerminal { doc_id } => {
+                let target_id = doc_id.unwrap_or(self.active_doc);
+                if target_id == self.active_doc {
+                    if self.terminal.is_none() {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                        return DispatchOutcome::Continue;
+                    }
+                    return self.dispatch(Command::DeleteBuffer { force: true });
+                } else if let Some(mut doc) = self.other_docs.remove(&target_id) {
+                    if let Some(mut term) = doc.terminal.take() {
+                        term.kill();
+                    } else {
+                        self.other_docs.insert(target_id, doc);
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                        return DispatchOutcome::Continue;
+                    }
+                    if self
+                        .attention_toast
+                        .as_ref()
+                        .is_some_and(|t| t.doc_id == target_id)
+                    {
+                        self.attention_toast = None;
+                    }
+                    let fallback = self.active_doc;
+                    for pane in self.other_panes.values_mut() {
+                        if pane.doc_id == target_id {
+                            pane.doc_id = fallback;
+                            pane.cursor = Cursor::default();
+                            pane.viewport.top_line = 0;
+                            pane.viewport.left_col = 0;
+                            pane.jump_list = JumpList::default();
+                            pane.visual_anchor = None;
+                            pane.last_visual = None;
+                            pane.last_visual_lines = None;
+                        }
+                    }
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E86: Buffer {} does not exist", target_id.0),
+                    );
+                }
+            }
+            Command::RenameSession { doc_id, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    self.set_message(MessageKind::Error, "Session name cannot be empty");
+                    return DispatchOutcome::Continue;
+                }
+                let target_id = doc_id.unwrap_or(self.active_doc);
+                if target_id == self.active_doc {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.meta.custom_name = Some(trimmed.to_string());
+                        let title = session.meta.display_title();
+                        self.buffer.set_virtual_name(title.clone());
+                        if let Some(toast) = self.attention_toast.as_mut()
+                            && toast.doc_id == target_id
+                        {
+                            toast.title = title;
+                        }
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Renamed session to {trimmed}"),
+                        );
+                    } else {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                    }
+                } else if let Some(doc) = self.other_docs.get_mut(&target_id) {
+                    if let Some(session) = doc.terminal.as_mut() {
+                        session.meta.custom_name = Some(trimmed.to_string());
+                        let title = session.meta.display_title();
+                        doc.buffer.set_virtual_name(title.clone());
+                        if let Some(toast) = self.attention_toast.as_mut()
+                            && toast.doc_id == target_id
+                        {
+                            toast.title = title;
+                        }
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Renamed session to {trimmed}"),
+                        );
+                    } else {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                    }
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E86: Buffer {} does not exist", target_id.0),
+                    );
+                }
+            }
+            Command::JumpPromptZone { next } => {
+                let target_line = self.terminal.as_ref().and_then(|session| {
+                    let cur = self.cursor.line;
+                    if next {
+                        session.meta.prompt_lines.iter().copied().find(|&l| l > cur)
+                    } else {
+                        session
+                            .meta
+                            .prompt_lines
+                            .iter()
+                            .copied()
+                            .rev()
+                            .find(|&l| l < cur)
+                    }
+                });
+                if let Some(line) = target_line {
+                    let max_line = self.buffer.line_count().saturating_sub(1);
+                    self.record_jump();
+                    self.cursor.line = line.min(max_line);
+                    self.cursor.col = 0;
+                    self.update_desired_display_col();
+                    self.ensure_cursor_visible();
+                }
+            }
+            Command::DismissAttentionToast => {
+                self.attention_toast = None;
+            }
         }
         if buffer_changed {
             self.search.recompute_confirmed(&self.buffer);
@@ -5180,10 +5704,26 @@ impl AppState {
             }
         }
 
+        if self.mode == Mode::Normal
+            && self.terminal.is_some()
+            && self.key_mapper.pending_keys().is_none()
+            && key.code == crate::key::KeyCode::Enter
+            && !key.modifiers.has_non_shift()
+        {
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
         let mode = self.mode;
         if let Some(cmd) = self.key_mapper.map(mode, key) {
             self.dispatch(cmd)
         } else {
+            if mode == Mode::Normal
+                && key.code == crate::key::KeyCode::Esc
+                && !key.modifiers.has_non_shift()
+                && self.attention_toast.is_some()
+            {
+                return self.dispatch(Command::DismissAttentionToast);
+            }
             DispatchOutcome::Continue
         }
     }
@@ -10658,6 +11198,7 @@ hi
                 last_cursor: (0, 0),
                 syntax: None,
                 language_override: None,
+                terminal: None,
             },
         );
         app.other_panes.insert(
@@ -10700,6 +11241,7 @@ hi
                 last_cursor: (0, 0),
                 syntax: None,
                 language_override: None,
+                terminal: None,
             },
         );
         app.other_panes.insert(
@@ -12098,6 +12640,7 @@ mod theme_picker_and_write_tests {
             Mode::Search,
             Mode::Picker,
             Mode::Explorer,
+            Mode::Terminal,
         ] {
             app.mode = mode;
             assert_eq!(
@@ -12106,5 +12649,317 @@ mod theme_picker_and_write_tests {
                 "expected None in mode {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_scrollback_sync_search_visual_yank_and_reenter_modes() {
+        use crate::key::{KeyCode, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file content", None), &Config::default());
+        app.set_pane_viewport_size(app.active_pane, 80, 20);
+
+        let mut session = TerminalSession::new_headless(80, 10, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"alpha line\r\nfind_me_target\r\nomega line");
+        let term_doc = app.attach_terminal_session(session, None);
+
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(app.terminal.is_some());
+        assert!(app.has_live_terminals());
+        assert!(!app.show_welcome());
+
+        // Ctrl+Space exits Mode::Terminal -> Mode::Normal with read-only scrollback synced
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.buffer.is_read_only());
+        assert_eq!(app.buffer.line_str(0), "alpha line");
+        assert_eq!(app.buffer.line_str(1), "find_me_target");
+        assert_eq!(app.buffer.line_str(2), "omega line");
+        assert_eq!(app.cursor.line, 2);
+
+        // Editing in Normal mode is blocked because scrollback is read-only
+        app.handle_key(KeyEvent::plain(KeyCode::Char('x')));
+        assert_eq!(
+            app.message.as_ref().map(|m| m.kind.clone()),
+            Some(MessageKind::Error)
+        );
+        assert_eq!(app.buffer.line_str(2), "omega line");
+
+        // `/` search works natively on full scrollback
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "find_me_target".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 1);
+
+        // Visual Line (`V`) + yank (`y`) copies the line into the default register
+        app.handle_key(KeyEvent::plain(KeyCode::Char('V')));
+        assert_eq!(app.mode, Mode::VisualLine);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        let yanked = app.registers.unnamed().expect("yanked register content");
+        assert_eq!(yanked.text, "find_me_target");
+        assert!(yanked.linewise);
+
+        // Re-entering Mode::Terminal via i, a, A, I, and Enter
+        for key in [
+            KeyEvent::plain(KeyCode::Char('i')),
+            KeyEvent::plain(KeyCode::Char('a')),
+            KeyEvent::plain(KeyCode::Char('A')),
+            KeyEvent::plain(KeyCode::Char('I')),
+            KeyEvent::plain(KeyCode::Enter),
+        ] {
+            app.terminal.as_mut().unwrap().meta.needs_attention = true;
+            app.handle_key(key);
+            assert_eq!(
+                app.mode,
+                Mode::Terminal,
+                "key {key:?} should enter Terminal"
+            );
+            assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+            // Exit with Ctrl+\ Ctrl+n
+            app.handle_key(KeyEvent::new(KeyCode::Char('\\'), Modifiers::CTRL));
+            assert_eq!(app.mode, Mode::Terminal);
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), Modifiers::CTRL));
+            assert_eq!(app.mode, Mode::Normal);
+        }
+
+        // Scrollback stays stable while user is in Mode::Normal even if new bytes arrive
+        app.cursor.line = 0;
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\nfourth line");
+        assert!(app.poll_terminals());
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.buffer.line_count(), 3);
+
+        // Re-entering and exiting Mode::Terminal refreshes scrollback to include new bytes
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.buffer.line_str(3), "fourth line");
+        assert_eq!(app.cursor.line, 3);
+
+        // PasteText in Mode::Terminal never mutates the ropey buffer
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        let before_paste = app.buffer.line_str(3).into_owned();
+        app.dispatch(Command::PasteText("pasted text".to_string()));
+        assert_eq!(app.buffer.line_str(3), before_paste);
+
+        // Exited process refuses Mode::Terminal and displays read-only scrollback info
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        app.terminal.as_mut().unwrap().meta.exited = Some(42);
+        assert!(!app.has_live_terminals());
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 42) — read-only scrollback")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 42) — read-only scrollback")
+        );
+    }
+
+    #[test]
+    fn terminal_background_poll_attention_toast_rename_and_prompt_zones() {
+        use crate::key::KeyCode;
+        use crate::osc::{AgentState, AttentionKind};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("hello.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Attach headless agent session with OSC 133 prompt zones
+        let mut session =
+            TerminalSession::new_headless(80, 12, "/usr/bin/claude", BufferKind::Agent);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\nout1\r\n\x1b]133;A\x07$ second\r\nout2\r\n\x1b]133;A\x07$ third",
+        );
+        let agent_doc = app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Exit to Normal mode -> cursor on line 4 ($ third); test [c and ]c prompt zone jumping
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.cursor.line, 4);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 2);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 0);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 2);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 4);
+
+        // Rename session via `:rename Refactor Agent`
+        app.dispatch(Command::ExecuteExCommand(
+            "rename Refactor Agent".to_string(),
+        ));
+        assert_eq!(app.buffer.display_name(), "Refactor Agent");
+        let summary = app
+            .buffer_summaries()
+            .into_iter()
+            .find(|s| s.id == agent_doc)
+            .unwrap();
+        assert_eq!(summary.display_name, "Refactor Agent");
+        assert_eq!(summary.kind, BufferKind::Agent);
+        assert_eq!(summary.agent_status, Some(AgentState::Idle));
+
+        // Switch back to file buffer so agent runs in the background
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.is_none());
+        assert!(app.has_live_terminals());
+
+        // Background agent emits OSC 7501 blocked/permission attention event
+        app.other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgYmFzaD8=\x07");
+
+        assert!(app.poll_terminals());
+        assert_eq!(
+            app.attention_toast,
+            Some(AttentionToast {
+                doc_id: agent_doc,
+                title: "Refactor Agent".to_string(),
+                message: "Allow bash?".to_string(),
+                kind: AttentionKind::Permission,
+            })
+        );
+        let bg_summary = app
+            .buffer_summaries()
+            .into_iter()
+            .find(|s| s.id == agent_doc)
+            .unwrap();
+        assert!(bg_summary.needs_attention);
+        assert_eq!(bg_summary.agent_status, Some(AgentState::Blocked));
+
+        // Pressing Esc in Normal mode dismisses the attention toast
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.attention_toast, None);
+
+        // Another attention event -> focusing the agent doc auto-clears toast AND needs_attention
+        app.other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]9;Needs review\x07");
+        assert!(app.poll_terminals());
+        assert!(app.attention_toast.is_some());
+
+        app.dispatch(Command::SwitchBuffer(agent_doc.0));
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.attention_toast, None);
+        assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+    }
+
+    #[test]
+    fn terminal_split_pane_switching_resize_delete_and_real_ex_term() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("main.rs", None), &Config::default());
+        let file_pane = app.active_pane;
+        let file_doc = app.active_doc;
+
+        // Open a headless terminal in a vertical split
+        let session = TerminalSession::new_headless(40, 12, "/bin/zsh", BufferKind::Terminal);
+        let term_doc = app.attach_terminal_session(session, Some(SplitAxis::Vertical));
+        let term_pane = app.active_pane;
+        assert_ne!(term_pane, file_pane);
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Verify PaneView exposes terminal only on the terminal pane
+        assert!(app.pane_view(term_pane).unwrap().terminal.is_some());
+        assert!(app.pane_view(file_pane).unwrap().terminal.is_none());
+
+        // sync_terminal_sizes resizes visible terminal panes cleanly
+        app.sync_terminal_sizes(&[(file_pane, 50, 20), (term_pane, 95, 28)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 95);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 28);
+
+        // Focusing the file pane from Mode::Terminal exits to Mode::Normal & preserves terminal in other_docs
+        app.focus_pane(file_pane);
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.is_none());
+        assert!(app.other_docs.get(&term_doc).unwrap().terminal.is_some());
+
+        // Resizing inactive terminal pane still works via sync_terminal_sizes
+        app.sync_terminal_sizes(&[(term_pane, 70, 18)]);
+        assert_eq!(
+            app.other_docs
+                .get(&term_doc)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .cols(),
+            70
+        );
+
+        // KillTerminal on background terminal removes it cleanly
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(term_doc),
+        });
+        assert!(!app.other_docs.contains_key(&term_doc));
+        assert!(!app.has_live_terminals());
+
+        // Real `:term` ex-command with fast-exiting shell command
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"printf 'hello_ex_term\\n'\"".to_string(),
+        ));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(app.terminal.is_some());
+        assert!(app.has_live_terminals());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(!app.has_live_terminals());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("hello_ex_term")
+        );
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("hello_ex_term")
+        );
+
+        // `:bd` (DeleteBuffer) kills and removes the active terminal buffer cleanly
+        let ex_term_doc = app.active_doc;
+        app.dispatch(Command::DeleteBuffer { force: false });
+        assert_ne!(app.active_doc, ex_term_doc);
+        assert!(!app.other_docs.contains_key(&ex_term_doc));
+        assert!(app.terminal.is_none());
     }
 }

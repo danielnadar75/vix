@@ -127,6 +127,10 @@ impl Buffer {
         buf
     }
 
+    pub fn set_virtual_name(&mut self, name: impl Into<String>) {
+        self.virtual_name = Some(name.into());
+    }
+
     pub fn is_virtual(&self) -> bool {
         self.virtual_name.is_some()
     }

@@ -1349,6 +1349,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
             Mode::GitDiff => " GIT DIFF ",
+            Mode::Terminal => " TERMINAL ",
         };
         let file_name =
             if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
@@ -1824,7 +1825,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
             }
-            Mode::Normal | Mode::Insert => {
+            Mode::Normal | Mode::Insert | Mode::Terminal => {
                 if let Some(msg) = &state.message {
                     let style = match msg.kind {
                         MessageKind::Error => Style::default().fg(theme.error_fg),

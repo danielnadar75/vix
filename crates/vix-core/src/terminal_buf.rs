@@ -204,6 +204,7 @@ pub struct TerminalSession {
     child: Option<Box<dyn Child + Send + Sync>>,
     rx: Option<Receiver<PtyMsg>>,
     eof_seen: bool,
+    pending_outcome: PollOutcome,
 }
 
 impl std::fmt::Debug for TerminalSession {
@@ -313,6 +314,7 @@ impl TerminalSession {
             child: Some(child),
             rx: Some(rx),
             eof_seen: false,
+            pending_outcome: PollOutcome::default(),
         })
     }
 
@@ -339,6 +341,7 @@ impl TerminalSession {
             child: None,
             rx: None,
             eof_seen: false,
+            pending_outcome: PollOutcome::default(),
         }
     }
 
@@ -352,8 +355,22 @@ impl TerminalSession {
         self.rows
     }
 
+    /// Returns `true` while the session has not exited OR its PTY reader has not yet reached EOF.
+    ///
+    /// Keeping polling active until both child exit and reader EOF ensures fast-exiting commands
+    /// never drop their final output bytes before polling stops.
+    pub fn is_live(&self) -> bool {
+        self.meta.exited.is_none() || (self.rx.is_some() && !self.eof_seen)
+    }
+
     /// Feed raw PTY output bytes through the OSC tee and `alacritty_terminal` parser.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> PollOutcome {
+        let outcome = self.feed_bytes_inner(bytes);
+        self.pending_outcome.merge(outcome.clone());
+        outcome
+    }
+
+    fn feed_bytes_inner(&mut self, bytes: &[u8]) -> PollOutcome {
         if bytes.is_empty() {
             return PollOutcome::default();
         }
@@ -482,7 +499,7 @@ impl TerminalSession {
 
     /// Non-blockingly drain any pending PTY bytes and update child exit status.
     pub fn poll(&mut self) -> PollOutcome {
-        let mut outcome = PollOutcome::default();
+        let mut outcome = std::mem::take(&mut self.pending_outcome);
         let mut pending_chunks = Vec::new();
         let mut saw_eof = false;
 
@@ -500,7 +517,7 @@ impl TerminalSession {
         }
 
         for chunk in pending_chunks {
-            let sub = self.feed_bytes(&chunk);
+            let sub = self.feed_bytes_inner(&chunk);
             outcome.merge(sub);
         }
 
@@ -683,6 +700,7 @@ impl TerminalSession {
         }
         self.master = None;
         self.rx = None;
+        self.eof_seen = true;
     }
 }
 
@@ -1198,5 +1216,36 @@ mod tests {
             "expected PTY child to exit cleanly within timeout"
         );
         assert_eq!(session.meta.exited, Some(0));
+    }
+
+    #[test]
+    fn is_live_tracks_child_exit_and_pty_eof() {
+        let mut headless = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        assert!(headless.is_live());
+        headless.meta.exited = Some(0);
+        assert!(!headless.is_live());
+
+        let mut session = TerminalSession::spawn(
+            Some("/bin/sh -c \"printf 'fast_exit_output\\n'\""),
+            None,
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn PTY");
+        assert!(session.is_live());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.is_live() && Instant::now() < deadline {
+            let _ = session.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            !session.is_live(),
+            "expected fast-exiting PTY session to finish both exit and EOF"
+        );
+        assert_eq!(session.meta.exited, Some(0));
+        assert!(session.scrollback_text().contains("fast_exit_output"));
     }
 }
