@@ -61,3 +61,13 @@ pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
 pub mod git;
 pub use git::*;
+pub mod osc;
+pub use osc::{
+    AgentState, AttentionKind, Osc7501Status, OscEvent, OscInterceptor, ProgressState, PromptZone,
+    decode_base64,
+};
+pub mod terminal_buf;
+pub use terminal_buf::{
+    BufferKind, PollOutcome, TermCell, TermColor, TermSnapshot, TerminalDimensions, TerminalMeta,
+    TerminalSession, encode_key_for_pty,
+};
