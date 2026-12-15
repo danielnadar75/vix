@@ -818,46 +818,7 @@ impl TerminalSession {
                 self.term.vi_goto_point(next_cursor.point);
             }
             Motion::CharFind { kind, target } => {
-                let line = self.term.vi_mode_cursor.point.line;
-                let cols = self.term.grid().columns();
-                let cur_col = self.term.vi_mode_cursor.point.column.0;
-                let mut found_col = None;
-                let mut remaining = count;
-                match kind {
-                    CharFindKind::FindForward | CharFindKind::TillForward => {
-                        for c in (cur_col + 1)..cols {
-                            if self.term.grid()[line][Column(c)].c == target {
-                                remaining -= 1;
-                                if remaining == 0 {
-                                    found_col = Some(if kind == CharFindKind::TillForward {
-                                        c.saturating_sub(1)
-                                    } else {
-                                        c
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    CharFindKind::FindBackward | CharFindKind::TillBackward => {
-                        for c in (0..cur_col).rev() {
-                            if self.term.grid()[line][Column(c)].c == target {
-                                remaining -= 1;
-                                if remaining == 0 {
-                                    found_col = Some(if kind == CharFindKind::TillBackward {
-                                        (c + 1).min(cols.saturating_sub(1))
-                                    } else {
-                                        c
-                                    });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(col) = found_col {
-                    self.term.vi_goto_point(Point::new(line, Column(col)));
-                }
+                self.vi_char_find(kind, target, count, false);
             }
             Motion::RepeatCharFind { .. } => {}
             other => {
@@ -916,6 +877,142 @@ impl TerminalSession {
         Ok(())
     }
 
+    /// Perform a single-line character find (`f`/`F`/`t`/`T` or `;`/`,` repeat) on the Vi grid.
+    ///
+    /// Returns `true` if a matching cell was found and the Vi cursor moved.
+    pub fn vi_char_find(
+        &mut self,
+        kind: CharFindKind,
+        target: char,
+        count: usize,
+        is_repeat: bool,
+    ) -> bool {
+        self.ensure_vi_mode();
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 {
+            return false;
+        }
+        let line = self.term.vi_mode_cursor.point.line;
+        let cur_col = self.term.vi_mode_cursor.point.column.0.min(cols - 1);
+        let row = &grid[line];
+        let is_spacer = |c: usize| {
+            let flags = row[Column(c)].flags;
+            flags.contains(Flags::WIDE_CHAR_SPACER)
+                || flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        };
+
+        let mut found_col = None;
+        let mut remaining = count.max(1);
+        match kind {
+            CharFindKind::FindForward | CharFindKind::TillForward => {
+                let mut start = cur_col.saturating_add(1);
+                if start < cols && is_spacer(start) {
+                    start += 1;
+                }
+                // Repeating `t` (`;`) or reversing `T` (`,`) skips an adjacent target so it advances.
+                if is_repeat
+                    && kind == CharFindKind::TillForward
+                    && start < cols
+                    && !is_spacer(start)
+                    && row[Column(start)].c == target
+                {
+                    start += 1;
+                }
+                for c in start..cols {
+                    if is_spacer(c) {
+                        continue;
+                    }
+                    if row[Column(c)].c == target {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            let dest = if kind == CharFindKind::TillForward {
+                                let mut d = c.saturating_sub(1);
+                                if d > 0 && row[Column(d)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                    d -= 1;
+                                }
+                                d
+                            } else {
+                                c
+                            };
+                            found_col = Some(dest);
+                            break;
+                        }
+                    }
+                }
+            }
+            CharFindKind::FindBackward | CharFindKind::TillBackward => {
+                let mut end = cur_col;
+                // Repeating `T` (`;`) or reversing `t` (`,`) skips an adjacent target so it advances.
+                if is_repeat && kind == CharFindKind::TillBackward && end > 0 {
+                    let mut adj = end - 1;
+                    while adj > 0 && is_spacer(adj) {
+                        adj -= 1;
+                    }
+                    if !is_spacer(adj) && row[Column(adj)].c == target {
+                        end = adj;
+                    }
+                }
+                for c in (0..end).rev() {
+                    if is_spacer(c) {
+                        continue;
+                    }
+                    if row[Column(c)].c == target {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            let dest = if kind == CharFindKind::TillBackward {
+                                let step = if row[Column(c)].flags.contains(Flags::WIDE_CHAR) {
+                                    2
+                                } else {
+                                    1
+                                };
+                                (c + step).min(cols - 1)
+                            } else {
+                                c
+                            };
+                            found_col = Some(dest);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(col) = found_col {
+            self.term.vi_goto_point(Point::new(line, Column(col)));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Yank from the current Vi cursor to the target of a character find (`yf`, `y;`, `y,`).
+    /// Returns `(yanked_text, false)` when a match is found.
+    pub fn vi_yank_char_find(
+        &mut self,
+        kind: CharFindKind,
+        target: char,
+        count: usize,
+        is_repeat: bool,
+    ) -> Option<(String, bool)> {
+        self.ensure_vi_mode();
+        let orig_point = self.term.vi_mode_cursor.point;
+        let orig_offset = self.term.grid().display_offset();
+        self.vi_start_selection(VisualKind::Char);
+        let found = self.vi_char_find(kind, target, count, is_repeat);
+        let text = if found {
+            self.vi_yank_selection()
+        } else {
+            self.vi_clear_selection();
+            None
+        };
+        self.term.scroll_display(Scroll::Bottom);
+        if orig_offset > 0 {
+            self.term.scroll_display(Scroll::Delta(orig_offset as i32));
+        }
+        self.term.vi_mode_cursor.point = orig_point;
+        text.map(|t| (t, false))
+    }
+
     /// Begin or switch a Visual selection (`Char`, `Line`, or `Block`) at the current Vi cursor.
     pub fn vi_start_selection(&mut self, kind: VisualKind) {
         self.ensure_vi_mode();
@@ -948,20 +1045,49 @@ impl TerminalSession {
         text
     }
 
-    /// Yank `count` full logical lines starting at the current Vi cursor line (`yy`).
+    /// Yank `count` full logical lines starting at the logical line containing the Vi cursor (`yy`).
     pub fn vi_yank_lines(&mut self, count: usize) -> Option<String> {
         self.ensure_vi_mode();
-        let start = self.term.vi_mode_cursor.point;
-        let extra = count.saturating_sub(1).min(i32::MAX as usize) as i32;
-        let end_line = Line(
-            start
-                .line
-                .0
-                .saturating_add(extra)
-                .min(self.term.bottommost_line().0),
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let topmost = grid.topmost_line().0;
+        let bottommost = self.term.bottommost_line().0;
+        let cur_line = self
+            .term
+            .vi_mode_cursor
+            .point
+            .line
+            .0
+            .clamp(topmost, bottommost);
+
+        // Walk back to the start of the current wrapped logical line.
+        let mut start_line_idx = cur_line;
+        while start_line_idx > topmost && row_wraps(grid, Line(start_line_idx - 1), cols) {
+            start_line_idx -= 1;
+        }
+
+        // Advance across `count.max(1)` full logical lines.
+        let logical_count = count.max(1);
+        let mut end_line_idx = start_line_idx;
+        for idx in 0..logical_count {
+            while end_line_idx < bottommost && row_wraps(grid, Line(end_line_idx), cols) {
+                end_line_idx += 1;
+            }
+            if idx + 1 < logical_count {
+                if end_line_idx < bottommost {
+                    end_line_idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let mut selection = Selection::new(
+            SelectionType::Lines,
+            Point::new(Line(start_line_idx), Column(0)),
+            Side::Left,
         );
-        let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
-        selection.update(Point::new(end_line, Column(0)), Side::Right);
+        selection.update(Point::new(Line(end_line_idx), Column(0)), Side::Right);
         selection.include_all();
         self.term.selection = Some(selection);
         let text = self.term.selection_to_string();
@@ -1050,11 +1176,19 @@ impl TerminalSession {
         let top = grid.topmost_line().0;
         let bottom = grid.screen_lines() as i32 - 1;
         let mut all_matches: Vec<Point> = Vec::new();
-        for line_idx in top..=bottom {
-            let line = Line(line_idx);
-            for (start_col, _) in find_row_matches(&grid[line], cols, &needle) {
-                all_matches.push(Point::new(line, Column(start_col)));
+        let mut line_idx = top;
+        while line_idx <= bottom {
+            let log_start = line_idx;
+            while line_idx < bottom && row_wraps(grid, Line(line_idx), cols) {
+                line_idx += 1;
             }
+            let log_end = line_idx;
+            for_each_logical_line_match(grid, log_start, log_end, cols, &needle, |pts| {
+                if let Some(&start_pt) = pts.first() {
+                    all_matches.push(start_pt);
+                }
+            });
+            line_idx += 1;
         }
         if all_matches.is_empty() {
             return false;
@@ -1507,30 +1641,59 @@ impl TerminalSession {
             .as_deref()
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
+        let mut vis_search = if rows > 0 && cols > 0 && search_lower.is_some() {
+            vec![vec![false; cols]; rows]
+        } else {
+            Vec::new()
+        };
+        if rows > 0
+            && cols > 0
+            && let Some(needle) = search_lower.as_deref()
+        {
+            let vis_top = (-(display_offset as i32)).clamp(topmost, bottommost);
+            let vis_bottom = (rows as i32 - 1 - display_offset as i32).clamp(topmost, bottommost);
+            let mut scan_start = vis_top;
+            while scan_start > topmost && row_wraps(grid, Line(scan_start - 1), cols) {
+                scan_start -= 1;
+            }
+            let mut scan_end = vis_bottom;
+            while scan_end < bottommost && row_wraps(grid, Line(scan_end), cols) {
+                scan_end += 1;
+            }
+            let mut line_idx = scan_start;
+            while line_idx <= scan_end {
+                let log_start = line_idx;
+                while line_idx < scan_end && row_wraps(grid, Line(line_idx), cols) {
+                    line_idx += 1;
+                }
+                let log_end = line_idx;
+                for_each_logical_line_match(grid, log_start, log_end, cols, needle, |pts| {
+                    for &pt in pts {
+                        let vis_row = pt.line.0 + display_offset as i32;
+                        if vis_row >= 0 && (vis_row as usize) < rows {
+                            let r = vis_row as usize;
+                            let c = pt.column.0;
+                            if c < cols {
+                                vis_search[r][c] = true;
+                                if grid[pt.line][Column(c)].flags.contains(Flags::WIDE_CHAR)
+                                    && c + 1 < cols
+                                {
+                                    vis_search[r][c + 1] = true;
+                                }
+                            }
+                        }
+                    }
+                });
+                line_idx += 1;
+            }
+        }
+
         let mut cells = Vec::with_capacity(rows);
 
         for row_idx in 0..rows {
             let raw_line = row_idx as i32 - display_offset as i32;
             let grid_line = Line(raw_line.clamp(topmost, bottommost));
             let grid_row = &grid[grid_line];
-
-            let mut row_search = if search_lower.is_some() {
-                vec![false; cols]
-            } else {
-                Vec::new()
-            };
-            if let Some(needle) = search_lower.as_deref() {
-                for (start_col, end_col) in find_row_matches(grid_row, cols, needle) {
-                    for c_idx in start_col..=end_col.min(cols.saturating_sub(1)) {
-                        row_search[c_idx] = true;
-                        if grid_row[Column(c_idx)].flags.contains(Flags::WIDE_CHAR)
-                            && c_idx + 1 < cols
-                        {
-                            row_search[c_idx + 1] = true;
-                        }
-                    }
-                }
-            }
 
             let mut row_cells = Vec::with_capacity(cols);
             for col_idx in 0..cols {
@@ -1551,7 +1714,11 @@ impl TerminalSession {
                             && col_idx + 1 < cols
                             && r.contains(Point::new(grid_line, Column(col_idx + 1))))
                 });
-                let search_match = row_search.get(col_idx).copied().unwrap_or(false);
+                let search_match = vis_search
+                    .get(row_idx)
+                    .and_then(|row| row.get(col_idx))
+                    .copied()
+                    .unwrap_or(false);
                 row_cells.push(TermCell {
                     ch,
                     zerowidth,
@@ -1955,63 +2122,75 @@ fn encode_function_key(n: u8, mod_bits: u8, xterm_mod: u8) -> Option<Vec<u8>> {
     }
 }
 
-fn find_row_matches(
-    grid_row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+fn row_wraps(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    line: Line,
+    cols: usize,
+) -> bool {
+    cols > 0 && grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+}
+
+fn for_each_logical_line_match(
+    grid: &alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>,
+    start_line_idx: i32,
+    end_line_idx: i32,
     cols: usize,
     needle_lower: &str,
-) -> Vec<(usize, usize)> {
-    if needle_lower.is_empty() || cols == 0 {
-        return Vec::new();
+    mut on_match: impl FnMut(&[Point]),
+) {
+    if needle_lower.is_empty() || cols == 0 || start_line_idx > end_line_idx {
+        return;
     }
-    let mut row_lower = String::with_capacity(cols);
-    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
-    for col_idx in 0..cols {
-        let cell = &grid_row[Column(col_idx)];
-        if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-            || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-        {
-            continue;
-        }
-        let ch = if cell.c == '\0' { ' ' } else { cell.c };
-        for lc in ch.to_lowercase() {
-            let mut utf8 = [0u8; 4];
-            let s = lc.encode_utf8(&mut utf8);
-            row_lower.push_str(s);
-            for _ in 0..s.len() {
-                byte_to_col.push(col_idx);
+    let row_span = (end_line_idx - start_line_idx + 1) as usize;
+    let mut logical_lower = String::with_capacity(cols.saturating_mul(row_span));
+    let mut byte_to_point: Vec<Point> = Vec::with_capacity(cols.saturating_mul(row_span));
+    for line_idx in start_line_idx..=end_line_idx {
+        let line = Line(line_idx);
+        let grid_row = &grid[line];
+        for col_idx in 0..cols {
+            let cell = &grid_row[Column(col_idx)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
             }
-        }
-        if let Some(zw) = cell.zerowidth() {
-            for &extra in zw {
-                for lc in extra.to_lowercase() {
-                    let mut utf8 = [0u8; 4];
-                    let s = lc.encode_utf8(&mut utf8);
-                    row_lower.push_str(s);
-                    for _ in 0..s.len() {
-                        byte_to_col.push(col_idx);
+            let pt = Point::new(line, Column(col_idx));
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            for lc in ch.to_lowercase() {
+                let mut utf8 = [0u8; 4];
+                let s = lc.encode_utf8(&mut utf8);
+                logical_lower.push_str(s);
+                for _ in 0..s.len() {
+                    byte_to_point.push(pt);
+                }
+            }
+            if let Some(zw) = cell.zerowidth() {
+                for &extra in zw {
+                    for lc in extra.to_lowercase() {
+                        let mut utf8 = [0u8; 4];
+                        let s = lc.encode_utf8(&mut utf8);
+                        logical_lower.push_str(s);
+                        for _ in 0..s.len() {
+                            byte_to_point.push(pt);
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut matches = Vec::new();
     let mut search_from = 0usize;
-    while search_from < row_lower.len() {
-        let Some(rel) = row_lower[search_from..].find(needle_lower) else {
+    while search_from < logical_lower.len() {
+        let Some(rel) = logical_lower[search_from..].find(needle_lower) else {
             break;
         };
         let match_start = search_from + rel;
         let match_end = match_start + needle_lower.len();
-        if let (Some(&start_col), Some(&end_col)) = (
-            byte_to_col.get(match_start),
-            byte_to_col.get(match_end.saturating_sub(1)),
-        ) {
-            matches.push((start_col, end_col));
+        if match_end > match_start && match_end <= byte_to_point.len() {
+            on_match(&byte_to_point[match_start..match_end]);
         }
         search_from = match_end;
     }
-    matches
 }
 
 fn map_ansi_color(color: AnsiColor) -> TermColor {
@@ -3287,5 +3466,136 @@ mod tests {
         session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
         assert!(session.drain_captured_pty_writes().is_empty());
         assert!(session.snapshot().vi_cursor.map(|(r, _)| r).unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn vi_search_and_snapshot_highlight_across_wrapline_and_partial_viewport() {
+        // 10-col, 4-row terminal so 16-char lines soft-wrap across 2 physical rows.
+        let mut session = TerminalSession::new_headless(10, 4, "/bin/zsh", BufferKind::Terminal);
+        // Logical 0 (phys 0..=1): "12345678hello_world" -> "12345678he" | "llo_world "
+        // Logical 1 (phys 2):     "middle_row"
+        // Logical 2 (phys 3..=4): "zzzzzzHELLO_WORLD"   -> "zzzzzzHELL" | "O_WORLD   "
+        // Logical 3 (phys 5):     "pad1"
+        // Logical 4 (phys 6):     "pad2"
+        // Logical 5 (phys 7):     "pad3"
+        session.feed_bytes(
+            b"12345678hello_world\r\nmiddle_row\r\nzzzzzzHELLO_WORLD\r\npad1\r\npad2\r\npad3",
+        );
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+
+        // Forward search finds first wrapped match at (phys 0, col 8)
+        assert!(session.vi_search("hello_world", true));
+        let snap1 = session.snapshot();
+        assert_eq!(snap1.vi_cursor, Some((0, 8)));
+        // Row 0 cols 8..=9 ("he") AND Row 1 cols 0..=8 ("llo_world") must ALL be highlighted.
+        assert!(!snap1.cells[0][7].search_match);
+        assert!(snap1.cells[0][8].search_match);
+        assert!(snap1.cells[0][9].search_match);
+        for (c, cell) in snap1.cells[1].iter().enumerate().take(9) {
+            assert!(
+                cell.search_match,
+                "expected row 1 col {c} to be highlighted"
+            );
+        }
+        assert!(!snap1.cells[1][9].search_match);
+
+        // Partial-viewport bottom overhang: visible rows are phys 0..=3, and phys 3 ("zzzzzzHELL")
+        // wraps into off-screen phys 4 ("O_WORLD"). Row 3 cols 6..=9 ("HELL") MUST be highlighted!
+        assert!(!snap1.cells[3][5].search_match);
+        for (c, cell) in snap1.cells[3].iter().enumerate().take(10).skip(6) {
+            assert!(
+                cell.search_match,
+                "expected bottom-overhang wrapped match at row 3 col {c} to be highlighted"
+            );
+        }
+
+        // Next forward search jumps to second wrapped match at phys 3, col 6
+        assert!(session.vi_search("hello_world", true));
+        assert_eq!(session.vi_cursor_abs_pos(), (3, 6));
+
+        // Forward search wraps cleanly back to first match at phys 0, col 8
+        assert!(session.vi_search("hello_world", true));
+        assert_eq!(session.vi_cursor_abs_pos(), (0, 8));
+
+        // Backward search wraps cleanly to second match at phys 3, col 6
+        assert!(session.vi_search("hello_world", false));
+        assert_eq!(session.vi_cursor_abs_pos(), (3, 6));
+
+        // Partial-viewport top overhang: scroll viewport so phys 4 ("O_WORLD") is visible row 0
+        // (phys 3 "zzzzzzHELL" is just above the viewport!). Row 0 cols 0..=6 ("O_WORLD") MUST highlight!
+        session.scroll_bottom();
+        // Visible rows are phys 4..=7 (total 8 phys rows, screen_lines = 4, display_offset = 0)
+        let snap_bottom = session.snapshot();
+        assert_eq!(snap_bottom.cells[0][0].ch, 'O');
+        for (c, cell) in snap_bottom.cells[0].iter().enumerate().take(7) {
+            assert!(
+                cell.search_match,
+                "expected top-overhang wrapped match at visible row 0 col {c} to be highlighted"
+            );
+        }
+        assert!(!snap_bottom.cells[0][7].search_match);
+    }
+
+    #[test]
+    fn vi_search_and_highlight_wide_chars_across_wrap_boundary() {
+        // Width 6: "abcde" (5 cols) + "界" (2 cols -> LEADING_WIDE_CHAR_SPACER at col 5, "界" at next row col 0..1) + "z" (col 2)
+        let mut session = TerminalSession::new_headless(6, 4, "/bin/zsh", BufferKind::Terminal);
+        session.feed_bytes("abcde界z\r\nend".as_bytes());
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+
+        assert!(session.vi_search("de界z", true));
+        let snap = session.snapshot();
+        assert_eq!(snap.vi_cursor, Some((0, 3)));
+        // Row 0: cols 3 ('d'), 4 ('e') highlighted; col 5 is leading spacer (not highlighted)
+        assert!(!snap.cells[0][2].search_match);
+        assert!(snap.cells[0][3].search_match);
+        assert!(snap.cells[0][4].search_match);
+        // Row 1: col 0 ('界' WIDE_CHAR), col 1 (WIDE_CHAR_SPACER), col 2 ('z') MUST ALL be highlighted!
+        assert!(snap.cells[1][0].search_match);
+        assert!(snap.cells[1][1].search_match);
+        assert!(snap.cells[1][2].search_match);
+        assert!(!snap.cells[1][3].search_match);
+    }
+
+    #[test]
+    fn vi_yank_lines_counts_logical_wrapped_lines() {
+        // 10-col terminal: each 14-char line wraps across 2 physical rows.
+        let mut session = TerminalSession::new_headless(10, 8, "/bin/zsh", BufferKind::Terminal);
+        session.feed_bytes(b"FIRST_LINE_123\r\nSECOND_LINE_45\r\nTHIRD\r\n");
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+
+        // `yy` on physical row 0 yanks full logical line 1 (joined across WRAPLINE)
+        let y1 = session.vi_yank_lines(1).unwrap();
+        assert_eq!(y1.trim_end_matches('\n'), "FIRST_LINE_123");
+
+        // `yy` from continuation physical row 1 MUST walk back to logical line start and yank full line 1
+        session.vi_move_dir(Direction::Down, 1).unwrap();
+        assert_eq!(session.vi_cursor_abs_pos().0, 1);
+        let y1_cont = session.vi_yank_lines(1).unwrap();
+        assert_eq!(y1_cont.trim_end_matches('\n'), "FIRST_LINE_123");
+
+        // `2yy` from physical row 0 yanks 2 FULL logical lines (phys rows 0..=3), not 2 physical rows!
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        let y2 = session.vi_yank_lines(2).unwrap();
+        assert_eq!(y2.trim_end_matches('\n'), "FIRST_LINE_123\nSECOND_LINE_45");
+
+        // `2yy` from continuation row 1 of logical line 1 also yanks logical lines 1 and 2
+        session.vi_move_dir(Direction::Down, 1).unwrap();
+        let y2_cont = session.vi_yank_lines(2).unwrap();
+        assert_eq!(
+            y2_cont.trim_end_matches('\n'),
+            "FIRST_LINE_123\nSECOND_LINE_45"
+        );
+
+        // `3yy` from logical line 1 yanks all 3 logical lines
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        let y3 = session.vi_yank_lines(3).unwrap();
+        assert_eq!(
+            y3.trim_end_matches('\n'),
+            "FIRST_LINE_123\nSECOND_LINE_45\nTHIRD"
+        );
     }
 }

@@ -880,7 +880,7 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
-        "tabs" => {
+        cmd if cmd.eq_ignore_ascii_case("tabs") => {
             if rest.is_empty() {
                 Err(ExParseError::UnknownOption(
                     "tabs requires all|files|agents|terms".to_string(),
@@ -1826,6 +1826,14 @@ mod help_tests {
         assert_eq!(
             parse_ex_command("tabs TERMINALS"),
             Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+        );
+        assert_eq!(
+            parse_ex_command("TABS agents"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Agents))
+        );
+        assert_eq!(
+            parse_ex_command("Tabs files"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Files))
         );
         assert!(parse_ex_command("tabs").is_err());
         assert!(parse_ex_command("tabs invalid").is_err());
