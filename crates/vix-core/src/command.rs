@@ -161,6 +161,7 @@ pub enum Command {
     GitStartDiscard,
     GitStartCommit,
     GitRefresh,
+    GitToggleView,
     GitOpenSelected,
     GitYankLine,
     GitStartComment,
@@ -212,6 +213,8 @@ pub enum Command {
         before: bool,
         count: usize,
         register: Option<char>,
+        #[serde(default)]
+        move_cursor_after: bool,
     },
     PasteText(String),
     SelectTextObject {
@@ -360,6 +363,7 @@ pub enum Command {
     NextBuffer,
     PrevBuffer,
     SwitchBuffer(usize),
+    SelectBufferByIndex(usize),
     DeleteBuffer {
         force: bool,
     },
@@ -382,6 +386,7 @@ pub enum Command {
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
     SetTheme(Option<String>),
+    SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
     MoveVisualLine {
         down: bool,
@@ -440,6 +445,7 @@ pub enum ExCommand {
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
     SetTheme(Option<String>),
+    SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
 }
 
@@ -720,6 +726,14 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
             };
             Ok(ExCommand::SetTheme(arg))
         }
+        "lang" | "ft" | "filetype" => {
+            let arg = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::SetLanguage(arg))
+        }
         "source" | "so" | "reload" => {
             let path = if rest.is_empty() {
                 None
@@ -905,6 +919,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_ex_command_set_language() {
+        assert_eq!(parse_ex_command("lang"), Ok(ExCommand::SetLanguage(None)));
+        assert_eq!(parse_ex_command("ft"), Ok(ExCommand::SetLanguage(None)));
+        assert_eq!(
+            parse_ex_command("filetype"),
+            Ok(ExCommand::SetLanguage(None))
+        );
+        assert_eq!(
+            parse_ex_command("lang toml"),
+            Ok(ExCommand::SetLanguage(Some("toml".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("ft py"),
+            Ok(ExCommand::SetLanguage(Some("py".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("filetype   none  "),
+            Ok(ExCommand::SetLanguage(Some("none".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("lang auto"),
+            Ok(ExCommand::SetLanguage(Some("auto".to_string())))
+        );
+    }
+
+    #[test]
     fn parse_ex_command_set_rnu() {
         assert_eq!(
             parse_ex_command("set rnu"),
@@ -1079,11 +1119,13 @@ mod tests {
                 before: true,
                 count: 4,
                 register: None,
+                move_cursor_after: false,
             },
             Command::Paste {
                 before: false,
                 count: 1,
                 register: Some('"'),
+                move_cursor_after: true,
             },
             Command::PasteText("leader = \" \"\nrelative_number = true\n".to_string()),
             Command::SelectTextObject {
@@ -1190,6 +1232,7 @@ mod tests {
             Command::NextBuffer,
             Command::PrevBuffer,
             Command::SwitchBuffer(1),
+            Command::SelectBufferByIndex(2),
             Command::DeleteBuffer { force: false },
             Command::ListBuffers,
             Command::QuitAll { force: true },
@@ -1197,6 +1240,7 @@ mod tests {
             Command::WriteQuitAll,
             Command::OpenPicker(PickerKind::Files),
             Command::OpenPicker(PickerKind::Themes),
+            Command::OpenPicker(PickerKind::Languages),
             Command::ClosePicker,
             Command::PickerPushChar('a'),
             Command::PickerBackspace,
@@ -1207,6 +1251,8 @@ mod tests {
                 split: Some(SplitAxis::Vertical),
             },
             Command::PickerPersist,
+            Command::SetLanguage(None),
+            Command::SetLanguage(Some("toml".to_string())),
         ];
 
         for cmd in commands {
@@ -1290,6 +1336,20 @@ mod tests {
             let json = serde_json::to_string(&sd).unwrap();
             assert_eq!(sd, serde_json::from_str(&json).unwrap());
         }
+
+        // Legacy Command::Paste JSON without `move_cursor_after` defaults to `false`.
+        let legacy_paste_json = r#"{"Paste":{"before":false,"count":2,"register":"a"}}"#;
+        let legacy_paste: Command =
+            serde_json::from_str(legacy_paste_json).expect("deserialize legacy Paste");
+        assert_eq!(
+            legacy_paste,
+            Command::Paste {
+                before: false,
+                count: 2,
+                register: Some('a'),
+                move_cursor_after: false,
+            }
+        );
     }
 }
 
@@ -1436,6 +1496,7 @@ mod help_tests {
             Command::GitStartDiscard,
             Command::GitStartCommit,
             Command::GitRefresh,
+            Command::GitToggleView,
             Command::GitOpenSelected,
             Command::GitYankLine,
             Command::GitStartComment,

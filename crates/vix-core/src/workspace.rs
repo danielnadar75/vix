@@ -2,7 +2,7 @@ use crate::app::{Cursor, JumpList, LastVisual, Viewport};
 use crate::buffer::Buffer;
 use crate::history::History;
 use crate::layout_tree::{DocId, PaneId};
-use crate::syntax::SyntaxState;
+use crate::syntax::{LanguageId, SyntaxState};
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -14,6 +14,7 @@ pub struct Document {
     pub has_ever_edited: bool,
     pub last_cursor: (usize, usize),
     pub syntax: Option<SyntaxState>,
+    pub language_override: Option<Option<LanguageId>>,
 }
 
 impl Document {
@@ -26,6 +27,7 @@ impl Document {
             has_ever_edited: false,
             last_cursor: (0, 0),
             syntax: None,
+            language_override: None,
         }
     }
 

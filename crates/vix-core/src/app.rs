@@ -120,6 +120,7 @@ pub struct AppState {
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
     pub syntax: Option<crate::syntax::SyntaxState>,
+    pub language_override: Option<Option<crate::syntax::LanguageId>>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -254,6 +255,7 @@ impl AppState {
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
             syntax: None,
+            language_override: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -380,19 +382,35 @@ impl AppState {
         }
     }
 
+    pub fn resolve_language(
+        language_override: Option<Option<crate::syntax::LanguageId>>,
+        buffer: &Buffer,
+    ) -> Option<crate::syntax::LanguageId> {
+        match language_override {
+            Some(forced) => forced,
+            None => {
+                let first_line = buffer.line_str(0);
+                crate::syntax::LanguageId::from_path_and_first_line(
+                    buffer.path(),
+                    Some(first_line.as_ref()),
+                )
+            }
+        }
+    }
+
+    pub fn effective_language(&self) -> Option<crate::syntax::LanguageId> {
+        Self::resolve_language(self.language_override, &self.buffer)
+    }
+
     pub fn ensure_syntax_ready(&mut self) {
         if !self.syntax_enabled {
             return;
         }
 
-        if self.syntax.is_none() {
-            let first_line = self.buffer.line_str(0);
-            if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
-                self.buffer.path(),
-                Some(first_line.as_ref()),
-            ) {
-                self.syntax = Some(crate::syntax::SyntaxState::new(lang));
-            }
+        if self.syntax.is_none()
+            && let Some(lang) = Self::resolve_language(self.language_override, &self.buffer)
+        {
+            self.syntax = Some(crate::syntax::SyntaxState::new(lang));
         }
         if let Some(ref mut syn) = self.syntax {
             syn.ensure_parsed(&self.buffer);
@@ -407,14 +425,10 @@ impl AppState {
 
         for doc_id in visible_doc_ids {
             if let Some(doc) = self.other_docs.get_mut(&doc_id) {
-                if doc.syntax.is_none() {
-                    let first_line = doc.buffer.line_str(0);
-                    if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
-                        doc.buffer.path(),
-                        Some(first_line.as_ref()),
-                    ) {
-                        doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
-                    }
+                if doc.syntax.is_none()
+                    && let Some(lang) = Self::resolve_language(doc.language_override, &doc.buffer)
+                {
+                    doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
                 }
                 if let Some(ref mut syn) = doc.syntax {
                     syn.ensure_parsed(&doc.buffer);
@@ -865,6 +879,7 @@ impl AppState {
             old_doc.has_ever_edited = self.has_ever_edited;
             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
             old_doc.syntax = self.syntax.take();
+            old_doc.language_override = self.language_override.take();
             self.other_docs.insert(self.active_doc, old_doc);
 
             let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
@@ -874,6 +889,7 @@ impl AppState {
             self.marks = new_doc.marks;
             self.has_ever_edited = new_doc.has_ever_edited;
             self.syntax = new_doc.syntax;
+            self.language_override = new_doc.language_override;
             self.search.recompute_confirmed(&self.buffer);
         }
 
@@ -910,6 +926,7 @@ impl AppState {
         old_doc.has_ever_edited = self.has_ever_edited;
         old_doc.last_cursor = (self.cursor.line, self.cursor.col);
         old_doc.syntax = self.syntax.take();
+        old_doc.language_override = self.language_override.take();
         self.other_docs.insert(self.active_doc, old_doc);
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
@@ -919,6 +936,7 @@ impl AppState {
         self.marks = new_doc.marks;
         self.has_ever_edited = new_doc.has_ever_edited;
         self.syntax = new_doc.syntax;
+        self.language_override = new_doc.language_override;
 
         self.cursor.line = new_doc.last_cursor.0;
         self.cursor.col = new_doc.last_cursor.1;
@@ -1251,7 +1269,12 @@ impl AppState {
                 }
             }
             Command::GitStage => {
-                if self.mode == Mode::GitSidebar {
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else if self.mode == Mode::GitSidebar {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.stage_file(&path) {
@@ -1268,7 +1291,6 @@ impl AppState {
                                 })
                             }
                         }
-                        let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.stage_current_hunk() {
@@ -1285,11 +1307,15 @@ impl AppState {
                             })
                         }
                     }
-                    let _ = self.git.refresh();
                 }
             }
             Command::GitUnstage => {
-                if self.mode == Mode::GitSidebar {
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else if self.mode == Mode::GitSidebar {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.unstage_file(&path) {
@@ -1306,7 +1332,6 @@ impl AppState {
                                 })
                             }
                         }
-                        let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.unstage_current_hunk() {
@@ -1323,46 +1348,62 @@ impl AppState {
                             })
                         }
                     }
-                    let _ = self.git.refresh();
                 }
             }
             Command::GitStageAll => {
-                match self.git.stage_all() {
-                    Ok(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Info,
-                            text: msg,
-                        })
-                    }
-                    Err(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Error,
-                            text: msg,
-                        })
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    match self.git.stage_all() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                 }
-                let _ = self.git.refresh();
             }
             Command::GitUnstageAll => {
-                match self.git.unstage_all() {
-                    Ok(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Info,
-                            text: msg,
-                        })
-                    }
-                    Err(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Error,
-                            text: msg,
-                        })
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    match self.git.unstage_all() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                 }
-                let _ = self.git.refresh();
             }
             Command::GitStartDiscard => {
                 if self.mode == Mode::GitSidebar {
-                    if self.git.prepare_discard_sidebar() {
+                    if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                        });
+                    } else if self.git.prepare_discard_sidebar() {
                         self.mode = Mode::GitSidebar;
                     }
                 } else if self.mode == Mode::GitDiff {
@@ -1375,6 +1416,11 @@ impl AppState {
                             });
                     if is_comment {
                         self.git.prepare_delete_current_comment();
+                    } else if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                        });
                     } else if self.git.prepare_discard_hunk() {
                         self.mode = Mode::GitDiff;
                     }
@@ -1410,7 +1456,14 @@ impl AppState {
                 }
             }
             Command::GitStartCommit => {
-                self.git.open_commit_prompt();
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    self.git.open_commit_prompt();
+                }
             }
             Command::GitRefresh => match self.git.refresh() {
                 Ok(_) => {
@@ -1426,15 +1479,51 @@ impl AppState {
                     })
                 }
             },
+            Command::GitToggleView => {
+                if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff)
+                    && self.git.active
+                    && let Err(msg) = self.git.toggle_view_mode()
+                {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: msg,
+                    });
+                }
+            }
             Command::GitOpenSelected => {
                 let mut target_loc = None;
                 if self.mode == Mode::GitSidebar {
-                    if let Some(file) = self.git.selected_sidebar_file() {
+                    if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        if let Err(msg) = self.git.load_selected_commit_diff() {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            });
+                        } else if !self.git.commits.is_empty() {
+                            self.mode = Mode::GitDiff;
+                        }
+                    } else if let Some(file) = self.git.selected_sidebar_file() {
                         target_loc =
                             Some((self.git.repo_root.as_ref().unwrap().join(&file.path), 1));
                     }
                 } else if self.mode == Mode::GitDiff {
-                    target_loc = self.git.current_diff_location();
+                    let is_comment =
+                        self.git
+                            .diff_rows
+                            .get(self.git.diff_cursor)
+                            .is_some_and(|r| {
+                                matches!(r.kind, crate::git::DiffDisplayRowKind::Comment { .. })
+                            });
+                    if is_comment {
+                        if let Err(e) = self.git.open_comment_prompt() {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: e,
+                            });
+                        }
+                    } else {
+                        target_loc = self.git.current_diff_location();
+                    }
                 }
                 if let Some((path, line)) = target_loc {
                     self.git.active = false;
@@ -1497,40 +1586,34 @@ impl AppState {
             Command::GitPromptConfirm => {
                 if let Some(p) = self.git.prompt.as_mut() {
                     match p.kind {
-                        crate::git::GitPromptKind::Commit => {
-                            match self.git.confirm_commit() {
-                                Ok(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Info,
-                                        text: msg,
-                                    })
-                                }
-                                Err(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Error,
-                                        text: msg,
-                                    })
-                                }
+                        crate::git::GitPromptKind::Commit => match self.git.confirm_commit() {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
                             }
-                            let _ = self.git.refresh();
-                        }
-                        crate::git::GitPromptKind::Discard(_) => {
-                            match self.git.confirm_discard() {
-                                Ok(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Info,
-                                        text: msg,
-                                    })
-                                }
-                                Err(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Error,
-                                        text: msg,
-                                    })
-                                }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
                             }
-                            let _ = self.git.refresh();
-                        }
+                        },
+                        crate::git::GitPromptKind::Discard(_) => match self.git.confirm_discard() {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
+                        },
                         crate::git::GitPromptKind::AddComment { .. }
                         | crate::git::GitPromptKind::EditComment { .. } => {
                             if let Err(e) = self.git.confirm_comment_prompt() {
@@ -1856,6 +1939,39 @@ impl AppState {
                     }
                 } else {
                     return self.dispatch(Command::OpenPicker(PickerKind::Themes));
+                }
+            }
+            Command::SetLanguage(opt) => {
+                if let Some(raw) = opt {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("none")
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("plain")
+                    {
+                        self.language_override = Some(None);
+                        self.syntax = None;
+                        self.set_message(MessageKind::Info, "Language: none");
+                    } else if trimmed.eq_ignore_ascii_case("auto") {
+                        self.language_override = None;
+                        self.syntax = None;
+                        self.ensure_syntax_ready();
+                        self.set_message(MessageKind::Info, "Language: auto");
+                    } else if let Some(lang) = crate::syntax::LanguageId::from_name(trimmed) {
+                        self.language_override = Some(Some(lang));
+                        self.syntax = None;
+                        self.ensure_syntax_ready();
+                        self.set_message(MessageKind::Info, format!("Language: {}", lang.name()));
+                    } else {
+                        self.set_message(
+                            MessageKind::Error,
+                            format!(
+                                "Unknown language '{raw}' (available: {}, none, auto)",
+                                crate::syntax::ALL_LANGUAGE_NAMES.join(", ")
+                            ),
+                        );
+                    }
+                } else {
+                    return self.dispatch(Command::OpenPicker(PickerKind::Languages));
                 }
             }
             Command::ReloadConfig(path_opt) => {
@@ -2272,6 +2388,9 @@ impl AppState {
                 Ok(ExCommand::SetTheme(opt)) => {
                     return self.dispatch(Command::SetTheme(opt));
                 }
+                Ok(ExCommand::SetLanguage(opt)) => {
+                    return self.dispatch(Command::SetLanguage(opt));
+                }
                 Ok(ExCommand::ReloadConfig(opt)) => {
                     return self.dispatch(Command::ReloadConfig(opt));
                 }
@@ -2366,6 +2485,7 @@ impl AppState {
                             if is_scratch {
                                 self.buffer = buf;
                                 self.syntax = None;
+                                self.language_override = None;
                                 self.history = History::new();
                                 self.marks.clear();
                                 self.has_ever_edited = true;
@@ -2391,11 +2511,13 @@ impl AppState {
                                 old_doc.has_ever_edited = self.has_ever_edited;
                                 old_doc.last_cursor = (self.cursor.line, self.cursor.col);
                                 old_doc.syntax = self.syntax.take();
+                                old_doc.language_override = self.language_override.take();
                                 self.other_docs.insert(self.active_doc, old_doc);
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
                                 self.syntax = None;
+                                self.language_override = None;
                                 self.history = History::new();
                                 self.marks = std::collections::HashMap::new();
                                 self.has_ever_edited = true;
@@ -2627,6 +2749,10 @@ impl AppState {
                     }
                 }
                 self.mode = Mode::Normal;
+                self.cursor.line = self
+                    .cursor
+                    .line
+                    .min(self.buffer.line_count().saturating_sub(1));
                 let max_col = self.max_col_for_mode(self.cursor.line);
                 self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
                 self.update_desired_display_col();
@@ -2703,23 +2829,54 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::Backspace => {
-                if let Some(bi) = &mut self.block_insert
-                    && bi.typed.pop().is_none()
-                {
-                    self.block_insert = None;
+                use unicode_segmentation::UnicodeSegmentation;
+                let col = self.cursor.col;
+                let del_graphemes = if col > 0 {
+                    let line_str = self.buffer.line_str(self.cursor.line);
+                    let prefix_graphemes: Vec<&str> = line_str.graphemes(true).take(col).collect();
+                    if prefix_graphemes.len() == col && prefix_graphemes.iter().all(|&g| g == " ") {
+                        let step = if col.is_multiple_of(4) { 4 } else { col % 4 };
+                        step.min(col)
+                    } else if col >= 4
+                        && col.is_multiple_of(4)
+                        && prefix_graphemes.len() == col
+                        && prefix_graphemes[col - 4..col].iter().all(|&g| g == " ")
+                    {
+                        4
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                if let Some(bi) = &mut self.block_insert {
+                    for _ in 0..del_graphemes {
+                        if bi.typed.pop().is_none() {
+                            self.block_insert = None;
+                            break;
+                        }
+                    }
                 }
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                 if char_idx > 0 {
                     let before = self.cursor.clone();
 
                     let (prev_char_idx, end_char_idx) = if self.cursor.col > 0 {
-                        self.buffer
-                            .grapheme_char_range(self.cursor.line, self.cursor.col - 1)
-                            .unwrap_or((
+                        if del_graphemes > 1 {
+                            (
                                 self.buffer
-                                    .char_idx_at(self.cursor.line, self.cursor.col - 1),
+                                    .char_idx_at(self.cursor.line, self.cursor.col - del_graphemes),
                                 char_idx,
-                            ))
+                            )
+                        } else {
+                            self.buffer
+                                .grapheme_char_range(self.cursor.line, self.cursor.col - 1)
+                                .unwrap_or((
+                                    self.buffer
+                                        .char_idx_at(self.cursor.line, self.cursor.col - 1),
+                                    char_idx,
+                                ))
+                        }
                     } else {
                         let p = self.buffer.char_idx_at(
                             self.cursor.line - 1,
@@ -2734,7 +2891,7 @@ impl AppState {
                         .to_string();
 
                     let new_col = if self.cursor.col > 0 {
-                        self.cursor.col - 1
+                        self.cursor.col - del_graphemes
                     } else {
                         self.buffer.line_grapheme_count(self.cursor.line - 1)
                     };
@@ -2810,8 +2967,9 @@ impl AppState {
                 before,
                 count,
                 register,
+                move_cursor_after,
             } => {
-                self.apply_paste(before, count, register);
+                self.apply_paste(before, count, register, move_cursor_after);
             }
             Command::PasteText(ref text) => {
                 use unicode_segmentation::UnicodeSegmentation;
@@ -3448,6 +3606,7 @@ impl AppState {
                             old_doc.has_ever_edited = self.has_ever_edited;
                             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
                             old_doc.syntax = self.syntax.take();
+                            old_doc.language_override = self.language_override.take();
                             self.other_docs.insert(self.active_doc, old_doc);
 
                             let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
@@ -3457,6 +3616,7 @@ impl AppState {
                             self.marks = new_doc.marks;
                             self.has_ever_edited = new_doc.has_ever_edited;
                             self.syntax = new_doc.syntax;
+                            self.language_override = new_doc.language_override;
                             self.search.recompute_confirmed(&self.buffer);
                         }
 
@@ -3527,6 +3687,22 @@ impl AppState {
                     );
                 }
             }
+            Command::SelectBufferByIndex(idx) => {
+                let summaries = self.buffer_summaries();
+                if idx >= 1 && idx <= summaries.len() {
+                    let target = summaries[idx - 1].id;
+                    self.switch_to_doc(target);
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!(
+                            "Buffer index {} out of range (1..={})",
+                            idx,
+                            summaries.len()
+                        ),
+                    );
+                }
+            }
             Command::DeleteBuffer { force } => {
                 if !force && self.is_dirty() {
                     self.set_message(
@@ -3567,6 +3743,7 @@ impl AppState {
                 self.marks = new_doc.marks;
                 self.has_ever_edited = new_doc.has_ever_edited;
                 self.syntax = new_doc.syntax;
+                self.language_override = new_doc.language_override;
                 self.cursor = Cursor::default();
                 self.viewport.top_line = 0;
                 self.viewport.left_col = 0;
@@ -3712,6 +3889,44 @@ impl AppState {
                         self.picker = Some(picker);
                         self.mode = Mode::Picker;
                     }
+                    PickerKind::Languages => {
+                        let active_label: &str = match self.language_override {
+                            Some(Some(lang)) => lang.name(),
+                            Some(None) => "none",
+                            None => self
+                                .effective_language()
+                                .map(|lang| lang.name())
+                                .unwrap_or("auto"),
+                        };
+                        let mut labels: Vec<&str> =
+                            Vec::with_capacity(crate::syntax::ALL_LANGUAGE_NAMES.len() + 2);
+                        labels.push("auto");
+                        labels.push("none");
+                        labels.extend_from_slice(crate::syntax::ALL_LANGUAGE_NAMES);
+                        let items: Vec<PickerItem> = labels
+                            .into_iter()
+                            .map(|name| PickerItem {
+                                label: name.to_string(),
+                                path: None,
+                                doc_id: None,
+                                badge: if name == active_label {
+                                    "*".to_string()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect();
+                        let mut picker = PickerState::new(PickerKind::Languages, items);
+                        if let Some(pos) = picker.filtered().iter().position(|f| {
+                            picker
+                                .item(f.item_idx)
+                                .is_some_and(|it| it.label == active_label)
+                        }) {
+                            picker.selected = pos;
+                        }
+                        self.picker = Some(picker);
+                        self.mode = Mode::Picker;
+                    }
                 }
             }
             Command::ClosePicker => {
@@ -3756,6 +3971,10 @@ impl AppState {
                         } else if let Some(orig) = self.theme_picker_original.take() {
                             self.theme_name = orig;
                         }
+                    } else if p.kind == PickerKind::Languages {
+                        if let Some(item) = p.selected_item().cloned() {
+                            return self.dispatch(Command::SetLanguage(Some(item.label)));
+                        }
                     } else if let Some(item) = p.selected_item().cloned() {
                         let path = item.path;
                         let doc_id = item.doc_id;
@@ -3799,10 +4018,16 @@ impl AppState {
                 let Some(kind) = self.picker.as_ref().map(|p| p.kind) else {
                     return DispatchOutcome::Continue;
                 };
-                if matches!(kind, PickerKind::Files | PickerKind::Buffers) {
-                    return self.dispatch(Command::PickerSelect {
-                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
-                    });
+                match kind {
+                    PickerKind::Files | PickerKind::Buffers => {
+                        return self.dispatch(Command::PickerSelect {
+                            split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                        });
+                    }
+                    PickerKind::Languages => {
+                        return self.dispatch(Command::PickerSelect { split: None });
+                    }
+                    PickerKind::Themes => {}
                 }
                 let selected_label = self
                     .picker
@@ -4247,11 +4472,15 @@ impl AppState {
                                     register,
                                 },
                                 Command::Paste {
-                                    before, register, ..
+                                    before,
+                                    register,
+                                    move_cursor_after,
+                                    ..
                                 } => Command::Paste {
                                     before,
                                     count: c,
                                     register,
+                                    move_cursor_after,
                                 },
                                 Command::ToggleCase { .. } => Command::ToggleCase { count: c },
                                 Command::ReplaceChar { ch, .. } => {
@@ -5548,7 +5777,14 @@ impl AppState {
         self.ensure_cursor_visible();
     }
 
-    pub fn apply_paste(&mut self, before: bool, count: usize, register: Option<char>) {
+    pub fn apply_paste(
+        &mut self,
+        before: bool,
+        count: usize,
+        register: Option<char>,
+        move_cursor_after: bool,
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
         if self.mode == Mode::VisualBlock {
             return;
         }
@@ -5631,9 +5867,22 @@ impl AppState {
                         .record_op(op, before_cursor.clone(), before_cursor.clone());
                 }
 
-                self.cursor.col = base_col.min(self.max_col_for_mode(self.cursor.line));
+                if move_cursor_after {
+                    let last_line = (self.cursor.line + multiplied_rows.len().saturating_sub(1))
+                        .min(self.buffer.line_count().saturating_sub(1));
+                    let last_row_width = multiplied_rows
+                        .last()
+                        .map(|r| r.graphemes(true).count())
+                        .unwrap_or(0);
+                    self.cursor.line = last_line;
+                    self.cursor.col =
+                        (base_col + last_row_width).min(self.max_col_for_mode(last_line));
+                } else {
+                    self.cursor.col = base_col.min(self.max_col_for_mode(self.cursor.line));
+                }
                 self.update_desired_display_col();
                 self.history.commit_group(self.cursor.clone());
+                self.ensure_cursor_visible();
                 return;
             }
 
@@ -5651,6 +5900,7 @@ impl AppState {
 
             let before_cursor = self.cursor.clone();
             if reg.linewise {
+                let pasted_lines = text.chars().filter(|&ch| ch == '\n').count() + 1;
                 if before {
                     let start_char = self.buffer.char_idx_at(self.cursor.line, 0);
                     let insert_text = format!("{}\n", text);
@@ -5659,9 +5909,15 @@ impl AppState {
                         text: insert_text,
                     };
                     self.buffer.apply_edit(&op);
+                    if move_cursor_after {
+                        self.cursor.line = (self.cursor.line + pasted_lines)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        self.cursor.col = 0;
+                    } else {
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    }
                     self.history
                         .record_op(op, before_cursor, self.cursor.clone());
-                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
                 } else {
                     let is_last_line = self.cursor.line + 1 == self.buffer.line_count();
                     let start_char = if is_last_line {
@@ -5679,40 +5935,84 @@ impl AppState {
                         text: insert_text,
                     };
                     self.buffer.apply_edit(&op);
-                    self.history
-                        .record_op(op, before_cursor, self.cursor.clone());
-                    self.cursor.line += 1;
-                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
-                }
-            } else {
-                if before {
-                    let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                    let op = EditOp::Insert {
-                        char_idx,
-                        text: text.clone(),
-                    };
-                    self.buffer.apply_edit(&op);
-                    self.history
-                        .record_op(op, before_cursor, self.cursor.clone());
-                } else {
-                    let max_col = self.buffer.line_grapheme_count(self.cursor.line);
-                    let next_col = if max_col > 0 {
-                        (self.cursor.col + 1).min(max_col)
+                    if move_cursor_after {
+                        self.cursor.line = (self.cursor.line + 1 + pasted_lines)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        self.cursor.col = 0;
                     } else {
-                        0
-                    };
-                    let char_idx = self.buffer.char_idx_at(self.cursor.line, next_col);
-                    let op = EditOp::Insert {
-                        char_idx,
-                        text: text.clone(),
-                    };
-                    self.buffer.apply_edit(&op);
-                    let mut after_cursor = self.cursor.clone();
-                    after_cursor.col = next_col + c * reg.text.chars().count() - 1; // Approx
+                        self.cursor.line += 1;
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    }
                     self.history
-                        .record_op(op, before_cursor, after_cursor.clone());
-                    self.cursor = after_cursor;
+                        .record_op(op, before_cursor, self.cursor.clone());
                 }
+            } else if before {
+                let insert_line = self.cursor.line;
+                let insert_col = self.cursor.col;
+                let char_idx = self.buffer.char_idx_at(insert_line, insert_col);
+                let op = EditOp::Insert {
+                    char_idx,
+                    text: text.clone(),
+                };
+                self.buffer.apply_edit(&op);
+                if move_cursor_after {
+                    if text.contains('\n') {
+                        let newline_count = text.chars().filter(|&ch| ch == '\n').count();
+                        let last_segment = text.split('\n').next_back().unwrap_or("");
+                        let target_line = (insert_line + newline_count)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        let target_col = last_segment
+                            .graphemes(true)
+                            .count()
+                            .min(self.max_col_for_mode(target_line));
+                        self.cursor.line = target_line;
+                        self.cursor.col = target_col;
+                    } else {
+                        let pasted_graphemes = text.graphemes(true).count();
+                        self.cursor.col =
+                            (insert_col + pasted_graphemes).min(self.max_col_for_mode(insert_line));
+                    }
+                }
+                self.history
+                    .record_op(op, before_cursor, self.cursor.clone());
+            } else {
+                let insert_line = self.cursor.line;
+                let max_col = self.buffer.line_grapheme_count(insert_line);
+                let next_col = if max_col > 0 {
+                    (self.cursor.col + 1).min(max_col)
+                } else {
+                    0
+                };
+                let char_idx = self.buffer.char_idx_at(insert_line, next_col);
+                let op = EditOp::Insert {
+                    char_idx,
+                    text: text.clone(),
+                };
+                self.buffer.apply_edit(&op);
+                let mut after_cursor = self.cursor.clone();
+                if move_cursor_after {
+                    if text.contains('\n') {
+                        let newline_count = text.chars().filter(|&ch| ch == '\n').count();
+                        let last_segment = text.split('\n').next_back().unwrap_or("");
+                        let target_line = (insert_line + newline_count)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        let target_col = last_segment
+                            .graphemes(true)
+                            .count()
+                            .min(self.max_col_for_mode(target_line));
+                        after_cursor.line = target_line;
+                        after_cursor.col = target_col;
+                    } else {
+                        let pasted_graphemes = text.graphemes(true).count();
+                        after_cursor.col =
+                            (next_col + pasted_graphemes).min(self.max_col_for_mode(insert_line));
+                    }
+                } else {
+                    after_cursor.col = next_col + c * reg.text.chars().count() - 1; // Approx
+                }
+                self.history
+                    .record_op(op, before_cursor, after_cursor.clone());
+                self.cursor = after_cursor;
             }
             self.history.commit_group(self.cursor.clone());
             self.update_desired_display_col();
@@ -5805,52 +6105,63 @@ impl AppState {
             }
             OperatorTarget::Direction(dir) => {
                 let start_line = self.cursor.line;
-                let start_col = self.cursor.col;
-                let start_char = self.buffer.char_idx_at(start_line, start_col);
-
-                let orig_cursor = self.cursor.clone();
-                for _ in 0..count {
-                    match dir {
-                        Direction::Up => self.cursor.line = self.cursor.line.saturating_sub(1),
-                        Direction::Down => {
-                            if self.cursor.line + 1 < self.buffer.line_count() {
-                                self.cursor.line += 1;
-                            }
+                match dir {
+                    Direction::Up | Direction::Down => {
+                        let line_count = self.buffer.line_count();
+                        let end_line = match dir {
+                            Direction::Up => start_line.saturating_sub(count),
+                            Direction::Down => start_line
+                                .saturating_add(count)
+                                .min(line_count.saturating_sub(1)),
+                            _ => unreachable!(),
+                        };
+                        if end_line == start_line {
+                            return None;
                         }
-                        Direction::Left => self.cursor.col = self.cursor.col.saturating_sub(1),
-                        Direction::Right => {
-                            let max_col = self.buffer.line_grapheme_count(self.cursor.line);
-                            if self.cursor.col < max_col {
-                                self.cursor.col += 1;
+                        let (sl, el) = (start_line.min(end_line), start_line.max(end_line));
+                        let start_char = self.buffer.char_idx_at(sl, 0);
+                        let end_char = if el + 1 < line_count {
+                            self.buffer.char_idx_at(el + 1, 0)
+                        } else {
+                            self.buffer.len_chars()
+                        };
+                        Some(SelectionRange {
+                            start_char,
+                            end_char,
+                            linewise: true,
+                            start_line: sl,
+                            end_line: el,
+                        })
+                    }
+                    Direction::Left | Direction::Right => {
+                        let start_col = self.cursor.col;
+                        let end_col = match dir {
+                            Direction::Left => start_col.saturating_sub(count),
+                            Direction::Right => {
+                                let max_col = self.buffer.line_grapheme_count(start_line);
+                                start_col.saturating_add(count).min(max_col)
                             }
+                            _ => unreachable!(),
+                        };
+                        let start_char = self.buffer.char_idx_at(start_line, start_col);
+                        let end_char = self.buffer.char_idx_at(start_line, end_col);
+                        let (sc, ec) = if start_char < end_char {
+                            (start_char, end_char)
+                        } else {
+                            (end_char, start_char)
+                        };
+                        if sc >= ec {
+                            return None;
                         }
+                        Some(SelectionRange {
+                            start_char: sc,
+                            end_char: ec,
+                            linewise: false,
+                            start_line,
+                            end_line: start_line,
+                        })
                     }
                 }
-
-                let end_line = self.cursor.line;
-                let end_col = self.cursor.col;
-                let end_char = self.buffer.char_idx_at(end_line, end_col);
-
-                self.cursor = orig_cursor;
-
-                let (sc, ec) = if start_char < end_char {
-                    (start_char, end_char)
-                } else {
-                    (end_char, start_char)
-                };
-                let (sl, el) = if start_line < end_line {
-                    (start_line, end_line)
-                } else {
-                    (end_line, start_line)
-                };
-
-                Some(SelectionRange {
-                    start_char: sc,
-                    end_char: ec,
-                    linewise: matches!(dir, Direction::Up | Direction::Down),
-                    start_line: sl,
-                    end_line: el,
-                })
             }
             OperatorTarget::Motion(motion) => {
                 let start_line = self.cursor.line;
@@ -6711,6 +7022,7 @@ mod tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abcd");
         assert_eq!(app.cursor.col, 2);
@@ -6721,6 +7033,7 @@ mod tests {
             before: true,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "bccd");
 
@@ -6729,6 +7042,7 @@ mod tests {
             before: true,
             count: 2,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app2.buffer.slice_chars(0, app2.buffer.len_chars()),
@@ -6751,6 +7065,7 @@ mod tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -6766,6 +7081,7 @@ mod tests {
             before: true,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -7789,6 +8105,7 @@ mod tests {
             register: Some('a'),
             before: false,
             count: 1,
+            move_cursor_after: false,
         });
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -7811,6 +8128,7 @@ mod tests {
             register: Some('+'),
             before: false,
             count: 1,
+            move_cursor_after: false,
         });
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -8188,6 +8506,7 @@ mod task4_tests {
             before: false,
             count: 1,
             register: Some('a'),
+            move_cursor_after: false,
         });
         app.dispatch(Command::RepeatLastEdit { count: Some(1) });
         assert_eq!(app.buffer.line_str(0), "foofoo");
@@ -8333,6 +8652,57 @@ impl AppState {
         }
 
         segments
+    }
+
+    pub fn active_matching_brackets(&self) -> Option<((usize, usize), (usize, usize))> {
+        use unicode_segmentation::UnicodeSegmentation;
+        const MAX_LINE_SPAN: usize = 2000;
+
+        match self.mode {
+            Mode::Normal => {
+                let pos = (self.cursor.line, self.cursor.col);
+                crate::motion::find_matching_bracket_bounded(
+                    &self.buffer,
+                    pos.0,
+                    pos.1,
+                    MAX_LINE_SPAN,
+                )
+                .map(|partner| (pos, partner))
+            }
+            Mode::Insert => {
+                let line = self.cursor.line;
+                let col = self.cursor.col;
+                let is_bracket_at_cursor = line < self.buffer.line_count()
+                    && self
+                        .buffer
+                        .line_str(line)
+                        .graphemes(true)
+                        .nth(col)
+                        .is_some_and(|g| matches!(g, "(" | ")" | "[" | "]" | "{" | "}"));
+                if is_bracket_at_cursor {
+                    let pos = (line, col);
+                    crate::motion::find_matching_bracket_bounded(
+                        &self.buffer,
+                        pos.0,
+                        pos.1,
+                        MAX_LINE_SPAN,
+                    )
+                    .map(|partner| (pos, partner))
+                } else if col > 0 {
+                    let pos = (line, col - 1);
+                    crate::motion::find_matching_bracket_bounded(
+                        &self.buffer,
+                        pos.0,
+                        pos.1,
+                        MAX_LINE_SPAN,
+                    )
+                    .map(|partner| (pos, partner))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -8883,6 +9253,7 @@ mod task3_more_tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         // base_col = 2
         assert_eq!(
@@ -9339,6 +9710,7 @@ mod task4_prompt_tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
 
         let content = app.buffer.slice_chars(0, app.buffer.len_chars());
@@ -9355,7 +9727,7 @@ mod task4_prompt_tests {
         app2.registers.write_blockwise(None, "abc\n");
         app2.cursor.line = 2; // empty line
         app2.cursor.col = 0;
-        app2.apply_paste(false, 1, None);
+        app2.apply_paste(false, 1, None, false);
 
         let content2 = app2.buffer.slice_chars(0, app2.buffer.len_chars());
         let lines: Vec<&str> = content2.split('\n').collect();
@@ -10285,6 +10657,7 @@ hi
                 has_ever_edited: false,
                 last_cursor: (0, 0),
                 syntax: None,
+                language_override: None,
             },
         );
         app.other_panes.insert(
@@ -10326,6 +10699,7 @@ hi
                 has_ever_edited: false,
                 last_cursor: (0, 0),
                 syntax: None,
+                language_override: None,
             },
         );
         app.other_panes.insert(
@@ -10809,6 +11183,206 @@ mod task2_git_tests {
         assert!(app.git.prompt.is_none());
         assert_eq!(app.git.review.open_count_total(), 0);
     }
+
+    #[test]
+    fn test_git_enter_on_comment_edits_and_commits_view_tab() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vix_app_git_commits_comment_{}_{}",
+            std::process::id(),
+            timestamp
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        let file_a = temp_dir.join("alpha.txt");
+        std::fs::write(&file_a, "alpha_v1\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "alpha.txt"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "commit one"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        let file_b = temp_dir.join("beta.txt");
+        std::fs::write(&file_b, "beta_v1\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "beta.txt"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "commit two"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        // Create a working tree change
+        std::fs::write(&file_b, "beta_v1\nbeta_v2\n").unwrap();
+
+        let mut app = AppState::new(Buffer::from_file(&file_b).unwrap(), &Config::default());
+        app.dispatch(Command::ToggleGit);
+        assert!(app.git.active);
+        assert_eq!(app.mode, Mode::GitDiff);
+
+        // Add a comment on a diff line
+        let line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::AddComment { .. })
+        ));
+        for ch in "Initial note".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(ch)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+
+        // Cursor is now on the Comment row — pressing Enter MUST edit it, NOT close Git Mode!
+        assert!(matches!(
+            app.git.diff_rows[app.git.diff_cursor].kind,
+            crate::git::DiffDisplayRowKind::Comment { .. }
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(
+            app.git.active,
+            "Enter on comment row must not close Git mode"
+        );
+        assert_eq!(app.mode, Mode::GitDiff);
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::EditComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('!')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(app.git.review.comments[0].body, "Initial note!");
+
+        // Tab toggles WorkingTree -> Commits
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Tab));
+        assert_eq!(app.git.view_mode, crate::git::GitViewMode::Commits);
+        assert_eq!(app.git.commits.len(), 2);
+        assert_eq!(app.git.diff_files[0].path, "beta.txt");
+
+        // Stage / unstage / discard on non-comment row in Commits view shows read-only notice
+        let commit_line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = commit_line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('s')));
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some(crate::git::READ_ONLY_COMMIT_MSG)
+        );
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some(crate::git::READ_ONLY_COMMIT_MSG)
+        );
+
+        // Ctrl+h focuses GitSidebar, j selects older commit, Enter loads it and focuses GitDiff
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('h'),
+            crate::key::Modifiers::CTRL,
+        ));
+        assert_eq!(app.mode, Mode::GitSidebar);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('j')));
+        assert_eq!(app.git.commit_selected, 1);
+        assert_eq!(app.git.diff_files[0].path, "alpha.txt");
+
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert_eq!(app.mode, Mode::GitDiff);
+        assert!(app.git.active);
+        assert_eq!(app.git.diff_files[0].path, "alpha.txt");
+
+        // Add, edit (via Enter), and delete (via x+y) a review comment in Commits view
+        let alpha_line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = alpha_line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        for ch in "Review on commit one".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(ch)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(matches!(
+            app.git.diff_rows[app.git.diff_cursor].kind,
+            crate::git::DiffDisplayRowKind::Comment { .. }
+        ));
+        // Edit via Enter
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::EditComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Esc));
+        // Delete via x + y on comment row works even in Commits view
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::DeleteComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('y')));
+        assert_eq!(app.git.review.comments.len(), 1);
+
+        // Tab back to WorkingTree
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Tab));
+        assert_eq!(app.git.view_mode, crate::git::GitViewMode::WorkingTree);
+
+        // Enter on non-comment diff line still jumps to source and closes Git mode
+        let wt_line = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = wt_line;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(!app.git.active);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 #[cfg(test)]
@@ -11114,5 +11688,423 @@ mod theme_picker_and_write_tests {
         };
         app_on.apply_config(&cfg_off);
         assert!(!app_on.tabline);
+    }
+
+    #[test]
+    fn operator_direction_unit_bounds_and_noops() {
+        // dj on last line and dk on line 0 are clean no-ops
+        let mut app = AppState::new(Buffer::from_text("l0\nl1\n", None), &Config::default());
+        app.cursor.line = 0;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Up),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+        app.cursor.line = 1;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Down),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+
+        // dh at col 0 and dl on empty line are clean no-ops
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Left),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+        let mut empty_app = AppState::new(Buffer::from_text("\n", None), &Config::default());
+        assert!(
+            empty_app
+                .resolve_operator_range(
+                    OperatorTarget::Direction(Direction::Right),
+                    Operator::Delete,
+                    1
+                )
+                .is_none()
+        );
+
+        // dl at col 0 of "abc" deletes 'a'
+        let mut app_abc = AppState::new(Buffer::from_text("abc\n", None), &Config::default());
+        app_abc.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Direction(Direction::Right),
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app_abc.buffer.rope().to_string(), "bc\n");
+        assert_eq!(app_abc.registers.unnamed().unwrap().text, "a");
+        assert!(!app_abc.registers.unnamed().unwrap().linewise);
+    }
+
+    #[test]
+    fn smart_backspace_block_insert_and_undo() {
+        // Visual block insert with 4 spaces + smart backspace pops all 4 spaces from block_insert
+        let mut app = AppState::new(
+            Buffer::from_text("foo\nbar\nbaz\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+        for _ in 0..4 {
+            app.dispatch(Command::InsertChar(' '));
+        }
+        assert_eq!(app.buffer.line_str(0), "    foo");
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::Backspace);
+        assert_eq!(app.buffer.line_str(0), "foo");
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::InsertChar('!'));
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(app.buffer.rope().to_string(), "!foo\n!bar\n!baz\n");
+
+        // Block insert where smart backspace deletes more spaces than typed cancels block_insert cleanly
+        let mut app2 = AppState::new(
+            Buffer::from_text("    foo\n    bar\n", None),
+            &Config::default(),
+        );
+        app2.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 4,
+        });
+        app2.dispatch(Command::EnterVisual(VisualKind::Block));
+        app2.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+        app2.dispatch(Command::VisualBlockInsert { append: false });
+        app2.dispatch(Command::Backspace);
+        assert!(app2.block_insert.is_none());
+        assert_eq!(app2.buffer.line_str(0), "foo");
+        app2.dispatch(Command::ExitInsertMode);
+        assert_eq!(app2.buffer.rope().to_string(), "foo\n    bar\n");
+        app2.dispatch(Command::Undo);
+        assert_eq!(app2.buffer.rope().to_string(), "    foo\n    bar\n");
+    }
+
+    #[test]
+    fn set_language_override_per_buffer_picker_and_vixrc() {
+        use crate::picker::PickerKind;
+        use crate::syntax::{ALL_LANGUAGE_NAMES, LanguageId};
+
+        // 1. .vixrc auto-detects TOML
+        let buf_vixrc = Buffer::from_text(
+            "theme = \"tokyo-night\"\nrelative_number = true\n",
+            Some(PathBuf::from("/tmp/.vixrc")),
+        );
+        let buf_txt = Buffer::from_text("key = \"value\"\n", Some(PathBuf::from("notes.txt")));
+        let buf_rs = Buffer::from_text("fn main() {}\n", Some(PathBuf::from("main.rs")));
+        let mut app = AppState::from_buffers(vec![buf_vixrc, buf_txt, buf_rs], &Config::default());
+        app.ensure_syntax_ready();
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+        #[cfg(feature = "syntax")]
+        {
+            let segs = app.render_styled_line(0, 0, 40);
+            assert!(
+                segs.iter()
+                    .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::Property))
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String))
+            );
+        }
+
+        // 2. Switch to notes.txt (auto = None), set :lang toml
+        app.dispatch(Command::SelectBufferByIndex(2));
+        app.ensure_syntax_ready();
+        assert!(app.syntax.is_none());
+
+        app.dispatch(Command::ExecuteExCommand("lang toml".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Toml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: toml"))
+        );
+
+        // 3. Switch to main.rs (auto = Rust), override with :ft none -> stays None across ensure_syntax_ready
+        app.dispatch(Command::SelectBufferByIndex(3));
+        app.ensure_syntax_ready();
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Rust)
+        );
+
+        app.dispatch(Command::ExecuteExCommand("ft none".to_string()));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: none"))
+        );
+        app.ensure_syntax_ready();
+        assert!(app.syntax.is_none());
+
+        // 4. Switch back to notes.txt -> per-buffer override (Toml) is preserved!
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Toml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+
+        // 5. Switch back to main.rs -> per-buffer override (Some(None)) is preserved!
+        app.dispatch(Command::SelectBufferByIndex(3));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+
+        // :lang auto restores auto-detection (Rust for main.rs)
+        app.dispatch(Command::ExecuteExCommand("lang auto".to_string()));
+        assert_eq!(app.language_override, None);
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Rust)
+        );
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: auto"))
+        );
+
+        // :filetype off / plain aliases work
+        app.dispatch(Command::ExecuteExCommand("filetype off".to_string()));
+        assert_eq!(app.language_override, Some(None));
+        app.dispatch(Command::ExecuteExCommand("lang plain".to_string()));
+        assert_eq!(app.language_override, Some(None));
+
+        // Alias lookup (:ft py -> python)
+        app.dispatch(Command::ExecuteExCommand("ft py".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Python)));
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: python"))
+        );
+
+        // Unknown language shows descriptive error without altering current override
+        app.dispatch(Command::ExecuteExCommand("lang bogus".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Python)));
+        let err = app.message.as_ref().unwrap();
+        assert_eq!(err.kind, MessageKind::Error);
+        assert!(err.text.contains("Unknown language 'bogus'"));
+        assert!(err.text.contains("rust"));
+        assert!(err.text.contains("none, auto"));
+
+        // 6. :lang with no arg opens PickerKind::Languages with auto, none, all languages & "*" badge
+        app.dispatch(Command::ExecuteExCommand("lang".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker().expect("language picker should be open");
+        assert_eq!(picker.kind(), PickerKind::Languages);
+        assert_eq!(picker.total_count(), ALL_LANGUAGE_NAMES.len() + 2);
+        let selected = picker.selected_item().unwrap();
+        assert_eq!(selected.label, "python");
+        assert_eq!(selected.badge, "*");
+
+        // Filter to "yaml" and select via PickerSelect
+        for ch in "yaml".chars() {
+            app.dispatch(Command::PickerPushChar(ch));
+        }
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.language_override, Some(Some(LanguageId::Yaml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Yaml)
+        );
+
+        // 7. PickerPersist on PickerKind::Languages safely applies selection (no split, no error)
+        let panes_before = app.pane_count();
+        app.dispatch(Command::SetLanguage(None));
+        for ch in "go".chars() {
+            app.dispatch(Command::PickerPushChar(ch));
+        }
+        app.dispatch(Command::PickerPersist);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), panes_before);
+        assert_eq!(app.language_override, Some(Some(LanguageId::Go)));
+    }
+
+    #[test]
+    fn ensure_syntax_ready_respects_language_override_in_secondary_pane() {
+        use crate::syntax::LanguageId;
+
+        let buf_a = Buffer::from_text("fn main() {}\n", Some(PathBuf::from("a.rs")));
+        let buf_b = Buffer::from_text("x = 1\n", Some(PathBuf::from("b.txt")));
+        let mut app = AppState::from_buffers(vec![buf_a, buf_b], &Config::default());
+
+        // Override a.rs to none
+        app.dispatch(Command::SetLanguage(Some("none".to_string())));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+
+        // Split pane and switch the new active pane to b.txt (leaving a.rs visible in other_panes/other_docs)
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        app.dispatch(Command::SelectBufferByIndex(2));
+        app.dispatch(Command::SetLanguage(Some("toml".to_string())));
+        assert_eq!(app.active_doc, DocId(2));
+
+        // Clear cached syntax on secondary doc to verify ensure_syntax_ready respects its override
+        app.other_docs.get_mut(&DocId(1)).unwrap().syntax = None;
+        app.ensure_syntax_ready();
+
+        // DocId(1) has language_override = Some(None), so ensure_syntax_ready must NOT re-enable Rust
+        assert!(app.syntax_for_doc(DocId(1)).is_none());
+        // Active DocId(2) has language_override = Some(Some(Toml))
+        assert_eq!(
+            app.syntax_for_doc(DocId(2)).map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+
+        // Now focus back to pane 1 -> active_doc is DocId(1) with override Some(None), and DocId(2) keeps Toml
+        app.dispatch(Command::FocusNextPane);
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.language_override, Some(None));
+        app.other_docs.get_mut(&DocId(2)).unwrap().syntax = None;
+        app.ensure_syntax_ready();
+        assert!(app.syntax_for_doc(DocId(1)).is_none());
+        assert_eq!(
+            app.syntax_for_doc(DocId(2)).map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+    }
+
+    #[test]
+    fn select_buffer_by_index_uses_summary_order_and_handles_oob() {
+        let b1 = Buffer::from_text("one\n", Some(PathBuf::from("one.rs")));
+        let b2 = Buffer::from_text("two\n", Some(PathBuf::from("two.rs")));
+        let b3 = Buffer::from_text("three\n", Some(PathBuf::from("three.rs")));
+        let mut app = AppState::from_buffers(vec![b1, b2, b3], &Config::default());
+
+        assert_eq!(app.active_doc, DocId(1));
+        app.dispatch(Command::SelectBufferByIndex(3));
+        assert_eq!(app.active_doc, DocId(3));
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, DocId(2));
+
+        // Delete middle buffer (DocId(2)); remaining summaries are [DocId(1), DocId(3)]
+        app.dispatch(Command::DeleteBuffer { force: true });
+        let summaries = app.buffer_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, DocId(1));
+        assert_eq!(summaries[1].id, DocId(3));
+
+        // Index 2 now selects DocId(3), not missing DocId(2)
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, DocId(3));
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, DocId(1));
+
+        // Out-of-range indices (0 and > len) do not panic and show clean error
+        app.dispatch(Command::SelectBufferByIndex(0));
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+
+        app.message = None;
+        app.dispatch(Command::SelectBufferByIndex(9));
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+    }
+
+    #[test]
+    fn active_matching_brackets_normal_insert_and_other_modes() {
+        let mut app = AppState::new(
+            Buffer::from_text("fn foo(x: [u8; 1]) {\n  bar()\n}", None),
+            &Config::default(),
+        );
+
+        // Normal mode on non-bracket -> None
+        app.mode = Mode::Normal;
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), None);
+
+        // Normal mode on '(' at (0, 6) -> matches ')' at (0, 17)
+        app.cursor.col = 6;
+        assert_eq!(app.active_matching_brackets(), Some(((0, 6), (0, 17))));
+
+        // Normal mode on '}' at (2, 0) -> matches '{' at (0, 19)
+        app.cursor.line = 2;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), Some(((2, 0), (0, 19))));
+
+        // Insert mode directly on '(' at (1, 5)
+        app.mode = Mode::Insert;
+        app.cursor.line = 1;
+        app.cursor.col = 5;
+        assert_eq!(app.active_matching_brackets(), Some(((1, 5), (1, 6))));
+
+        // Insert mode immediately after ')' at (1, 7) (EOL after typing ')') -> checks col - 1
+        app.cursor.line = 1;
+        app.cursor.col = 7;
+        assert_eq!(app.active_matching_brackets(), Some(((1, 6), (1, 5))));
+
+        // Insert mode on non-bracket 'x' at (0, 7), with '(' at col - 1 = 6 -> checks col - 1
+        app.cursor.line = 0;
+        app.cursor.col = 7;
+        assert_eq!(app.active_matching_brackets(), Some(((0, 6), (0, 17))));
+
+        // Insert mode at col 0 on non-bracket -> None (no underflow)
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert_eq!(app.active_matching_brackets(), None);
+
+        // Insert mode on an unmatched bracket does not fall back to col - 1
+        let mut app_unmatched = AppState::new(Buffer::from_text("()(", None), &Config::default());
+        app_unmatched.mode = Mode::Insert;
+        app_unmatched.cursor.line = 0;
+        app_unmatched.cursor.col = 2; // on unmatched '('
+        assert_eq!(app_unmatched.active_matching_brackets(), None);
+
+        // Inactive in Visual, VisualLine, Command, Search modes
+        app.cursor.line = 0;
+        app.cursor.col = 6;
+        for mode in [
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::Command,
+            Mode::Search,
+            Mode::Picker,
+            Mode::Explorer,
+        ] {
+            app.mode = mode;
+            assert_eq!(
+                app.active_matching_brackets(),
+                None,
+                "expected None in mode {mode:?}"
+            );
+        }
     }
 }

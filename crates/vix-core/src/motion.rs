@@ -306,6 +306,97 @@ pub fn find_matching_bracket(buffer: &Buffer, line: usize, col: usize) -> Option
     None
 }
 
+pub fn find_matching_bracket_bounded(
+    buffer: &Buffer,
+    line: usize,
+    col: usize,
+    max_line_span: usize,
+) -> Option<(usize, usize)> {
+    let line_count = buffer.line_count();
+    if line_count == 0 || line >= line_count {
+        return None;
+    }
+
+    let start_line_str = buffer.line_str(line);
+    let start_graphemes: Vec<&str> = start_line_str.graphemes(true).collect();
+    let &ch = start_graphemes.get(col)?;
+
+    let (start_g, target_g, start_ch, target_ch, forward) = match ch {
+        "(" => ("(", ")", '(', ')', true),
+        ")" => (")", "(", ')', '(', false),
+        "[" => ("[", "]", '[', ']', true),
+        "]" => ("]", "[", ']', '[', false),
+        "{" => ("{", "}", '{', '}', true),
+        "}" => ("}", "{", '}', '{', false),
+        _ => return None,
+    };
+
+    let min_line = line.saturating_sub(max_line_span);
+    let max_line = line.saturating_add(max_line_span).min(line_count - 1);
+    let mut depth = 1usize;
+
+    if forward {
+        for (c, &g) in start_graphemes.iter().enumerate().skip(col + 1) {
+            if g == start_g {
+                depth += 1;
+            } else if g == target_g {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((line, c));
+                }
+            }
+        }
+        for l in (line + 1)..=max_line {
+            let s = buffer.line_str(l);
+            if !s.contains(start_ch) && !s.contains(target_ch) {
+                continue;
+            }
+            for (c, g) in s.graphemes(true).enumerate() {
+                if g == start_g {
+                    depth += 1;
+                } else if g == target_g {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((l, c));
+                    }
+                }
+            }
+        }
+    } else {
+        for c in (0..col).rev() {
+            let g = start_graphemes[c];
+            if g == start_g {
+                depth += 1;
+            } else if g == target_g {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((line, c));
+                }
+            }
+        }
+        for l in (min_line..line).rev() {
+            let s = buffer.line_str(l);
+            if !s.contains(start_ch) && !s.contains(target_ch) {
+                continue;
+            }
+            let gs: Vec<&str> = s.graphemes(true).collect();
+            for c in (0..gs.len()).rev() {
+                let g = gs[c];
+                if g == start_g {
+                    depth += 1;
+                } else if g == target_g {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((l, c));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[allow(clippy::needless_range_loop)]
 pub fn find_char_on_line(
     buffer: &Buffer,
@@ -993,5 +1084,98 @@ line 8";
         assert_eq!(word_under_cursor(&buf, 0, 17), None); // at ';'
         assert_eq!(word_under_cursor(&buf, 2, 0), None); // blank line
         assert_eq!(word_under_cursor(&buf, 99, 0), None); // out of bounds line
+    }
+
+    #[test]
+    fn find_matching_bracket_bounded_nested_multiline_unmatched_and_span() {
+        let buf = make_buffer(
+            "fn f(a: [u8; 2]) {\n  let x = (1 + (2 * 3));\n  if a[0] == 1 { return; }\n}",
+        );
+
+        // Does NOT scan forward when cursor is not on a bracket
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 0, 100), None);
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 1, 100), None);
+
+        // Same-line parens and brackets
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 0, 4, 100),
+            Some((0, 15))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 0, 15, 100),
+            Some((0, 4))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 0, 8, 100),
+            Some((0, 14))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 0, 14, 100),
+            Some((0, 8))
+        );
+
+        // Nested parens on line 1: "  let x = (1 + (2 * 3));"
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 1, 10, 100),
+            Some((1, 22))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 1, 22, 100),
+            Some((1, 10))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 1, 15, 100),
+            Some((1, 21))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 1, 21, 100),
+            Some((1, 15))
+        );
+
+        // Multi-line nested braces: line 0 col 17 '{' matches line 3 col 0 '}' skipping line 2 '{' '}'
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 0, 17, 100),
+            Some((3, 0))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&buf, 3, 0, 100),
+            Some((0, 17))
+        );
+
+        // Exact max_line_span boundary (distance is 3 lines)
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 17, 3), Some((3, 0)));
+        assert_eq!(find_matching_bracket_bounded(&buf, 3, 0, 3), Some((0, 17)));
+        // Beyond max_line_span (distance 3 > 2) returns None in both directions
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 17, 2), None);
+        assert_eq!(find_matching_bracket_bounded(&buf, 3, 0, 2), None);
+
+        // max_line_span = 0 still matches on same line, not across lines
+        assert_eq!(find_matching_bracket_bounded(&buf, 1, 10, 0), Some((1, 22)));
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 17, 0), None);
+
+        // Unmatched brackets return None
+        let unmatched = make_buffer("((a)\n]foo{");
+        assert_eq!(find_matching_bracket_bounded(&unmatched, 0, 0, 100), None);
+        assert_eq!(
+            find_matching_bracket_bounded(&unmatched, 0, 1, 100),
+            Some((0, 3))
+        );
+        assert_eq!(find_matching_bracket_bounded(&unmatched, 1, 0, 100), None);
+        assert_eq!(find_matching_bracket_bounded(&unmatched, 1, 4, 100), None);
+
+        // Out-of-bounds line / col
+        assert_eq!(find_matching_bracket_bounded(&buf, 99, 0, 100), None);
+        assert_eq!(find_matching_bracket_bounded(&buf, 0, 99, 100), None);
+
+        // Multi-codepoint grapheme cluster before brackets uses grapheme column indices
+        let unicode_buf = make_buffer("e\u{0301}(x)");
+        assert_eq!(
+            find_matching_bracket_bounded(&unicode_buf, 0, 1, 100),
+            Some((0, 3))
+        );
+        assert_eq!(
+            find_matching_bracket_bounded(&unicode_buf, 0, 3, 100),
+            Some((0, 1))
+        );
     }
 }

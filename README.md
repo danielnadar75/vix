@@ -141,7 +141,7 @@ The workspace is organized into three decoupled crates:
 | **File Jumps** | `gg` / `G` |
 | **Scroll** | `Ctrl+d` / `Ctrl+u` / `Ctrl+f` / `Ctrl+b` |
 | **Search/Find** | `f` / `F` / `t` / `T` + `;` / `,` |
-| **Brackets** | `%` |
+| **Brackets** | `%` (plus automatic matching-bracket highlight for `()`, `[]`, `{}` in Normal & Insert modes) |
 | **Lists & Marks** | `Ctrl+o` / `Ctrl+i` (jump list), `m<a-z>` / `'<a-z>` / `` `<a-z> `` (marks) |
 
 ### Syntax Highlighting
@@ -153,12 +153,12 @@ Tree-sitter based syntax highlighting is supported for 11 built-in languages:
 - JSON
 - Markdown
 - YAML
-- TOML
+- TOML (including `~/.vixrc` & `vixrc.example`)
 - Bash / Shell (`.sh`, `.bash`, `.zsh`, `.ksh`, shell dotfiles, and `#!/...` shebang detection)
 - C (`.c`, `.h`)
 - Python (`.py`, `.pyi`, `.pyw`, and `#!/...python*` shebang detection)
 
-Toggle at runtime with `:syntax toggle` or `:set syntax`.
+Toggle at runtime with `:syntax toggle` or `:set syntax`. Override a buffer's language with `:lang <name>` (aliases `:ft` / `:filetype`, with `none`, `auto`, and `Tab` completion), or run `:lang` / `:ft` with no arguments to open the interactive language picker. Matching brackets (`()`, `[]`, `{}`) are also automatically highlighted in Normal and Insert modes.
 
 ### Text Objects
 | Object | Keys |
@@ -173,8 +173,8 @@ Toggle at runtime with `:syntax toggle` or `:set syntax`.
 Format: `[count][register][operator][motion|text-object]`
 | Operator | Action |
 |---|---|
-| `d` | Delete / Cut |
-| `c` | Change |
+| `d` | Delete / Cut (including directional `dj`, `dk`, `dh`, `dl`) |
+| `c` | Change (including directional `cj`, `ck`) |
 | `y` | Yank / Copy |
 | `>` / `<` | Indent / Dedent |
 | `>>` / `<<` | Line Indent / Dedent |
@@ -183,11 +183,11 @@ Format: `[count][register][operator][motion|text-object]`
 ### Insert & Quick Edits
 | Key | Action |
 |---|---|
-| `i` / `a` / `I` / `A` / `o` / `O` | Insert modes (with auto-indent on `Enter` / `o` / `O`) |
+| `i` / `a` / `I` / `A` / `o` / `O` | Insert modes (with auto-indent on `Enter` / `o` / `O` and smart 4-space soft-tab `Backspace`) |
 | `x` | Delete char under cursor |
 | `dd` / `D` / `C` / `Y` / `s` / `S` | Line-based or rest-of-line quick edits |
 | `~` / `r<char>` / `J` | Toggle case / Replace char / Join lines |
-| `p` / `P` | Paste (charwise, linewise, or blockwise) |
+| `p` / `P` / `gp` / `gP` | Paste (charwise, linewise, or blockwise; `gp`/`gP` leaves cursor after pasted text) |
 | `Ctrl+a` / `Ctrl+x` | Increment / Decrement numbers |
 | `u` / `Ctrl+r` | Undo / Redo |
 
@@ -235,10 +235,11 @@ Format: `[count][register][operator][motion|text-object]`
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
 | `:syntax on|off|toggle` | Enable, disable, or toggle syntax highlighting |
 | `:set syntax|nosyntax` | Alias for `:syntax on|off` |
+| `:lang [name]` | Open interactive language picker (no args) or override current buffer language (`:ft`, `:filetype` aliases; supports `none`, `auto`, and `Tab` completion) |
 | `:help [topic]` | Open built-in help buffer (`:h [topic]` also works). Includes Tab topic completion! |
 | **Prompt Editing** | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` |
 | **History** | `Up` / `Down` (separate histories for search and command) |
-| **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), and theme names (`:theme` / `:colorscheme` / `:colo`) |
+| **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), theme names (`:theme` / `:colorscheme` / `:colo`), and language names (`:lang` / `:ft` / `:filetype`) |
 
 ### Workspace, Multi-Buffer & Split Panes
 | Command/Key | Action |
@@ -246,6 +247,8 @@ Format: `[count][register][operator][motion|text-object]`
 | `vix file1 file2` | CLI multi-file load |
 | `:e <file>` / `:e!` | Edit / Reload |
 | `:b <n>` / `:bn` / `:bp` | Switch buffers |
+| `<leader>h` / `<leader>l` / `gT` / `gt` | Previous / next buffer (tabline navigation) |
+| `<leader>1`–`<leader>9` | Jump directly to buffer 1–9 in tabline order |
 | `:bd` / `:bd!` | Delete buffer |
 | `:ls` | List active buffers |
 | `:w` / `:wa` | Write / Write All |
@@ -261,7 +264,8 @@ Format: `[count][register][operator][motion|text-object]`
 | `<leader>ff` | Fuzzy find files in project |
 | `<leader>fb` | Fuzzy find active buffers |
 | `:theme` / `:colo` | Interactive theme picker with live preview |
-| `Enter` | Open in current pane (Files/Buffers) or apply theme (Themes) |
+| `:lang` / `:ft` | Interactive syntax language picker for the current buffer |
+| `Enter` | Open in current pane (Files/Buffers), apply theme (Themes), or apply language override (Languages) |
 | `Ctrl+v` | Open in vertical split (Files/Buffers) |
 | `Ctrl+s` | Open in horizontal split (Files/Buffers); save chosen theme to `~/.vixrc` (`:theme`/`:colo` picker) |
 | `Ctrl+x` | Open in horizontal split (Files/Buffers) |
@@ -272,12 +276,14 @@ Format: `[count][register][operator][motion|text-object]`
 ### Git Paired Workbench & Inline Diff Review
 
 Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review:
-- **Git Sidebar (`<leader>g` or `:Git`)**: Browse modified files and hunks.
-- **Continuous Diff**: Press `Enter` on any file in the sidebar to open a continuous diff view, showing all hunks as an editable stream. Use standard Vim motions to navigate and edit.
-- **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view.
+- **Git Sidebar (`<leader>g` or `:Git`)**: Browse modified files and hunks, or press `Tab` to toggle between **Changes** (working tree) and **Commits** (commit-by-commit review).
+- **Continuous Diff**: Press `Enter` on any file or commit in the sidebar to open a continuous diff view showing all hunks. Use standard Vim motions to navigate and review.
+- **Commits View (`Tab`)**: Switch between `Changes` and `Commits` from either the sidebar or the diff pane to inspect commit history with full inline review comment support.
+- **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view (Changes view).
 - **Commit Popup**: Press `c` to open a quick commit message popup.
-- **Inline Diff Review Bubbles (`.git/vix-review.json`)**: In Continuous Diff mode, leave and navigate code review comments directly on diff hunks. Comments are persisted in `.git/vix-review.json` for human–AI paired workflows.
+- **Inline Diff Review Bubbles (`.git/vix-review.json`)**: In Continuous Diff mode (both Changes and Commits views), leave and navigate code review comments directly on diff hunks. Comments are persisted in `.git/vix-review.json` for human–AI paired workflows.
   - `m` / `i`: Add or edit review comment bubble under the cursor
+  - `Enter`: Edit the comment when the cursor is on a comment row (or jump to the source file line on code rows)
   - `]m` / `[m`: Jump to the next / previous review comment bubble
   - `t` / `Space`: Toggle comment resolved / open status
   - `x` / `D`: Delete review comment bubble under the cursor

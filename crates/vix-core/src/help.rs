@@ -40,9 +40,13 @@ Modes & Color Themes:
 *motions*
 Navigation: h/j/k/l, w/b/e/ge, {}/H/M/L/g_, f/F/t/T/;/,, %, Jump List, Marks, :42
 Visual line navigation: gj (down visual row), gk (up visual row)
+Matching brackets: automatic highlighting for (), [], {} pairs in Normal & Insert modes
 
 *editing*
-Insert + Auto-Indent, Operators, Text Objects, Quick Edits (~/r/J/D/C/Y/s/S/Ctrl+a/Ctrl+x/.), Undo/Redo
+Insert + Auto-Indent, Smart 4-space soft-tab Backspace, Operators (including dj/dk/cj/ck/dh/dl),
+Text Objects, Quick Edits (~/r/J/D/C/Y/s/S/p/P/gp/gP/Ctrl+a/Ctrl+x/.), Undo/Redo
+  gp / gP               Paste and leave cursor immediately after pasted text
+  Backspace (Insert)    Smart soft-tab dedent (removes up to 4 spaces to previous tab stop)
 
 *visual*
 Visual (v), V-Line (V), Visual-Block (Ctrl+v I/A/c/d/y/~/r, blockwise p/P), o, gv
@@ -56,6 +60,9 @@ Visual paste: p/P replaces the visual selection
 
 *buffers*
 :e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
+Tabline / Buffer Switching:
+  <leader>h / <leader>l   Previous / next buffer (also gT / gt)
+  <leader>1 .. <leader>9  Jump directly to buffer 1..9 in tabline order
 
 *splits* *windows*
 :sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w ..., <leader>v/s/q
@@ -86,10 +93,11 @@ File Explorer:
 
 *picker*
 Fuzzy Picker:
-  <leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes)
+  <leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes), :lang / :ft (Languages)
   Navigation: Up/Down/Ctrl+p/Ctrl+n, Esc (cancel)
   Files/Buffers: Enter (open), Ctrl+v (vertical split), Ctrl+s / Ctrl+x (horizontal split)
   Themes: Enter (apply), Ctrl+s (save to ~/.vixrc), Esc (revert & close)
+  Languages: Enter (apply language override for current buffer), Esc (cancel)
 
 *options* *wrap* *rnu* *relativenumber* *config* *vixrc*
 Options:
@@ -113,10 +121,11 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer)
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
+  :lang (:ft, :filetype) [name|none|auto]
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
   :set tabline|notabline|tabline! (or tl|notl|tl!)
   :syntax on|off|toggle, :set syntax|nosyntax
-  Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo)
+  Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo), language names (:lang/:ft/:filetype)
 
 *perf* *telemetry*
 :perf (performance stats), --log <path> / VIX_LOG=<path> (Flight Recorder), >2s Hang Watchdog
@@ -124,15 +133,22 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
 *syntax*
 Tree-sitter syntax highlighting is supported for 11 built-in languages:
 Rust, TypeScript (TS/TSX), JavaScript (JS/JSX), Go, JSON, Markdown, YAML,
-TOML, Bash/Shell (including shebangs & shell dotfiles), C, and Python (including shebangs).
+TOML (including ~/.vixrc & vixrc.example), Bash/Shell (including shebangs & shell dotfiles),
+C, and Python (including shebangs).
+
+Matching brackets: (), [], {} pairs are automatically highlighted in Normal & Insert modes.
 
 Commands:
-  :syntax on        Enable syntax highlighting
-  :syntax off       Disable syntax highlighting
-  :syntax toggle    Toggle syntax highlighting
-  :syntax!          Alias for :syntax toggle
-  :set syntax       Alias for :syntax on
-  :set nosyntax     Alias for :syntax off
+  :syntax on            Enable syntax highlighting
+  :syntax off           Disable syntax highlighting
+  :syntax toggle        Toggle syntax highlighting
+  :syntax!              Alias for :syntax toggle
+  :set syntax           Alias for :syntax on
+  :set nosyntax         Alias for :syntax off
+  :lang / :ft           Open interactive language picker for current buffer
+  :lang <name>          Override syntax language (:ft / :filetype aliases, Tab completion)
+  :lang none / :lang auto
+                        Disable syntax or restore automatic detection for current buffer
 
 Configuration (~/.vixrc):
   syntax = true     (default: true)
@@ -150,36 +166,39 @@ Opening Git Mode:
     :Git or :G    Open the Git Sidebar via ex command.
 
 Git Sidebar Keybindings:
-    j / k         Navigate up and down the file/hunk tree.
-    s             Stage the selected file or hunk.
-    u             Unstage the selected file or hunk.
-    S             Stage all changes in the repository.
-    U             Unstage all changes in the repository.
-    x             Discard (revert) the selected file or hunk.
+    Tab           Toggle between Changes (working tree) and Commits view.
+    j / k         Navigate up and down the file/hunk tree or commit list.
+    s             Stage the selected file or hunk (Changes view).
+    u             Unstage the selected file or hunk (Changes view).
+    S             Stage all changes in the repository (Changes view).
+    U             Unstage all changes in the repository (Changes view).
+    x             Discard (revert) the selected file or hunk (Changes view).
     c             Open the Commit popup to write a commit message.
-    Enter         Open the selected file or hunk in Continuous Diff mode.
+    Enter         Open the selected file/hunk or commit diff in Continuous Diff mode.
     Ctrl+l        Focus the editor (Continuous Diff) pane.
-    R             Refresh Git status.
+    R             Refresh Git status and commits.
     q             Close the Git Sidebar and Continuous Diff pane.
 
 Continuous Diff Vim Motions (Editor Pane):
     Normal Vim motions and operators work as usual, but the file is presented
-    as a continuous stream of modified hunks. You can edit the working tree
-    directly.
+    as a continuous stream of modified hunks (working tree) or commit-by-commit
+    diffs (Commits view).
 
+    Tab           Toggle between Changes and Commits view.
     ]h / [h       Jump to the next / previous hunk.
     ]f / [f       Jump to the next / previous file.
-    s             Stage the current hunk.
-    u             Unstage the current hunk.
-    x             Discard (revert) the current hunk.
+    s             Stage the current hunk (Changes view).
+    u             Unstage the current hunk (Changes view).
+    x             Discard (revert) the current hunk (Changes view).
     c             Jump to the Commit popup.
     y             Yank the current hunk's text.
-    Enter         Go to the corresponding line in the real file buffer.
+    Enter         Edit comment when on a comment row; otherwise jump to the real file buffer.
     Ctrl+h        Focus the Git Sidebar pane.
     q             Close the Git Sidebar and Continuous Diff pane.
 
-Inline Review Comments (Continuous Diff):
+Inline Review Comments (Continuous Diff — Changes & Commits views):
     m / i         Add or edit review comment bubble under cursor.
+    Enter         Edit review comment when cursor is on a comment row.
     ]m / [m       Jump to the next / previous review comment.
     t / Space     Toggle comment resolved / open status.
     x / D         Delete review comment under cursor.
@@ -225,7 +244,8 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "tabline" | "tl" | "notabline" | "notl" => "options",
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
-        "diff" | "g" | "review" => "git",
+        "diff" | "g" | "review" | "commits" => "git",
+        "lang" | "ft" | "filetype" => "syntax",
         _ => "",
     };
 
@@ -296,6 +316,10 @@ mod tests {
             "diff",
             "g",
             "review",
+            "commits",
+            "lang",
+            "ft",
+            "filetype",
         ];
         for alias in aliases {
             assert!(

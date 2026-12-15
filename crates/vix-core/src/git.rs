@@ -3,11 +3,39 @@ use crate::prompt::PromptState;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const READ_ONLY_COMMIT_MSG: &str = "Read-only commit view (press Tab for Working Tree)";
+pub const UNTRACKED_PREVIEW_MAX_BYTES: usize = 65_536;
+pub const UNTRACKED_PREVIEW_MAX_LINES: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitSection {
     Staged,
     Unstaged,
     Untracked,
+    Committed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitViewMode {
+    #[default]
+    WorkingTree,
+    Commits,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitEntry {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub author: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrackedPreview {
+    pub is_binary: bool,
+    pub lines: Vec<String>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +184,12 @@ pub struct GitState {
 
     pub review_path: Option<PathBuf>,
     pub review: crate::ReviewStore,
+
+    pub view_mode: GitViewMode,
+    pub commits: Vec<GitCommitEntry>,
+    pub commit_selected: usize,
+    pub commit_scroll: usize,
+    pub loaded_commit_sha: Option<String>,
 }
 
 impl GitState {
@@ -169,6 +203,76 @@ impl GitState {
         self.diff_width = diff_width;
         self.diff_height = diff_height;
     }
+}
+
+pub fn read_untracked_preview(
+    path: &Path,
+    max_bytes: usize,
+    max_lines: usize,
+) -> Option<UntrackedPreview> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    let bytes_read = file
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+
+    let hit_byte_limit = bytes_read > max_bytes;
+    if hit_byte_limit {
+        buf.truncate(max_bytes);
+    }
+
+    if buf.contains(&0u8) {
+        return Some(UntrackedPreview {
+            is_binary: true,
+            lines: Vec::new(),
+            truncated: hit_byte_limit,
+        });
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = Vec::new();
+    let mut hit_line_limit = false;
+    for line in text.lines() {
+        if lines.len() >= max_lines {
+            hit_line_limit = true;
+            break;
+        }
+        lines.push(line.to_string());
+    }
+
+    Some(UntrackedPreview {
+        is_binary: false,
+        lines,
+        truncated: hit_byte_limit || hit_line_limit,
+    })
+}
+
+pub fn parse_commit_log(out: &str) -> Vec<GitCommitEntry> {
+    let mut commits = Vec::new();
+    for line in out.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\x1f');
+        let Some(sha) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let short_sha = parts.next().map(str::trim).unwrap_or("");
+        let subject = parts.next().map(str::trim).unwrap_or("");
+        let author = parts.next().map(str::trim).unwrap_or("");
+        let date = parts.next().map(str::trim).unwrap_or("");
+        commits.push(GitCommitEntry {
+            sha: sha.to_string(),
+            short_sha: short_sha.to_string(),
+            subject: subject.to_string(),
+            author: author.to_string(),
+            date: date.to_string(),
+        });
+    }
+    commits
 }
 
 pub fn parse_porcelain_status(out: &str) -> Vec<GitFileEntry> {
@@ -275,31 +379,35 @@ pub fn parse_unified_diff(out: &str, section: GitSection) -> Vec<GitDiffFile> {
                     f.path = stripped.to_string();
                 }
             } else if let Some(stripped) = line.strip_prefix("@@ ") {
-                flush_hunk(f, &mut current_hunk);
-                let end_idx = stripped.find(" @@").unwrap() + 3;
-                let header = line[..end_idx + 3].to_string();
-                let parts: Vec<&str> = stripped[..end_idx - 3].split(' ').collect();
-                let parse_range = |s: &str| -> (usize, usize) {
-                    let s = &s[1..];
-                    if let Some(comma) = s.find(',') {
-                        (
-                            s[..comma].parse().unwrap_or(1),
-                            s[comma + 1..].parse().unwrap_or(1),
-                        )
-                    } else {
-                        (s.parse().unwrap_or(1), 1)
-                    }
-                };
-                let (old_start, old_count) = parse_range(parts[0]);
-                let (new_start, new_count) = parse_range(parts[1]);
-                current_hunk = Some(GitHunk {
-                    header,
-                    old_start,
-                    old_count,
-                    new_start,
-                    new_count,
-                    lines: Vec::new(),
-                });
+                if let Some(rel_end) = stripped.find(" @@") {
+                    flush_hunk(f, &mut current_hunk);
+                    let end_idx = rel_end + 3;
+                    let header = line[..end_idx + 3].to_string();
+                    let parts: Vec<&str> = stripped[..rel_end].split(' ').collect();
+                    let parse_range = |s: &str| -> (usize, usize) {
+                        let s = s.get(1..).unwrap_or("");
+                        if let Some(comma) = s.find(',') {
+                            (
+                                s[..comma].parse().unwrap_or(1),
+                                s[comma + 1..].parse().unwrap_or(1),
+                            )
+                        } else {
+                            (s.parse().unwrap_or(1), 1)
+                        }
+                    };
+                    let (old_start, old_count) =
+                        parts.first().map(|s| parse_range(s)).unwrap_or((1, 1));
+                    let (new_start, new_count) =
+                        parts.get(1).map(|s| parse_range(s)).unwrap_or((1, 1));
+                    current_hunk = Some(GitHunk {
+                        header,
+                        old_start,
+                        old_count,
+                        new_start,
+                        new_count,
+                        lines: Vec::new(),
+                    });
+                }
             } else if let Some(h) = &mut current_hunk {
                 let kind = if line.starts_with('+') {
                     f.additions += 1;
@@ -388,82 +496,164 @@ pub fn build_hunk_patch(file: &GitDiffFile, hunk: &GitHunk) -> String {
 
 impl GitState {
     pub fn open_from(&mut self, dir: &Path) -> Result<(), String> {
-        if let Ok(review_path) = crate::resolve_review_store_path(dir) {
-            self.review_path = Some(review_path.clone());
-            self.review = crate::ReviewStore::load(&review_path).unwrap_or_default();
-        }
-
-        let root = Command::new("git")
+        let out = Command::new("git")
             .current_dir(dir)
-            .args(["rev-parse", "--show-toplevel"])
+            .args([
+                "rev-parse",
+                "--show-toplevel",
+                "--git-dir",
+                "--abbrev-ref",
+                "HEAD",
+            ])
             .output()
             .map_err(|e| e.to_string())?;
 
-        if !root.status.success() {
-            return Err("Not a git repository".to_string());
-        }
-
-        self.repo_root = Some(PathBuf::from(String::from_utf8_lossy(&root.stdout).trim()));
-
-        let branch_cmd = Command::new("git")
-            .current_dir(dir)
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .output()
-            .map_err(|e| e.to_string())?;
-
-        if branch_cmd.status.success() {
-            self.branch = String::from_utf8_lossy(&branch_cmd.stdout)
-                .trim()
-                .to_string();
+        let (repo_root, git_dir_raw, branch) = if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines().map(str::trim);
+            let root = lines
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or("Not a git repository")?;
+            let git_dir = lines
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or("Not a git repository")?;
+            let branch = lines.next().filter(|s| !s.is_empty()).unwrap_or("HEAD");
+            (
+                PathBuf::from(root),
+                PathBuf::from(git_dir),
+                branch.to_string(),
+            )
         } else {
-            let sym_cmd = Command::new("git")
+            let fallback = Command::new("git")
+                .current_dir(dir)
+                .args(["rev-parse", "--show-toplevel", "--git-dir"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !fallback.status.success() {
+                return Err("Not a git repository".to_string());
+            }
+            let stdout = String::from_utf8_lossy(&fallback.stdout);
+            let mut lines = stdout.lines().map(str::trim);
+            let root = lines
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or("Not a git repository")?;
+            let git_dir = lines
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or("Not a git repository")?;
+
+            let branch = Command::new("git")
                 .current_dir(dir)
                 .args(["symbolic-ref", "--short", "HEAD"])
                 .output()
-                .map_err(|e| e.to_string())?;
-            if sym_cmd.status.success() {
-                self.branch = String::from_utf8_lossy(&sym_cmd.stdout).trim().to_string();
-            } else {
-                self.branch = "HEAD".to_string();
-            }
-        }
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "HEAD".to_string());
 
+            (PathBuf::from(root), PathBuf::from(git_dir), branch)
+        };
+
+        let resolved_git_dir = if git_dir_raw.is_absolute() {
+            git_dir_raw
+        } else {
+            dir.join(git_dir_raw)
+        };
+
+        self.repo_root = Some(repo_root);
+        self.review_path = Some(resolved_git_dir.join("vix-review.json"));
+        self.branch = branch;
+        self.view_mode = GitViewMode::WorkingTree;
+        self.loaded_commit_sha = None;
         self.active = true;
         self.refresh()
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
-        let root = self.repo_root.as_ref().ok_or("No repo root")?.clone();
-        if let Some(ref path) = self.review_path {
-            self.review = crate::ReviewStore::load(path).unwrap_or_default();
-        } else if let Ok(path) = crate::resolve_review_store_path(&root) {
-            self.review_path = Some(path.clone());
-            self.review = crate::ReviewStore::load(&path).unwrap_or_default();
+        if self.view_mode == GitViewMode::Commits {
+            return self.refresh_commits();
         }
 
-        let status = Command::new("git")
-            .current_dir(&root)
-            .args(["status", "--porcelain=v1", "-uall"])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let root = self.repo_root.as_ref().ok_or("No repo root")?.clone();
+        let existing_review_path = self.review_path.clone();
+
+        let (status_res, cached_res, unstaged_res, loaded_review_path, loaded_review) =
+            std::thread::scope(|s| {
+                let root_ref = &root;
+                let t_status = s.spawn(move || {
+                    Command::new("git")
+                        .current_dir(root_ref)
+                        .args(["status", "--porcelain=v1", "-uall"])
+                        .output()
+                        .map_err(|e| e.to_string())
+                });
+                let t_cached = s.spawn(move || {
+                    Command::new("git")
+                        .current_dir(root_ref)
+                        .args(["diff", "--cached", "--no-color", "--no-ext-diff"])
+                        .output()
+                        .map_err(|e| e.to_string())
+                });
+                let t_unstaged = s.spawn(move || {
+                    Command::new("git")
+                        .current_dir(root_ref)
+                        .args(["diff", "--no-color", "--no-ext-diff"])
+                        .output()
+                        .map_err(|e| e.to_string())
+                });
+
+                let (resolved_review_path, review) = if let Some(path) = existing_review_path {
+                    let store = crate::ReviewStore::load(&path).unwrap_or_default();
+                    (Some(path), store)
+                } else if let Ok(path) = crate::resolve_review_store_path(root_ref) {
+                    let store = crate::ReviewStore::load(&path).unwrap_or_default();
+                    (Some(path), store)
+                } else {
+                    (None, crate::ReviewStore::default())
+                };
+
+                let status_res = t_status
+                    .join()
+                    .map_err(|_| "Git status worker thread panicked".to_string())
+                    .and_then(|r| r);
+                let cached_res = t_cached
+                    .join()
+                    .map_err(|_| "Git cached diff worker thread panicked".to_string())
+                    .and_then(|r| r);
+                let unstaged_res = t_unstaged
+                    .join()
+                    .map_err(|_| "Git unstaged diff worker thread panicked".to_string())
+                    .and_then(|r| r);
+
+                (
+                    status_res,
+                    cached_res,
+                    unstaged_res,
+                    resolved_review_path,
+                    review,
+                )
+            });
+
+        if let Some(path) = loaded_review_path {
+            self.review_path = Some(path);
+        }
+        self.review = loaded_review;
+
+        let status = status_res?;
+        let diff_cached = cached_res?;
+        let diff_unstaged = unstaged_res?;
 
         let entries = parse_porcelain_status(&String::from_utf8_lossy(&status.stdout));
 
-        let diff_cached = Command::new("git")
-            .current_dir(&root)
-            .args(["diff", "--cached", "--no-color"])
-            .output()
-            .map_err(|e| e.to_string())?;
         let mut diff_files = parse_unified_diff(
             &String::from_utf8_lossy(&diff_cached.stdout),
             GitSection::Staged,
         );
 
-        let diff_unstaged = Command::new("git")
-            .current_dir(&root)
-            .args(["diff", "--no-color"])
-            .output()
-            .map_err(|e| e.to_string())?;
         diff_files.extend(parse_unified_diff(
             &String::from_utf8_lossy(&diff_unstaged.stdout),
             GitSection::Unstaged,
@@ -488,29 +678,39 @@ impl GitState {
                     is_binary: false,
                 };
 
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let mut lines = Vec::new();
-                    for (i, line) in content.lines().take(500).enumerate() {
-                        lines.push(GitDiffLine {
-                            kind: DiffLineKind::Added,
-                            old_line: None,
-                            new_line: Some(i + 1),
-                            text: format!("+{}", line),
-                        });
-                        file.additions += 1;
+                match read_untracked_preview(
+                    &path,
+                    UNTRACKED_PREVIEW_MAX_BYTES,
+                    UNTRACKED_PREVIEW_MAX_LINES,
+                ) {
+                    Some(preview) if preview.is_binary => {
+                        file.is_binary = true;
                     }
-                    if !lines.is_empty() {
-                        file.hunks.push(GitHunk {
-                            header: format!("@@ -0,0 +1,{} @@", lines.len()),
-                            old_start: 0,
-                            old_count: 0,
-                            new_start: 1,
-                            new_count: lines.len(),
-                            lines,
-                        });
+                    Some(preview) => {
+                        let mut lines = Vec::with_capacity(preview.lines.len());
+                        for (i, line) in preview.lines.into_iter().enumerate() {
+                            lines.push(GitDiffLine {
+                                kind: DiffLineKind::Added,
+                                old_line: None,
+                                new_line: Some(i + 1),
+                                text: format!("+{}", line),
+                            });
+                            file.additions += 1;
+                        }
+                        if !lines.is_empty() {
+                            file.hunks.push(GitHunk {
+                                header: format!("@@ -0,0 +1,{} @@", lines.len()),
+                                old_start: 0,
+                                old_count: 0,
+                                new_start: 1,
+                                new_count: lines.len(),
+                                lines,
+                            });
+                        }
                     }
-                } else {
-                    file.is_binary = true;
+                    None => {
+                        file.is_binary = true;
+                    }
                 }
                 diff_files.push(file);
             }
@@ -523,6 +723,151 @@ impl GitState {
         self.build_sidebar(entries);
         self.build_diff_rows();
 
+        Ok(())
+    }
+
+    pub fn selected_commit(&self) -> Option<&GitCommitEntry> {
+        self.commits.get(self.commit_selected)
+    }
+
+    pub fn toggle_view_mode(&mut self) -> Result<(), String> {
+        match self.view_mode {
+            GitViewMode::WorkingTree => {
+                self.view_mode = GitViewMode::Commits;
+                self.diff_cursor = 0;
+                self.diff_scroll = 0;
+                self.diff_scroll_x = 0;
+                self.refresh_commits()
+            }
+            GitViewMode::Commits => {
+                self.view_mode = GitViewMode::WorkingTree;
+                self.loaded_commit_sha = None;
+                self.diff_cursor = 0;
+                self.diff_scroll = 0;
+                self.diff_scroll_x = 0;
+                self.refresh()
+            }
+        }
+    }
+
+    pub fn refresh_commits(&mut self) -> Result<(), String> {
+        let root = self.repo_root.as_ref().ok_or("No repo root")?.clone();
+        let existing_review_path = self.review_path.clone();
+
+        let (log_res, loaded_review_path, loaded_review) = std::thread::scope(|s| {
+            let root_ref = &root;
+            let t_log = s.spawn(move || {
+                Command::new("git")
+                    .current_dir(root_ref)
+                    .args(["log", "-n", "40", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr"])
+                    .output()
+                    .map_err(|e| e.to_string())
+            });
+
+            let (resolved_review_path, review) = if let Some(path) = existing_review_path {
+                let store = crate::ReviewStore::load(&path).unwrap_or_default();
+                (Some(path), store)
+            } else if let Ok(path) = crate::resolve_review_store_path(root_ref) {
+                let store = crate::ReviewStore::load(&path).unwrap_or_default();
+                (Some(path), store)
+            } else {
+                (None, crate::ReviewStore::default())
+            };
+
+            let log_res = t_log
+                .join()
+                .map_err(|_| "Git log worker thread panicked".to_string())
+                .and_then(|r| r);
+
+            (log_res, resolved_review_path, review)
+        });
+
+        if let Some(path) = loaded_review_path {
+            self.review_path = Some(path);
+        }
+        self.review = loaded_review;
+
+        let log_out = log_res?;
+        if !log_out.status.success() {
+            self.commits.clear();
+            self.commit_selected = 0;
+            self.commit_scroll = 0;
+            self.loaded_commit_sha = None;
+            self.diff_files.clear();
+            self.diff_rows.clear();
+            self.total_additions = 0;
+            self.total_deletions = 0;
+            return Ok(());
+        }
+
+        let prev_sha = self.selected_commit().map(|c| c.sha.clone());
+        self.commits = parse_commit_log(&String::from_utf8_lossy(&log_out.stdout));
+
+        if let Some(sha) = prev_sha
+            && let Some(idx) = self.commits.iter().position(|c| c.sha == sha)
+        {
+            self.commit_selected = idx;
+        } else if self.commit_selected >= self.commits.len() {
+            self.commit_selected = self.commits.len().saturating_sub(1);
+        }
+
+        if let Some(sha) = self.selected_commit().map(|c| c.sha.clone()) {
+            self.load_commit_diff(&sha)?;
+        } else {
+            self.loaded_commit_sha = None;
+            self.diff_files.clear();
+            self.diff_rows.clear();
+            self.total_additions = 0;
+            self.total_deletions = 0;
+        }
+
+        Ok(())
+    }
+
+    pub fn load_selected_commit_diff(&mut self) -> Result<(), String> {
+        let Some(sha) = self.selected_commit().map(|c| c.sha.clone()) else {
+            self.loaded_commit_sha = None;
+            self.diff_files.clear();
+            self.diff_rows.clear();
+            self.total_additions = 0;
+            self.total_deletions = 0;
+            return Ok(());
+        };
+        self.load_commit_diff(&sha)
+    }
+
+    pub fn load_commit_diff(&mut self, sha: &str) -> Result<(), String> {
+        let root = self.repo_root.as_ref().ok_or("No repo root")?.clone();
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args([
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--format=",
+                "-m",
+                "--first-parent",
+                sha,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+
+        let diff_files = parse_unified_diff(
+            &String::from_utf8_lossy(&output.stdout),
+            GitSection::Committed,
+        );
+        self.diff_files = diff_files;
+        self.total_additions = self.diff_files.iter().map(|f| f.additions).sum();
+        self.total_deletions = self.diff_files.iter().map(|f| f.deletions).sum();
+        self.loaded_commit_sha = Some(sha.to_string());
+        self.diff_cursor = 0;
+        self.diff_scroll = 0;
+        self.diff_scroll_x = 0;
+        self.build_diff_rows();
         Ok(())
     }
 
@@ -700,6 +1045,9 @@ impl GitState {
     }
 
     pub fn stage_file(&mut self, path: &str) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let output = Command::new("git")
             .current_dir(root)
@@ -714,6 +1062,9 @@ impl GitState {
     }
 
     pub fn unstage_file(&mut self, path: &str) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let output = Command::new("git")
             .current_dir(root)
@@ -736,6 +1087,9 @@ impl GitState {
     }
 
     pub fn stage_all(&mut self) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let output = Command::new("git")
             .current_dir(root)
@@ -750,6 +1104,9 @@ impl GitState {
     }
 
     pub fn unstage_all(&mut self) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let root = self.repo_root.as_ref().ok_or("No repo root")?;
         let output = Command::new("git")
             .current_dir(root)
@@ -770,6 +1127,9 @@ impl GitState {
         Ok("Unstaged all changes".to_string())
     }
     pub fn stage_current_hunk(&mut self) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         if self.diff_rows.is_empty() {
             return Err("No diff selected".to_string());
         }
@@ -786,6 +1146,9 @@ impl GitState {
 
         let file_path = self.diff_files[f_idx].path.clone();
         let section = self.diff_files[f_idx].section;
+        if section == GitSection::Committed {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let patch = h_idx.map(|idx| {
             build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx])
         });
@@ -808,6 +1171,9 @@ impl GitState {
     }
 
     pub fn unstage_current_hunk(&mut self) -> Result<String, String> {
+        if self.view_mode == GitViewMode::Commits {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         if self.diff_rows.is_empty() {
             return Err("No diff selected".to_string());
         }
@@ -824,6 +1190,9 @@ impl GitState {
 
         let file_path = self.diff_files[f_idx].path.clone();
         let section = self.diff_files[f_idx].section;
+        if section == GitSection::Committed {
+            return Err(READ_ONLY_COMMIT_MSG.to_string());
+        }
         let patch = h_idx.map(|idx| {
             build_hunk_patch(&self.diff_files[f_idx], &self.diff_files[f_idx].hunks[idx])
         });
@@ -870,6 +1239,9 @@ impl GitState {
     }
 
     pub fn prepare_discard_sidebar(&mut self) -> bool {
+        if self.view_mode == GitViewMode::Commits {
+            return false;
+        }
         if let Some(file) = self.selected_sidebar_file() {
             self.prompt = Some(GitPrompt {
                 kind: GitPromptKind::Discard(GitDiscardTarget::File {
@@ -885,6 +1257,9 @@ impl GitState {
     }
 
     pub fn prepare_discard_hunk(&mut self) -> bool {
+        if self.view_mode == GitViewMode::Commits {
+            return false;
+        }
         if self.diff_rows.is_empty() {
             return false;
         }
@@ -900,6 +1275,9 @@ impl GitState {
         };
 
         let file = &self.diff_files[f_idx];
+        if file.section == GitSection::Committed {
+            return false;
+        }
         if file.section == GitSection::Untracked {
             self.prompt = Some(GitPrompt {
                 kind: GitPromptKind::Discard(GitDiscardTarget::File {
@@ -959,6 +1337,9 @@ impl GitState {
                         if !out.status.success() {
                             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
                         }
+                    }
+                    GitSection::Committed => {
+                        return Err(READ_ONLY_COMMIT_MSG.to_string());
                     }
                     GitSection::Staged => {
                         let out = Command::new("git")
@@ -1052,6 +1433,28 @@ impl GitState {
         self.prompt = None;
     }
     pub fn sidebar_move(&mut self, down: bool, count: usize) {
+        if self.view_mode == GitViewMode::Commits {
+            if self.commits.is_empty() {
+                return;
+            }
+            if down {
+                self.commit_selected = self
+                    .commit_selected
+                    .saturating_add(count)
+                    .min(self.commits.len().saturating_sub(1));
+            } else {
+                self.commit_selected = self.commit_selected.saturating_sub(count);
+            }
+            if self.commit_selected < self.commit_scroll {
+                self.commit_scroll = self.commit_selected;
+            } else if self.sidebar_height > 0
+                && self.commit_selected >= self.commit_scroll + self.sidebar_height
+            {
+                self.commit_scroll = self.commit_selected - self.sidebar_height + 1;
+            }
+            return;
+        }
+
         if self.sidebar_items.is_empty() {
             return;
         }
@@ -1124,11 +1527,25 @@ impl GitState {
     }
 
     pub fn sidebar_jump_top(&mut self) {
+        if self.view_mode == GitViewMode::Commits {
+            self.commit_selected = 0;
+            self.commit_scroll = 0;
+            return;
+        }
         self.sidebar_selected = 0;
         self.sidebar_move(true, 0);
     }
 
     pub fn sidebar_jump_bottom(&mut self) {
+        if self.view_mode == GitViewMode::Commits {
+            self.commit_selected = self.commits.len().saturating_sub(1);
+            if self.sidebar_height > 0
+                && self.commit_selected >= self.commit_scroll + self.sidebar_height
+            {
+                self.commit_scroll = self.commit_selected - self.sidebar_height + 1;
+            }
+            return;
+        }
         self.sidebar_selected = self.sidebar_items.len().saturating_sub(1);
         self.sidebar_move(false, 0);
     }
@@ -1147,6 +1564,14 @@ impl GitState {
     }
 
     pub fn sync_diff_to_selected_file(&mut self) {
+        if self.view_mode == GitViewMode::Commits {
+            if let Some(sha) = self.selected_commit().map(|c| c.sha.clone())
+                && self.loaded_commit_sha.as_deref() != Some(sha.as_str())
+            {
+                let _ = self.load_commit_diff(&sha);
+            }
+            return;
+        }
         if let Some(file) = self.selected_sidebar_file()
             && let Some(idx) = self
                 .diff_rows
@@ -1703,6 +2128,7 @@ impl GitState {
             }
             if let DiffDisplayRowKind::Comment { .. } = self.diff_rows[idx].kind {
                 self.diff_cursor = idx;
+                self.diff_align_viewport(ViewportAlign::Center);
                 break;
             }
         }
@@ -1890,5 +2316,307 @@ mod git_tests {
         );
 
         fs::remove_dir_all(&temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_read_untracked_preview_text_truncation_and_binary() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_untracked_preview_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Normal text file
+        let small = dir.join("small.txt");
+        fs::write(&small, "alpha\nbeta\ngamma\n").unwrap();
+        let prev = read_untracked_preview(
+            &small,
+            UNTRACKED_PREVIEW_MAX_BYTES,
+            UNTRACKED_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(!prev.is_binary);
+        assert!(!prev.truncated);
+        assert_eq!(prev.lines, vec!["alpha", "beta", "gamma"]);
+
+        // 2. >64 KiB file triggers byte cap without loading entire file
+        let big = dir.join("big.txt");
+        let big_content = "x".repeat(UNTRACKED_PREVIEW_MAX_BYTES + 4096);
+        fs::write(&big, &big_content).unwrap();
+        let prev_big = read_untracked_preview(
+            &big,
+            UNTRACKED_PREVIEW_MAX_BYTES,
+            UNTRACKED_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(!prev_big.is_binary);
+        assert!(prev_big.truncated);
+        assert_eq!(prev_big.lines.len(), 1);
+        assert_eq!(prev_big.lines[0].len(), UNTRACKED_PREVIEW_MAX_BYTES);
+
+        // 3. >500-line file triggers line cap
+        let many_lines = dir.join("many.txt");
+        let mut s = String::new();
+        for i in 0..700 {
+            s.push_str(&format!("line {}\n", i));
+        }
+        fs::write(&many_lines, &s).unwrap();
+        let prev_many = read_untracked_preview(
+            &many_lines,
+            UNTRACKED_PREVIEW_MAX_BYTES,
+            UNTRACKED_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(!prev_many.is_binary);
+        assert!(prev_many.truncated);
+        assert_eq!(prev_many.lines.len(), UNTRACKED_PREVIEW_MAX_LINES);
+
+        // 4. NUL-byte binary detection
+        let bin = dir.join("blob.bin");
+        fs::write(&bin, b"PNG\x89\x00\x01\x02hello").unwrap();
+        let prev_bin = read_untracked_preview(
+            &bin,
+            UNTRACKED_PREVIEW_MAX_BYTES,
+            UNTRACKED_PREVIEW_MAX_LINES,
+        )
+        .unwrap();
+        assert!(prev_bin.is_binary);
+        assert!(prev_bin.lines.is_empty());
+
+        // 5. Missing file returns None
+        assert!(read_untracked_preview(&dir.join("missing.txt"), 1024, 10).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_from_unborn_head_and_parallel_refresh_deterministic_order() {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_unborn_head_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Non-git directory fails cleanly
+        let mut non_git = GitState::default();
+        assert!(non_git.open_from(&dir).is_err());
+
+        // Fresh git init with 0 commits (unborn HEAD)
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        fs::write(dir.join("untracked.txt"), "hello\n").unwrap();
+
+        let mut state = GitState::default();
+        state.open_from(&dir).unwrap();
+        assert!(state.active);
+        assert!(!state.branch.is_empty());
+        assert_eq!(
+            state.review_path,
+            Some(dir.join(".git").join("vix-review.json"))
+        );
+        assert_eq!(state.diff_files.len(), 1);
+        assert_eq!(state.diff_files[0].section, GitSection::Untracked);
+
+        // Make an initial commit, then create Staged + Unstaged + Untracked changes
+        fs::write(dir.join("a.txt"), "a1\n").unwrap();
+        fs::write(dir.join("b.txt"), "b1\n").unwrap();
+        Command::new("git")
+            .args(["add", "a.txt", "b.txt"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "initial"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        fs::write(dir.join("a.txt"), "a1\na2_staged\n").unwrap();
+        Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        fs::write(dir.join("b.txt"), "b1\nb2_unstaged\n").unwrap();
+        fs::write(dir.join("c.txt"), "c_untracked\n").unwrap();
+
+        let mut state2 = GitState::default();
+        state2.open_from(&dir).unwrap();
+        let sections: Vec<(GitSection, String)> = state2
+            .diff_files
+            .iter()
+            .map(|f| (f.section, f.path.clone()))
+            .collect();
+        assert_eq!(sections[0], (GitSection::Staged, "a.txt".to_string()));
+        assert_eq!(sections[1], (GitSection::Unstaged, "b.txt".to_string()));
+        assert!(
+            sections[2..]
+                .iter()
+                .all(|(s, _)| *s == GitSection::Untracked)
+        );
+        assert!(
+            sections
+                .iter()
+                .any(|(s, p)| *s == GitSection::Untracked && p == "c.txt")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_commit_log_and_commits_view_workflow() {
+        let log_sample = "abcdef1234567890\x1fabcdef1\x1ffeat: add parser\x1fAlice\x1f2 hours ago\n\n1111222233334444\x1f1111222\x1ffix: edge case\x1fBob\x1f1 day ago\n";
+        let parsed = parse_commit_log(log_sample);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].short_sha, "abcdef1");
+        assert_eq!(parsed[0].subject, "feat: add parser");
+        assert_eq!(parsed[0].author, "Alice");
+        assert_eq!(parsed[0].date, "2 hours ago");
+        assert_eq!(parsed[1].short_sha, "1111222");
+
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_commits_view_{}_{}", std::process::id(), id));
+        fs::create_dir_all(&dir).unwrap();
+
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        fs::write(dir.join("first.rs"), "fn first() {}\n").unwrap();
+        Command::new("git")
+            .args(["add", "first.rs"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "first commit"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        fs::write(dir.join("second.rs"), "fn second() {}\n").unwrap();
+        Command::new("git")
+            .args(["add", "second.rs"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "second commit"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        let mut state = GitState::default();
+        state.open_from(&dir).unwrap();
+        assert_eq!(state.view_mode, GitViewMode::WorkingTree);
+        assert!(state.diff_files.is_empty());
+
+        // Toggle into Commits view
+        state.toggle_view_mode().unwrap();
+        assert_eq!(state.view_mode, GitViewMode::Commits);
+        assert_eq!(state.commits.len(), 2);
+        assert_eq!(state.commits[0].subject, "second commit");
+        assert_eq!(state.commits[1].subject, "first commit");
+        assert_eq!(state.diff_files.len(), 1);
+        assert_eq!(state.diff_files[0].path, "second.rs");
+        assert_eq!(state.diff_files[0].section, GitSection::Committed);
+
+        // Read-only guards block staging/unstaging/discarding
+        assert_eq!(
+            state.stage_file("second.rs"),
+            Err(READ_ONLY_COMMIT_MSG.to_string())
+        );
+        assert_eq!(
+            state.unstage_file("second.rs"),
+            Err(READ_ONLY_COMMIT_MSG.to_string())
+        );
+        assert_eq!(state.stage_all(), Err(READ_ONLY_COMMIT_MSG.to_string()));
+        assert_eq!(state.unstage_all(), Err(READ_ONLY_COMMIT_MSG.to_string()));
+        assert_eq!(
+            state.stage_current_hunk(),
+            Err(READ_ONLY_COMMIT_MSG.to_string())
+        );
+        assert_eq!(
+            state.unstage_current_hunk(),
+            Err(READ_ONLY_COMMIT_MSG.to_string())
+        );
+        assert!(!state.prepare_discard_sidebar());
+        assert!(!state.prepare_discard_hunk());
+
+        // Navigate sidebar down to older commit and sync diff
+        state.sidebar_move(true, 1);
+        state.sync_diff_to_selected_file();
+        assert_eq!(state.commit_selected, 1);
+        assert_eq!(state.diff_files[0].path, "first.rs");
+        assert_eq!(state.diff_files[0].section, GitSection::Committed);
+
+        // Review comments work in Commits view
+        let line_row = state
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        state.diff_cursor = line_row;
+        state.open_comment_prompt().unwrap();
+        state
+            .prompt
+            .as_mut()
+            .unwrap()
+            .prompt
+            .open("Commit review note");
+        state.confirm_comment_prompt().unwrap();
+        assert_eq!(state.review.open_count_total(), 1);
+
+        // Toggle back to WorkingTree
+        state.toggle_view_mode().unwrap();
+        assert_eq!(state.view_mode, GitViewMode::WorkingTree);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,57 @@ pub enum LanguageId {
     Python,
 }
 
+pub const ALL_LANGUAGE_NAMES: &[&str] = &[
+    "rust",
+    "typescript",
+    "tsx",
+    "javascript",
+    "go",
+    "json",
+    "markdown",
+    "yaml",
+    "toml",
+    "bash",
+    "c",
+    "python",
+];
+
 impl LanguageId {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+            Self::JavaScript => "javascript",
+            Self::Go => "go",
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::Yaml => "yaml",
+            Self::Toml => "toml",
+            Self::Bash => "bash",
+            Self::C => "c",
+            Self::Python => "python",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "rust" | "rs" => Some(Self::Rust),
+            "typescript" | "ts" => Some(Self::TypeScript),
+            "tsx" => Some(Self::Tsx),
+            "javascript" | "js" | "jsx" => Some(Self::JavaScript),
+            "go" | "golang" => Some(Self::Go),
+            "json" => Some(Self::Json),
+            "markdown" | "md" => Some(Self::Markdown),
+            "yaml" | "yml" => Some(Self::Yaml),
+            "toml" => Some(Self::Toml),
+            "bash" | "sh" | "shell" | "zsh" => Some(Self::Bash),
+            "c" => Some(Self::C),
+            "python" | "py" => Some(Self::Python),
+            _ => None,
+        }
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let lang = match ext.to_lowercase().as_str() {
@@ -45,6 +95,7 @@ impl LanguageId {
         match file_name.as_str() {
             ".bashrc" | ".bash_profile" | ".bash_logout" | ".zshrc" | ".zshenv" | ".zprofile"
             | ".profile" | "bashrc" | "zshrc" => Some(Self::Bash),
+            ".vixrc" | "vixrc.example" => Some(Self::Toml),
             _ => None,
         }
     }
@@ -1278,5 +1329,55 @@ mod tests {
         assert_eq!(cols7.len(), unicode_line.graphemes(true).count());
         assert!(cols7.contains(&Some(SyntaxKind::String)));
         assert!(cols7.contains(&Some(SyntaxKind::Comment)));
+    }
+
+    #[test]
+    fn test_vixrc_from_path_and_language_lookup_helpers() {
+        for path in [
+            ".vixrc",
+            ".VIXRC",
+            "/home/user/.vixrc",
+            "vixrc.example",
+            "VIXRC.EXAMPLE",
+            "docs/vixrc.example",
+        ] {
+            assert_eq!(
+                LanguageId::from_path(Path::new(path)),
+                Some(LanguageId::Toml),
+                "expected Toml for {path}"
+            );
+        }
+
+        // ALL_LANGUAGE_NAMES round-trips cleanly with from_name / name
+        assert_eq!(ALL_LANGUAGE_NAMES.len(), 12);
+        for &canonical in ALL_LANGUAGE_NAMES {
+            let lang = LanguageId::from_name(canonical)
+                .unwrap_or_else(|| panic!("expected valid LanguageId for {canonical}"));
+            assert_eq!(lang.name(), canonical);
+        }
+
+        // Aliases, whitespace, and case-insensitivity
+        assert_eq!(LanguageId::from_name("RS"), Some(LanguageId::Rust));
+        assert_eq!(LanguageId::from_name(" ts "), Some(LanguageId::TypeScript));
+        assert_eq!(LanguageId::from_name("TSX"), Some(LanguageId::Tsx));
+        assert_eq!(LanguageId::from_name("js"), Some(LanguageId::JavaScript));
+        assert_eq!(LanguageId::from_name("jsx"), Some(LanguageId::JavaScript));
+        assert_eq!(LanguageId::from_name("golang"), Some(LanguageId::Go));
+        assert_eq!(LanguageId::from_name("JSON"), Some(LanguageId::Json));
+        assert_eq!(LanguageId::from_name("md"), Some(LanguageId::Markdown));
+        assert_eq!(LanguageId::from_name("yml"), Some(LanguageId::Yaml));
+        assert_eq!(LanguageId::from_name("TOML"), Some(LanguageId::Toml));
+        assert_eq!(LanguageId::from_name("sh"), Some(LanguageId::Bash));
+        assert_eq!(LanguageId::from_name("shell"), Some(LanguageId::Bash));
+        assert_eq!(LanguageId::from_name("zsh"), Some(LanguageId::Bash));
+        assert_eq!(LanguageId::from_name("C"), Some(LanguageId::C));
+        assert_eq!(LanguageId::from_name("py"), Some(LanguageId::Python));
+
+        // Unknown / empty names
+        assert_eq!(LanguageId::from_name(""), None);
+        assert_eq!(LanguageId::from_name("   "), None);
+        assert_eq!(LanguageId::from_name("none"), None);
+        assert_eq!(LanguageId::from_name("auto"), None);
+        assert_eq!(LanguageId::from_name("haskell"), None);
     }
 }
