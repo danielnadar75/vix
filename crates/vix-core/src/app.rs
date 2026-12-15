@@ -1725,6 +1725,8 @@ impl AppState {
             let _ = self.dispatch(Command::ExitInsertMode);
         } else if self.mode == Mode::Terminal {
             let _ = self.dispatch(Command::ExitTerminalMode);
+        } else if self.mode == Mode::GlobalSearch {
+            self.close_global_search(false);
         } else if self.mode != Mode::Normal {
             if matches!(
                 self.mode,
@@ -5449,14 +5451,20 @@ impl AppState {
             }
             Command::GlobalSearchBackspace => {
                 if let Some(gs) = self.global_search.as_mut() {
+                    let before = gs.prompt.input().to_string();
                     gs.prompt.backspace();
-                    gs.schedule_debounced();
+                    if gs.prompt.input() != before {
+                        gs.schedule_debounced();
+                    }
                 }
             }
             Command::GlobalSearchDelete => {
                 if let Some(gs) = self.global_search.as_mut() {
+                    let before = gs.prompt.input().to_string();
                     gs.prompt.delete();
-                    gs.schedule_debounced();
+                    if gs.prompt.input() != before {
+                        gs.schedule_debounced();
+                    }
                 }
             }
             Command::GlobalSearchCursorLeft => {
@@ -5557,6 +5565,7 @@ impl AppState {
                 };
 
                 self.close_global_search(true);
+                self.git.active = false;
 
                 // Seed literal highlight string: prefer exact literal query when it matches the
                 // hit text, otherwise use the hit's concrete matched_text (e.g. regex or smart-case).
@@ -5626,6 +5635,7 @@ impl AppState {
                         abs_phys_row,
                         phys_col,
                         history_at_capture,
+                        evicted_at_capture,
                         ..
                     } => {
                         if doc_id != self.active_doc && !self.other_docs.contains_key(&doc_id) {
@@ -5645,8 +5655,12 @@ impl AppState {
                         self.key_mapper.clear_pending();
                         if let Some(session) = self.terminal.as_mut() {
                             let current_history = session.history_size();
+                            let evicted_delta =
+                                session.evicted_rows().saturating_sub(evicted_at_capture);
+                            let history_shrink = history_at_capture.saturating_sub(current_history);
                             let adjusted_row = abs_phys_row
-                                .saturating_sub(history_at_capture.saturating_sub(current_history));
+                                .saturating_sub(evicted_delta)
+                                .saturating_sub(history_shrink);
                             let hl = if term_highlight.is_empty() {
                                 None
                             } else {
@@ -16365,6 +16379,137 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(!app.has_modal_prompt());
         assert!(!app.needs_background_poll());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_full_ring_buffer_eviction_adjusts_terminal_jump() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_app_gs_evict_{}_{}", std::process::id(), ts));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Small scrollback ring buffer (limit 5, 4 visible rows -> 9 total physical lines).
+        let mut session = TerminalSession::new_headless_with_scrollback(
+            20,
+            4,
+            5,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        session.feed_bytes(b"L0\r\nL1\r\nL2\r\nL3\r\nL4\r\nTARGET_ROW\r\nL6\r\nL7\r\nL8");
+        assert_eq!(session.history_size(), 5);
+        assert_eq!(session.evicted_rows(), 0);
+        let term_doc = app.attach_terminal_session(session, None);
+
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.open_global_search_in(dir.clone(), Some("TARGET_ROW".to_string()));
+        drain_global_search(&mut app);
+
+        let hits = &app.global_search().unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        let captured_row = match hits[0].target {
+            crate::global_search::SearchTarget::Terminal {
+                abs_phys_row,
+                evicted_at_capture,
+                ..
+            } => {
+                assert_eq!(evicted_at_capture, 0);
+                abs_phys_row
+            }
+            ref other => panic!("expected Terminal hit, got {other:?}"),
+        };
+        assert_eq!(captured_row, 5);
+
+        // Before the user presses Enter, 2 new lines arrive at full scrollback limit,
+        // evicting L0 and L1 so TARGET_ROW shifts from abs_phys_row 5 -> 3.
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\nL9\r\nL10");
+        assert_eq!(
+            app.other_docs
+                .get(&term_doc)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .evicted_rows(),
+            2
+        );
+
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        let jumped = app.terminal.as_ref().unwrap();
+        assert_eq!(jumped.vi_cursor_abs_pos(), (3, 0));
+        let snap = jumped.snapshot();
+        let (vis_row, _) = snap.vi_cursor.expect("vi cursor visible on jumped row");
+        let row_text: String = snap.cells[vis_row].iter().take(10).map(|c| c.ch).collect();
+        assert_eq!(row_text, "TARGET_ROW");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_commit_transient_modes_git_overlay_and_noop_edits() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_app_gs_polish_{}_{}", std::process::id(), ts));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target.rs"), "fn hello_review() {}\n").unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+
+        // 1. No-op Backspace (at col 0) and no-op Delete (at end) MUST NOT schedule a re-search.
+        app.open_global_search_in(dir.clone(), Some("hello_review".to_string()));
+        drain_global_search(&mut app);
+        assert!(!app.needs_background_poll());
+        app.dispatch(Command::GlobalSearchDelete);
+        assert!(
+            !app.needs_background_poll(),
+            "no-op Delete at end should not schedule re-search"
+        );
+        app.dispatch(Command::GlobalSearchCursorHome);
+        app.dispatch(Command::GlobalSearchBackspace);
+        assert!(
+            !app.needs_background_poll(),
+            "no-op Backspace at col 0 should not schedule re-search"
+        );
+
+        // 2. Transient mode transition (e.g. OpenPicker) closes GlobalSearch cleanly without leaking worker.
+        app.dispatch(Command::GlobalSearchCursorEnd);
+        app.dispatch(Command::GlobalSearchPushChar('x'));
+        assert!(app.needs_background_poll());
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        assert_eq!(app.mode, Mode::Picker);
+        assert!(app.global_search().is_none());
+        assert!(!app.needs_background_poll());
+        app.dispatch(Command::ClosePicker);
+
+        // 3. GlobalSearchSelect clears active Git Continuous Diff overlay (`git.active = false`).
+        app.git.active = true;
+        app.open_global_search_in(dir.clone(), Some("hello_review".to_string()));
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert!(!app.git.active, "git diff overlay must be cleared on jump");
+        assert_eq!(app.mode, Mode::Normal);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
