@@ -48,7 +48,7 @@ pub use highlight::{HighlightKind, StyledSegment, SyntaxKind};
 
 pub use explorer::{ExplorerEntry, ExplorerPrompt, ExplorerPromptKind, ExplorerState};
 
-pub use syntax::{LanguageId, SyntaxState};
+pub use syntax::{ALL_LANGUAGE_NAMES, LanguageId, SyntaxState};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
 pub use picker::{

@@ -1203,6 +1203,20 @@ impl KeyMapper {
                             self.clear_pending();
                             return Some(Command::ClosePane { force: false });
                         }
+                        'h' => {
+                            self.clear_pending();
+                            return Some(Command::PrevBuffer);
+                        }
+                        'l' => {
+                            self.clear_pending();
+                            return Some(Command::NextBuffer);
+                        }
+                        '1'..='9' => {
+                            self.clear_pending();
+                            return Some(Command::SelectBufferByIndex(
+                                (c as usize) - ('0' as usize),
+                            ));
+                        }
                         'f' => {
                             self.pending_state = PendingState::LeaderFind;
                             self.refresh_display();
@@ -1347,6 +1361,18 @@ impl KeyMapper {
                                 None,
                                 None,
                             );
+                        }
+                        't' => {
+                            let count = self.total_count();
+                            self.clear_pending();
+                            if let Some(n) = count {
+                                return Some(Command::SelectBufferByIndex(n));
+                            }
+                            return Some(Command::NextBuffer);
+                        }
+                        'T' => {
+                            self.clear_pending();
+                            return Some(Command::PrevBuffer);
                         }
 
                         _ => {
@@ -4287,6 +4313,64 @@ mod new_tests {
                 register: Some('a'),
                 move_cursor_after: true,
             })
+        );
+    }
+
+    #[test]
+    fn maps_tabline_buffer_switching_keys() {
+        let mut km = KeyMapper::default();
+        let ch = |c: char| KeyEvent::plain(KeyCode::Char(c));
+
+        // <leader>h -> PrevBuffer, <leader>l -> NextBuffer
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(km.map(Mode::Normal, ch('h')), Some(Command::PrevBuffer));
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(km.map(Mode::Normal, ch('l')), Some(Command::NextBuffer));
+
+        // <leader>1..9 -> SelectBufferByIndex(1..=9)
+        for n in 1..=9usize {
+            let digit = char::from_digit(n as u32, 10).unwrap();
+            assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+            assert_eq!(
+                km.map(Mode::Normal, ch(digit)),
+                Some(Command::SelectBufferByIndex(n))
+            );
+        }
+
+        // gt -> NextBuffer, gT -> PrevBuffer
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(km.map(Mode::Normal, ch('t')), Some(Command::NextBuffer));
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(km.map(Mode::Normal, ch('T')), Some(Command::PrevBuffer));
+
+        // {count}gt -> SelectBufferByIndex(count)
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('t')),
+            Some(Command::SelectBufferByIndex(2))
+        );
+
+        assert_eq!(km.map(Mode::Normal, ch('1')), None);
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('t')),
+            Some(Command::SelectBufferByIndex(12))
+        );
+
+        // Plain gt again after counted gt has no leftover count
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(km.map(Mode::Normal, ch('t')), Some(Command::NextBuffer));
+
+        // Custom leader works too
+        let mut custom = KeyMapper::new(',');
+        assert_eq!(custom.map(Mode::Normal, ch(',')), None);
+        assert_eq!(custom.map(Mode::Normal, ch('h')), Some(Command::PrevBuffer));
+        assert_eq!(custom.map(Mode::Normal, ch(',')), None);
+        assert_eq!(
+            custom.map(Mode::Normal, ch('3')),
+            Some(Command::SelectBufferByIndex(3))
         );
     }
 }

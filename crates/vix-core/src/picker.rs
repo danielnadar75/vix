@@ -10,6 +10,7 @@ pub enum PickerKind {
     Files,
     Buffers,
     Themes,
+    Languages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

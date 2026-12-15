@@ -363,6 +363,7 @@ pub enum Command {
     NextBuffer,
     PrevBuffer,
     SwitchBuffer(usize),
+    SelectBufferByIndex(usize),
     DeleteBuffer {
         force: bool,
     },
@@ -385,6 +386,7 @@ pub enum Command {
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
     SetTheme(Option<String>),
+    SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
     MoveVisualLine {
         down: bool,
@@ -443,6 +445,7 @@ pub enum ExCommand {
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
     SetTheme(Option<String>),
+    SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
 }
 
@@ -723,6 +726,14 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
             };
             Ok(ExCommand::SetTheme(arg))
         }
+        "lang" | "ft" | "filetype" => {
+            let arg = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::SetLanguage(arg))
+        }
         "source" | "so" | "reload" => {
             let path = if rest.is_empty() {
                 None
@@ -905,6 +916,32 @@ mod tests {
             Ok(ExCommand::SetTabline(None))
         );
         assert_eq!(parse_ex_command("set tl!"), Ok(ExCommand::SetTabline(None)));
+    }
+
+    #[test]
+    fn parse_ex_command_set_language() {
+        assert_eq!(parse_ex_command("lang"), Ok(ExCommand::SetLanguage(None)));
+        assert_eq!(parse_ex_command("ft"), Ok(ExCommand::SetLanguage(None)));
+        assert_eq!(
+            parse_ex_command("filetype"),
+            Ok(ExCommand::SetLanguage(None))
+        );
+        assert_eq!(
+            parse_ex_command("lang toml"),
+            Ok(ExCommand::SetLanguage(Some("toml".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("ft py"),
+            Ok(ExCommand::SetLanguage(Some("py".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("filetype   none  "),
+            Ok(ExCommand::SetLanguage(Some("none".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("lang auto"),
+            Ok(ExCommand::SetLanguage(Some("auto".to_string())))
+        );
     }
 
     #[test]
@@ -1195,6 +1232,7 @@ mod tests {
             Command::NextBuffer,
             Command::PrevBuffer,
             Command::SwitchBuffer(1),
+            Command::SelectBufferByIndex(2),
             Command::DeleteBuffer { force: false },
             Command::ListBuffers,
             Command::QuitAll { force: true },
@@ -1202,6 +1240,7 @@ mod tests {
             Command::WriteQuitAll,
             Command::OpenPicker(PickerKind::Files),
             Command::OpenPicker(PickerKind::Themes),
+            Command::OpenPicker(PickerKind::Languages),
             Command::ClosePicker,
             Command::PickerPushChar('a'),
             Command::PickerBackspace,
@@ -1212,6 +1251,8 @@ mod tests {
                 split: Some(SplitAxis::Vertical),
             },
             Command::PickerPersist,
+            Command::SetLanguage(None),
+            Command::SetLanguage(Some("toml".to_string())),
         ];
 
         for cmd in commands {

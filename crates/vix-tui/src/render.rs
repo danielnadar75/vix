@@ -311,7 +311,7 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
         };
 
         let dirty = if summary.is_dirty { "[+]" } else { "" };
-        let label = format!(" {icon_prefix}{basename}{dirty} ");
+        let label = format!(" {}: {icon_prefix}{basename}{dirty} ", idx + 1);
         let style = if summary.is_active {
             active_style
         } else {
@@ -1740,6 +1740,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     vix_core::picker::PickerKind::Files => "Find Files",
                     vix_core::picker::PickerKind::Buffers => "Buffers",
                     vix_core::picker::PickerKind::Themes => "Themes",
+                    vix_core::picker::PickerKind::Languages => "Language / Syntax",
                 };
 
                 let mut block = Block::default()
@@ -3467,6 +3468,30 @@ mod tests {
     }
 
     #[test]
+    fn test_render_language_picker_title() {
+        let buf = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("main.rs")));
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.dispatch(Command::SetLanguage(None));
+        assert_eq!(state.mode, Mode::Picker);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 100, 30);
+        let rows: Vec<String> = (0..30)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = rows.join("\n");
+        let total = vix_core::ALL_LANGUAGE_NAMES.len() + 2;
+        assert!(
+            joined.contains(&format!(" Language / Syntax ({total}/{total}) ")),
+            "expected Language / Syntax title in rendered picker:\n{joined}"
+        );
+    }
+
+    #[test]
     fn test_render_tabline_opt_in_multi_buffer_and_truncation() {
         let buf1 = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("src/main.rs")));
         let buf2 = VixBuffer::from_text("pub fn helper() {}\n", Some(PathBuf::from("src/lib.rs")));
@@ -3502,16 +3527,16 @@ mod tests {
         let row1_on = get_line(&buf_on, 1);
 
         assert!(
-            row0_on.contains("main.rs[+]"),
-            "expected dirty active basename in tabline: {row0_on:?}"
+            row0_on.contains("1: main.rs[+]"),
+            "expected 1-based indexed dirty active basename in tabline: {row0_on:?}"
         );
         assert!(
-            row0_on.contains("lib.rs"),
-            "expected second buffer basename in tabline: {row0_on:?}"
+            row0_on.contains("2: lib.rs"),
+            "expected 1-based indexed second buffer basename in tabline: {row0_on:?}"
         );
         assert!(
-            row0_on.contains("[No Name]"),
-            "expected unnamed buffer label in tabline: {row0_on:?}"
+            row0_on.contains("3: [No Name]"),
+            "expected 1-based indexed unnamed buffer label in tabline: {row0_on:?}"
         );
         assert!(
             row0_on.contains('│'),

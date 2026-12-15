@@ -120,6 +120,7 @@ pub struct AppState {
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
     pub syntax: Option<crate::syntax::SyntaxState>,
+    pub language_override: Option<Option<crate::syntax::LanguageId>>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -254,6 +255,7 @@ impl AppState {
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
             syntax: None,
+            language_override: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -380,19 +382,35 @@ impl AppState {
         }
     }
 
+    pub fn resolve_language(
+        language_override: Option<Option<crate::syntax::LanguageId>>,
+        buffer: &Buffer,
+    ) -> Option<crate::syntax::LanguageId> {
+        match language_override {
+            Some(forced) => forced,
+            None => {
+                let first_line = buffer.line_str(0);
+                crate::syntax::LanguageId::from_path_and_first_line(
+                    buffer.path(),
+                    Some(first_line.as_ref()),
+                )
+            }
+        }
+    }
+
+    pub fn effective_language(&self) -> Option<crate::syntax::LanguageId> {
+        Self::resolve_language(self.language_override, &self.buffer)
+    }
+
     pub fn ensure_syntax_ready(&mut self) {
         if !self.syntax_enabled {
             return;
         }
 
-        if self.syntax.is_none() {
-            let first_line = self.buffer.line_str(0);
-            if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
-                self.buffer.path(),
-                Some(first_line.as_ref()),
-            ) {
-                self.syntax = Some(crate::syntax::SyntaxState::new(lang));
-            }
+        if self.syntax.is_none()
+            && let Some(lang) = Self::resolve_language(self.language_override, &self.buffer)
+        {
+            self.syntax = Some(crate::syntax::SyntaxState::new(lang));
         }
         if let Some(ref mut syn) = self.syntax {
             syn.ensure_parsed(&self.buffer);
@@ -407,14 +425,10 @@ impl AppState {
 
         for doc_id in visible_doc_ids {
             if let Some(doc) = self.other_docs.get_mut(&doc_id) {
-                if doc.syntax.is_none() {
-                    let first_line = doc.buffer.line_str(0);
-                    if let Some(lang) = crate::syntax::LanguageId::from_path_and_first_line(
-                        doc.buffer.path(),
-                        Some(first_line.as_ref()),
-                    ) {
-                        doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
-                    }
+                if doc.syntax.is_none()
+                    && let Some(lang) = Self::resolve_language(doc.language_override, &doc.buffer)
+                {
+                    doc.syntax = Some(crate::syntax::SyntaxState::new(lang));
                 }
                 if let Some(ref mut syn) = doc.syntax {
                     syn.ensure_parsed(&doc.buffer);
@@ -865,6 +879,7 @@ impl AppState {
             old_doc.has_ever_edited = self.has_ever_edited;
             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
             old_doc.syntax = self.syntax.take();
+            old_doc.language_override = self.language_override.take();
             self.other_docs.insert(self.active_doc, old_doc);
 
             let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
@@ -874,6 +889,7 @@ impl AppState {
             self.marks = new_doc.marks;
             self.has_ever_edited = new_doc.has_ever_edited;
             self.syntax = new_doc.syntax;
+            self.language_override = new_doc.language_override;
             self.search.recompute_confirmed(&self.buffer);
         }
 
@@ -910,6 +926,7 @@ impl AppState {
         old_doc.has_ever_edited = self.has_ever_edited;
         old_doc.last_cursor = (self.cursor.line, self.cursor.col);
         old_doc.syntax = self.syntax.take();
+        old_doc.language_override = self.language_override.take();
         self.other_docs.insert(self.active_doc, old_doc);
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
@@ -919,6 +936,7 @@ impl AppState {
         self.marks = new_doc.marks;
         self.has_ever_edited = new_doc.has_ever_edited;
         self.syntax = new_doc.syntax;
+        self.language_override = new_doc.language_override;
 
         self.cursor.line = new_doc.last_cursor.0;
         self.cursor.col = new_doc.last_cursor.1;
@@ -1923,6 +1941,39 @@ impl AppState {
                     return self.dispatch(Command::OpenPicker(PickerKind::Themes));
                 }
             }
+            Command::SetLanguage(opt) => {
+                if let Some(raw) = opt {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("none")
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed.eq_ignore_ascii_case("plain")
+                    {
+                        self.language_override = Some(None);
+                        self.syntax = None;
+                        self.set_message(MessageKind::Info, "Language: none");
+                    } else if trimmed.eq_ignore_ascii_case("auto") {
+                        self.language_override = None;
+                        self.syntax = None;
+                        self.ensure_syntax_ready();
+                        self.set_message(MessageKind::Info, "Language: auto");
+                    } else if let Some(lang) = crate::syntax::LanguageId::from_name(trimmed) {
+                        self.language_override = Some(Some(lang));
+                        self.syntax = None;
+                        self.ensure_syntax_ready();
+                        self.set_message(MessageKind::Info, format!("Language: {}", lang.name()));
+                    } else {
+                        self.set_message(
+                            MessageKind::Error,
+                            format!(
+                                "Unknown language '{raw}' (available: {}, none, auto)",
+                                crate::syntax::ALL_LANGUAGE_NAMES.join(", ")
+                            ),
+                        );
+                    }
+                } else {
+                    return self.dispatch(Command::OpenPicker(PickerKind::Languages));
+                }
+            }
             Command::ReloadConfig(path_opt) => {
                 let res = if let Some(p) = path_opt {
                     crate::config::Config::load_from_path(&p).and_then(|cfg_opt| {
@@ -2337,6 +2388,9 @@ impl AppState {
                 Ok(ExCommand::SetTheme(opt)) => {
                     return self.dispatch(Command::SetTheme(opt));
                 }
+                Ok(ExCommand::SetLanguage(opt)) => {
+                    return self.dispatch(Command::SetLanguage(opt));
+                }
                 Ok(ExCommand::ReloadConfig(opt)) => {
                     return self.dispatch(Command::ReloadConfig(opt));
                 }
@@ -2431,6 +2485,7 @@ impl AppState {
                             if is_scratch {
                                 self.buffer = buf;
                                 self.syntax = None;
+                                self.language_override = None;
                                 self.history = History::new();
                                 self.marks.clear();
                                 self.has_ever_edited = true;
@@ -2456,11 +2511,13 @@ impl AppState {
                                 old_doc.has_ever_edited = self.has_ever_edited;
                                 old_doc.last_cursor = (self.cursor.line, self.cursor.col);
                                 old_doc.syntax = self.syntax.take();
+                                old_doc.language_override = self.language_override.take();
                                 self.other_docs.insert(self.active_doc, old_doc);
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
                                 self.syntax = None;
+                                self.language_override = None;
                                 self.history = History::new();
                                 self.marks = std::collections::HashMap::new();
                                 self.has_ever_edited = true;
@@ -3549,6 +3606,7 @@ impl AppState {
                             old_doc.has_ever_edited = self.has_ever_edited;
                             old_doc.last_cursor = (self.cursor.line, self.cursor.col);
                             old_doc.syntax = self.syntax.take();
+                            old_doc.language_override = self.language_override.take();
                             self.other_docs.insert(self.active_doc, old_doc);
 
                             let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
@@ -3558,6 +3616,7 @@ impl AppState {
                             self.marks = new_doc.marks;
                             self.has_ever_edited = new_doc.has_ever_edited;
                             self.syntax = new_doc.syntax;
+                            self.language_override = new_doc.language_override;
                             self.search.recompute_confirmed(&self.buffer);
                         }
 
@@ -3628,6 +3687,22 @@ impl AppState {
                     );
                 }
             }
+            Command::SelectBufferByIndex(idx) => {
+                let summaries = self.buffer_summaries();
+                if idx >= 1 && idx <= summaries.len() {
+                    let target = summaries[idx - 1].id;
+                    self.switch_to_doc(target);
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!(
+                            "Buffer index {} out of range (1..={})",
+                            idx,
+                            summaries.len()
+                        ),
+                    );
+                }
+            }
             Command::DeleteBuffer { force } => {
                 if !force && self.is_dirty() {
                     self.set_message(
@@ -3668,6 +3743,7 @@ impl AppState {
                 self.marks = new_doc.marks;
                 self.has_ever_edited = new_doc.has_ever_edited;
                 self.syntax = new_doc.syntax;
+                self.language_override = new_doc.language_override;
                 self.cursor = Cursor::default();
                 self.viewport.top_line = 0;
                 self.viewport.left_col = 0;
@@ -3813,6 +3889,44 @@ impl AppState {
                         self.picker = Some(picker);
                         self.mode = Mode::Picker;
                     }
+                    PickerKind::Languages => {
+                        let active_label: &str = match self.language_override {
+                            Some(Some(lang)) => lang.name(),
+                            Some(None) => "none",
+                            None => self
+                                .effective_language()
+                                .map(|lang| lang.name())
+                                .unwrap_or("auto"),
+                        };
+                        let mut labels: Vec<&str> =
+                            Vec::with_capacity(crate::syntax::ALL_LANGUAGE_NAMES.len() + 2);
+                        labels.push("auto");
+                        labels.push("none");
+                        labels.extend_from_slice(crate::syntax::ALL_LANGUAGE_NAMES);
+                        let items: Vec<PickerItem> = labels
+                            .into_iter()
+                            .map(|name| PickerItem {
+                                label: name.to_string(),
+                                path: None,
+                                doc_id: None,
+                                badge: if name == active_label {
+                                    "*".to_string()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect();
+                        let mut picker = PickerState::new(PickerKind::Languages, items);
+                        if let Some(pos) = picker.filtered().iter().position(|f| {
+                            picker
+                                .item(f.item_idx)
+                                .is_some_and(|it| it.label == active_label)
+                        }) {
+                            picker.selected = pos;
+                        }
+                        self.picker = Some(picker);
+                        self.mode = Mode::Picker;
+                    }
                 }
             }
             Command::ClosePicker => {
@@ -3857,6 +3971,10 @@ impl AppState {
                         } else if let Some(orig) = self.theme_picker_original.take() {
                             self.theme_name = orig;
                         }
+                    } else if p.kind == PickerKind::Languages {
+                        if let Some(item) = p.selected_item().cloned() {
+                            return self.dispatch(Command::SetLanguage(Some(item.label)));
+                        }
                     } else if let Some(item) = p.selected_item().cloned() {
                         let path = item.path;
                         let doc_id = item.doc_id;
@@ -3900,10 +4018,16 @@ impl AppState {
                 let Some(kind) = self.picker.as_ref().map(|p| p.kind) else {
                     return DispatchOutcome::Continue;
                 };
-                if matches!(kind, PickerKind::Files | PickerKind::Buffers) {
-                    return self.dispatch(Command::PickerSelect {
-                        split: Some(crate::layout_tree::SplitAxis::Horizontal),
-                    });
+                match kind {
+                    PickerKind::Files | PickerKind::Buffers => {
+                        return self.dispatch(Command::PickerSelect {
+                            split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                        });
+                    }
+                    PickerKind::Languages => {
+                        return self.dispatch(Command::PickerSelect { split: None });
+                    }
+                    PickerKind::Themes => {}
                 }
                 let selected_label = self
                     .picker
@@ -10482,6 +10606,7 @@ hi
                 has_ever_edited: false,
                 last_cursor: (0, 0),
                 syntax: None,
+                language_override: None,
             },
         );
         app.other_panes.insert(
@@ -10523,6 +10648,7 @@ hi
                 has_ever_edited: false,
                 last_cursor: (0, 0),
                 syntax: None,
+                language_override: None,
             },
         );
         app.other_panes.insert(
@@ -11618,5 +11744,245 @@ mod theme_picker_and_write_tests {
         assert_eq!(app2.buffer.rope().to_string(), "foo\n    bar\n");
         app2.dispatch(Command::Undo);
         assert_eq!(app2.buffer.rope().to_string(), "    foo\n    bar\n");
+    }
+
+    #[test]
+    fn set_language_override_per_buffer_picker_and_vixrc() {
+        use crate::picker::PickerKind;
+        use crate::syntax::{ALL_LANGUAGE_NAMES, LanguageId};
+
+        // 1. .vixrc auto-detects TOML
+        let buf_vixrc = Buffer::from_text(
+            "theme = \"tokyo-night\"\nrelative_number = true\n",
+            Some(PathBuf::from("/tmp/.vixrc")),
+        );
+        let buf_txt = Buffer::from_text("key = \"value\"\n", Some(PathBuf::from("notes.txt")));
+        let buf_rs = Buffer::from_text("fn main() {}\n", Some(PathBuf::from("main.rs")));
+        let mut app = AppState::from_buffers(vec![buf_vixrc, buf_txt, buf_rs], &Config::default());
+        app.ensure_syntax_ready();
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+        #[cfg(feature = "syntax")]
+        {
+            let segs = app.render_styled_line(0, 0, 40);
+            assert!(
+                segs.iter()
+                    .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::Property))
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s.syntax == Some(crate::highlight::SyntaxKind::String))
+            );
+        }
+
+        // 2. Switch to notes.txt (auto = None), set :lang toml
+        app.dispatch(Command::SelectBufferByIndex(2));
+        app.ensure_syntax_ready();
+        assert!(app.syntax.is_none());
+
+        app.dispatch(Command::ExecuteExCommand("lang toml".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Toml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: toml"))
+        );
+
+        // 3. Switch to main.rs (auto = Rust), override with :ft none -> stays None across ensure_syntax_ready
+        app.dispatch(Command::SelectBufferByIndex(3));
+        app.ensure_syntax_ready();
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Rust)
+        );
+
+        app.dispatch(Command::ExecuteExCommand("ft none".to_string()));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: none"))
+        );
+        app.ensure_syntax_ready();
+        assert!(app.syntax.is_none());
+
+        // 4. Switch back to notes.txt -> per-buffer override (Toml) is preserved!
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Toml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+
+        // 5. Switch back to main.rs -> per-buffer override (Some(None)) is preserved!
+        app.dispatch(Command::SelectBufferByIndex(3));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+
+        // :lang auto restores auto-detection (Rust for main.rs)
+        app.dispatch(Command::ExecuteExCommand("lang auto".to_string()));
+        assert_eq!(app.language_override, None);
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Rust)
+        );
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: auto"))
+        );
+
+        // :filetype off / plain aliases work
+        app.dispatch(Command::ExecuteExCommand("filetype off".to_string()));
+        assert_eq!(app.language_override, Some(None));
+        app.dispatch(Command::ExecuteExCommand("lang plain".to_string()));
+        assert_eq!(app.language_override, Some(None));
+
+        // Alias lookup (:ft py -> python)
+        app.dispatch(Command::ExecuteExCommand("ft py".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Python)));
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "Language: python"))
+        );
+
+        // Unknown language shows descriptive error without altering current override
+        app.dispatch(Command::ExecuteExCommand("lang bogus".to_string()));
+        assert_eq!(app.language_override, Some(Some(LanguageId::Python)));
+        let err = app.message.as_ref().unwrap();
+        assert_eq!(err.kind, MessageKind::Error);
+        assert!(err.text.contains("Unknown language 'bogus'"));
+        assert!(err.text.contains("rust"));
+        assert!(err.text.contains("none, auto"));
+
+        // 6. :lang with no arg opens PickerKind::Languages with auto, none, all languages & "*" badge
+        app.dispatch(Command::ExecuteExCommand("lang".to_string()));
+        assert_eq!(app.mode, Mode::Picker);
+        let picker = app.picker().expect("language picker should be open");
+        assert_eq!(picker.kind(), PickerKind::Languages);
+        assert_eq!(picker.total_count(), ALL_LANGUAGE_NAMES.len() + 2);
+        let selected = picker.selected_item().unwrap();
+        assert_eq!(selected.label, "python");
+        assert_eq!(selected.badge, "*");
+
+        // Filter to "yaml" and select via PickerSelect
+        for ch in "yaml".chars() {
+            app.dispatch(Command::PickerPushChar(ch));
+        }
+        app.dispatch(Command::PickerSelect { split: None });
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.picker().is_none());
+        assert_eq!(app.language_override, Some(Some(LanguageId::Yaml)));
+        assert_eq!(
+            app.syntax.as_ref().map(|s| s.language()),
+            Some(LanguageId::Yaml)
+        );
+
+        // 7. PickerPersist on PickerKind::Languages safely applies selection (no split, no error)
+        let panes_before = app.pane_count();
+        app.dispatch(Command::SetLanguage(None));
+        for ch in "go".chars() {
+            app.dispatch(Command::PickerPushChar(ch));
+        }
+        app.dispatch(Command::PickerPersist);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), panes_before);
+        assert_eq!(app.language_override, Some(Some(LanguageId::Go)));
+    }
+
+    #[test]
+    fn ensure_syntax_ready_respects_language_override_in_secondary_pane() {
+        use crate::syntax::LanguageId;
+
+        let buf_a = Buffer::from_text("fn main() {}\n", Some(PathBuf::from("a.rs")));
+        let buf_b = Buffer::from_text("x = 1\n", Some(PathBuf::from("b.txt")));
+        let mut app = AppState::from_buffers(vec![buf_a, buf_b], &Config::default());
+
+        // Override a.rs to none
+        app.dispatch(Command::SetLanguage(Some("none".to_string())));
+        assert_eq!(app.language_override, Some(None));
+        assert!(app.syntax.is_none());
+
+        // Split pane and switch the new active pane to b.txt (leaving a.rs visible in other_panes/other_docs)
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        app.dispatch(Command::SelectBufferByIndex(2));
+        app.dispatch(Command::SetLanguage(Some("toml".to_string())));
+        assert_eq!(app.active_doc, DocId(2));
+
+        // Clear cached syntax on secondary doc to verify ensure_syntax_ready respects its override
+        app.other_docs.get_mut(&DocId(1)).unwrap().syntax = None;
+        app.ensure_syntax_ready();
+
+        // DocId(1) has language_override = Some(None), so ensure_syntax_ready must NOT re-enable Rust
+        assert!(app.syntax_for_doc(DocId(1)).is_none());
+        // Active DocId(2) has language_override = Some(Some(Toml))
+        assert_eq!(
+            app.syntax_for_doc(DocId(2)).map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+
+        // Now focus back to pane 1 -> active_doc is DocId(1) with override Some(None), and DocId(2) keeps Toml
+        app.dispatch(Command::FocusNextPane);
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.language_override, Some(None));
+        app.other_docs.get_mut(&DocId(2)).unwrap().syntax = None;
+        app.ensure_syntax_ready();
+        assert!(app.syntax_for_doc(DocId(1)).is_none());
+        assert_eq!(
+            app.syntax_for_doc(DocId(2)).map(|s| s.language()),
+            Some(LanguageId::Toml)
+        );
+    }
+
+    #[test]
+    fn select_buffer_by_index_uses_summary_order_and_handles_oob() {
+        let b1 = Buffer::from_text("one\n", Some(PathBuf::from("one.rs")));
+        let b2 = Buffer::from_text("two\n", Some(PathBuf::from("two.rs")));
+        let b3 = Buffer::from_text("three\n", Some(PathBuf::from("three.rs")));
+        let mut app = AppState::from_buffers(vec![b1, b2, b3], &Config::default());
+
+        assert_eq!(app.active_doc, DocId(1));
+        app.dispatch(Command::SelectBufferByIndex(3));
+        assert_eq!(app.active_doc, DocId(3));
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, DocId(2));
+
+        // Delete middle buffer (DocId(2)); remaining summaries are [DocId(1), DocId(3)]
+        app.dispatch(Command::DeleteBuffer { force: true });
+        let summaries = app.buffer_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, DocId(1));
+        assert_eq!(summaries[1].id, DocId(3));
+
+        // Index 2 now selects DocId(3), not missing DocId(2)
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, DocId(3));
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, DocId(1));
+
+        // Out-of-range indices (0 and > len) do not panic and show clean error
+        app.dispatch(Command::SelectBufferByIndex(0));
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
+
+        app.message = None;
+        app.dispatch(Command::SelectBufferByIndex(9));
+        assert_eq!(app.active_doc, DocId(1));
+        assert_eq!(app.message.as_ref().unwrap().kind, MessageKind::Error);
     }
 }

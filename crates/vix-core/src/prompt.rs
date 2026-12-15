@@ -196,6 +196,17 @@ pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     {
         return Some(complete_from_list(input, crate::config::VALID_THEMES));
     }
+    if lower_input.starts_with("lang ")
+        || lower_input.starts_with("ft ")
+        || lower_input.starts_with("filetype ")
+    {
+        let mut candidates: Vec<&str> =
+            Vec::with_capacity(crate::syntax::ALL_LANGUAGE_NAMES.len() + 2);
+        candidates.extend_from_slice(crate::syntax::ALL_LANGUAGE_NAMES);
+        candidates.push("none");
+        candidates.push("auto");
+        return Some(complete_from_list(input, &candidates));
+    }
     if lower_input.starts_with("set ") {
         return Some(complete_from_list(input, SET_OPTIONS));
     }
@@ -424,6 +435,31 @@ mod tests {
                 "set notabline"
             ]
         );
+    }
+
+    #[test]
+    fn test_complete_ex_command_language() {
+        let all = complete_ex_command("lang ").unwrap();
+        for &lang in crate::syntax::ALL_LANGUAGE_NAMES {
+            assert!(
+                all.contains(&format!("lang {lang}")),
+                "expected completion for {lang}"
+            );
+        }
+        assert!(all.contains(&"lang none".to_string()));
+        assert!(all.contains(&"lang auto".to_string()));
+
+        assert_eq!(
+            complete_ex_command("lang t").unwrap(),
+            vec!["lang typescript", "lang tsx", "lang toml"]
+        );
+        assert_eq!(complete_ex_command("ft  p").unwrap(), vec!["ft  python"]);
+        assert_eq!(
+            complete_ex_command("FileType R").unwrap(),
+            vec!["FileType rust"]
+        );
+        assert_eq!(complete_ex_command("lang n").unwrap(), vec!["lang none"]);
+        assert_eq!(complete_ex_command("ft a").unwrap(), vec!["ft auto"]);
     }
 
     #[test]
