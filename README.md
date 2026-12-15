@@ -303,8 +303,8 @@ Format: `[count][register][operator][motion|text-object]`
 **Supported OSC Escape Sequences:**
 - **`OSC 0` / `OSC 2`**: Live session title updates
 - **`OSC 7`**: Working directory (`CWD`) tracking
-- **`OSC 9` / `OSC 99` / `OSC 777`**: Notifications & non-blocking top-right floating attention toast (`⚠ <title>: <msg> · <leader>a`)
-- **`OSC 9;4`**: Progress percentage indicator (displayed in the Agents sidebar)
+- **`OSC 9` / `OSC 99` / `OSC 777`**: Notifications & non-blocking top-right floating attention toast for background sessions (`⚠ <title>: <msg> · <leader>a`)
+- **`OSC 9;4`**: Progress percentage indicator (displayed in the Agents sidebar for `Working` sessions)
 - **`OSC 133`**: Semantic prompt zones (`]c` / `[c` navigation) and command exit codes
 - **`OSC 7501`**: Structured agent status (`state=blocked|error|working|done|idle|clear`, `kind=permission|question|auth|notification`, `progress`, `title`, `msg`)
 

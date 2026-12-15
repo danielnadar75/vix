@@ -325,8 +325,20 @@ fn render_terminal_snapshot(
             if tcell.wide_spacer {
                 continue;
             }
-            let ch_width = unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1);
-            let clip_wide = ch_width > 1 && col_idx + 1 >= inner.width as usize;
+            let mut combined_sym = None;
+            let sym_width = if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
+                let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
+                sym.push(tcell.ch);
+                for &extra in zw {
+                    sym.push(extra);
+                }
+                let w = unicode_width::UnicodeWidthStr::width(sym.as_str());
+                combined_sym = Some(sym);
+                w
+            } else {
+                unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1)
+            };
+            let clip_wide = sym_width > 1 && col_idx + sym_width > inner.width as usize;
 
             let mut style = Style::default()
                 .fg(map_term_color(tcell.fg))
@@ -361,13 +373,8 @@ fn render_terminal_snapshot(
             if let Some(cell) = buf.cell_mut((x, y)) {
                 if clip_wide {
                     cell.set_symbol(" ");
-                } else if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
-                    let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
-                    sym.push(tcell.ch);
-                    for &extra in zw {
-                        sym.push(extra);
-                    }
-                    cell.set_symbol(&sym);
+                } else if let Some(sym) = combined_sym.as_deref() {
+                    cell.set_symbol(sym);
                 } else {
                     let mut utf8 = [0u8; 4];
                     cell.set_symbol(tcell.ch.encode_utf8(&mut utf8));
@@ -5242,6 +5249,16 @@ mod tests {
         let (buf, _) = render_to_buffer_and_cursor(&mut state, 24, 8);
         assert_eq!(buf.cell((1, 1)).unwrap().symbol(), "e\u{0301}");
         assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "x");
+
+        // Complete symbol width (e.g. `#\u{FE0F}` = width 2) in last inner column must clip to " "
+        let mut s2 = TerminalSession::new_headless(4, 2, "/bin/sh", BufferKind::Terminal);
+        s2.feed_bytes("abc#\u{FE0F}".as_bytes());
+        state.attach_terminal_session(s2, None);
+        // Width 6 -> inner width 4 (cols 1..=4), right border at x=5
+        let (buf2, _) = render_to_buffer_and_cursor(&mut state, 6, 6);
+        assert_eq!(buf2.cell((1, 1)).unwrap().symbol(), "a");
+        assert_eq!(buf2.cell((4, 1)).unwrap().symbol(), " ");
+        assert_eq!(buf2.cell((5, 1)).unwrap().symbol(), "│");
     }
 
     #[test]

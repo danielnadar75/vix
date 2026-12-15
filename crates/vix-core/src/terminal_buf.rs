@@ -674,10 +674,12 @@ impl TerminalSession {
     /// or `codex`) via synthetic SGR 1006 / X10 mouse wheel events targeted at the viewport center,
     /// or `ALTERNATE_SCROLL` Up/Down arrows when mouse tracking is disabled.
     ///
-    /// Returns `true` if bytes were forwarded to the PTY.
-    fn forward_alt_screen_scroll(&mut self, up: bool, ticks: usize) -> bool {
+    /// Returns `Ok(true)` if bytes were forwarded, `Ok(false)` if alt-screen forwarding is not
+    /// applicable (e.g. primary screen, exited process, or neither mouse nor alternate-scroll mode
+    /// enabled), and `Err(msg)` if the PTY writer rejected the write (backpressure/disconnected).
+    fn forward_alt_screen_scroll(&mut self, up: bool, ticks: usize) -> Result<bool, String> {
         if !self.is_alt_screen() || self.meta.exited.is_some() || ticks == 0 {
-            return false;
+            return Ok(false);
         }
         let ticks = ticks.min(20);
         let mode = *self.term.mode();
@@ -697,9 +699,10 @@ impl TerminalSession {
                 for _ in 0..ticks {
                     bytes.extend_from_slice(&seq);
                 }
-                return self.write_bytes(&bytes).is_ok();
+                self.write_bytes(&bytes)?;
+                return Ok(true);
             }
-            return false;
+            return Ok(false);
         }
 
         if mode.contains(TermMode::ALTERNATE_SCROLL) {
@@ -713,15 +716,18 @@ impl TerminalSession {
                 for _ in 0..ticks {
                     bytes.extend_from_slice(&seq);
                 }
-                return self.write_bytes(&bytes).is_ok();
+                self.write_bytes(&bytes)?;
+                return Ok(true);
             }
         }
 
-        false
+        Ok(false)
     }
 
     /// Move the Vi cursor in a cardinal direction by `count` steps (clamped & early-exited).
-    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) {
+    ///
+    /// Returns `Err` if forwarding an alt-screen edge-scroll failed due to PTY write backpressure.
+    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) -> Result<(), String> {
         self.ensure_vi_mode();
         let motion = match dir {
             Direction::Up => ViMotion::Up,
@@ -746,15 +752,18 @@ impl TerminalSession {
                     && self.term.selection.is_none()
                 {
                     let remaining = steps - step_idx;
-                    self.forward_alt_screen_scroll(dir == Direction::Up, remaining);
+                    self.forward_alt_screen_scroll(dir == Direction::Up, remaining)?;
                 }
                 break;
             }
         }
+        Ok(())
     }
 
     /// Apply a Vim `Motion` directly on the colored terminal grid in Vi copy mode.
-    pub fn vi_apply_motion(&mut self, motion: Motion, count: usize) {
+    ///
+    /// Returns `Err` if forwarding an alt-screen page-scroll failed due to PTY write backpressure.
+    pub fn vi_apply_motion(&mut self, motion: Motion, count: usize) -> Result<(), String> {
         self.ensure_vi_mode();
         let count = count.max(1);
         match motion {
@@ -786,8 +795,8 @@ impl TerminalSession {
                         Motion::PageUp | Motion::PageDown => 6,
                         _ => unreachable!(),
                     };
-                    if self.forward_alt_screen_scroll(up, base_ticks.saturating_mul(count)) {
-                        return;
+                    if self.forward_alt_screen_scroll(up, base_ticks.saturating_mul(count))? {
+                        return Ok(());
                     }
                 }
                 let screen_lines = self.term.grid().screen_lines().max(1);
@@ -869,7 +878,7 @@ impl TerminalSession {
                     Motion::MatchBracket => ViMotion::Bracket,
                     Motion::ParagraphForward => ViMotion::ParagraphDown,
                     Motion::ParagraphBackward => ViMotion::ParagraphUp,
-                    _ => return,
+                    _ => return Ok(()),
                 };
                 let repeats = match vi_motion {
                     ViMotion::First
@@ -890,6 +899,7 @@ impl TerminalSession {
                 }
             }
         }
+        Ok(())
     }
 
     /// Begin or switch a Visual selection (`Char`, `Line`, or `Block`) at the current Vi cursor.
@@ -965,7 +975,7 @@ impl TerminalSession {
                 } else {
                     VisualKind::Char
                 });
-                self.vi_move_dir(dir, count);
+                let _ = self.vi_move_dir(dir, count);
                 let text = self.vi_yank_selection();
                 self.term.scroll_display(Scroll::Bottom);
                 if orig_offset > 0 {
@@ -996,7 +1006,7 @@ impl TerminalSession {
                 } else {
                     VisualKind::Char
                 });
-                self.vi_apply_motion(motion, count);
+                let _ = self.vi_apply_motion(motion, count);
                 let text = self.vi_yank_selection();
                 self.term.scroll_display(Scroll::Bottom);
                 if orig_offset > 0 {
@@ -2780,7 +2790,7 @@ mod tests {
         assert!(snap0.vi_cursor.is_some());
 
         // gg jumps to top of scrollback
-        session.vi_apply_motion(Motion::FileStart, 1);
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
         let top = session.snapshot();
         assert_eq!(top.display_offset, top.history_size);
         assert_eq!(top.vi_cursor, Some((0, 0)));
@@ -2788,7 +2798,7 @@ mod tests {
         assert_eq!(top_row, "$ prompt_zero");
 
         // G jumps back to bottom
-        session.vi_apply_motion(Motion::FileEnd, 1);
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
         assert_eq!(session.display_offset(), 0);
 
         // Case-insensitive search jumps into scrollback & highlights cells
@@ -2804,7 +2814,7 @@ mod tests {
 
         // Visual Char selection + yank extracts exact slice and sets cell.selected
         session.vi_start_selection(VisualKind::Char);
-        session.vi_move_dir(Direction::Right, 5);
+        session.vi_move_dir(Direction::Right, 5).unwrap();
         let sel_snap = session.snapshot();
         assert!(sel_snap.cells[vrow][0].selected);
         assert!(sel_snap.cells[vrow][5].selected);
@@ -3131,13 +3141,13 @@ mod tests {
         let _ = session.drain_captured_pty_writes();
 
         // Moving inside the visible page moves the Vi cursor locally without sending PTY bytes.
-        session.vi_apply_motion(Motion::FileStart, 1);
-        session.vi_move_dir(Direction::Down, 2); // now at row 2
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_move_dir(Direction::Down, 2).unwrap(); // now at row 2
         assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(2));
         assert!(session.drain_captured_pty_writes().is_empty());
 
         // 5k from row 2 moves 2 rows locally to row 0, then forwards 3 SGR wheel-up ticks at center (40, 10).
-        session.vi_move_dir(Direction::Up, 5);
+        session.vi_move_dir(Direction::Up, 5).unwrap();
         assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(0));
         assert_eq!(
             session.drain_captured_pty_writes(),
@@ -3145,27 +3155,27 @@ mod tests {
         );
 
         // Single k at row 0 emits 1 SGR wheel-up tick.
-        session.vi_move_dir(Direction::Up, 1);
+        session.vi_move_dir(Direction::Up, 1).unwrap();
         assert_eq!(
             session.drain_captured_pty_writes(),
             vec![b"\x1b[<64;40;10M".to_vec()]
         );
 
         // Move to bottom row (G) -> j at bottom edge emits 1 SGR wheel-down tick.
-        session.vi_apply_motion(Motion::FileEnd, 1);
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
         assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(19));
         assert!(session.drain_captured_pty_writes().is_empty());
-        session.vi_move_dir(Direction::Down, 1);
+        session.vi_move_dir(Direction::Down, 1).unwrap();
         assert_eq!(
             session.drain_captured_pty_writes(),
             vec![b"\x1b[<65;40;10M".to_vec()]
         );
 
         // HalfPageUp/HalfPageDown emit 3 ticks; PageUp/PageDown emit 6 ticks; huge counts cap at 20.
-        session.vi_apply_motion(Motion::HalfPageUp, 1);
-        session.vi_apply_motion(Motion::HalfPageDown, 1);
-        session.vi_apply_motion(Motion::PageUp, 1);
-        session.vi_apply_motion(Motion::PageDown, 10);
+        session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
+        session.vi_apply_motion(Motion::PageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::PageDown, 10).unwrap();
         let writes = session.drain_captured_pty_writes();
         assert_eq!(writes.len(), 4);
         assert_eq!(writes[0], b"\x1b[<64;40;10M".repeat(3));
@@ -3184,11 +3194,11 @@ mod tests {
         );
 
         // Active Visual selection protects the viewport from scrolling out from under the selection.
-        session.vi_apply_motion(Motion::FileStart, 1);
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
         session.vi_start_selection(VisualKind::Line);
-        session.vi_move_dir(Direction::Up, 3);
-        session.vi_apply_motion(Motion::HalfPageUp, 1);
-        session.vi_apply_motion(Motion::PageDown, 1);
+        session.vi_move_dir(Direction::Up, 3).unwrap();
+        session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::PageDown, 1).unwrap();
         assert_eq!(
             session.handle_mouse_event(MouseKind::ScrollUp, 15, 7, Modifiers::NONE, false),
             Ok(false)
@@ -3198,9 +3208,9 @@ mod tests {
 
         // ALTERNATE_SCROLL fallback (alt-screen with mouse tracking off) emits Up/Down arrows (respecting DECCKM).
         session.feed_bytes(b"\x1b[?1000l\x1b[?1006l\x1b[?1007h\x1b[?1h");
-        session.vi_apply_motion(Motion::FileStart, 1);
-        session.vi_move_dir(Direction::Up, 2);
-        session.vi_apply_motion(Motion::HalfPageDown, 1);
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_move_dir(Direction::Up, 2).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
         assert_eq!(
             session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, false),
             Ok(true)
@@ -3216,8 +3226,8 @@ mod tests {
 
         // Dead/exited alt-screen session must NOT emit PTY bytes and falls back to local Vi cursor motion.
         session.meta.exited = Some(0);
-        session.vi_apply_motion(Motion::FileStart, 1);
-        session.vi_apply_motion(Motion::HalfPageDown, 1);
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
         assert!(session.drain_captured_pty_writes().is_empty());
         assert!(session.snapshot().vi_cursor.map(|(r, _)| r).unwrap_or(0) > 0);
     }

@@ -999,7 +999,9 @@ impl AppState {
     }
 
     fn clear_attention_for_active_doc(&mut self) {
+        let mut was_marked = false;
         if let Some(session) = self.terminal.as_mut() {
+            was_marked = session.meta.needs_attention;
             session.meta.needs_attention = false;
         }
         if self
@@ -1009,6 +1011,37 @@ impl AppState {
         {
             self.attention_toast = None;
         }
+        if was_marked && self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
+    }
+
+    /// Returns `true` when any modal picker, command/search prompt, or sidebar popup prompt is open
+    /// and should block mouse clicks/scrolls from leaking into underlying panes.
+    pub fn has_modal_prompt(&self) -> bool {
+        matches!(self.mode, Mode::Picker | Mode::Command | Mode::Search)
+            || self.agents_panel.prompt.is_some()
+            || self.explorer.prompt.is_some()
+            || self.git.prompt.is_some()
+    }
+
+    /// Shared live-terminal transition: exits Vi copy mode, snaps to live bottom, switches to
+    /// `Mode::Terminal`, clears transient visual/pending state, and acknowledges attention.
+    ///
+    /// Returns `true` if the active document is a live terminal and entered `Mode::Terminal`.
+    fn enter_live_terminal_mode(&mut self) -> bool {
+        let Some(session) = self.terminal.as_mut() else {
+            return false;
+        };
+        if session.meta.exited.is_some() {
+            return false;
+        }
+        session.exit_vi_mode();
+        self.mode = Mode::Terminal;
+        self.visual_anchor = None;
+        self.key_mapper.clear_pending();
+        self.clear_attention_for_active_doc();
+        true
     }
 
     fn sync_terminal_scrollback_buffer(&mut self, jump_to_bottom: bool) {
@@ -1081,13 +1114,14 @@ impl AppState {
             if linewise && let Some(stripped) = text.strip_suffix('\n') {
                 text = stripped.to_string();
             }
-            let clipboard_text = text.clone();
-            if blockwise {
-                let _ = self.registers.write_blockwise(register, text);
+            let clipboard_payload = if blockwise {
+                self.registers.write_blockwise(register, text)
             } else {
-                let _ = self.registers.write(register, text, linewise);
+                self.registers.write(register, text, linewise)
+            };
+            if let Some(osc52) = clipboard_payload {
+                self.pending_clipboard_write = Some(osc52);
             }
-            self.pending_clipboard_write = Some(clipboard_text);
         }
     }
 
@@ -1212,13 +1246,13 @@ impl AppState {
         }
 
         if is_live {
-            self.mode = Mode::Terminal;
+            self.enter_live_terminal_mode();
         } else if let Some(session) = self.terminal.as_mut() {
             session.enter_vi_mode();
             self.sync_cursor_from_terminal_vi();
+            self.key_mapper.clear_pending();
+            self.clear_attention_for_active_doc();
         }
-        self.key_mapper.clear_pending();
-        self.clear_attention_for_active_doc();
         self.refresh_agents_panel();
         new_doc_id
     }
@@ -1707,15 +1741,19 @@ impl AppState {
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
         let last_cursor = self.restore_active_doc(new_doc);
 
-        if was_terminal_mode
-            && (self.terminal.is_none()
-                || self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|t| t.meta.exited.is_some()))
-        {
-            self.mode = Mode::Normal;
-            self.key_mapper.clear_pending();
+        if was_terminal_mode {
+            if self
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.meta.exited.is_none())
+            {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.exit_vi_mode();
+                }
+            } else {
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+            }
         }
 
         self.cursor.line = last_cursor.0;
@@ -2817,8 +2855,12 @@ impl AppState {
             Command::MoveVisualLine { down, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
                     let dir = if down { Direction::Down } else { Direction::Up };
-                    if let Some(session) = self.terminal.as_mut() {
-                        session.vi_move_dir(dir, count);
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_move_dir(dir, count));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
                     }
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
@@ -3085,8 +3127,12 @@ impl AppState {
 
             Command::Move { dir, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
-                    if let Some(session) = self.terminal.as_mut() {
-                        session.vi_move_dir(dir, count);
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_move_dir(dir, count));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
                     }
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
@@ -6130,8 +6176,12 @@ impl AppState {
             }
             Command::Motion { motion, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
-                    if let Some(session) = self.terminal.as_mut() {
-                        session.vi_apply_motion(motion, count.unwrap_or(1));
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_apply_motion(motion, count.unwrap_or(1)));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
                     }
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
@@ -6249,19 +6299,13 @@ impl AppState {
                 }
             }
             Command::EnterTerminalMode => {
-                if let Some(session) = self.terminal.as_mut() {
-                    if let Some(code) = session.meta.exited {
-                        self.set_message(
-                            MessageKind::Info,
-                            format!("Process exited (code {code}) — read-only scrollback"),
-                        );
-                    } else {
-                        session.exit_vi_mode();
-                        self.mode = Mode::Terminal;
-                        self.visual_anchor = None;
-                        self.key_mapper.clear_pending();
-                        self.clear_attention_for_active_doc();
-                    }
+                if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
+                    self.set_message(
+                        MessageKind::Info,
+                        format!("Process exited (code {code}) — read-only scrollback"),
+                    );
+                } else {
+                    self.enter_live_terminal_mode();
                 }
             }
             Command::ExitTerminalMode => {
@@ -6458,16 +6502,7 @@ impl AppState {
                 if let Some(entry) = self.agents_panel.selected_entry().cloned() {
                     self.agents_panel.prompt = None;
                     self.switch_to_doc(entry.doc_id);
-                    let is_live = self
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|t| t.meta.exited.is_none());
-                    if is_live {
-                        self.mode = Mode::Terminal;
-                        self.visual_anchor = None;
-                        self.key_mapper.clear_pending();
-                        self.clear_attention_for_active_doc();
-                    } else {
+                    if !self.enter_live_terminal_mode() {
                         self.mode = Mode::Normal;
                         self.key_mapper.clear_pending();
                     }
@@ -15097,7 +15132,7 @@ mod theme_picker_and_write_tests {
         assert_eq!(vcol, 0);
         assert!(found.cells[vrow][0].search_match);
 
-        // Visual Char (`v`) + `4l` + `y` yanks "ALPHA" into unnamed register AND OSC 52 clipboard
+        // Visual Char (`v`) + `4l` + `y` yanks "ALPHA" into unnamed register (without clobbering OSC 52 clipboard)
         app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
         assert_eq!(app.mode, Mode::Visual);
         app.handle_key(KeyEvent::plain(KeyCode::Char('4')));
@@ -15105,7 +15140,7 @@ mod theme_picker_and_write_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.registers.unnamed().unwrap().text, "ALPHA");
-        assert_eq!(app.take_pending_clipboard_write().as_deref(), Some("ALPHA"));
+        assert_eq!(app.take_pending_clipboard_write(), None);
 
         // Visual Block (`Ctrl+v`) + `j` + `2l` -> Esc clears selection without yanking
         app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
@@ -15129,12 +15164,14 @@ mod theme_picker_and_write_tests {
                 .any(|c| c.selected)
         );
 
-        // Visual Block (`Ctrl+v`) + `k` + `2l` + `y` yanks rectangular block "ALP\nBRA"
+        // Visual Block (`Ctrl+v`) + `k` + `2l` + `"+y` yanks rectangular block "ALP\nBRA" AND queues OSC 52
         app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
         app.handle_key(KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL));
         app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
         app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
         app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('"')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('+')));
         app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.registers.unnamed().unwrap().text, "ALP\nBRA");
@@ -15143,12 +15180,18 @@ mod theme_picker_and_write_tests {
             Some("ALP\nBRA")
         );
 
-        // Normal `yy` yanks the current Vi-cursor line linewise + OSC 52
+        // Plain Normal `yy` yanks linewise without clobbering host clipboard; `"+yy` queues OSC 52
         app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
         app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
         let yy_reg = app.registers.unnamed().unwrap();
         assert_eq!(yy_reg.text, "ALPHA_ROW");
         assert!(yy_reg.linewise);
+        assert_eq!(app.take_pending_clipboard_write(), None);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('"')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('+')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
         assert_eq!(
             app.take_pending_clipboard_write().as_deref(),
             Some("ALPHA_ROW")
@@ -15272,5 +15315,50 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.agents_panel.selected, 3);
         assert!(app.handle_sidebar_mouse(MouseKind::ScrollUp));
         assert_eq!(app.agents_panel.selected, 0);
+    }
+
+    #[test]
+    fn agents_sidebar_open_exits_vi_mode_and_clearing_attention_refreshes_sidebar() {
+        use crate::{BufferKind, KeyCode, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Agent);
+        for i in 0..30 {
+            session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // Enter Vi copy mode and scroll to top (display_offset > 0), then mark attention
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::Motion {
+            motion: Motion::FileStart,
+            count: Some(1),
+        });
+        assert!(app.terminal.as_ref().unwrap().display_offset() > 0);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+
+        // Open Agents sidebar -> shows needs_attention == true
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert!(app.agents_panel.entries[0].needs_attention);
+
+        // Press Enter on the same scrolled session -> exits Vi copy mode, snaps to live bottom, clears badge
+        app.dispatch(Command::AgentsOpenSelected);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert!(!app.agents_panel.entries[0].needs_attention);
+
+        // Re-mark attention while in Normal mode with Agents sidebar visible; pressing `i` refreshes sidebar
+        app.dispatch(Command::ExitTerminalMode);
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+        app.refresh_agents_panel();
+        assert!(app.agents_panel.entries[0].needs_attention);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.agents_panel.entries[0].needs_attention);
     }
 }

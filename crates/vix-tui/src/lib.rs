@@ -40,7 +40,7 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
 }
 
 fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_area: Rect) -> bool {
-    if state.mode == vix_core::Mode::Picker {
+    if state.has_modal_prompt() {
         return false;
     }
 
@@ -402,5 +402,24 @@ mod tests {
             state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
             vec![b"\x1b[<64;10;5M".to_vec()]
         );
+
+        // Open Agents sidebar + New Agent modal prompt -> mouse clicks must NOT leak to underlying pane
+        state.dispatch(vix_core::Command::ToggleAgentsPanel);
+        state.dispatch(vix_core::Command::AgentsPromptNewAgent);
+        assert!(state.has_modal_prompt());
+        let modal_click = handle_tui_input(
+            &mut state,
+            TuiInput::Mouse(vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 50,
+                row: 10,
+                modifiers: vix_core::Modifiers::NONE,
+            }),
+            area,
+            None,
+        );
+        assert!(!modal_click.redraw);
+        assert_eq!(state.mode, vix_core::Mode::AgentsSidebar);
+        assert!(state.agents_panel.prompt.is_some());
     }
 }
