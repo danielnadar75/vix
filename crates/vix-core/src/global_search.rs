@@ -140,6 +140,7 @@ pub enum SearchTarget {
         phys_col: usize,
         history_at_capture: usize,
         evicted_at_capture: usize,
+        in_alt_screen: bool,
     },
 }
 
@@ -341,6 +342,9 @@ impl GlobalSearchState {
     }
 
     pub fn selected_hit(&self) -> Option<&GlobalSearchHit> {
+        if self.pending_debounce.is_some() {
+            return None;
+        }
         self.hits.get(self.selected)
     }
 
@@ -355,14 +359,23 @@ impl GlobalSearchState {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    /// Schedule a debounced search (`DEBOUNCE_MS`) after a prompt edit, or immediately clear
-    /// results if the query became empty.
+    /// Schedule a debounced search (`DEBOUNCE_MS`) after a prompt edit, clearing stale hits so
+    /// pressing Enter during debounce can never jump to results from the previous query.
     pub fn schedule_debounced(&mut self) {
         if self.prompt.input().is_empty() {
             self.cancel_and_clear();
             return;
         }
         self.bump_generation();
+        self.searching = false;
+        self.hits.clear();
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.truncated = false;
+        self.files_searched = 0;
+        self.error = None;
+        self.preview = None;
+        self.preview_key = None;
         self.pending_debounce = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
     }
 
@@ -862,6 +875,7 @@ fn execute_search(
 
             let mut searcher = SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(b'\x00'))
+                .bom_sniffing(false)
                 .memory_map(MmapChoice::never())
                 .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
                 .line_number(true)
@@ -1251,9 +1265,6 @@ fn search_terminal_snapshot(
         if ctx.generation.load(Ordering::Acquire) != ctx.req_gen {
             return;
         }
-        if logical.text.is_empty() {
-            continue;
-        }
         let Ok(Some(m)) = ctx.matcher.find(logical.text.as_bytes()) else {
             continue;
         };
@@ -1278,6 +1289,7 @@ fn search_terminal_snapshot(
                 phys_col,
                 history_at_capture: term.snapshot.history_size,
                 evicted_at_capture: term.snapshot.evicted_at_capture,
+                in_alt_screen: term.snapshot.in_alt_screen,
             },
             line: logical.logical_idx,
             match_byte_range,
@@ -2101,6 +2113,61 @@ mod tests {
                 .any(|h| matches!(&h.target, SearchTarget::DiskFile { rel_path, .. } if rel_path == "c_after.txt")),
             "subsequent files must still be searched after an over-heap_limit file"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_utf16le_bom_files_while_searching_utf8_files() {
+        let dir = make_temp_dir("utf16_bom");
+        // UTF-16LE BOM + "needle" encoded in UTF-16LE (contains NUL bytes -> cannot open in UTF-8 Buffer).
+        let mut utf16le = vec![0xFF, 0xFE];
+        for ch in "needle\n".encode_utf16() {
+            utf16le.extend_from_slice(&ch.to_le_bytes());
+        }
+        fs::write(dir.join("utf16.txt"), &utf16le).unwrap();
+        fs::write(dir.join("utf8.txt"), "utf8 needle line\n").unwrap();
+
+        let res = run_search_sync(base_request(dir.clone(), "needle"));
+        assert!(res.error.is_none());
+        assert_eq!(res.hits.len(), 1);
+        match &res.hits[0].target {
+            SearchTarget::DiskFile { rel_path, .. } => assert_eq!(rel_path, "utf8.txt"),
+            other => panic!("expected DiskFile(utf8.txt), got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_regex_empty_line_matches_captured_blank_lines() {
+        let dir = make_temp_dir("term_blank_regex");
+        let mut term = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        term.feed_bytes(b"A\r\n\r\nB");
+
+        let mut req = base_request(dir.clone(), "^$");
+        req.filter = GlobalSearchFilter::Terminals;
+        req.regex_mode = true;
+        req.terminals = vec![TerminalInput {
+            doc_id: DocId(1),
+            kind: BufferKind::Terminal,
+            title: "sh".to_string(),
+            snapshot: Arc::new(term.search_snapshot()),
+        }];
+
+        let res = run_search_sync(req);
+        assert!(res.error.is_none());
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].line, 1);
+        assert_eq!(res.hits[0].line_text, "");
+        assert!(matches!(
+            res.hits[0].target,
+            SearchTarget::Terminal {
+                abs_phys_row: 1,
+                phys_col: 0,
+                ..
+            }
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
