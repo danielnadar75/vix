@@ -10,10 +10,11 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
-soft line wrapping, an opt-in buffer tabline, 5 built-in color themes with an
-interactive live-preview picker, and Tree-sitter syntax highlighting for 11 built-in
-languages (Rust, TypeScript/TSX, JavaScript/JSX, Go, JSON, Markdown, YAML, TOML,
-Bash/Shell with shebang detection, C, and Python with shebang detection).
+soft line wrapping, automatic matching-bracket highlighting ((), [], {}), an opt-in
+buffer tabline, 5 built-in color themes with an interactive live-preview picker, and
+Tree-sitter syntax highlighting for 11 built-in languages (Rust, TypeScript/TSX,
+JavaScript/JSX, Go, JSON, Markdown, YAML, TOML including ~/.vixrc, Bash/Shell with
+shebang detection, C, and Python with shebang detection) with manual :lang/:ft override.
 .SH OPTIONS
 .TP
 \fB\-h\fR, \fB\-\-help\fR
@@ -33,24 +34,24 @@ Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night
 Run :theme (or :colo / :colorscheme) with no arguments for an interactive live-preview theme picker (Enter applies, Ctrl+s saves to ~/.vixrc, Esc reverts), or pass a theme name with Tab completion.
 .SH KEYBINDINGS
 .SS Motions
-hjkl, w, b, {, }, gg, G, gj, gk (visual wrapped line navigation)
+hjkl, w, b, {, }, gg, G, gj, gk (visual wrapped line navigation), % (with automatic matching-bracket highlighting for (), [], {} in Normal and Insert modes)
 .SS Text Objects
 iw, aw, iW, aW, i", a", i', a', i\(ga, a\(ga, i(/)/b, a(/)/b, i[/], a[/], i{/}/B, a{/}/B
 .SS Operators & Quick Edits
-d, c, y, p, u, Ctrl+r, .
+d, c, y (including directional dj, dk, cj, ck, dh, dl), p, P, gp, gP (paste with cursor after text), smart 4-space soft-tab Backspace in Insert mode, u, Ctrl+r, .
 .SS Visual & Visual-Block
 v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
-.SS Splits & <leader>
-<leader>e (toggle file explorer), <leader>v, <leader>s, <leader>q
+.SS Splits, Tabline & <leader>
+<leader>e (toggle file explorer), <leader>v, <leader>s, <leader>q, <leader>h / <leader>l (prev/next buffer, also gT/gt), <leader>1\-9 (jump to tabline buffer 1\-9)
 .SS Fuzzy Picker
-<leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes). Enter opens file/buffer or applies theme; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
+<leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes), :lang / :ft (Languages). Enter opens file/buffer or applies theme/language; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
 .SS File Explorer
 <leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u. Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh), a (create file or directory), r (rename), d (delete), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :theme [name], :colorscheme [name], :colo [name], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
-(plus prompt editing & Tab completion for file paths, help topics, and theme names)
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+(plus prompt editing & Tab completion for file paths, help topics, theme names, and language names)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
 .nf
@@ -121,20 +122,20 @@ Add a review comment from the CLI:
 Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review.
 .TP
 .B Git Sidebar (<leader>g or :Git)
-Browse modified files and hunks.
+Browse modified files and hunks, or press \fBTab\fR to toggle between \fBChanges\fR (working tree) and \fBCommits\fR (commit-by-commit review).
 .TP
-.B Continuous Diff
-Press Enter on any file in the sidebar to open a continuous diff view, showing all hunks as an editable stream. Use standard Vim motions to navigate and edit.
+.B Continuous Diff & Commits View
+Press Enter on any file or commit in the sidebar to open a continuous diff view showing all hunks. Press \fBTab\fR from either the sidebar or diff pane to switch between working-tree Changes and Commits view.
 .TP
 .B Hunk Management
-Stage (s), unstage (u), or discard (x) individual hunks or whole files directly from the sidebar or the diff view.
+Stage (s), unstage (u), or discard (x) individual hunks or whole files directly from the sidebar or the diff view (Changes view).
 .TP
 .B Commit Popup
 Press c to open a quick commit message popup.
 .TP
 .B Inline Diff Review Bubbles (.git/vix-review.json)
-In Continuous Diff mode, leave and navigate code review comments directly on diff hunks. Comments are persisted in \fB.git/vix-review.json\fR for persistent human-AI paired review workflows.
-Keybindings: \fBm\fR/\fBi\fR (add/edit comment bubble), \fB]m\fR/\fB[m\fR (jump to next/previous comment bubble), \fBt\fR/\fBSpace\fR (toggle comment resolved status), \fBx\fR/\fBD\fR (delete comment bubble under cursor).
+In Continuous Diff mode (both Changes and Commits views), leave and navigate code review comments directly on diff hunks. Comments are persisted in \fB.git/vix-review.json\fR for persistent human-AI paired review workflows.
+Keybindings: \fBm\fR/\fBi\fR (add/edit comment bubble), \fBEnter\fR (edit comment on comment rows, or jump to file line on code rows), \fB]m\fR/\fB[m\fR (jump to next/previous comment bubble), \fBt\fR/\fBSpace\fR (toggle comment resolved status), \fBx\fR/\fBD\fR (delete comment bubble under cursor).
 .SH REVIEW CLI
 The \fBvix review\fR command provides a scriptable CLI interface for AI agents and automation to interact with \fB.git/vix-review.json\fR:
 .TP
