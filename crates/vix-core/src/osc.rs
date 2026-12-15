@@ -6,7 +6,17 @@
 //! are extracted into strongly-typed events across arbitrary byte-chunk boundaries.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
+
+/// Maximum number of concurrent unfinished multi-part Kitty `OSC 99` notifications tracked.
+pub const MAX_PENDING_OSC99: usize = 16;
+
+/// Maximum buffered bytes (title + body combined) retained per Kitty `OSC 99` notification.
+pub const MAX_OSC99_BYTES: usize = 4096;
+
+/// Maximum byte length retained for a Kitty `OSC 99` notification ID (`i=<id>`).
+const MAX_OSC99_ID_BYTES: usize = 128;
 
 /// Agent lifecycle / attention state, ordered by attention urgency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -285,9 +295,124 @@ fn parse_osc7501(payload: &str) -> Option<Osc7501Status> {
     any_field.then_some(status)
 }
 
+fn push_capped(dst: &mut String, src: &str, max_bytes: usize) {
+    if max_bytes == 0 || src.is_empty() {
+        return;
+    }
+    if src.len() <= max_bytes {
+        dst.push_str(src);
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst.push_str(&src[..end]);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Osc99PayloadKind {
+    Title,
+    Body,
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingOsc99 {
+    id: String,
+    title: String,
+    body: String,
+}
+
+impl PendingOsc99 {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            title: String::new(),
+            body: String::new(),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.title.len().saturating_add(self.body.len())
+    }
+
+    fn append(&mut self, kind: Osc99PayloadKind, text: &str) {
+        let remaining = MAX_OSC99_BYTES.saturating_sub(self.total_bytes());
+        match kind {
+            Osc99PayloadKind::Title => push_capped(&mut self.title, text, remaining),
+            Osc99PayloadKind::Body => push_capped(&mut self.body, text, remaining),
+            Osc99PayloadKind::Ignore => {}
+        }
+    }
+
+    fn into_event(self) -> Option<OscEvent> {
+        if self.title.is_empty() && self.body.is_empty() {
+            return None;
+        }
+        let title = if self.title.is_empty() {
+            None
+        } else {
+            Some(self.title)
+        };
+        Some(OscEvent::Notification {
+            title,
+            body: self.body,
+        })
+    }
+}
+
+struct Osc99Meta {
+    id: String,
+    done: bool,
+    payload_kind: Osc99PayloadKind,
+    base64: bool,
+}
+
+fn parse_osc99_meta(meta: &str) -> Osc99Meta {
+    let mut id = String::new();
+    let mut done = true;
+    let mut payload_kind = Osc99PayloadKind::Title;
+    let mut base64 = false;
+
+    for pair in meta.split(':') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "i" => {
+                id.clear();
+                push_capped(&mut id, val, MAX_OSC99_ID_BYTES);
+            }
+            "d" => {
+                done = val != "0";
+            }
+            "p" => {
+                payload_kind = match val {
+                    "" | "title" => Osc99PayloadKind::Title,
+                    "body" => Osc99PayloadKind::Body,
+                    _ => Osc99PayloadKind::Ignore,
+                };
+            }
+            "e" => {
+                base64 = val == "1";
+            }
+            _ => {}
+        }
+    }
+
+    Osc99Meta {
+        id,
+        done,
+        payload_kind,
+        base64,
+    }
+}
+
 /// Stateful raw-byte OSC parser that safely spans arbitrary chunk boundaries.
 pub struct OscInterceptor {
     parser: vte::Parser,
+    pending_osc99: VecDeque<PendingOsc99>,
 }
 
 impl Default for OscInterceptor {
@@ -298,7 +423,9 @@ impl Default for OscInterceptor {
 
 impl std::fmt::Debug for OscInterceptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OscInterceptor").finish_non_exhaustive()
+        f.debug_struct("OscInterceptor")
+            .field("pending_osc99_len", &self.pending_osc99.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -306,22 +433,83 @@ impl OscInterceptor {
     pub fn new() -> Self {
         Self {
             parser: vte::Parser::new(),
+            pending_osc99: VecDeque::new(),
         }
+    }
+
+    /// Number of unfinished multi-part Kitty `OSC 99` notifications currently buffered.
+    pub fn pending_osc99_count(&self) -> usize {
+        self.pending_osc99.len()
     }
 
     /// Feed raw PTY output bytes into the parser and return any complete OSC events.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<OscEvent> {
-        let mut collector = OscCollector { events: Vec::new() };
+        let mut collector = OscCollector {
+            events: Vec::new(),
+            pending_osc99: &mut self.pending_osc99,
+        };
         self.parser.advance(&mut collector, bytes);
         collector.events
     }
 }
 
-struct OscCollector {
+struct OscCollector<'a> {
     events: Vec<OscEvent>,
+    pending_osc99: &'a mut VecDeque<PendingOsc99>,
 }
 
-impl vte::Perform for OscCollector {
+impl OscCollector<'_> {
+    fn handle_osc99(&mut self, params: &[&[u8]]) {
+        if params.len() < 2 {
+            return;
+        }
+        let meta_str = String::from_utf8_lossy(params[1]);
+        let meta = parse_osc99_meta(&meta_str);
+
+        let raw_payload = if params.len() >= 3 {
+            join_params(&params[2..])
+        } else {
+            String::new()
+        };
+
+        let decoded_payload = if meta.payload_kind == Osc99PayloadKind::Ignore {
+            None
+        } else if meta.base64 {
+            decode_base64(&raw_payload)
+        } else {
+            Some(raw_payload)
+        };
+
+        let existing_idx = self.pending_osc99.iter().position(|p| p.id == meta.id);
+
+        if meta.done {
+            let mut entry = existing_idx
+                .and_then(|idx| self.pending_osc99.remove(idx))
+                .unwrap_or_else(|| PendingOsc99::new(meta.id));
+            if let Some(text) = decoded_payload.as_deref() {
+                entry.append(meta.payload_kind, text);
+            }
+            if let Some(event) = entry.into_event() {
+                self.events.push(event);
+            }
+        } else if let Some(idx) = existing_idx {
+            if let Some(text) = decoded_payload.as_deref() {
+                self.pending_osc99[idx].append(meta.payload_kind, text);
+            }
+        } else if meta.payload_kind != Osc99PayloadKind::Ignore {
+            if self.pending_osc99.len() >= MAX_PENDING_OSC99 {
+                self.pending_osc99.pop_front();
+            }
+            let mut entry = PendingOsc99::new(meta.id);
+            if let Some(text) = decoded_payload.as_deref() {
+                entry.append(meta.payload_kind, text);
+            }
+            self.pending_osc99.push_back(entry);
+        }
+    }
+}
+
+impl vte::Perform for OscCollector<'_> {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         let Some(&code) = params.first() else {
             return;
@@ -368,11 +556,7 @@ impl vte::Perform for OscCollector {
                 }
             }
             b"99" => {
-                if params.len() >= 3 {
-                    let body = join_params(&params[2..]);
-                    self.events
-                        .push(OscEvent::Notification { title: None, body });
-                }
+                self.handle_osc99(params);
             }
             b"133" => {
                 let Some(marker) = params.get(1) else {
@@ -478,7 +662,7 @@ mod tests {
     fn osc_9_99_777_notifications() {
         let mut osc = OscInterceptor::new();
         let events = osc.feed(
-            b"\x1b]9;Build finished\x07\x1b]99;i=1:d=0;Tests passed\x1b\\\x1b]777;notify;Agent;Need approval\x07",
+            b"\x1b]9;Build finished\x07\x1b]99;i=1:d=1:p=body;Tests passed\x1b\\\x1b]777;notify;Agent;Need approval\x07",
         );
         assert_eq!(
             events,
@@ -497,6 +681,151 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn osc_99_single_and_multipart_title_body_assembly() {
+        let mut osc = OscInterceptor::new();
+
+        // Single-chunk OSC 99 with omitted `d=` and omitted `p=` defaults to final title chunk
+        let single = osc.feed(b"\x1b]99;;Quick alert\x07");
+        assert_eq!(
+            single,
+            vec![OscEvent::Notification {
+                title: Some("Quick alert".into()),
+                body: String::new(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
+
+        // Multi-chunk `d=0` title + `d=0` body part 1 + `d=1` body part 2
+        assert!(
+            osc.feed(b"\x1b]99;i=build-1:d=0:p=title;Cargo \x1b\\")
+                .is_empty()
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+        assert!(
+            osc.feed(b"\x1b]99;i=build-1:d=0:p=title;Test\x1b\\")
+                .is_empty()
+        );
+        assert!(
+            osc.feed(b"\x1b]99;i=build-1:d=0:p=body;All 42 \x1b\\")
+                .is_empty()
+        );
+        // Unknown/non-text payload type (e.g. `p=icon`) is ignored without clobbering pending state
+        assert!(
+            osc.feed(b"\x1b]99;i=build-1:d=0:p=icon;ignored\x1b\\")
+                .is_empty()
+        );
+        let done = osc.feed(b"\x1b]99;i=build-1:d=1:p=body;tests passed\x1b\\");
+        assert_eq!(
+            done,
+            vec![OscEvent::Notification {
+                title: Some("Cargo Test".into()),
+                body: "All 42 tests passed".into(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
+
+        // Base64 encoded chunks (`e=1`) decode safely; invalid base64 does not panic
+        assert!(
+            osc.feed(b"\x1b]99;i=b64:d=0:p=title:e=1;QWdlbnQ=\x07")
+                .is_empty()
+        );
+        assert!(
+            osc.feed(b"\x1b]99;i=b64:d=0:p=body:e=1;!!!not-valid-base64!!!\x07")
+                .is_empty()
+        );
+        let b64_done = osc.feed(b"\x1b]99;i=b64:d=1:p=body:e=1;UmVhZHk=\x07");
+        assert_eq!(
+            b64_done,
+            vec![OscEvent::Notification {
+                title: Some("Agent".into()),
+                body: "Ready".into(),
+            }]
+        );
+
+        // Finalizer with empty payload (`OSC 99;i=emptyfin:d=1`) flushes pending chunks
+        assert!(osc.feed(b"\x1b]99;i=emptyfin:d=0;TitleOnly\x07").is_empty());
+        let flushed = osc.feed(b"\x1b]99;i=emptyfin:d=1\x07");
+        assert_eq!(
+            flushed,
+            vec![OscEvent::Notification {
+                title: Some("TitleOnly".into()),
+                body: String::new(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
+    }
+
+    #[test]
+    fn osc_99_interleaved_ids_and_bounded_memory_caps() {
+        let mut osc = OscInterceptor::new();
+
+        // Interleave two IDs and complete them in reverse order
+        assert!(osc.feed(b"\x1b]99;i=a:d=0:p=title;Alpha\x07").is_empty());
+        assert!(osc.feed(b"\x1b]99;i=b:d=0:p=title;Beta\x07").is_empty());
+        assert!(osc.feed(b"\x1b]99;i=a:d=0:p=body;first\x07").is_empty());
+        let done_b = osc.feed(b"\x1b]99;i=b:d=1:p=body;second\x07");
+        assert_eq!(
+            done_b,
+            vec![OscEvent::Notification {
+                title: Some("Beta".into()),
+                body: "second".into(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+
+        let done_a = osc.feed(b"\x1b]99;i=a:d=1:p=body; done\x07");
+        assert_eq!(
+            done_a,
+            vec![OscEvent::Notification {
+                title: Some("Alpha".into()),
+                body: "first done".into(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
+
+        // Exceed MAX_PENDING_OSC99 -> oldest entries evicted, pending count strictly bounded
+        for idx in 0..(MAX_PENDING_OSC99 + 10) {
+            let seq = format!("\x1b]99;i=id-{idx}:d=0:p=title;T{idx}\x07");
+            assert!(osc.feed(seq.as_bytes()).is_empty());
+            assert!(osc.pending_osc99_count() <= MAX_PENDING_OSC99);
+        }
+        assert_eq!(osc.pending_osc99_count(), MAX_PENDING_OSC99);
+
+        // Oldest ID (`id-0`) was evicted; finalizing it with empty payload emits nothing
+        assert!(osc.feed(b"\x1b]99;i=id-0:d=1;\x07").is_empty());
+        // Most recent ID (`id-25`) survived and completes with its buffered title
+        let newest_idx = MAX_PENDING_OSC99 + 9;
+        let newest_done =
+            osc.feed(format!("\x1b]99;i=id-{newest_idx}:d=1:p=body;ok\x07").as_bytes());
+        assert_eq!(
+            newest_done,
+            vec![OscEvent::Notification {
+                title: Some(format!("T{newest_idx}")),
+                body: "ok".into(),
+            }]
+        );
+
+        // Per-notification byte cap enforcement (including multi-byte UTF-8 boundary safety)
+        let mut big_osc = OscInterceptor::new();
+        let multibyte_chunk = "é".repeat(500); // 1000 bytes each
+        for _ in 0..10 {
+            let seq = format!("\x1b]99;i=big:d=0:p=body;{multibyte_chunk}\x07");
+            assert!(big_osc.feed(seq.as_bytes()).is_empty());
+        }
+        let events = big_osc.feed(b"\x1b]99;i=big:d=1:p=body;tail\x07");
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            OscEvent::Notification { title, body } => {
+                assert_eq!(title, &None);
+                assert!(body.len() <= MAX_OSC99_BYTES);
+                assert!(body.len() >= MAX_OSC99_BYTES - 4);
+                assert!(body.chars().all(|c| c == 'é'));
+            }
+            other => panic!("expected Notification, got {other:?}"),
+        }
     }
 
     #[test]
