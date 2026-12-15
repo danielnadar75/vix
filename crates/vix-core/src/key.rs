@@ -34,6 +34,8 @@ pub enum KeyCode {
     BackTab,
     Home,
     End,
+    PageUp,
+    PageDown,
     Left,
     Right,
     Up,
@@ -1269,6 +1271,12 @@ impl KeyMapper {
                         KeyCode::Down => return self.handle_direction(Direction::Down),
                         KeyCode::Up => return self.handle_direction(Direction::Up),
                         KeyCode::Right => return self.handle_direction(Direction::Right),
+                        KeyCode::PageUp => {
+                            return self.handle_action(mode, Some(Motion::PageUp), None, None);
+                        }
+                        KeyCode::PageDown => {
+                            return self.handle_action(mode, Some(Motion::PageDown), None, None);
+                        }
                         _ => {}
                     }
                 }
@@ -4734,6 +4742,42 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::Picker, KeyEvent::plain(KeyCode::Tab)),
             Some(Command::PickerCycleFilter)
+        );
+    }
+
+    #[test]
+    fn maps_page_up_and_page_down_in_normal_visual_and_terminal_modes() {
+        let mut km = KeyMapper::default();
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::PageUp)),
+            Some(Command::Motion {
+                motion: Motion::PageUp,
+                count: None,
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::PageDown)),
+            Some(Command::Motion {
+                motion: Motion::PageDown,
+                count: None,
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::PageUp)),
+            Some(Command::Motion {
+                motion: Motion::PageUp,
+                count: None,
+            })
+        );
+        let shift_pgup = KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT);
+        assert_eq!(
+            km.map(Mode::Terminal, shift_pgup),
+            Some(Command::SendTerminalKey(shift_pgup))
+        );
+        let plain_pgdn = KeyEvent::plain(KeyCode::PageDown);
+        assert_eq!(
+            km.map(Mode::Terminal, plain_pgdn),
+            Some(Command::SendTerminalKey(plain_pgdn))
         );
     }
 }

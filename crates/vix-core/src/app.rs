@@ -1041,16 +1041,70 @@ impl AppState {
         }
     }
 
+    fn sync_cursor_from_terminal_vi(&mut self) {
+        if let Some(session) = self.terminal.as_ref() {
+            let (row, col) = session.vi_cursor_abs_pos();
+            let max_line = self.buffer.line_count().saturating_sub(1);
+            self.cursor.line = row.min(max_line);
+            let max_col = self.max_col_for_mode(self.cursor.line);
+            self.cursor.col = col.min(max_col);
+        }
+    }
+
+    fn apply_terminal_vi_yank(
+        &mut self,
+        target: OperatorTarget,
+        count: usize,
+        register: Option<char>,
+    ) {
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let was_linewise = self.mode == Mode::VisualLine;
+        let was_blockwise = self.mode == Mode::VisualBlock;
+
+        let yanked = if matches!(target, OperatorTarget::VisualSelection) && is_visual {
+            let text = self.terminal.as_mut().and_then(|s| s.vi_yank_selection());
+            self.mode = Mode::Normal;
+            self.visual_anchor = None;
+            text.map(|t| (t, was_linewise, was_blockwise))
+        } else {
+            self.terminal
+                .as_mut()
+                .and_then(|s| s.vi_yank_target(target, count))
+                .map(|(t, linewise)| (t, linewise, false))
+        };
+
+        if let Some((mut text, linewise, blockwise)) = yanked {
+            if linewise && let Some(stripped) = text.strip_suffix('\n') {
+                text = stripped.to_string();
+            }
+            let clipboard_text = text.clone();
+            if blockwise {
+                let _ = self.registers.write_blockwise(register, text);
+            } else {
+                let _ = self.registers.write(register, text, linewise);
+            }
+            self.pending_clipboard_write = Some(clipboard_text);
+        }
+    }
+
     fn export_terminal_scrollback(
         &mut self,
         dest: &Path,
     ) -> Result<(PathBuf, usize, usize), String> {
-        if self.mode == Mode::Terminal {
-            self.sync_terminal_scrollback_buffer(true);
-        }
         let target_path = crate::buffer::expand_tilde(dest);
-        let text = self.buffer.rope().to_string();
-        let lines = self.buffer.line_count();
+        let text = if let Some(session) = self.terminal.as_ref() {
+            session.scrollback_text()
+        } else {
+            self.buffer.rope().to_string()
+        };
+        let lines = if text.is_empty() {
+            1
+        } else {
+            text.split('\n').count()
+        };
         let bytes = text.len();
 
         let target_dir = target_path.parent().unwrap_or(Path::new(""));
@@ -1158,6 +1212,9 @@ impl AppState {
 
         if is_live {
             self.mode = Mode::Terminal;
+        } else if let Some(session) = self.terminal.as_mut() {
+            session.enter_vi_mode();
+            self.sync_cursor_from_terminal_vi();
         }
         self.key_mapper.clear_pending();
         self.clear_attention_for_active_doc();
@@ -1195,6 +1252,9 @@ impl AppState {
             if let Some(code) = outcome.exited {
                 any_dirty = true;
                 if self.mode == Mode::Terminal {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.enter_vi_mode();
+                    }
                     self.sync_terminal_scrollback_buffer(true);
                     synced_buffer = true;
                     self.mode = Mode::Normal;
@@ -1273,6 +1333,9 @@ impl AppState {
         }
         if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
             if self.mode == Mode::Terminal {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.enter_vi_mode();
+                }
                 self.sync_terminal_scrollback_buffer(true);
                 self.mode = Mode::Normal;
                 self.key_mapper.clear_pending();
@@ -1371,6 +1434,10 @@ impl AppState {
         if self.terminal.is_some() && self.mode != Mode::Terminal {
             let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
             self.sync_terminal_scrollback_buffer(was_at_bottom);
+            if let Some(session) = self.terminal.as_mut() {
+                session.enter_vi_mode();
+            }
+            self.sync_cursor_from_terminal_vi();
         }
 
         let line_count = self.buffer.line_count();
@@ -1429,6 +1496,10 @@ impl AppState {
         if self.terminal.is_some() && self.mode != Mode::Terminal {
             let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
             self.sync_terminal_scrollback_buffer(was_at_bottom);
+            if let Some(session) = self.terminal.as_mut() {
+                session.enter_vi_mode();
+            }
+            self.sync_cursor_from_terminal_vi();
         }
 
         let line_count = self.buffer.line_count();
@@ -2512,6 +2583,14 @@ impl AppState {
                 }
             }
             Command::MoveVisualLine { down, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    let dir = if down { Direction::Down } else { Direction::Up };
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_move_dir(dir, count);
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 if !self.wrap {
                     let dir = if down { Direction::Down } else { Direction::Up };
                     self.dispatch(Command::Move { dir, count });
@@ -2773,6 +2852,13 @@ impl AppState {
             }
 
             Command::Move { dir, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_move_dir(dir, count);
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
                     return DispatchOutcome::Continue;
@@ -3558,7 +3644,11 @@ impl AppState {
                 count,
                 register,
             } => {
-                self.apply_operator(op, target, count, register);
+                if self.terminal.is_some() && self.mode != Mode::Terminal && op == Operator::Yank {
+                    self.apply_terminal_vi_yank(target, count, register);
+                } else {
+                    self.apply_operator(op, target, count, register);
+                }
             }
             Command::Undo => match self.history.undo(&mut self.buffer) {
                 Some(cur) => {
@@ -3586,6 +3676,7 @@ impl AppState {
                         && let Some(session) = self.terminal.as_mut()
                     {
                         if let Some(code) = session.meta.exited {
+                            session.enter_vi_mode();
                             self.sync_terminal_scrollback_buffer(true);
                             self.mode = Mode::Normal;
                             self.key_mapper.clear_pending();
@@ -3595,6 +3686,7 @@ impl AppState {
                             );
                             return DispatchOutcome::Continue;
                         }
+                        session.scroll_bottom();
                         let payload = crate::terminal_buf::encode_paste_for_pty(
                             text,
                             session.bracketed_paste_mode(),
@@ -3903,6 +3995,9 @@ impl AppState {
             }
             Command::EnterVisual(kind) => {
                 if self.mode == Mode::VisualBlock && matches!(kind, VisualKind::Block) {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_clear_selection();
+                    }
                     self.last_visual = Some(LastVisual {
                         kind: VisualKind::Block,
                         anchor: self
@@ -3924,10 +4019,16 @@ impl AppState {
                     ) {
                         self.visual_anchor = Some((self.cursor.line, self.cursor.col));
                     }
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_start_selection(kind);
+                    }
                     self.mode = target_mode;
                 }
             }
             Command::ExitVisual => {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_clear_selection();
+                }
                 if matches!(
                     self.mode,
                     Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -3960,6 +4061,10 @@ impl AppState {
                 self.search_prompt.push_char(c);
                 self.search.input = self.search_prompt.input().to_string();
                 let q = self.search.input.clone();
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_set_search_highlight(Some(&q));
+                    return DispatchOutcome::Continue;
+                }
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.matches.is_empty() {
                     if let Some(jump) = self.search.find_from(
@@ -3987,6 +4092,10 @@ impl AppState {
                 } else {
                     self.search.input = self.search_prompt.input().to_string();
                     let q = self.search.input.clone();
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_set_search_highlight(Some(&q));
+                        return DispatchOutcome::Continue;
+                    }
                     self.search.update_matches(&self.buffer, &q);
                     if !self.search.matches.is_empty() {
                         if let Some(jump) = self.search.find_from(
@@ -4013,6 +4122,14 @@ impl AppState {
                 self.search_prompt.clear_input();
                 self.search.input.clear();
                 self.mode = Mode::Normal;
+                if let Some(session) = self.terminal.as_mut() {
+                    if self.search.query.is_empty() || !self.search.highlighted {
+                        session.vi_clear_search();
+                    } else {
+                        session.vi_set_search_highlight(Some(&self.search.query));
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 self.cursor = self.search.pre_search_cursor.clone();
                 // Restore the matches for the confirmed query
                 if self.search.query.is_empty() || !self.search.highlighted {
@@ -4048,6 +4165,28 @@ impl AppState {
                     self.search.query = query;
                 }
 
+                if self.terminal.is_some() {
+                    if !self.search.query.is_empty() {
+                        self.search.highlighted = true;
+                        let forward =
+                            self.search.direction == crate::search::SearchDirection::Forward;
+                        let q = self.search.query.clone();
+                        let found = self
+                            .terminal
+                            .as_mut()
+                            .is_some_and(|s| s.vi_search(&q, forward));
+                        if found {
+                            self.sync_cursor_from_terminal_vi();
+                        } else {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E486: Pattern not found: {}", self.search.query),
+                            );
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
+
                 let q = self.search.query.clone();
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.query.is_empty() {
@@ -4078,6 +4217,32 @@ impl AppState {
                 }
             }
             Command::SearchNext { reverse } => {
+                if self.terminal.is_some() {
+                    if self.search.query.is_empty() {
+                        self.set_message(MessageKind::Error, "E35: No previous search pattern");
+                    } else {
+                        let forward = match (self.search.active_direction, reverse) {
+                            (crate::search::SearchDirection::Forward, false)
+                            | (crate::search::SearchDirection::Backward, true) => true,
+                            (crate::search::SearchDirection::Backward, false)
+                            | (crate::search::SearchDirection::Forward, true) => false,
+                        };
+                        let q = self.search.query.clone();
+                        let found = self
+                            .terminal
+                            .as_mut()
+                            .is_some_and(|s| s.vi_search(&q, forward));
+                        if found {
+                            self.sync_cursor_from_terminal_vi();
+                        } else {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E486: Pattern not found: {}", self.search.query),
+                            );
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 if self.search.query.is_empty() {
                     self.set_message(MessageKind::Error, "E35: No previous search pattern");
                 } else if self.search.matches.is_empty() {
@@ -4877,6 +5042,9 @@ impl AppState {
             }
             Command::ClearSearchHighlight => {
                 self.search.highlighted = false;
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_clear_search();
+                }
                 self.search.recompute_confirmed(&self.buffer);
             }
             Command::ToggleCase { count } => {
@@ -5729,6 +5897,13 @@ impl AppState {
                 }
             }
             Command::Motion { motion, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_apply_motion(motion, count.unwrap_or(1));
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 self.apply_motion(motion, count);
             }
             Command::SwapVisualAnchor => {
@@ -5842,13 +6017,14 @@ impl AppState {
                 }
             }
             Command::EnterTerminalMode => {
-                if let Some(session) = self.terminal.as_ref() {
+                if let Some(session) = self.terminal.as_mut() {
                     if let Some(code) = session.meta.exited {
                         self.set_message(
                             MessageKind::Info,
                             format!("Process exited (code {code}) — read-only scrollback"),
                         );
                     } else {
+                        session.exit_vi_mode();
                         self.mode = Mode::Terminal;
                         self.visual_anchor = None;
                         self.key_mapper.clear_pending();
@@ -5858,8 +6034,10 @@ impl AppState {
             }
             Command::ExitTerminalMode => {
                 self.key_mapper.clear_pending();
-                if self.terminal.is_some() {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.enter_vi_mode();
                     self.sync_terminal_scrollback_buffer(true);
+                    self.sync_cursor_from_terminal_vi();
                     self.mode = Mode::Normal;
                 } else if self.mode == Mode::Terminal {
                     self.mode = Mode::Normal;
@@ -5868,6 +6046,7 @@ impl AppState {
             Command::SendTerminalKey(event) => {
                 if let Some(session) = self.terminal.as_mut() {
                     if let Some(code) = session.meta.exited {
+                        session.enter_vi_mode();
                         self.sync_terminal_scrollback_buffer(true);
                         self.mode = Mode::Normal;
                         self.key_mapper.clear_pending();
@@ -5877,10 +6056,22 @@ impl AppState {
                         );
                         return DispatchOutcome::Continue;
                     }
+                    if event.modifiers.shift
+                        && !event.modifiers.has_non_shift()
+                        && matches!(
+                            event.code,
+                            crate::key::KeyCode::PageUp | crate::key::KeyCode::PageDown
+                        )
+                        && !session.is_alt_screen()
+                    {
+                        session.scroll_page(event.code == crate::key::KeyCode::PageUp);
+                        return DispatchOutcome::Continue;
+                    }
                     let app_cursor = session.app_cursor_mode();
                     if let Some(bytes) =
                         crate::terminal_buf::encode_key_for_pty_with_mode(event, app_cursor)
                     {
+                        session.scroll_bottom();
                         match session.write_bytes(&bytes) {
                             Ok(()) => {
                                 self.clear_attention_for_active_doc();
@@ -5987,27 +6178,10 @@ impl AppState {
                 }
             }
             Command::JumpPromptZone { next } => {
-                let target_line = self.terminal.as_ref().and_then(|session| {
-                    let cur = self.cursor.line;
-                    if next {
-                        session.meta.prompt_lines.iter().copied().find(|&l| l > cur)
-                    } else {
-                        session
-                            .meta
-                            .prompt_lines
-                            .iter()
-                            .copied()
-                            .rev()
-                            .find(|&l| l < cur)
-                    }
-                });
-                if let Some(line) = target_line {
-                    let max_line = self.buffer.line_count().saturating_sub(1);
-                    self.record_jump();
-                    self.cursor.line = line.min(max_line);
-                    self.cursor.col = 0;
-                    self.update_desired_display_col();
-                    self.ensure_cursor_visible();
+                if let Some(session) = self.terminal.as_mut()
+                    && session.vi_jump_prompt(next)
+                {
+                    self.sync_cursor_from_terminal_vi();
                 }
             }
             Command::DismissAttentionToast => {
@@ -14219,7 +14393,8 @@ mod theme_picker_and_write_tests {
     }
 
     #[test]
-    fn jump_prompt_zone_lands_on_exact_logical_line_after_wrapped_output() {
+    fn jump_prompt_zone_lands_on_exact_physical_row_after_wrapped_output() {
+        use crate::command::Motion;
         use crate::terminal_buf::{BufferKind, TerminalSession};
 
         let mut app = make_agents_test_app("root");
@@ -14232,17 +14407,24 @@ mod theme_picker_and_write_tests {
         app.dispatch(Command::ExitTerminalMode);
         assert_eq!(app.mode, Mode::Normal);
 
-        // Put cursor on line 0 ("$ first") and jump forward with ]c
-        app.cursor.line = 0;
-        app.cursor.col = 0;
+        // Put Vi cursor on physical row 0 ("$ first") via `gg` and jump forward with ]c
+        app.dispatch(Command::Motion {
+            motion: Motion::FileStart,
+            count: None,
+        });
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 0);
         app.dispatch(Command::JumpPromptZone { next: true });
-        assert_eq!(app.cursor.line, 2);
-        assert_eq!(app.buffer.line_str(app.cursor.line).as_ref(), "$ second");
+        let snap_second = app.terminal.as_ref().unwrap().snapshot();
+        assert_eq!(snap_second.vi_cursor, Some((4, 0)));
+        let row4: String = snap_second.cells[4].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row4, "$ second");
 
         // Jump backward with [c
         app.dispatch(Command::JumpPromptZone { next: false });
-        assert_eq!(app.cursor.line, 0);
-        assert_eq!(app.buffer.line_str(app.cursor.line).as_ref(), "$ first");
+        let snap_first = app.terminal.as_ref().unwrap().snapshot();
+        assert_eq!(snap_first.vi_cursor, Some((0, 0)));
+        let row0: String = snap_first.cells[0].iter().take(7).map(|c| c.ch).collect();
+        assert_eq!(row0, "$ first");
     }
 
     #[test]
@@ -14574,5 +14756,208 @@ mod theme_picker_and_write_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_page_up_down_shift_local_scrollback_and_snap_to_bottom() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(16);
+        for i in 0..30 {
+            session.feed_bytes(format!("history_line_{i:02}\r\n").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+
+        // Shift+PageUp on primary screen scrolls local scrollback instead of writing to PTY
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 6);
+        assert!(rx.try_recv().is_err());
+
+        // Shift+PageDown scrolls back down locally
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert!(rx.try_recv().is_err());
+
+        // Scroll up again, then press unmodified PageUp -> snaps to bottom and forwards \x1b[5~ to PTY
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 6);
+        app.handle_key(KeyEvent::plain(KeyCode::PageUp));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[5~".to_vec());
+
+        // Unmodified PageDown forwards \x1b[6~ to PTY
+        app.handle_key(KeyEvent::plain(KeyCode::PageDown));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[6~".to_vec());
+
+        // Typing any regular key while scrolled snaps display_offset to 0 before forwarding
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert!(app.terminal.as_ref().unwrap().display_offset() > 0);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert_eq!(rx.try_recv().unwrap(), b"a".to_vec());
+
+        // In alt-screen mode (?1049h), Shift+PageUp forwards \x1b[5;2~ to PTY instead of scrolling
+        app.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+        assert!(app.terminal.as_ref().unwrap().is_alt_screen());
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[5;2~".to_vec());
+    }
+
+    #[test]
+    fn terminal_colored_vi_copy_mode_scrollback_yank_search_and_return_to_live() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 8, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ first_cmd\r\n");
+        for i in 1..=105 {
+            if i == 20 {
+                session.feed_bytes(b"\x1b[38;2;10;200;50mALPHA_ROW\x1b[0m\r\n");
+            } else if i == 21 {
+                session.feed_bytes(b"\x1b[38;2;20;180;60mBRAVO_ROW\x1b[0m\r\n");
+            } else if i == 50 {
+                session.feed_bytes(b"\x1b]133;A\x07$ mid_cmd\r\n");
+            } else {
+                session.feed_bytes(format!("hist_{i:03} content\r\n").as_bytes());
+            }
+        }
+        session.feed_bytes(b"\x1b]133;A\x07$ live_cmd");
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Ctrl+Space enters colored Vi copy mode
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // gg -> top of 100+ line scrollback; Ctrl+d / Ctrl+u / PageDown / PageUp / j / k move Vi cursor
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        let top_offset = app.terminal.as_ref().unwrap().display_offset();
+        assert!(top_offset >= 95, "top_offset={top_offset}");
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL));
+        assert!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0 > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 0);
+
+        // G -> back to bottom
+        app.handle_key(KeyEvent::plain(KeyCode::Char('G')));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+
+        // `/` search jumps into scrollback to ALPHA_ROW and highlights it
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "alpha_row".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        let found = app.terminal.as_ref().unwrap().snapshot();
+        assert!(found.display_offset > 0);
+        let (vrow, vcol) = found.vi_cursor.expect("vi_cursor on search match");
+        assert_eq!(vcol, 0);
+        assert!(found.cells[vrow][0].search_match);
+
+        // Visual Char (`v`) + `4l` + `y` yanks "ALPHA" into unnamed register AND OSC 52 clipboard
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('4')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.registers.unnamed().unwrap().text, "ALPHA");
+        assert_eq!(app.take_pending_clipboard_write().as_deref(), Some("ALPHA"));
+
+        // Visual Block (`Ctrl+v`) + `j` + `2l` -> Esc clears selection without yanking
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::VisualBlock);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        let blk_snap = app.terminal.as_ref().unwrap().snapshot();
+        assert!(blk_snap.cells.iter().flatten().any(|c| c.selected));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            !app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.selected)
+        );
+
+        // Visual Block (`Ctrl+v`) + `k` + `2l` + `y` yanks rectangular block "ALP\nBRA"
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.registers.unnamed().unwrap().text, "ALP\nBRA");
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("ALP\nBRA")
+        );
+
+        // Normal `yy` yanks the current Vi-cursor line linewise + OSC 52
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        let yy_reg = app.registers.unnamed().unwrap();
+        assert_eq!(yy_reg.text, "ALPHA_ROW");
+        assert!(yy_reg.linewise);
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("ALPHA_ROW")
+        );
+
+        // `:noh` clears search highlight on the terminal grid
+        app.dispatch(Command::ClearSearchHighlight);
+        assert!(
+            !app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.search_match)
+        );
+
+        // `]c` jumps to `$ mid_cmd`, `[c` jumps to `$ first_cmd`
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        let mid_snap = app.terminal.as_ref().unwrap().snapshot();
+        let (mrow, _) = mid_snap.vi_cursor.unwrap();
+        let mid_line: String = mid_snap.cells[mrow].iter().take(9).map(|c| c.ch).collect();
+        assert_eq!(mid_line, "$ mid_cmd");
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        let first_snap = app.terminal.as_ref().unwrap().snapshot();
+        let (frow, _) = first_snap.vi_cursor.unwrap();
+        let first_line: String = first_snap.cells[frow]
+            .iter()
+            .take(11)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(first_line, "$ first_cmd");
+
+        // Pressing `i` exits Vi mode, snaps display_offset back to 0, and re-enters Mode::Terminal
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
     }
 }

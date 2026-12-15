@@ -301,15 +301,17 @@ fn map_term_color(c: vix_core::TermColor) -> ratatui::style::Color {
 fn render_terminal_snapshot(
     frame: &mut Frame<'_>,
     inner: Rect,
-    session: &vix_core::TerminalSession,
-    place_cursor: bool,
+    snap: &vix_core::TermSnapshot,
+    theme: &Theme,
+    mode: Mode,
+    is_active: bool,
 ) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let snap = session.snapshot();
     let buf = frame.buffer_mut();
+    let show_vi_cursor = is_active && mode != Mode::Terminal;
 
     for row_idx in 0..inner.height as usize {
         let Some(row_cells) = snap.cells.get(row_idx) else {
@@ -344,6 +346,16 @@ fn render_terminal_snapshot(
             if tcell.inverse {
                 style = style.add_modifier(Modifier::REVERSED);
             }
+            if tcell.selected {
+                style = style.bg(theme.selection_bg);
+            } else if tcell.search_match {
+                style = style
+                    .bg(theme.search_current_bg)
+                    .fg(theme.search_current_fg);
+            }
+            if show_vi_cursor && snap.vi_cursor == Some((row_idx, col_idx)) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
 
             let x = inner.x + col_idx as u16;
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -365,10 +377,22 @@ fn render_terminal_snapshot(
         }
     }
 
-    if place_cursor && snap.cursor_visible {
-        let (cur_row, cur_col) = snap.cursor;
-        if cur_row < inner.height as usize && cur_col < inner.width as usize {
-            frame.set_cursor_position((inner.x + cur_col as u16, inner.y + cur_row as u16));
+    if is_active {
+        if mode == Mode::Terminal {
+            if snap.cursor_visible {
+                let (cur_row, cur_col) = snap.cursor;
+                if cur_row < inner.height as usize && cur_col < inner.width as usize {
+                    frame.set_cursor_position((inner.x + cur_col as u16, inner.y + cur_row as u16));
+                }
+            }
+        } else if matches!(
+            mode,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) && let Some((vi_row, vi_col)) = snap.vi_cursor
+            && vi_row < inner.height as usize
+            && vi_col < inner.width as usize
+        {
+            frame.set_cursor_position((inner.x + vi_col as u16, inner.y + vi_row as u16));
         }
     }
 }
@@ -1354,22 +1378,31 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 .border_type(BorderType::Rounded)
                 .border_style(border_style);
 
-            let is_live_term =
-                view.terminal.is_some() && (!view.is_active || state.mode == Mode::Terminal);
-            let is_scrollback_term =
-                view.terminal.is_some() && view.is_active && state.mode != Mode::Terminal;
-
             if let Some(session) = view.terminal {
+                let snap = session.snapshot();
                 let base_title = session.meta.display_title();
-                let raw_title = if is_scrollback_term {
-                    if let Some(code) = session.meta.exited {
-                        format!(" {base_title} [SCROLLBACK · exit {code}] ")
+                let raw_title = if view.is_active && state.mode == Mode::Terminal {
+                    if snap.display_offset > 0 {
+                        format!(" {base_title} [scrolled -{}] ", snap.display_offset)
+                    } else {
+                        format!(" {base_title} ")
+                    }
+                } else if view.is_active {
+                    if snap.in_alt_screen {
+                        format!(" {base_title} [COPY · ALT SCREEN · i:live] ")
+                    } else if let Some(code) = session.meta.exited {
+                        format!(" {base_title} [EXITED {code} · SCROLLBACK] ")
+                    } else if snap.display_offset > 0 {
+                        format!(
+                            " {base_title} [SCROLLBACK · -{}/{} · i:live] ",
+                            snap.display_offset, snap.history_size
+                        )
                     } else {
                         format!(" {base_title} [SCROLLBACK · i:live] ")
                     }
                 } else if let Some(code) = session.meta.exited {
-                    format!(" {base_title} [exit {code}] ")
-                } else if multi_pane || view.is_active {
+                    format!(" {base_title} [EXITED {code}] ")
+                } else if multi_pane {
                     format!(" {base_title} ")
                 } else {
                     String::new()
@@ -1379,7 +1412,21 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         truncate_to_width(&raw_title, pane_rect.width.saturating_sub(2) as usize);
                     block = block.title(title);
                 }
-            } else if multi_pane {
+
+                let term_inner = block.inner(pane_rect);
+                frame.render_widget(block, pane_rect);
+                render_terminal_snapshot(
+                    frame,
+                    term_inner,
+                    &snap,
+                    theme,
+                    state.mode,
+                    view.is_active,
+                );
+                continue;
+            }
+
+            if multi_pane {
                 let title = format!(
                     " {}{} ",
                     view.buffer.display_name(),
@@ -1388,18 +1435,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 block = block.title(title);
             }
 
-            let term_inner = block.inner(pane_rect);
             frame.render_widget(block, pane_rect);
-
-            if is_live_term && let Some(session) = view.terminal {
-                render_terminal_snapshot(
-                    frame,
-                    term_inner,
-                    session,
-                    view.is_active && state.mode == Mode::Terminal,
-                );
-                continue;
-            }
 
             let visual_rows = state.render_pane_visual_rows(
                 pane_id,
@@ -1977,10 +2013,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             "".to_string()
         };
 
-        let (cur_line_num, cur_col_num) = if state.mode == Mode::Terminal
-            && let Some(term) = state.terminal.as_ref()
-        {
-            let (row, col) = term.cursor_pos();
+        let (cur_line_num, cur_col_num) = if let Some(term) = state.terminal.as_ref() {
+            let (row, col) = if state.mode == Mode::Terminal {
+                term.cursor_pos()
+            } else {
+                term.vi_cursor_abs_pos()
+            };
             (row + 1, col + 1)
         } else {
             (state.cursor.line + 1, state.cursor.col + 1)
@@ -4885,33 +4923,116 @@ mod tests {
     }
 
     #[test]
-    fn renders_terminal_scrollback_mode_with_indicator_and_line_numbers() {
-        use vix_core::{BufferKind, TerminalSession};
+    fn renders_terminal_scrollback_mode_preserves_colors_no_gutter_badges_and_highlights() {
+        use ratatui::style::Color;
+        use vix_core::{BufferKind, KeyCode, KeyEvent, Modifiers, TerminalSession};
 
         let config = Config::default();
+        let theme = Theme::default();
         let mut state = AppState::new(VixBuffer::empty(), &config);
-        let mut session = TerminalSession::new_headless(60, 10, "zsh", BufferKind::Terminal);
-        session.feed_bytes(b"first line\r\nsecond line\r\n");
+        let mut session = TerminalSession::new_headless(68, 8, "zsh", BufferKind::Terminal);
+        for i in 0..20 {
+            if i == 0 {
+                session.feed_bytes(b"\x1b[1;38;2;255;80;40mFIRST_RGB\x1b[0m findme\r\n");
+            } else {
+                session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+            }
+        }
         state.attach_terminal_session(session, None);
         assert_eq!(state.mode, Mode::Terminal);
         crate::terminal::sync_viewport(&mut state, Rect::new(0, 0, 70, 12));
 
-        // Exit live terminal mode into Normal scrollback mode
+        // Shift+PageUp in live Mode::Terminal shows [scrolled -N] badge
+        state.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        let (buf_live_scrolled, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let live_scrolled_border = get_line(&buf_live_scrolled, 0);
+        assert!(
+            live_scrolled_border.contains("[scrolled -"),
+            "expected [scrolled -N] badge in live Terminal mode, got: {live_scrolled_border:?}"
+        );
+
+        // Snap back to bottom and exit into Normal scrollback/copy mode
+        state.handle_key(KeyEvent::new(KeyCode::PageDown, Modifiers::SHIFT));
         state.dispatch(Command::ExitTerminalMode);
         assert_eq!(state.mode, Mode::Normal);
 
-        let (buf, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let top_border = get_line(&buf, 0);
+        let (buf_bottom, cursor_bottom) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let top_border = get_line(&buf_bottom, 0);
         assert!(
             top_border.contains("[SCROLLBACK · i:live]"),
             "expected scrollback badge in border, got: {top_border:?}"
         );
-        let all_text: String = (0..12)
-            .map(|y| get_line(&buf, y))
+        assert!(
+            cursor_bottom.is_some(),
+            "expected Vi hardware cursor in Normal copy mode"
+        );
+        // Must NOT render the 6-col file gutter inside the terminal pane
+        let inner_rows: String = (1..9)
+            .map(|y| {
+                (1..69)
+                    .map(|x| buf_bottom.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(all_text.contains(" 1 │ first line"), "all={all_text:?}");
-        assert!(all_text.contains(" 2 │ second line"), "all={all_text:?}");
+        assert!(
+            !inner_rows.contains("│"),
+            "terminal copy mode must NOT have a line-number gutter: {inner_rows:?}"
+        );
+
+        // Jump to top (`gg`) -> scrolled badge + RGB color preserved on row 0 + search highlight + selection highlight
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "findme".chars() {
+            state.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        state.handle_key(KeyEvent::plain(KeyCode::Enter));
+        let (buf_search, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let scrolled_border = get_line(&buf_search, 0);
+        assert!(
+            scrolled_border.contains("[SCROLLBACK · -"),
+            "expected scrolled offset badge, got: {scrolled_border:?}"
+        );
+        // RGB color preserved at col 0 ('F' at x=1, y=1)
+        let f_cell = buf_search.cell((1, 1)).unwrap();
+        assert_eq!(f_cell.symbol(), "F");
+        assert_eq!(f_cell.fg, Color::Rgb(255, 80, 40));
+        assert!(f_cell.modifier.contains(Modifier::BOLD));
+        // Search match highlight applied on "findme" (starting at col 10 -> x=11, y=1)
+        let match_cell = buf_search.cell((12, 1)).unwrap();
+        assert_eq!(match_cell.symbol(), "i");
+        assert_eq!(match_cell.bg, theme.search_current_bg);
+        assert_eq!(match_cell.fg, theme.search_current_fg);
+
+        // Visual selection highlights with theme.selection_bg
+        state.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        let (buf_sel, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        assert_eq!(buf_sel.cell((1, 1)).unwrap().bg, theme.selection_bg);
+        assert_eq!(buf_sel.cell((4, 1)).unwrap().bg, theme.selection_bg);
+        state.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Alt-screen copy mode shows [COPY · ALT SCREEN · i:live]
+        state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+        let (buf_alt, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let alt_border = get_line(&buf_alt, 0);
+        assert!(
+            alt_border.contains("[COPY · ALT SCREEN · i:live]"),
+            "expected alt-screen copy badge, got: {alt_border:?}"
+        );
+        state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
+
+        // Exited process shows [EXITED <code> · SCROLLBACK]
+        state.terminal.as_mut().unwrap().meta.exited = Some(7);
+        let (buf_exit, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let exit_border = get_line(&buf_exit, 0);
+        assert!(
+            exit_border.contains("[EXITED 7 · SCROLLBACK]"),
+            "expected exited scrollback badge, got: {exit_border:?}"
+        );
     }
 
     #[test]

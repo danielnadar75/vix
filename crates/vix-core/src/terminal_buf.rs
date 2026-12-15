@@ -4,13 +4,16 @@
 //! PTY reads run on a dedicated lightweight thread feeding an `mpsc` channel so
 //! UI rendering and polling never contend on a mutex.
 
+use crate::command::{CharFindKind, Direction, Motion, OperatorTarget, VisualKind};
 use crate::key::{KeyCode, KeyEvent};
 use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vi_mode::ViMotion;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -109,6 +112,8 @@ pub struct TermCell {
     pub dim: bool,
     pub inverse: bool,
     pub wide_spacer: bool,
+    pub selected: bool,
+    pub search_match: bool,
 }
 
 impl TermCell {
@@ -140,6 +145,8 @@ impl Default for TermCell {
             dim: false,
             inverse: false,
             wide_spacer: false,
+            selected: false,
+            search_match: false,
         }
     }
 }
@@ -153,6 +160,10 @@ pub struct TermSnapshot {
     pub cursor: (usize, usize),
     pub cursor_visible: bool,
     pub in_alt_screen: bool,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub vi_mode: bool,
+    pub vi_cursor: Option<(usize, usize)>,
 }
 
 /// Outcome returned by `feed_bytes` / `poll`.
@@ -267,6 +278,7 @@ pub struct TerminalSession {
     rows: u16,
     scrollback_limit: usize,
     prompt_phys_rows: Vec<usize>,
+    search_query: Option<String>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer_tx: Option<SyncSender<Vec<u8>>>,
     event_writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
@@ -409,6 +421,7 @@ impl TerminalSession {
             rows,
             scrollback_limit: Self::DEFAULT_SCROLLBACK,
             prompt_phys_rows: Vec::new(),
+            search_query: None,
             master: Some(pair.master),
             writer_tx: Some(writer_tx),
             event_writer_tx,
@@ -456,6 +469,7 @@ impl TerminalSession {
             rows,
             scrollback_limit,
             prompt_phys_rows: Vec::new(),
+            search_query: None,
             master: None,
             writer_tx: None,
             event_writer_tx,
@@ -475,6 +489,445 @@ impl TerminalSession {
     /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is active.
     pub fn bracketed_paste_mode(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Returns `true` when the terminal is currently displaying its alternate screen buffer.
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Returns `true` when grid-native Vi scrollback/copy mode is active.
+    pub fn is_vi_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::VI)
+    }
+
+    /// Current scrollback viewport offset in lines above the live bottom (0 = bottom).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// Total number of scrollback history lines currently retained above the visible screen.
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Enter grid-native Vi scrollback/copy mode without altering scrollback history or colors.
+    pub fn enter_vi_mode(&mut self) {
+        self.term.selection = None;
+        if !self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        } else {
+            let top = self.term.topmost_line();
+            let bottom = self.term.bottommost_line();
+            let last_col = self.term.last_column();
+            let pt = &mut self.term.vi_mode_cursor.point;
+            pt.line = pt.line.clamp(top, bottom);
+            pt.column = pt.column.min(last_col);
+        }
+    }
+
+    /// Leave grid-native Vi copy mode, clearing selection & search highlight and snapping to bottom.
+    pub fn exit_vi_mode(&mut self) {
+        self.term.selection = None;
+        self.search_query = None;
+        if self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        }
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Scroll the viewport by `scroll` lines (positive = UP into history, negative = DOWN toward bottom).
+    pub fn scroll_display(&mut self, scroll: i32) {
+        self.term.scroll_display(Scroll::Delta(scroll));
+    }
+
+    /// Scroll the viewport by one full page up into history (`up == true`) or down (`up == false`).
+    pub fn scroll_page(&mut self, up: bool) {
+        self.term
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+    }
+
+    /// Scroll the viewport by half a page up (`up == true`) or down (`up == false`).
+    pub fn scroll_half_page(&mut self, up: bool) {
+        let half = (self.term.grid().screen_lines() / 2).max(1) as i32;
+        self.term
+            .scroll_display(Scroll::Delta(if up { half } else { -half }));
+    }
+
+    /// Scroll the viewport to the oldest line in scrollback history.
+    pub fn scroll_top(&mut self) {
+        self.term.scroll_display(Scroll::Top);
+    }
+
+    /// Snap the viewport back to the live bottom (`display_offset == 0`).
+    pub fn scroll_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    fn ensure_vi_mode(&mut self) {
+        if !self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        }
+    }
+
+    /// Move the Vi cursor in a cardinal direction by `count` steps (clamped & early-exited).
+    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) {
+        self.ensure_vi_mode();
+        let motion = match dir {
+            Direction::Up => ViMotion::Up,
+            Direction::Down => ViMotion::Down,
+            Direction::Left => ViMotion::Left,
+            Direction::Right => ViMotion::Right,
+        };
+        let grid = self.term.grid();
+        let max_steps = match dir {
+            Direction::Up | Direction::Down => grid.total_lines(),
+            Direction::Left | Direction::Right => {
+                grid.columns().saturating_mul(grid.total_lines().min(64))
+            }
+        };
+        let steps = count.max(1).min(max_steps.max(1));
+        for _ in 0..steps {
+            let before = self.term.vi_mode_cursor.point;
+            self.term.vi_motion(motion);
+            if self.term.vi_mode_cursor.point == before {
+                break;
+            }
+        }
+    }
+
+    /// Apply a Vim `Motion` directly on the colored terminal grid in Vi copy mode.
+    pub fn vi_apply_motion(&mut self, motion: Motion, count: usize) {
+        self.ensure_vi_mode();
+        let count = count.max(1);
+        match motion {
+            Motion::FileStart => {
+                let top = self.term.topmost_line();
+                let bottom = self.term.bottommost_line();
+                let target_line = if count > 1 {
+                    Line(
+                        (top.0
+                            .saturating_add(count.saturating_sub(1).min(i32::MAX as usize) as i32))
+                        .min(bottom.0),
+                    )
+                } else {
+                    self.term.scroll_display(Scroll::Top);
+                    top
+                };
+                self.term.vi_goto_point(Point::new(target_line, Column(0)));
+            }
+            Motion::FileEnd => {
+                self.term.scroll_display(Scroll::Bottom);
+                let bottom = self.term.bottommost_line();
+                self.term.vi_goto_point(Point::new(bottom, Column(0)));
+            }
+            Motion::HalfPageUp | Motion::HalfPageDown | Motion::PageUp | Motion::PageDown => {
+                let screen_lines = self.term.grid().screen_lines().max(1);
+                let step = match motion {
+                    Motion::HalfPageUp | Motion::HalfPageDown => (screen_lines / 2).max(1),
+                    Motion::PageUp | Motion::PageDown => screen_lines,
+                    _ => unreachable!(),
+                };
+                let total_delta = step
+                    .saturating_mul(count)
+                    .min(self.term.grid().total_lines()) as i32;
+                let signed_delta = match motion {
+                    Motion::HalfPageUp | Motion::PageUp => total_delta,
+                    Motion::HalfPageDown | Motion::PageDown => -total_delta,
+                    _ => unreachable!(),
+                };
+                let next_cursor = self.term.vi_mode_cursor.scroll(&self.term, signed_delta);
+                self.term.scroll_display(Scroll::Delta(signed_delta));
+                self.term.vi_goto_point(next_cursor.point);
+            }
+            Motion::CharFind { kind, target } => {
+                let line = self.term.vi_mode_cursor.point.line;
+                let cols = self.term.grid().columns();
+                let cur_col = self.term.vi_mode_cursor.point.column.0;
+                let mut found_col = None;
+                let mut remaining = count;
+                match kind {
+                    CharFindKind::FindForward | CharFindKind::TillForward => {
+                        for c in (cur_col + 1)..cols {
+                            if self.term.grid()[line][Column(c)].c == target {
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    found_col = Some(if kind == CharFindKind::TillForward {
+                                        c.saturating_sub(1)
+                                    } else {
+                                        c
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    CharFindKind::FindBackward | CharFindKind::TillBackward => {
+                        for c in (0..cur_col).rev() {
+                            if self.term.grid()[line][Column(c)].c == target {
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    found_col = Some(if kind == CharFindKind::TillBackward {
+                                        (c + 1).min(cols.saturating_sub(1))
+                                    } else {
+                                        c
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(col) = found_col {
+                    self.term.vi_goto_point(Point::new(line, Column(col)));
+                }
+            }
+            Motion::RepeatCharFind { .. } => {}
+            other => {
+                let vi_motion = match other {
+                    Motion::WordForward => ViMotion::SemanticRight,
+                    Motion::WordBackward => ViMotion::SemanticLeft,
+                    Motion::WordEnd => ViMotion::SemanticRightEnd,
+                    Motion::WordEndBackward => ViMotion::SemanticLeftEnd,
+                    Motion::BigWordForward => ViMotion::WordRight,
+                    Motion::BigWordBackward => ViMotion::WordLeft,
+                    Motion::BigWordEnd => ViMotion::WordRightEnd,
+                    Motion::LineStart => ViMotion::First,
+                    Motion::LineEnd | Motion::LineLastNonBlank => ViMotion::Last,
+                    Motion::LineFirstNonBlank => ViMotion::FirstOccupied,
+                    Motion::ScreenTop => ViMotion::High,
+                    Motion::ScreenMiddle => ViMotion::Middle,
+                    Motion::ScreenBottom => ViMotion::Low,
+                    Motion::MatchBracket => ViMotion::Bracket,
+                    Motion::ParagraphForward => ViMotion::ParagraphDown,
+                    Motion::ParagraphBackward => ViMotion::ParagraphUp,
+                    _ => return,
+                };
+                let repeats = match vi_motion {
+                    ViMotion::First
+                    | ViMotion::Last
+                    | ViMotion::FirstOccupied
+                    | ViMotion::High
+                    | ViMotion::Middle
+                    | ViMotion::Low
+                    | ViMotion::Bracket => 1,
+                    _ => count.min(self.term.grid().total_lines().saturating_mul(8).max(64)),
+                };
+                for _ in 0..repeats {
+                    let before = self.term.vi_mode_cursor.point;
+                    self.term.vi_motion(vi_motion);
+                    if self.term.vi_mode_cursor.point == before {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Begin or switch a Visual selection (`Char`, `Line`, or `Block`) at the current Vi cursor.
+    pub fn vi_start_selection(&mut self, kind: VisualKind) {
+        self.ensure_vi_mode();
+        let ty = match kind {
+            VisualKind::Char => SelectionType::Simple,
+            VisualKind::Line => SelectionType::Lines,
+            VisualKind::Block => SelectionType::Block,
+        };
+        let point = self.term.vi_mode_cursor.point;
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.ty = ty;
+            selection.update(point, Side::Left);
+            selection.include_all();
+        } else {
+            let mut selection = Selection::new(ty, point, Side::Left);
+            selection.include_all();
+            self.term.selection = Some(selection);
+        }
+    }
+
+    /// Clear any active Vi Visual selection.
+    pub fn vi_clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Extract the active Vi Visual selection as text and clear the selection.
+    pub fn vi_yank_selection(&mut self) -> Option<String> {
+        let text = self.term.selection_to_string();
+        self.term.selection = None;
+        text
+    }
+
+    /// Yank `count` full logical lines starting at the current Vi cursor line (`yy`).
+    pub fn vi_yank_lines(&mut self, count: usize) -> Option<String> {
+        self.ensure_vi_mode();
+        let start = self.term.vi_mode_cursor.point;
+        let extra = count.saturating_sub(1).min(i32::MAX as usize) as i32;
+        let end_line = Line(
+            start
+                .line
+                .0
+                .saturating_add(extra)
+                .min(self.term.bottommost_line().0),
+        );
+        let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
+        selection.update(Point::new(end_line, Column(0)), Side::Right);
+        selection.include_all();
+        self.term.selection = Some(selection);
+        let text = self.term.selection_to_string();
+        self.term.selection = None;
+        text
+    }
+
+    /// Yank a Normal-mode operator target (`Line`, `Direction`, or `Motion`) from the Vi grid.
+    /// Returns `(yanked_text, linewise)`.
+    pub fn vi_yank_target(
+        &mut self,
+        target: OperatorTarget,
+        count: usize,
+    ) -> Option<(String, bool)> {
+        self.ensure_vi_mode();
+        match target {
+            OperatorTarget::Line => self.vi_yank_lines(count).map(|t| (t, true)),
+            OperatorTarget::VisualSelection => self.vi_yank_selection().map(|t| (t, false)),
+            OperatorTarget::Direction(dir) => {
+                let orig_point = self.term.vi_mode_cursor.point;
+                let orig_offset = self.term.grid().display_offset();
+                let linewise = matches!(dir, Direction::Up | Direction::Down);
+                self.vi_start_selection(if linewise {
+                    VisualKind::Line
+                } else {
+                    VisualKind::Char
+                });
+                self.vi_move_dir(dir, count);
+                let text = self.vi_yank_selection();
+                self.term.scroll_display(Scroll::Bottom);
+                if orig_offset > 0 {
+                    self.term.scroll_display(Scroll::Delta(orig_offset as i32));
+                }
+                self.term.vi_mode_cursor.point = orig_point;
+                text.map(|t| (t, linewise))
+            }
+            OperatorTarget::Motion(motion) => {
+                let orig_point = self.term.vi_mode_cursor.point;
+                let orig_offset = self.term.grid().display_offset();
+                let linewise = matches!(
+                    motion,
+                    Motion::FileStart
+                        | Motion::FileEnd
+                        | Motion::ParagraphForward
+                        | Motion::ParagraphBackward
+                        | Motion::ScreenTop
+                        | Motion::ScreenMiddle
+                        | Motion::ScreenBottom
+                        | Motion::HalfPageUp
+                        | Motion::HalfPageDown
+                        | Motion::PageUp
+                        | Motion::PageDown
+                );
+                self.vi_start_selection(if linewise {
+                    VisualKind::Line
+                } else {
+                    VisualKind::Char
+                });
+                self.vi_apply_motion(motion, count);
+                let text = self.vi_yank_selection();
+                self.term.scroll_display(Scroll::Bottom);
+                if orig_offset > 0 {
+                    self.term.scroll_display(Scroll::Delta(orig_offset as i32));
+                }
+                self.term.vi_mode_cursor.point = orig_point;
+                text.map(|t| (t, linewise))
+            }
+            OperatorTarget::TextObject { .. } => None,
+        }
+    }
+
+    /// Search the entire terminal grid (scrollback + visible screen, case-insensitive literal,
+    /// wrapping around) from the current Vi cursor position, moving the cursor and scrolling
+    /// `display_offset` to reveal the match.
+    pub fn vi_search(&mut self, query: &str, forward: bool) -> bool {
+        self.ensure_vi_mode();
+        if query.is_empty() {
+            self.search_query = None;
+            return false;
+        }
+        self.search_query = Some(query.to_string());
+        let needle = query.to_lowercase();
+
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let mut all_matches: Vec<Point> = Vec::new();
+        for line_idx in top..=bottom {
+            let line = Line(line_idx);
+            for (start_col, _) in find_row_matches(&grid[line], cols, &needle) {
+                all_matches.push(Point::new(line, Column(start_col)));
+            }
+        }
+        if all_matches.is_empty() {
+            return false;
+        }
+
+        let cur = self.term.vi_mode_cursor.point;
+        let target = if forward {
+            all_matches
+                .iter()
+                .copied()
+                .find(|&pt| pt > cur)
+                .unwrap_or(all_matches[0])
+        } else {
+            all_matches
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pt| pt < cur)
+                .unwrap_or(*all_matches.last().unwrap())
+        };
+        self.term.vi_goto_point(target);
+        true
+    }
+
+    /// Update the active search highlight query without moving the Vi cursor (for incremental search).
+    pub fn vi_set_search_highlight(&mut self, query: Option<&str>) {
+        self.search_query = query
+            .filter(|q| !q.is_empty())
+            .map(std::string::ToString::to_string);
+    }
+
+    /// Clear active search highlighting in Vi copy mode.
+    pub fn vi_clear_search(&mut self) {
+        self.search_query = None;
+    }
+
+    /// Jump Vi cursor and viewport to the next (`next == true`) or previous (`next == false`)
+    /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
+    pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
+        self.ensure_vi_mode();
+        if self.prompt_phys_rows.is_empty() {
+            return false;
+        }
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cur_phys = (self.term.vi_mode_cursor.point.line.0 - top).max(0) as usize;
+        let target_phys = if next {
+            self.prompt_phys_rows
+                .iter()
+                .copied()
+                .find(|&p| p > cur_phys)
+        } else {
+            self.prompt_phys_rows
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur_phys)
+        };
+        let Some(phys) = target_phys else {
+            return false;
+        };
+        let target_line = Line((top + phys as i32).clamp(top, bottom));
+        self.term.vi_goto_point(Point::new(target_line, Column(0)));
+        true
     }
 
     /// Drain any VT query replies captured in headless mode (e.g. `CSI 6n` DSR / DA responses).
@@ -816,14 +1269,62 @@ impl TerminalSession {
         (cursor_row, cursor_col)
     }
 
+    /// Lightweight O(1) Vi cursor position getter `(abs_row, col)` across scrollback + screen.
+    pub fn vi_cursor_abs_pos(&self) -> (usize, usize) {
+        if !self.term.mode().contains(TermMode::VI) {
+            return self.cursor_pos();
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let vi_pt = self.term.vi_mode_cursor.point;
+        let abs_row = (grid.history_size() as i32 + vi_pt.line.0).max(0) as usize;
+        let col = vi_pt.column.0.min(cols.saturating_sub(1));
+        (abs_row, col)
+    }
+
     pub fn snapshot(&self) -> TermSnapshot {
         let grid = self.term.grid();
         let rows = grid.screen_lines();
         let cols = grid.columns();
+        let display_offset = grid.display_offset();
+        let history_size = grid.history_size();
+        let topmost = grid.topmost_line().0;
+        let bottommost = rows as i32 - 1;
+        let selection_range = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term));
+        let search_lower = self
+            .search_query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
         let mut cells = Vec::with_capacity(rows);
 
         for row_idx in 0..rows {
-            let grid_row = &grid[Line(row_idx as i32)];
+            let raw_line = row_idx as i32 - display_offset as i32;
+            let grid_line = Line(raw_line.clamp(topmost, bottommost));
+            let grid_row = &grid[grid_line];
+
+            let mut row_search = if search_lower.is_some() {
+                vec![false; cols]
+            } else {
+                Vec::new()
+            };
+            if let Some(needle) = search_lower.as_deref() {
+                for (start_col, end_col) in find_row_matches(grid_row, cols, needle) {
+                    for c_idx in start_col..=end_col.min(cols.saturating_sub(1)) {
+                        row_search[c_idx] = true;
+                        if grid_row[Column(c_idx)].flags.contains(Flags::WIDE_CHAR)
+                            && c_idx + 1 < cols
+                        {
+                            row_search[c_idx + 1] = true;
+                        }
+                    }
+                }
+            }
+
             let mut row_cells = Vec::with_capacity(cols);
             for col_idx in 0..cols {
                 let cell = &grid_row[Column(col_idx)];
@@ -836,6 +1337,14 @@ impl TerminalSession {
                         .filter(|zw| !zw.is_empty())
                         .map(<[char]>::to_vec)
                 };
+                let pt = Point::new(grid_line, Column(col_idx));
+                let selected = selection_range.is_some_and(|r| {
+                    r.contains(pt)
+                        || (flags.contains(Flags::WIDE_CHAR)
+                            && col_idx + 1 < cols
+                            && r.contains(Point::new(grid_line, Column(col_idx + 1))))
+                });
+                let search_match = row_search.get(col_idx).copied().unwrap_or(false);
                 row_cells.push(TermCell {
                     ch,
                     zerowidth,
@@ -847,23 +1356,43 @@ impl TerminalSession {
                     dim: flags.contains(Flags::DIM),
                     inverse: flags.contains(Flags::INVERSE),
                     wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                    selected,
+                    search_match,
                 });
             }
             cells.push(row_cells);
         }
 
         let cursor_pt = grid.cursor.point;
-        let cursor_row = (cursor_pt.line.0.max(0) as usize).min(rows.saturating_sub(1));
+        let cursor_vis_row = cursor_pt.line.0 + display_offset as i32;
+        let cursor_in_viewport = cursor_vis_row >= 0 && cursor_vis_row < rows as i32;
+        let cursor_row = (cursor_vis_row.max(0) as usize).min(rows.saturating_sub(1));
         let cursor_col = cursor_pt.column.0.min(cols.saturating_sub(1));
         let mode = *self.term.mode();
+        let vi_mode = mode.contains(TermMode::VI);
+        let vi_cursor = if vi_mode && rows > 0 && cols > 0 {
+            let vi_pt = self.term.vi_mode_cursor.point;
+            let vis_row = vi_pt.line.0 + display_offset as i32;
+            if vis_row >= 0 && vis_row < rows as i32 {
+                Some((vis_row as usize, vi_pt.column.0.min(cols - 1)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         TermSnapshot {
             rows,
             cols,
             cells,
             cursor: (cursor_row, cursor_col),
-            cursor_visible: mode.contains(TermMode::SHOW_CURSOR),
+            cursor_visible: mode.contains(TermMode::SHOW_CURSOR) && cursor_in_viewport,
             in_alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            display_offset,
+            history_size,
+            vi_mode,
+            vi_cursor,
         }
     }
 
@@ -1056,6 +1585,8 @@ pub fn encode_key_for_pty_with_mode(event: KeyEvent, app_cursor: bool) -> Option
         KeyCode::Left => Some(encode_cursor_key(b'D', mod_bits, xterm_mod, app_cursor)),
         KeyCode::Home => Some(encode_cursor_key(b'H', mod_bits, xterm_mod, app_cursor)),
         KeyCode::End => Some(encode_cursor_key(b'F', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::PageUp => Some(encode_csi_tilde(5, mod_bits, xterm_mod)),
+        KeyCode::PageDown => Some(encode_csi_tilde(6, mod_bits, xterm_mod)),
         KeyCode::Delete => Some(encode_csi_tilde(3, mod_bits, xterm_mod)),
         KeyCode::F(n) => encode_function_key(n, mod_bits, xterm_mod),
         KeyCode::Char(c) => {
@@ -1158,6 +1689,65 @@ fn encode_function_key(n: u8, mod_bits: u8, xterm_mod: u8) -> Option<Vec<u8>> {
         12 => Some(encode_csi_tilde(24, mod_bits, xterm_mod)),
         _ => None,
     }
+}
+
+fn find_row_matches(
+    grid_row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    needle_lower: &str,
+) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() || cols == 0 {
+        return Vec::new();
+    }
+    let mut row_lower = String::with_capacity(cols);
+    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
+    for col_idx in 0..cols {
+        let cell = &grid_row[Column(col_idx)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let ch = if cell.c == '\0' { ' ' } else { cell.c };
+        for lc in ch.to_lowercase() {
+            let mut utf8 = [0u8; 4];
+            let s = lc.encode_utf8(&mut utf8);
+            row_lower.push_str(s);
+            for _ in 0..s.len() {
+                byte_to_col.push(col_idx);
+            }
+        }
+        if let Some(zw) = cell.zerowidth() {
+            for &extra in zw {
+                for lc in extra.to_lowercase() {
+                    let mut utf8 = [0u8; 4];
+                    let s = lc.encode_utf8(&mut utf8);
+                    row_lower.push_str(s);
+                    for _ in 0..s.len() {
+                        byte_to_col.push(col_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < row_lower.len() {
+        let Some(rel) = row_lower[search_from..].find(needle_lower) else {
+            break;
+        };
+        let match_start = search_from + rel;
+        let match_end = match_start + needle_lower.len();
+        if let (Some(&start_col), Some(&end_col)) = (
+            byte_to_col.get(match_start),
+            byte_to_col.get(match_end.saturating_sub(1)),
+        ) {
+            matches.push((start_col, end_col));
+        }
+        search_from = match_end;
+    }
+    matches
 }
 
 fn map_ansi_color(color: AnsiColor) -> TermColor {
@@ -1868,5 +2458,142 @@ mod tests {
             vec![expected_idx],
             "evicted old prompt should be dropped and surviving prompt should map to exact line; lines={evicted_lines:?}"
         );
+    }
+
+    #[test]
+    fn encode_key_for_pty_page_up_and_page_down_with_modifiers() {
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::PageUp)),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::PageDown)),
+            Some(b"\x1b[6~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT)),
+            Some(b"\x1b[5;2~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::PageDown, Modifiers::CTRL)),
+            Some(b"\x1b[6;5~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::PageUp), true),
+            Some(b"\x1b[5~".to_vec())
+        );
+    }
+
+    #[test]
+    fn colored_snapshot_at_display_offset_preserves_rgb_and_ansi_colors() {
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        for i in 0..120u8 {
+            let line = format!("\x1b[1;38;2;{};{};200mline_{i:03}\x1b[0m\r\n", i, 255 - i);
+            session.feed_bytes(line.as_bytes());
+        }
+
+        let live = session.snapshot();
+        assert_eq!(live.display_offset, 0);
+        assert!(live.history_size >= 100, "history={}", live.history_size);
+
+        // Scroll all the way to the top of scrollback and confirm RGB color & bold survive!
+        session.scroll_top();
+        let top = session.snapshot();
+        assert_eq!(top.display_offset, top.history_size);
+        let row0: String = top.cells[0].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row0, "line_000");
+        assert_eq!(top.cells[0][0].fg, TermColor::Rgb(0, 255, 200));
+        assert!(top.cells[0][0].bold);
+
+        // Scroll down a page and verify offset decreased
+        session.scroll_page(false);
+        let mid = session.snapshot();
+        assert_eq!(mid.display_offset, top.history_size.saturating_sub(6));
+        let row0_mid: String = mid.cells[0].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row0_mid, "line_006");
+        assert_eq!(mid.cells[0][0].fg, TermColor::Rgb(6, 249, 200));
+
+        // Snap back to bottom
+        session.scroll_bottom();
+        assert_eq!(session.snapshot().display_offset, 0);
+    }
+
+    #[test]
+    fn vi_mode_motions_selections_search_and_prompt_jump_in_scrollback() {
+        let mut session = TerminalSession::new_headless(30, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ prompt_zero\r\n");
+        for i in 1..=60 {
+            if i == 10 {
+                session.feed_bytes(b"\x1b[38;2;255;0;0mNEEDLE_ALPHA target\x1b[0m\r\n");
+            } else if i == 30 {
+                session.feed_bytes(b"\x1b]133;A\x07$ prompt_mid\r\n");
+            } else {
+                session.feed_bytes(format!("row_{i:02} alpha beta\r\n").as_bytes());
+            }
+        }
+        session.feed_bytes(b"\x1b]133;A\x07$ prompt_live");
+
+        session.enter_vi_mode();
+        assert!(session.is_vi_mode());
+        let snap0 = session.snapshot();
+        assert!(snap0.vi_mode);
+        assert!(snap0.vi_cursor.is_some());
+
+        // gg jumps to top of scrollback
+        session.vi_apply_motion(Motion::FileStart, 1);
+        let top = session.snapshot();
+        assert_eq!(top.display_offset, top.history_size);
+        assert_eq!(top.vi_cursor, Some((0, 0)));
+        let top_row: String = top.cells[0].iter().take(13).map(|c| c.ch).collect();
+        assert_eq!(top_row, "$ prompt_zero");
+
+        // G jumps back to bottom
+        session.vi_apply_motion(Motion::FileEnd, 1);
+        assert_eq!(session.display_offset(), 0);
+
+        // Case-insensitive search jumps into scrollback & highlights cells
+        assert!(session.vi_search("needle_alpha", true));
+        let found_snap = session.snapshot();
+        assert!(found_snap.display_offset > 0);
+        let (vrow, vcol) = found_snap.vi_cursor.expect("vi_cursor visible on match");
+        assert_eq!(vcol, 0);
+        assert!(found_snap.cells[vrow][0].search_match);
+        assert!(found_snap.cells[vrow][11].search_match);
+        assert!(!found_snap.cells[vrow][12].search_match);
+        assert_eq!(found_snap.cells[vrow][0].fg, TermColor::Rgb(255, 0, 0));
+
+        // Visual Char selection + yank extracts exact slice and sets cell.selected
+        session.vi_start_selection(VisualKind::Char);
+        session.vi_move_dir(Direction::Right, 5);
+        let sel_snap = session.snapshot();
+        assert!(sel_snap.cells[vrow][0].selected);
+        assert!(sel_snap.cells[vrow][5].selected);
+        assert!(!sel_snap.cells[vrow][6].selected);
+        assert_eq!(session.vi_yank_selection().as_deref(), Some("NEEDLE"));
+        assert!(!session.snapshot().cells[vrow][0].selected);
+
+        // Prompt jump forward -> $ prompt_mid, backward -> $ prompt_zero
+        assert!(session.vi_jump_prompt(true));
+        let mid_snap = session.snapshot();
+        let (mrow, _) = mid_snap.vi_cursor.unwrap();
+        let mid_txt: String = mid_snap.cells[mrow].iter().take(12).map(|c| c.ch).collect();
+        assert_eq!(mid_txt, "$ prompt_mid");
+
+        assert!(session.vi_jump_prompt(false));
+        let zero_snap = session.snapshot();
+        let (zrow, _) = zero_snap.vi_cursor.unwrap();
+        let zero_txt: String = zero_snap.cells[zrow]
+            .iter()
+            .take(13)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(zero_txt, "$ prompt_zero");
+
+        // exit_vi_mode clears search & selection and snaps to Scroll::Bottom
+        session.exit_vi_mode();
+        assert!(!session.is_vi_mode());
+        let exited = session.snapshot();
+        assert_eq!(exited.display_offset, 0);
+        assert_eq!(exited.vi_cursor, None);
     }
 }
