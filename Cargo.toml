@@ -8,7 +8,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.2.5"
+version = "0.3.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+vte = "0.15"
 tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"

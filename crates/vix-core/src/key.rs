@@ -18,6 +18,8 @@ pub enum Mode {
     Search,
     Picker,
     Explorer,
+    AgentsSidebar,
+    Terminal,
 }
 
 /// Logical key codes independent of terminal encoding.
@@ -32,6 +34,8 @@ pub enum KeyCode {
     BackTab,
     Home,
     End,
+    PageUp,
+    PageDown,
     Left,
     Right,
     Up,
@@ -105,6 +109,33 @@ impl KeyEvent {
     }
 }
 
+/// Terminal-agnostic mouse button identifier.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Terminal-agnostic mouse action kind.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum MouseKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+    ScrollUp,
+    ScrollDown,
+}
+
+/// A terminal-agnostic mouse event with 0-based screen coordinates and modifiers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub col: u16,
+    pub row: u16,
+    pub modifiers: Modifiers,
+}
+
 /// Translates modal key events into canonical commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingState {
@@ -134,6 +165,7 @@ pub struct KeyMapper {
     pending_register: Option<char>,
     pending_state: PendingState,
     pending_display: String,
+    terminal_escape_prefix: bool,
 }
 
 impl Default for KeyMapper {
@@ -152,6 +184,7 @@ impl KeyMapper {
             pending_register: None,
             pending_state: PendingState::None,
             pending_display: String::new(),
+            terminal_escape_prefix: false,
         }
     }
 
@@ -173,12 +206,18 @@ impl KeyMapper {
         self.post_count = None;
         self.pending_register = None;
         self.pending_state = PendingState::None;
+        self.terminal_escape_prefix = false;
         self.refresh_display();
     }
 
     fn refresh_display(&mut self) {
         use std::fmt::Write;
         self.pending_display.clear();
+
+        if self.terminal_escape_prefix {
+            self.pending_display.push_str("^\\");
+            return;
+        }
 
         if let Some(r) = self.pending_register {
             write!(&mut self.pending_display, "\"{}", r).unwrap();
@@ -225,7 +264,9 @@ impl KeyMapper {
                 self.pending_display.push('a')
             }
 
-            PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {}
+            PendingState::None => {}
+            PendingState::BracketOpen => self.pending_display.push('['),
+            PendingState::BracketClose => self.pending_display.push(']'),
             PendingState::Window => self.pending_display.push_str("^W"),
             PendingState::Leader => {
                 if self.leader == ' ' {
@@ -409,10 +450,57 @@ impl KeyMapper {
             Mode::Insert | Mode::Command | Mode::Search => {
                 self.clear_pending();
             }
-            _ => {}
+            Mode::Terminal => {
+                if self.pending_state != PendingState::None
+                    || self.pre_count.is_some()
+                    || self.pending_op.is_some()
+                    || self.post_count.is_some()
+                    || self.pending_register.is_some()
+                {
+                    self.pre_count = None;
+                    self.pending_op = None;
+                    self.post_count = None;
+                    self.pending_register = None;
+                    self.pending_state = PendingState::None;
+                    self.refresh_display();
+                }
+            }
+            _ => {
+                if self.terminal_escape_prefix {
+                    self.terminal_escape_prefix = false;
+                    self.refresh_display();
+                }
+            }
         }
 
         match mode {
+            Mode::Terminal => {
+                let is_ctrl_only =
+                    event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.super_key;
+                if self.terminal_escape_prefix {
+                    self.terminal_escape_prefix = false;
+                    self.refresh_display();
+                    if is_ctrl_only
+                        && matches!(
+                            event.code,
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char(' ')
+                        )
+                    {
+                        return Some(Command::ExitTerminalMode);
+                    }
+                    return Some(Command::SendTerminalKey(event));
+                }
+
+                if is_ctrl_only && matches!(event.code, KeyCode::Char(' ') | KeyCode::Char('\0')) {
+                    return Some(Command::ExitTerminalMode);
+                }
+                if is_ctrl_only && event.code == KeyCode::Char('\\') {
+                    self.terminal_escape_prefix = true;
+                    self.refresh_display();
+                    return None;
+                }
+                Some(Command::SendTerminalKey(event))
+            }
             Mode::Insert => {
                 if event.modifiers.has_non_shift() {
                     return None;
@@ -500,6 +588,9 @@ impl KeyMapper {
                         }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
+                        }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
                         }
                         return None;
                     }
@@ -676,6 +767,9 @@ impl KeyMapper {
                         }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
+                        }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
                         }
                         return None;
                     }
@@ -863,6 +957,9 @@ impl KeyMapper {
                         if event.code == KeyCode::Char('g') {
                             return Some(Command::ToggleGit);
                         }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
+                        }
                         return None;
                     }
                     _ => {}
@@ -965,9 +1062,79 @@ impl KeyMapper {
                     }
                 }
             }
+            Mode::AgentsSidebar => {
+                if self.pending_state == PendingState::Leader {
+                    self.clear_pending();
+                    return match event.code {
+                        KeyCode::Char('a') => Some(Command::ToggleAgentsPanel),
+                        KeyCode::Char('e') => Some(Command::ToggleExplorer),
+                        KeyCode::Char('g') => Some(Command::ToggleGit),
+                        _ => None,
+                    };
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsMoveDown)
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsMoveUp)
+                    }
+                    KeyCode::Enter if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsOpenSelected)
+                    }
+                    KeyCode::Char('n') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsNewTerminal)
+                    }
+                    KeyCode::Char('a') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptNewAgent)
+                    }
+                    KeyCode::Char('r') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptRename)
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptKill)
+                    }
+                    KeyCode::Char('f') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsCycleFilter)
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('L') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::AgentsFocusEditor)
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ToggleAgentsPanel)
+                    }
+                    KeyCode::Esc => {
+                        self.clear_pending();
+                        Some(Command::ToggleAgentsPanel)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
             Mode::Picker => match event.code {
                 KeyCode::Esc => Some(Command::ClosePicker),
                 KeyCode::Enter => Some(Command::PickerSelect { split: None }),
+                KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                    Some(Command::PickerCycleFilter)
+                }
                 KeyCode::Char('v') if event.modifiers.ctrl => Some(Command::PickerSelect {
                     split: Some(crate::layout_tree::SplitAxis::Vertical),
                 }),
@@ -1131,6 +1298,12 @@ impl KeyMapper {
                         KeyCode::Down => return self.handle_direction(Direction::Down),
                         KeyCode::Up => return self.handle_direction(Direction::Up),
                         KeyCode::Right => return self.handle_direction(Direction::Right),
+                        KeyCode::PageUp => {
+                            return self.handle_action(mode, Some(Motion::PageUp), None, None);
+                        }
+                        KeyCode::PageDown => {
+                            return self.handle_action(mode, Some(Motion::PageDown), None, None);
+                        }
                         _ => {}
                     }
                 }
@@ -1177,6 +1350,10 @@ impl KeyMapper {
                         }
                     }
                     PendingState::Leader => match c {
+                        'a' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleAgentsPanel);
+                        }
                         'e' => {
                             self.clear_pending();
                             return Some(Command::ToggleExplorer);
@@ -1184,6 +1361,14 @@ impl KeyMapper {
                         'g' => {
                             self.clear_pending();
                             return Some(Command::ToggleGit);
+                        }
+                        't' => {
+                            self.clear_pending();
+                            return Some(Command::OpenTerminal {
+                                command: None,
+                                as_agent: false,
+                                split: None,
+                            });
                         }
                         'v' => {
                             self.clear_pending();
@@ -1391,8 +1576,21 @@ impl KeyMapper {
                         return cmd;
                     }
 
-                    PendingState::None | PendingState::BracketOpen | PendingState::BracketClose => {
+                    PendingState::BracketOpen => {
+                        self.clear_pending();
+                        match c {
+                            'c' => return Some(Command::JumpPromptZone { next: false }),
+                            _ => return None,
+                        }
                     }
+                    PendingState::BracketClose => {
+                        self.clear_pending();
+                        match c {
+                            'c' => return Some(Command::JumpPromptZone { next: true }),
+                            _ => return None,
+                        }
+                    }
+                    PendingState::None => {}
                 }
 
                 if c.is_ascii_digit() {
@@ -1481,6 +1679,24 @@ impl KeyMapper {
                             return None;
                         }
                         self.pending_state = PendingState::PrefixZ;
+                        self.refresh_display();
+                        None
+                    }
+                    '[' => {
+                        if self.pending_op.is_some() {
+                            self.clear_pending();
+                            return None;
+                        }
+                        self.pending_state = PendingState::BracketOpen;
+                        self.refresh_display();
+                        None
+                    }
+                    ']' => {
+                        if self.pending_op.is_some() {
+                            self.clear_pending();
+                            return None;
+                        }
+                        self.pending_state = PendingState::BracketClose;
                         self.refresh_display();
                         None
                     }
@@ -4371,6 +4587,224 @@ mod new_tests {
         assert_eq!(
             custom.map(Mode::Normal, ch('3')),
             Some(Command::SelectBufferByIndex(3))
+        );
+    }
+
+    #[test]
+    fn maps_terminal_mode_escapes_and_passthrough_and_normal_terminal_bindings() {
+        let mut km = KeyMapper::new(' ');
+        let plain = |c| KeyEvent::plain(KeyCode::Char(c));
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), Modifiers::CTRL);
+
+        // Ctrl+Space immediately exits Mode::Terminal
+        assert_eq!(
+            km.map(Mode::Terminal, ctrl(' ')),
+            Some(Command::ExitTerminalMode)
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        // Ctrl+\ followed by Ctrl+n exits Mode::Terminal
+        assert_eq!(km.map(Mode::Terminal, ctrl('\\')), None);
+        assert_eq!(km.pending_keys(), Some("^\\"));
+        assert_eq!(
+            km.map(Mode::Terminal, ctrl('n')),
+            Some(Command::ExitTerminalMode)
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        // Ctrl+\ followed by Ctrl+\ forwards Ctrl+\ and clears prefix
+        assert_eq!(km.map(Mode::Terminal, ctrl('\\')), None);
+        assert_eq!(
+            km.map(Mode::Terminal, ctrl('\\')),
+            Some(Command::SendTerminalKey(ctrl('\\')))
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        // Ctrl+\ followed by another key forwards that key and clears prefix
+        assert_eq!(km.map(Mode::Terminal, ctrl('\\')), None);
+        assert_eq!(
+            km.map(Mode::Terminal, plain('a')),
+            Some(Command::SendTerminalKey(plain('a')))
+        );
+        assert_eq!(km.pending_keys(), None);
+
+        // Ctrl+h/j/k/l are NEVER stolen in Mode::Terminal
+        for c in ['h', 'j', 'k', 'l'] {
+            assert_eq!(
+                km.map(Mode::Terminal, ctrl(c)),
+                Some(Command::SendTerminalKey(ctrl(c)))
+            );
+        }
+
+        // Plain keys, Esc, and Enter pass straight through in Mode::Terminal
+        assert_eq!(
+            km.map(Mode::Terminal, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Esc)))
+        );
+        assert_eq!(
+            km.map(Mode::Terminal, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Enter)))
+        );
+
+        // Mode::Normal prompt-zone navigation ]c / [c
+        assert_eq!(km.map(Mode::Normal, plain(']')), None);
+        assert_eq!(km.pending_keys(), Some("]"));
+        assert_eq!(
+            km.map(Mode::Normal, plain('c')),
+            Some(Command::JumpPromptZone { next: true })
+        );
+        assert_eq!(km.map(Mode::Normal, plain('[')), None);
+        assert_eq!(km.pending_keys(), Some("["));
+        assert_eq!(
+            km.map(Mode::Normal, plain('c')),
+            Some(Command::JumpPromptZone { next: false })
+        );
+
+        // Pending operator + '[' or ']' cancels cleanly instead of entering bracket mode
+        assert_eq!(km.map(Mode::Normal, plain('d')), None);
+        assert_eq!(km.map(Mode::Normal, plain('[')), None);
+        assert_eq!(km.pending_keys(), None);
+        assert_eq!(km.map(Mode::Normal, plain('d')), None);
+        assert_eq!(km.map(Mode::Normal, plain(']')), None);
+        assert_eq!(km.pending_keys(), None);
+
+        // Mode::Normal <leader>t opens a terminal
+        assert_eq!(km.map(Mode::Normal, plain(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, plain('t')),
+            Some(Command::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: None,
+            })
+        );
+    }
+
+    #[test]
+    fn maps_agents_sidebar_and_picker_tab_filter_keys() {
+        let mut km = KeyMapper::new(' ');
+        let plain = |c| KeyEvent::plain(KeyCode::Char(c));
+        let ctrl = |c| {
+            KeyEvent::new(
+                KeyCode::Char(c),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            )
+        };
+
+        // <leader>a in Normal mode -> ToggleAgentsPanel
+        assert_eq!(km.map(Mode::Normal, plain(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, plain('a')),
+            Some(Command::ToggleAgentsPanel)
+        );
+
+        // Mode::AgentsSidebar keys
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('j')),
+            Some(Command::AgentsMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::AgentsMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('k')),
+            Some(Command::AgentsMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::AgentsMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::AgentsOpenSelected)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('n')),
+            Some(Command::AgentsNewTerminal)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('a')),
+            Some(Command::AgentsPromptNewAgent)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('r')),
+            Some(Command::AgentsPromptRename)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('x')),
+            Some(Command::AgentsPromptKill)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('d')),
+            Some(Command::AgentsPromptKill)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('f')),
+            Some(Command::AgentsCycleFilter)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, ctrl('l')),
+            Some(Command::AgentsFocusEditor)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('q')),
+            Some(Command::ToggleAgentsPanel)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::ToggleAgentsPanel)
+        );
+        // <leader>a inside AgentsSidebar toggles closed
+        assert_eq!(km.map(Mode::AgentsSidebar, plain(' ')), None);
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('a')),
+            Some(Command::ToggleAgentsPanel)
+        );
+
+        // Mode::Picker Tab -> PickerCycleFilter
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Tab)),
+            Some(Command::PickerCycleFilter)
+        );
+    }
+
+    #[test]
+    fn maps_page_up_and_page_down_in_normal_visual_and_terminal_modes() {
+        let mut km = KeyMapper::default();
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::PageUp)),
+            Some(Command::Motion {
+                motion: Motion::PageUp,
+                count: None,
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::PageDown)),
+            Some(Command::Motion {
+                motion: Motion::PageDown,
+                count: None,
+            })
+        );
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::PageUp)),
+            Some(Command::Motion {
+                motion: Motion::PageUp,
+                count: None,
+            })
+        );
+        let shift_pgup = KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT);
+        assert_eq!(
+            km.map(Mode::Terminal, shift_pgup),
+            Some(Command::SendTerminalKey(shift_pgup))
+        );
+        let plain_pgdn = KeyEvent::plain(KeyCode::PageDown);
+        assert_eq!(
+            km.map(Mode::Terminal, plain_pgdn),
+            Some(Command::SendTerminalKey(plain_pgdn))
         );
     }
 }

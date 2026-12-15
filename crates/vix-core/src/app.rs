@@ -5,7 +5,8 @@ use crate::prompt::{PromptState, complete_ex_command};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
-    KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
+    KeyMapper, Mode, Modifiers, Motion, MouseButton, MouseKind, Registers, SearchState,
+    parse_ex_command,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -93,6 +94,15 @@ pub enum SidebarKind {
     None,
     Files,
     Git,
+    Agents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttentionToast {
+    pub doc_id: DocId,
+    pub title: String,
+    pub message: String,
+    pub kind: crate::osc::AttentionKind,
 }
 
 fn short_write_name(path: &Path) -> String {
@@ -100,6 +110,14 @@ fn short_write_name(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+fn command_perf_label(command: &Command) -> String {
+    match command {
+        Command::SendTerminalKey(_) => "SendTerminalKey".to_string(),
+        Command::PasteText(s) => format!("PasteText({}B)", s.len()),
+        other => format!("{other:?}"),
+    }
 }
 
 pub struct AppState {
@@ -115,12 +133,16 @@ pub struct AppState {
     pub syntax_enabled: bool,
     pub wrap: bool,
     pub tabline: bool,
+    pub tabline_filter: crate::command::TablineFilter,
     pub theme_name: String,
     pub icon_style: String,
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
+    pub agents_panel: crate::agents_panel::AgentsPanelState,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub language_override: Option<Option<crate::syntax::LanguageId>>,
+    pub terminal: Option<crate::terminal_buf::TerminalSession>,
+    pub attention_toast: Option<AttentionToast>,
     pub message: Option<StatusMessage>,
     pub key_mapper: KeyMapper,
     pub history: History,
@@ -197,6 +219,7 @@ impl AppState {
                 path: Some(root.join(&rel)),
                 doc_id: None,
                 badge: String::new(),
+                kind_tag: None,
             })
             .collect();
         self.picker = Some(PickerState::new(PickerKind::Files, items));
@@ -250,12 +273,16 @@ impl AppState {
             syntax_enabled: config.syntax,
             wrap: config.wrap,
             tabline: config.tabline,
+            tabline_filter: crate::command::TablineFilter::All,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
+            agents_panel: crate::agents_panel::AgentsPanelState::new(),
             syntax: None,
             language_override: None,
+            terminal: None,
+            attention_toast: None,
             message: None,
             key_mapper: KeyMapper::new(config.leader),
             history: History::new(),
@@ -350,6 +377,7 @@ impl AppState {
     pub fn show_welcome(&self) -> bool {
         self.mode == Mode::Normal
             && !self.has_ever_edited
+            && self.terminal.is_none()
             && self.buffer.path().is_none()
             && self.buffer.line_count() == 1
             && self.buffer.line_str(0).is_empty()
@@ -463,24 +491,127 @@ impl AppState {
 
     pub fn buffer_summaries(&self) -> Vec<BufferSummary> {
         let mut summaries = Vec::new();
+        let (active_name, active_kind, active_agent_status, active_needs_attention, active_exited) =
+            if let Some(session) = self.terminal.as_ref() {
+                let kind = session.meta.kind;
+                let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                    Some(session.meta.status)
+                } else {
+                    None
+                };
+                (
+                    session.meta.display_title(),
+                    kind,
+                    agent_status,
+                    session.meta.needs_attention,
+                    session.meta.exited,
+                )
+            } else {
+                (
+                    self.buffer.display_name(),
+                    crate::terminal_buf::BufferKind::File,
+                    None,
+                    false,
+                    None,
+                )
+            };
         summaries.push(BufferSummary {
             id: self.active_doc,
-            display_name: self.buffer.display_name(),
+            display_name: active_name,
             is_dirty: self.is_dirty(),
             is_active: true,
             is_read_only: self.buffer.is_read_only(),
+            kind: active_kind,
+            agent_status: active_agent_status,
+            needs_attention: active_needs_attention,
+            exited: active_exited,
         });
         for (id, doc) in &self.other_docs {
+            let (name, kind, agent_status, needs_attention, exited) =
+                if let Some(session) = doc.terminal.as_ref() {
+                    let kind = session.meta.kind;
+                    let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                        Some(session.meta.status)
+                    } else {
+                        None
+                    };
+                    (
+                        session.meta.display_title(),
+                        kind,
+                        agent_status,
+                        session.meta.needs_attention,
+                        session.meta.exited,
+                    )
+                } else {
+                    (
+                        doc.buffer.display_name(),
+                        crate::terminal_buf::BufferKind::File,
+                        None,
+                        false,
+                        None,
+                    )
+                };
             summaries.push(BufferSummary {
                 id: *id,
-                display_name: doc.buffer.display_name(),
+                display_name: name,
                 is_dirty: doc.is_dirty(),
                 is_active: false,
                 is_read_only: doc.buffer.is_read_only(),
+                kind,
+                agent_status,
+                needs_attention,
+                exited,
             });
         }
         summaries.sort_by_key(|s| s.id);
         summaries
+    }
+
+    pub fn visible_tabline_summaries(&self) -> Vec<BufferSummary> {
+        self.buffer_summaries()
+            .into_iter()
+            .filter(|s| self.tabline_filter.matches(s.kind))
+            .collect()
+    }
+
+    pub fn session_entries(&self) -> Vec<crate::agents_panel::SessionEntry> {
+        let mut entries = Vec::new();
+        if let Some(session) = self.terminal.as_ref() {
+            entries.push(crate::agents_panel::SessionEntry {
+                doc_id: self.active_doc,
+                kind: session.meta.kind,
+                title: session.meta.display_title(),
+                status: session.meta.status,
+                attention_kind: session.meta.attention_kind,
+                status_msg: session.meta.status_msg.clone(),
+                progress: session.meta.progress,
+                needs_attention: session.meta.needs_attention,
+                exited: session.meta.exited,
+                is_active: true,
+            });
+        }
+        for (&doc_id, doc) in &self.other_docs {
+            if let Some(session) = doc.terminal.as_ref() {
+                entries.push(crate::agents_panel::SessionEntry {
+                    doc_id,
+                    kind: session.meta.kind,
+                    title: session.meta.display_title(),
+                    status: session.meta.status,
+                    attention_kind: session.meta.attention_kind,
+                    status_msg: session.meta.status_msg.clone(),
+                    progress: session.meta.progress,
+                    needs_attention: session.meta.needs_attention,
+                    exited: session.meta.exited,
+                    is_active: false,
+                });
+            }
+        }
+        entries
+    }
+
+    pub fn refresh_agents_panel(&mut self) {
+        let entries = self.session_entries();
+        self.agents_panel.rebuild(&entries);
     }
 
     pub fn buffer_for_doc(&self, id: DocId) -> Option<&Buffer> {
@@ -502,15 +633,21 @@ impl AppState {
                 is_dirty: self.is_dirty(),
                 is_active: true,
                 show_welcome: self.show_welcome(),
+                terminal: self.terminal.as_ref(),
             })
         } else {
             let pane = self.other_panes.get(&id)?;
             let is_active_doc = pane.doc_id == self.active_doc;
-            let (buffer, is_dirty, show_welcome) = if is_active_doc {
-                (&self.buffer, self.is_dirty(), self.show_welcome())
+            let (buffer, is_dirty, show_welcome, terminal) = if is_active_doc {
+                (
+                    &self.buffer,
+                    self.is_dirty(),
+                    self.show_welcome(),
+                    self.terminal.as_ref(),
+                )
             } else {
                 let doc = self.other_docs.get(&pane.doc_id)?;
-                (&doc.buffer, doc.is_dirty(), false)
+                (&doc.buffer, doc.is_dirty(), false, doc.terminal.as_ref())
             };
             Some(PaneView {
                 id,
@@ -521,6 +658,7 @@ impl AppState {
                 is_dirty,
                 is_active: false,
                 show_welcome,
+                terminal,
             })
         }
     }
@@ -835,9 +973,451 @@ impl AppState {
         }
     }
 
+    fn save_active_doc(&mut self) {
+        let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
+        old_doc.history = std::mem::replace(&mut self.history, History::new());
+        old_doc.marks = std::mem::take(&mut self.marks);
+        old_doc.has_ever_edited = self.has_ever_edited;
+        old_doc.last_cursor = (self.cursor.line, self.cursor.col);
+        old_doc.syntax = self.syntax.take();
+        old_doc.language_override = self.language_override.take();
+        old_doc.terminal = self.terminal.take();
+        self.other_docs.insert(self.active_doc, old_doc);
+    }
+
+    fn restore_active_doc(&mut self, new_doc: Document) -> (usize, usize) {
+        let last_cursor = new_doc.last_cursor;
+        self.active_doc = new_doc.id;
+        self.buffer = new_doc.buffer;
+        self.history = new_doc.history;
+        self.marks = new_doc.marks;
+        self.has_ever_edited = new_doc.has_ever_edited;
+        self.syntax = new_doc.syntax;
+        self.language_override = new_doc.language_override;
+        self.terminal = new_doc.terminal;
+        last_cursor
+    }
+
+    fn clear_attention_for_active_doc(&mut self) {
+        let mut was_marked = false;
+        if let Some(session) = self.terminal.as_mut() {
+            was_marked = session.meta.needs_attention;
+            session.meta.needs_attention = false;
+        }
+        if self
+            .attention_toast
+            .as_ref()
+            .is_some_and(|t| t.doc_id == self.active_doc)
+        {
+            self.attention_toast = None;
+        }
+        if was_marked && self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
+    }
+
+    /// Returns `true` when any modal picker, command/search prompt, or sidebar popup prompt is open
+    /// and should block mouse clicks/scrolls from leaking into underlying panes.
+    pub fn has_modal_prompt(&self) -> bool {
+        matches!(self.mode, Mode::Picker | Mode::Command | Mode::Search)
+            || self.agents_panel.prompt.is_some()
+            || self.explorer.prompt.is_some()
+            || self.git.prompt.is_some()
+    }
+
+    /// Shared live-terminal transition: exits Vi copy mode, snaps to live bottom, switches to
+    /// `Mode::Terminal`, clears transient visual/pending state, and acknowledges attention.
+    ///
+    /// Returns `true` if the active document is a live terminal and entered `Mode::Terminal`.
+    fn enter_live_terminal_mode(&mut self) -> bool {
+        let Some(session) = self.terminal.as_mut() else {
+            return false;
+        };
+        if session.meta.exited.is_some() {
+            return false;
+        }
+        session.exit_vi_mode();
+        self.mode = Mode::Terminal;
+        self.visual_anchor = None;
+        self.key_mapper.clear_pending();
+        self.clear_attention_for_active_doc();
+        true
+    }
+
+    fn sync_terminal_scrollback_buffer(&mut self, jump_to_bottom: bool) {
+        let Some(session) = self.terminal.as_mut() else {
+            return;
+        };
+        let title = session.meta.display_title();
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
+        let cursor_col = session.cursor_pos().1;
+        self.buffer = Buffer::from_read_only_virtual(&text, title);
+        self.syntax = None;
+        self.language_override = None;
+        let last_line = self.buffer.line_count().saturating_sub(1);
+        if jump_to_bottom {
+            self.cursor.line = last_line;
+            let max_col = self.buffer.line_grapheme_count(last_line).saturating_sub(1);
+            self.cursor.col = cursor_col.min(max_col);
+            self.update_desired_display_col();
+            self.search.recompute_confirmed(&self.buffer);
+            self.ensure_cursor_visible();
+        } else {
+            self.cursor.line = self.cursor.line.min(last_line);
+            let max_col = self
+                .buffer
+                .line_grapheme_count(self.cursor.line)
+                .saturating_sub(1);
+            self.cursor.col = self.cursor.col.min(max_col);
+            self.update_desired_display_col();
+            self.search.recompute_confirmed(&self.buffer);
+        }
+    }
+
+    fn sync_cursor_from_terminal_vi(&mut self) {
+        if let Some(session) = self.terminal.as_ref() {
+            let (row, col) = session.vi_cursor_abs_pos();
+            let max_line = self.buffer.line_count().saturating_sub(1);
+            self.cursor.line = row.min(max_line);
+            let max_col = self.max_col_for_mode(self.cursor.line);
+            self.cursor.col = col.min(max_col);
+        }
+    }
+
+    fn apply_terminal_vi_yank(
+        &mut self,
+        target: OperatorTarget,
+        count: usize,
+        register: Option<char>,
+    ) {
+        let is_visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
+        let was_linewise = self.mode == Mode::VisualLine;
+        let was_blockwise = self.mode == Mode::VisualBlock;
+
+        let yanked = if matches!(target, OperatorTarget::VisualSelection) && is_visual {
+            let text = self.terminal.as_mut().and_then(|s| s.vi_yank_selection());
+            self.mode = Mode::Normal;
+            self.visual_anchor = None;
+            text.map(|t| (t, was_linewise, was_blockwise))
+        } else {
+            self.terminal
+                .as_mut()
+                .and_then(|s| s.vi_yank_target(target, count))
+                .map(|(t, linewise)| (t, linewise, false))
+        };
+
+        if let Some((mut text, linewise, blockwise)) = yanked {
+            if linewise && let Some(stripped) = text.strip_suffix('\n') {
+                text = stripped.to_string();
+            }
+            let clipboard_payload = if blockwise {
+                self.registers.write_blockwise(register, text)
+            } else {
+                self.registers.write(register, text, linewise)
+            };
+            if let Some(osc52) = clipboard_payload {
+                self.pending_clipboard_write = Some(osc52);
+            }
+        }
+    }
+
+    fn export_terminal_scrollback(
+        &mut self,
+        dest: &Path,
+    ) -> Result<(PathBuf, usize, usize), String> {
+        let target_path = crate::buffer::expand_tilde(dest);
+        let text = if let Some(session) = self.terminal.as_ref() {
+            session.scrollback_text()
+        } else {
+            self.buffer.rope().to_string()
+        };
+        let lines = if text.is_empty() {
+            1
+        } else {
+            text.split('\n').count()
+        };
+        let bytes = text.len();
+
+        let target_dir = target_path.parent().unwrap_or(Path::new(""));
+        let target_dir = if target_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            target_dir
+        };
+
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static EXPORT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        const MAX_TMP_ATTEMPTS: usize = 16;
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..MAX_TMP_ATTEMPTS {
+            let id = EXPORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let candidate = target_dir.join(format!(".vix-export-{}-{}", std::process::id(), id));
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to export to '{}': {e}",
+                        target_path.display()
+                    ));
+                }
+            }
+        }
+        let (tmp_path, mut file) = created.ok_or_else(|| {
+            let err = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "could not allocate unique temp file".to_string());
+            format!("Failed to export to '{}': {err}", target_path.display())
+        })?;
+
+        let write_res = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to export to '{}': {e}",
+                target_path.display()
+            ));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "Failed to export to '{}': {e}",
+                target_path.display()
+            ));
+        }
+        Ok((target_path, lines, bytes))
+    }
+
+    /// Attach a pre-constructed `TerminalSession` (spawned or headless) as a new workspace buffer.
+    pub fn attach_terminal_session(
+        &mut self,
+        mut session: crate::terminal_buf::TerminalSession,
+        split: Option<crate::layout_tree::SplitAxis>,
+    ) -> DocId {
+        session.meta.needs_attention = false;
+        let is_live = session.meta.exited.is_none();
+        let title = session.meta.display_title();
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
+        let buf = Buffer::from_read_only_virtual(&text, title);
+
+        let new_doc_id = DocId(self.next_doc_id);
+        self.next_doc_id += 1;
+        let mut doc = Document::new(new_doc_id, buf);
+        doc.terminal = Some(session);
+        doc.has_ever_edited = true;
+
+        if let Some(axis) = split {
+            self.other_docs.insert(new_doc_id, doc);
+            let new_pane_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            let new_pane = Pane::new(new_pane_id, new_doc_id);
+            self.other_panes.insert(new_pane_id, new_pane);
+            self.layout.split(self.active_pane, axis, new_pane_id);
+            self.focus_pane(new_pane_id);
+        } else {
+            self.commit_transient_modes();
+            self.other_docs.insert(new_doc_id, doc);
+            self.switch_to_doc(new_doc_id);
+        }
+
+        if is_live {
+            self.enter_live_terminal_mode();
+        } else if let Some(session) = self.terminal.as_mut() {
+            session.enter_vi_mode();
+            self.sync_cursor_from_terminal_vi();
+            self.key_mapper.clear_pending();
+            self.clear_attention_for_active_doc();
+        }
+        self.refresh_agents_panel();
+        new_doc_id
+    }
+
+    /// Returns `true` if the active document or any background document has a live `TerminalSession`.
+    pub fn has_live_terminals(&self) -> bool {
+        if self.terminal.as_ref().is_some_and(|t| t.is_live()) {
+            return true;
+        }
+        self.other_docs
+            .values()
+            .any(|doc| doc.terminal.as_ref().is_some_and(|t| t.is_live()))
+    }
+
+    /// Poll all active and background `TerminalSession`s non-blockingly.
+    ///
+    /// Returns `true` if any terminal produced new output or state changes requiring a redraw.
+    pub fn poll_terminals(&mut self) -> bool {
+        let mut any_dirty = false;
+
+        if let Some(session) = self.terminal.as_mut() {
+            let outcome = session.poll();
+            let is_exited = session.meta.exited.is_some();
+            if outcome.dirty {
+                any_dirty = true;
+                let title = session.meta.display_title();
+                if self.buffer.display_name() != title {
+                    self.buffer.set_virtual_name(title);
+                }
+            }
+            let mut synced_buffer = false;
+            if let Some(code) = outcome.exited {
+                any_dirty = true;
+                if self.mode == Mode::Terminal {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.enter_vi_mode();
+                    }
+                    self.sync_terminal_scrollback_buffer(true);
+                    synced_buffer = true;
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                    self.set_message(
+                        MessageKind::Info,
+                        format!("Process exited (code {code}) — read-only scrollback"),
+                    );
+                }
+            }
+            if !synced_buffer && is_exited && (outcome.dirty || outcome.exited.is_some()) {
+                // Active terminal either exited while already in Mode::Normal, or drained
+                // trailing PTY bytes after child exit (before reader EOF):
+                // refresh read-only scrollback so fast-exiting commands never drop output.
+                let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+                self.sync_terminal_scrollback_buffer(was_at_bottom);
+            }
+        }
+
+        let mut new_toast: Option<AttentionToast> = None;
+        for (&doc_id, doc) in &mut self.other_docs {
+            if let Some(session) = doc.terminal.as_mut() {
+                let outcome = session.poll();
+                let is_exited = session.meta.exited.is_some();
+                if outcome.dirty {
+                    any_dirty = true;
+                    let title = session.meta.display_title();
+                    if doc.buffer.display_name() != title {
+                        doc.buffer.set_virtual_name(title);
+                    }
+                }
+                if outcome.exited.is_some() {
+                    any_dirty = true;
+                }
+                if is_exited && (outcome.dirty || outcome.exited.is_some()) {
+                    let title = session.meta.display_title();
+                    let (text, prompt_lines) = session.scrollback_text_with_prompts();
+                    session.meta.prompt_lines = prompt_lines;
+                    doc.buffer = Buffer::from_read_only_virtual(&text, title);
+                    doc.syntax = None;
+                    doc.language_override = None;
+                }
+                if let Some(msg) = outcome.attention_toast {
+                    any_dirty = true;
+                    new_toast = Some(AttentionToast {
+                        doc_id,
+                        title: session.meta.display_title(),
+                        message: msg,
+                        kind: session
+                            .meta
+                            .attention_kind
+                            .unwrap_or(crate::osc::AttentionKind::Notification),
+                    });
+                }
+            }
+        }
+
+        if let Some(toast) = new_toast {
+            self.attention_toast = Some(toast);
+        }
+
+        if any_dirty && self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
+
+        any_dirty
+    }
+
+    fn handle_terminal_write_error(&mut self, err: String) {
+        let already_exited = self
+            .terminal
+            .as_ref()
+            .is_some_and(|s| s.meta.exited.is_some());
+        if !already_exited {
+            self.poll_terminals();
+        }
+        if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
+            if self.mode == Mode::Terminal {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.enter_vi_mode();
+                }
+                self.sync_terminal_scrollback_buffer(true);
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+                self.set_message(
+                    MessageKind::Info,
+                    format!("Process exited (code {code}) — read-only scrollback"),
+                );
+            }
+        } else {
+            self.set_message(MessageKind::Error, err);
+        }
+    }
+
+    /// Resize each visible pane's `TerminalSession` to match its inner pane `(cols, rows)`.
+    ///
+    /// Deduplicates by `DocId` so a terminal shown in multiple panes is resized at most once,
+    /// preferring the active pane's nonzero dimensions and falling back to an inactive pane.
+    pub fn sync_terminal_sizes(&mut self, pane_sizes: &[(PaneId, u16, u16)]) {
+        let mut target_sizes: BTreeMap<DocId, (u16, u16)> = BTreeMap::new();
+        for &(pane_id, cols, rows) in pane_sizes {
+            if cols == 0 || rows == 0 {
+                continue;
+            }
+            if pane_id == self.active_pane {
+                target_sizes.insert(self.active_doc, (cols, rows));
+            } else if let Some(doc_id) = self.other_panes.get(&pane_id).map(|p| p.doc_id) {
+                target_sizes.entry(doc_id).or_insert((cols, rows));
+            }
+        }
+        for (doc_id, (cols, rows)) in target_sizes {
+            if doc_id == self.active_doc {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.resize(cols, rows);
+                }
+            } else if let Some(doc) = self.other_docs.get_mut(&doc_id)
+                && let Some(session) = doc.terminal.as_mut()
+            {
+                session.resize(cols, rows);
+            }
+        }
+    }
+
     fn commit_transient_modes(&mut self) {
         if self.mode == Mode::Insert {
             let _ = self.dispatch(Command::ExitInsertMode);
+        } else if self.mode == Mode::Terminal {
+            let _ = self.dispatch(Command::ExitTerminalMode);
         } else if self.mode != Mode::Normal {
             if matches!(
                 self.mode,
@@ -873,23 +1453,9 @@ impl AppState {
         self.active_pane = target;
 
         if new_pane.doc_id != self.active_doc {
-            let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-            old_doc.history = std::mem::replace(&mut self.history, History::new());
-            old_doc.marks = std::mem::take(&mut self.marks);
-            old_doc.has_ever_edited = self.has_ever_edited;
-            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-            old_doc.syntax = self.syntax.take();
-            old_doc.language_override = self.language_override.take();
-            self.other_docs.insert(self.active_doc, old_doc);
-
+            self.save_active_doc();
             let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
-            self.active_doc = new_doc.id;
-            self.buffer = new_doc.buffer;
-            self.history = new_doc.history;
-            self.marks = new_doc.marks;
-            self.has_ever_edited = new_doc.has_ever_edited;
-            self.syntax = new_doc.syntax;
-            self.language_override = new_doc.language_override;
+            let _ = self.restore_active_doc(new_doc);
             self.search.recompute_confirmed(&self.buffer);
         }
 
@@ -900,6 +1466,15 @@ impl AppState {
         self.last_visual = new_pane.last_visual;
         self.last_visual_lines = new_pane.last_visual_lines;
 
+        if self.terminal.is_some() && self.mode != Mode::Terminal {
+            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+            self.sync_terminal_scrollback_buffer(was_at_bottom);
+            if let Some(session) = self.terminal.as_mut() {
+                session.enter_vi_mode();
+            }
+            self.sync_cursor_from_terminal_vi();
+        }
+
         let line_count = self.buffer.line_count();
         if self.cursor.line >= line_count {
             self.cursor.line = line_count.saturating_sub(1);
@@ -909,41 +1484,293 @@ impl AppState {
             self.cursor.col = line_len.saturating_sub(1);
         }
 
+        self.clear_attention_for_active_doc();
         self.ensure_cursor_visible();
+        if self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
+    }
+
+    /// Handle a mouse event inside `pane_id` at 1-based inner pane coordinates.
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_pane_mouse(
+        &mut self,
+        pane_id: PaneId,
+        kind: MouseKind,
+        rel_col_1based: u16,
+        rel_row_1based: u16,
+        modifiers: Modifiers,
+    ) -> bool {
+        if pane_id != self.active_pane && !self.other_panes.contains_key(&pane_id) {
+            return false;
+        }
+
+        let mut dirty = false;
+        let is_left_down = matches!(kind, MouseKind::Down(MouseButton::Left));
+        let in_sidebar_mode = matches!(
+            self.mode,
+            Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+        );
+
+        if is_left_down && (pane_id != self.active_pane || in_sidebar_mode) {
+            if pane_id != self.active_pane {
+                self.focus_pane(pane_id);
+            }
+            if self
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.meta.exited.is_none())
+            {
+                let _ = self.dispatch(Command::EnterTerminalMode);
+            } else if matches!(
+                self.mode,
+                Mode::Terminal | Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+            ) {
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+            }
+            dirty = true;
+        }
+
+        let is_active = pane_id == self.active_pane;
+        let doc_id = if is_active {
+            self.active_doc
+        } else if let Some(pane) = self.other_panes.get(&pane_id) {
+            pane.doc_id
+        } else {
+            return dirty;
+        };
+
+        let is_terminal_doc = if doc_id == self.active_doc {
+            self.terminal.is_some()
+        } else {
+            self.other_docs
+                .get(&doc_id)
+                .is_some_and(|d| d.terminal.is_some())
+        };
+
+        if is_terminal_doc {
+            let in_terminal_mode = is_active && self.mode == Mode::Terminal;
+            let res = if doc_id == self.active_doc {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.handle_mouse_event(
+                        kind,
+                        rel_col_1based,
+                        rel_row_1based,
+                        modifiers,
+                        in_terminal_mode,
+                    )
+                } else {
+                    Ok(false)
+                }
+            } else if let Some(session) = self
+                .other_docs
+                .get_mut(&doc_id)
+                .and_then(|d| d.terminal.as_mut())
+            {
+                session.handle_mouse_event(kind, rel_col_1based, rel_row_1based, modifiers, false)
+            } else {
+                Ok(false)
+            };
+
+            match res {
+                Ok(term_dirty) => {
+                    if term_dirty && in_terminal_mode {
+                        self.clear_attention_for_active_doc();
+                    }
+                    dirty |= term_dirty;
+                }
+                Err(err) => {
+                    if doc_id == self.active_doc {
+                        self.handle_terminal_write_error(err);
+                    } else {
+                        self.set_message(MessageKind::Error, err);
+                    }
+                    dirty = true;
+                }
+            }
+            return dirty;
+        }
+
+        // Regular file pane
+        if matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
+            let dir = if kind == MouseKind::ScrollUp {
+                Direction::Up
+            } else {
+                Direction::Down
+            };
+            if is_active {
+                let _ = self.dispatch(Command::Move { dir, count: 3 });
+                return true;
+            } else if let Some(pane) = self.other_panes.get_mut(&pane_id) {
+                let buf = if pane.doc_id == self.active_doc {
+                    Some(&self.buffer)
+                } else {
+                    self.other_docs.get(&pane.doc_id).map(|d| &d.buffer)
+                };
+                if let Some(buf) = buf {
+                    let line_count = buf.line_count();
+                    if line_count > 0 {
+                        match dir {
+                            Direction::Up => {
+                                pane.cursor.line = pane.cursor.line.saturating_sub(3);
+                            }
+                            Direction::Down => {
+                                pane.cursor.line = pane
+                                    .cursor
+                                    .line
+                                    .saturating_add(3)
+                                    .min(line_count.saturating_sub(1));
+                            }
+                            Direction::Left | Direction::Right => {}
+                        }
+                        let line_len = buf.line_grapheme_count(pane.cursor.line);
+                        let max_col = line_len.saturating_sub(1);
+                        if pane.cursor.col > max_col {
+                            pane.cursor.col = max_col;
+                        }
+                        pane.cursor.desired_display_col =
+                            buf.display_col_for_grapheme(pane.cursor.line, pane.cursor.col);
+                        if pane.cursor.line < pane.viewport.top_line {
+                            pane.viewport.top_line = pane.cursor.line;
+                            pane.viewport.top_row_offset = 0;
+                        } else if pane.viewport.height > 0
+                            && pane.cursor.line >= pane.viewport.top_line + pane.viewport.height
+                        {
+                            pane.viewport.top_line = pane
+                                .cursor
+                                .line
+                                .saturating_sub(pane.viewport.height.saturating_sub(1));
+                            pane.viewport.top_row_offset = 0;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+
+        dirty
+    }
+
+    /// Handle a mouse event inside the active left-dock sidebar (`Explorer`, `GitSidebar`, `AgentsSidebar`).
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_sidebar_mouse(&mut self, kind: MouseKind) -> bool {
+        let down = match kind {
+            MouseKind::ScrollUp => false,
+            MouseKind::ScrollDown => true,
+            _ => return false,
+        };
+
+        match self.sidebar {
+            SidebarKind::Files => {
+                if down {
+                    self.explorer.move_down(3);
+                } else {
+                    self.explorer.move_up(3);
+                }
+                true
+            }
+            SidebarKind::Git => {
+                self.git.sidebar_move(down, 3);
+                self.git.sync_diff_to_selected_file();
+                true
+            }
+            SidebarKind::Agents => {
+                for _ in 0..3 {
+                    if down {
+                        self.agents_panel.move_down();
+                    } else {
+                        self.agents_panel.move_up();
+                    }
+                }
+                true
+            }
+            SidebarKind::None => {
+                if self.explorer.visible {
+                    if down {
+                        self.explorer.move_down(3);
+                    } else {
+                        self.explorer.move_up(3);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Handle a mouse event inside the Git Continuous Diff workspace area.
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_git_diff_mouse(&mut self, kind: MouseKind) -> bool {
+        if !self.git.active {
+            return false;
+        }
+        match kind {
+            MouseKind::ScrollUp => {
+                self.git.diff_move(false, 3);
+                true
+            }
+            MouseKind::ScrollDown => {
+                self.git.diff_move(true, 3);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn switch_to_doc(&mut self, target_doc: DocId) {
         if target_doc == self.active_doc {
+            self.clear_attention_for_active_doc();
             return;
         }
         if !self.other_docs.contains_key(&target_doc) {
             return;
         }
 
-        let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-        old_doc.history = std::mem::replace(&mut self.history, History::new());
-        old_doc.marks = std::mem::take(&mut self.marks);
-        old_doc.has_ever_edited = self.has_ever_edited;
-        old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-        old_doc.syntax = self.syntax.take();
-        old_doc.language_override = self.language_override.take();
-        self.other_docs.insert(self.active_doc, old_doc);
+        let was_terminal_mode = self.mode == Mode::Terminal;
+        if was_terminal_mode && self.terminal.is_some() {
+            self.sync_terminal_scrollback_buffer(true);
+        }
+
+        self.save_active_doc();
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
-        self.active_doc = new_doc.id;
-        self.buffer = new_doc.buffer;
-        self.history = new_doc.history;
-        self.marks = new_doc.marks;
-        self.has_ever_edited = new_doc.has_ever_edited;
-        self.syntax = new_doc.syntax;
-        self.language_override = new_doc.language_override;
+        let last_cursor = self.restore_active_doc(new_doc);
 
-        self.cursor.line = new_doc.last_cursor.0;
-        self.cursor.col = new_doc.last_cursor.1;
+        if was_terminal_mode {
+            if self
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.meta.exited.is_none())
+            {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.exit_vi_mode();
+                }
+            } else {
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+            }
+        }
+
+        self.cursor.line = last_cursor.0;
+        self.cursor.col = last_cursor.1;
         self.visual_anchor = None;
         self.last_visual = None;
         self.last_visual_lines = None;
         self.jump_list = JumpList::default();
+
+        if self.terminal.is_some() && self.mode != Mode::Terminal {
+            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+            self.sync_terminal_scrollback_buffer(was_at_bottom);
+            if let Some(session) = self.terminal.as_mut() {
+                session.enter_vi_mode();
+            }
+            self.sync_cursor_from_terminal_vi();
+        }
 
         let line_count = self.buffer.line_count();
         if self.cursor.line >= line_count {
@@ -954,8 +1781,12 @@ impl AppState {
             self.cursor.col = line_len.saturating_sub(1);
         }
 
+        self.clear_attention_for_active_doc();
         self.search.recompute_confirmed(&self.buffer);
         self.ensure_cursor_visible();
+        if self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
     }
 
     pub fn record_render_us(&mut self, duration_us: u64) {
@@ -965,7 +1796,7 @@ impl AppState {
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
         let is_top_level = self.dispatch_depth == 0;
         let summary = if is_top_level {
-            Some(format!("{command:?}"))
+            Some(command_perf_label(&command))
         } else {
             None
         };
@@ -985,6 +1816,21 @@ impl AppState {
     }
 
     fn dispatch_inner(&mut self, command: Command) -> DispatchOutcome {
+        if self.terminal.is_some()
+            && matches!(
+                command,
+                Command::EnterInsertMode(
+                    InsertPosition::BeforeCursor
+                        | InsertPosition::AfterCursor
+                        | InsertPosition::LineStartNonBlank
+                        | InsertPosition::LineEnd
+                )
+            )
+        {
+            self.key_mapper.clear_pending();
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
         match &command {
             Command::EnterInsertMode(_)
             | Command::VisualBlockInsert { .. }
@@ -1115,7 +1961,8 @@ impl AppState {
         match command {
             Command::FocusEditor => {
                 self.explorer.prompt = None;
-                if self.mode == Mode::Explorer {
+                self.agents_panel.prompt = None;
+                if matches!(self.mode, Mode::Explorer | Mode::AgentsSidebar) {
                     self.mode = Mode::Normal;
                 }
             }
@@ -1127,6 +1974,7 @@ impl AppState {
                     self.sidebar = SidebarKind::Files;
                     self.explorer.visible = true;
                     self.git.active = false;
+                    self.agents_panel.prompt = None;
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
                 } else if self.mode != Mode::Explorer {
@@ -1158,6 +2006,7 @@ impl AppState {
                     } else {
                         self.sidebar = SidebarKind::Git;
                         self.explorer.visible = false;
+                        self.agents_panel.prompt = None;
                         self.git.active = true;
                         if !self.git.diff_rows.is_empty() {
                             self.mode = Mode::GitDiff;
@@ -2005,6 +2854,18 @@ impl AppState {
                 }
             }
             Command::MoveVisualLine { down, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    let dir = if down { Direction::Down } else { Direction::Up };
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_move_dir(dir, count));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 if !self.wrap {
                     let dir = if down { Direction::Down } else { Direction::Up };
                     self.dispatch(Command::Move { dir, count });
@@ -2085,11 +2946,17 @@ impl AppState {
                 let perf_buf = Buffer::from_read_only_virtual(&report, "[Perf]");
 
                 let mut existing_perf_doc_id = None;
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Perf]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Perf]"
+                {
                     existing_perf_doc_id = Some(self.active_doc);
                 } else {
                     for (id, doc) in &self.other_docs {
-                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Perf]" {
+                        if doc.terminal.is_none()
+                            && doc.buffer.is_virtual()
+                            && doc.buffer.display_name() == "[Perf]"
+                        {
                             existing_perf_doc_id = Some(*id);
                             break;
                         }
@@ -2171,11 +3038,17 @@ impl AppState {
                 };
 
                 let mut existing_help_doc_id = None;
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Help]"
+                {
                     existing_help_doc_id = Some(self.active_doc);
                 } else {
                     for (id, doc) in &self.other_docs {
-                        if doc.buffer.is_virtual() && doc.buffer.display_name() == "[Help]" {
+                        if doc.terminal.is_none()
+                            && doc.buffer.is_virtual()
+                            && doc.buffer.display_name() == "[Help]"
+                        {
                             existing_help_doc_id = Some(*id);
                             break;
                         }
@@ -2195,7 +3068,10 @@ impl AppState {
                     }
                 };
 
-                if self.buffer.is_virtual() && self.buffer.display_name() == "[Help]" {
+                if self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Help]"
+                {
                     // Already active, just jump
                 } else {
                     let mut existing_help_pane_id = None;
@@ -2251,6 +3127,17 @@ impl AppState {
             }
 
             Command::Move { dir, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_move_dir(dir, count));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 let line_count = self.buffer.line_count();
                 if line_count == 0 {
                     return DispatchOutcome::Continue;
@@ -2394,6 +3281,26 @@ impl AppState {
                 Ok(ExCommand::ReloadConfig(opt)) => {
                     return self.dispatch(Command::ReloadConfig(opt));
                 }
+                Ok(ExCommand::OpenTerminal {
+                    command,
+                    as_agent,
+                    split,
+                }) => {
+                    return self.dispatch(Command::OpenTerminal {
+                        command,
+                        as_agent,
+                        split,
+                    });
+                }
+                Ok(ExCommand::RenameSession(name)) => {
+                    return self.dispatch(Command::RenameSession { doc_id: None, name });
+                }
+                Ok(ExCommand::Agents) => {
+                    return self.dispatch(Command::ToggleAgentsPanel);
+                }
+                Ok(ExCommand::SetTablineFilter(filter)) => {
+                    return self.dispatch(Command::SetTablineFilter(filter));
+                }
 
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -2464,7 +3371,9 @@ impl AppState {
                     match Buffer::open_or_new(&path) {
                         Ok((buf, is_new)) => {
                             let mut is_scratch = false;
-                            if self.buffer.path().is_none()
+                            if self.terminal.is_none()
+                                && !self.buffer.is_virtual()
+                                && self.buffer.path().is_none()
                                 && !self.is_dirty()
                                 && !self.has_ever_edited
                                 && self.buffer.line_count() == 1
@@ -2486,6 +3395,7 @@ impl AppState {
                                 self.buffer = buf;
                                 self.syntax = None;
                                 self.language_override = None;
+                                self.terminal = None;
                                 self.history = History::new();
                                 self.marks.clear();
                                 self.has_ever_edited = true;
@@ -2498,26 +3408,22 @@ impl AppState {
                                 self.last_visual_lines = None;
                                 self.search.recompute_confirmed(&self.buffer);
                             } else {
+                                if self.mode == Mode::Terminal {
+                                    self.sync_terminal_scrollback_buffer(true);
+                                    self.mode = Mode::Normal;
+                                    self.key_mapper.clear_pending();
+                                }
+
                                 let new_id = DocId(self.next_doc_id);
                                 self.next_doc_id += 1;
 
-                                let mut old_doc = Document::new(
-                                    self.active_doc,
-                                    std::mem::take(&mut self.buffer),
-                                );
-                                old_doc.history =
-                                    std::mem::replace(&mut self.history, History::new());
-                                old_doc.marks = std::mem::take(&mut self.marks);
-                                old_doc.has_ever_edited = self.has_ever_edited;
-                                old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-                                old_doc.syntax = self.syntax.take();
-                                old_doc.language_override = self.language_override.take();
-                                self.other_docs.insert(self.active_doc, old_doc);
+                                self.save_active_doc();
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
                                 self.syntax = None;
                                 self.language_override = None;
+                                self.terminal = None;
                                 self.history = History::new();
                                 self.marks = std::collections::HashMap::new();
                                 self.has_ever_edited = true;
@@ -2587,6 +3493,35 @@ impl AppState {
                 }
             }
             Command::SaveFile { path } => {
+                if self.terminal.is_some() {
+                    let Some(dest) = path.as_deref() else {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E32: Use :w <path> to export terminal scrollback",
+                        );
+                        return DispatchOutcome::Continue;
+                    };
+                    match self.export_terminal_scrollback(dest) {
+                        Ok((target_path, lines, bytes)) => {
+                            if self.explorer.visible {
+                                self.explorer.refresh();
+                            }
+                            self.set_message(
+                                MessageKind::Info,
+                                format!(
+                                    "\"{}\" {}L, {}B exported",
+                                    short_write_name(&target_path),
+                                    lines,
+                                    bytes
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.set_message(MessageKind::Error, e);
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 let save_path = path.as_deref();
                 if save_path.is_none() && self.buffer.path().is_none() {
                     self.set_message(MessageKind::Error, "E32: No file name");
@@ -2617,6 +3552,45 @@ impl AppState {
                 }
             }
             Command::SaveAndQuit { path } => {
+                if self.terminal.is_some() {
+                    let Some(dest) = path.as_deref() else {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E32: Use :w <path> to export terminal scrollback",
+                        );
+                        return DispatchOutcome::Continue;
+                    };
+                    match self.export_terminal_scrollback(dest) {
+                        Ok((target_path, lines, bytes)) => {
+                            if self.explorer.visible {
+                                self.explorer.refresh();
+                            }
+                            self.set_message(
+                                MessageKind::Info,
+                                format!(
+                                    "\"{}\" {}L, {}B exported",
+                                    short_write_name(&target_path),
+                                    lines,
+                                    bytes
+                                ),
+                            );
+                            if self.pane_count() > 1 {
+                                let _ = self.dispatch(Command::ClosePane { force: false });
+                                return DispatchOutcome::Continue;
+                            } else {
+                                if self.other_docs.values().any(|d| d.is_dirty()) {
+                                    self.set_message(MessageKind::Error, "E37: No write since last change in another buffer (use :wa or :qa!)");
+                                    return DispatchOutcome::Continue;
+                                }
+                                return DispatchOutcome::Quit;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_message(MessageKind::Error, e);
+                            return DispatchOutcome::Continue;
+                        }
+                    }
+                }
                 let save_path = path.as_deref();
                 if save_path.is_none() && self.buffer.path().is_none() {
                     self.set_message(MessageKind::Error, "E32: No file name");
@@ -2949,7 +3923,11 @@ impl AppState {
                 count,
                 register,
             } => {
-                self.apply_operator(op, target, count, register);
+                if self.terminal.is_some() && self.mode != Mode::Terminal && op == Operator::Yank {
+                    self.apply_terminal_vi_yank(target, count, register);
+                } else {
+                    self.apply_operator(op, target, count, register);
+                }
             }
             Command::Undo => match self.history.undo(&mut self.buffer) {
                 Some(cur) => {
@@ -2972,6 +3950,37 @@ impl AppState {
                 self.apply_paste(before, count, register, move_cursor_after);
             }
             Command::PasteText(ref text) => {
+                if self.mode == Mode::Terminal {
+                    if !text.is_empty()
+                        && let Some(session) = self.terminal.as_mut()
+                    {
+                        if let Some(code) = session.meta.exited {
+                            session.enter_vi_mode();
+                            self.sync_terminal_scrollback_buffer(true);
+                            self.mode = Mode::Normal;
+                            self.key_mapper.clear_pending();
+                            self.set_message(
+                                MessageKind::Info,
+                                format!("Process exited (code {code}) — read-only scrollback"),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
+                        session.scroll_bottom();
+                        let payload = crate::terminal_buf::encode_paste_for_pty(
+                            text,
+                            session.bracketed_paste_mode(),
+                        );
+                        match session.write_bytes(&payload) {
+                            Ok(()) => {
+                                self.clear_attention_for_active_doc();
+                            }
+                            Err(err) => {
+                                self.handle_terminal_write_error(err);
+                            }
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 use unicode_segmentation::UnicodeSegmentation;
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 if !normalized.is_empty() {
@@ -3259,11 +4268,15 @@ impl AppState {
                                 self.ensure_cursor_visible();
                             }
                         }
+                        Mode::AgentsSidebar | Mode::Terminal => {}
                     }
                 }
             }
             Command::EnterVisual(kind) => {
                 if self.mode == Mode::VisualBlock && matches!(kind, VisualKind::Block) {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_clear_selection();
+                    }
                     self.last_visual = Some(LastVisual {
                         kind: VisualKind::Block,
                         anchor: self
@@ -3285,10 +4298,16 @@ impl AppState {
                     ) {
                         self.visual_anchor = Some((self.cursor.line, self.cursor.col));
                     }
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_start_selection(kind);
+                    }
                     self.mode = target_mode;
                 }
             }
             Command::ExitVisual => {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_clear_selection();
+                }
                 if matches!(
                     self.mode,
                     Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -3321,6 +4340,10 @@ impl AppState {
                 self.search_prompt.push_char(c);
                 self.search.input = self.search_prompt.input().to_string();
                 let q = self.search.input.clone();
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_set_search_highlight(Some(&q));
+                    return DispatchOutcome::Continue;
+                }
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.matches.is_empty() {
                     if let Some(jump) = self.search.find_from(
@@ -3348,6 +4371,10 @@ impl AppState {
                 } else {
                     self.search.input = self.search_prompt.input().to_string();
                     let q = self.search.input.clone();
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.vi_set_search_highlight(Some(&q));
+                        return DispatchOutcome::Continue;
+                    }
                     self.search.update_matches(&self.buffer, &q);
                     if !self.search.matches.is_empty() {
                         if let Some(jump) = self.search.find_from(
@@ -3374,6 +4401,14 @@ impl AppState {
                 self.search_prompt.clear_input();
                 self.search.input.clear();
                 self.mode = Mode::Normal;
+                if let Some(session) = self.terminal.as_mut() {
+                    if self.search.query.is_empty() || !self.search.highlighted {
+                        session.vi_clear_search();
+                    } else {
+                        session.vi_set_search_highlight(Some(&self.search.query));
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 self.cursor = self.search.pre_search_cursor.clone();
                 // Restore the matches for the confirmed query
                 if self.search.query.is_empty() || !self.search.highlighted {
@@ -3409,6 +4444,28 @@ impl AppState {
                     self.search.query = query;
                 }
 
+                if self.terminal.is_some() {
+                    if !self.search.query.is_empty() {
+                        self.search.highlighted = true;
+                        let forward =
+                            self.search.direction == crate::search::SearchDirection::Forward;
+                        let q = self.search.query.clone();
+                        let found = self
+                            .terminal
+                            .as_mut()
+                            .is_some_and(|s| s.vi_search(&q, forward));
+                        if found {
+                            self.sync_cursor_from_terminal_vi();
+                        } else {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E486: Pattern not found: {}", self.search.query),
+                            );
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
+
                 let q = self.search.query.clone();
                 self.search.update_matches(&self.buffer, &q);
                 if !self.search.query.is_empty() {
@@ -3439,6 +4496,32 @@ impl AppState {
                 }
             }
             Command::SearchNext { reverse } => {
+                if self.terminal.is_some() {
+                    if self.search.query.is_empty() {
+                        self.set_message(MessageKind::Error, "E35: No previous search pattern");
+                    } else {
+                        let forward = match (self.search.active_direction, reverse) {
+                            (crate::search::SearchDirection::Forward, false)
+                            | (crate::search::SearchDirection::Backward, true) => true,
+                            (crate::search::SearchDirection::Backward, false)
+                            | (crate::search::SearchDirection::Forward, true) => false,
+                        };
+                        let q = self.search.query.clone();
+                        let found = self
+                            .terminal
+                            .as_mut()
+                            .is_some_and(|s| s.vi_search(&q, forward));
+                        if found {
+                            self.sync_cursor_from_terminal_vi();
+                        } else {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E486: Pattern not found: {}", self.search.query),
+                            );
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 if self.search.query.is_empty() {
                     self.set_message(MessageKind::Error, "E35: No previous search pattern");
                 } else if self.search.matches.is_empty() {
@@ -3582,6 +4665,9 @@ impl AppState {
                     self.focus_pane(target);
                 } else if dir == Direction::Left && self.explorer.visible {
                     self.mode = Mode::Explorer;
+                } else if dir == Direction::Left && self.sidebar == SidebarKind::Agents {
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
                 }
             }
             Command::FocusNextPane => {
@@ -3599,24 +4685,9 @@ impl AppState {
                         self.active_pane = next_pane_id;
 
                         if next_pane.doc_id != self.active_doc {
-                            let mut old_doc =
-                                Document::new(self.active_doc, std::mem::take(&mut self.buffer));
-                            old_doc.history = std::mem::replace(&mut self.history, History::new());
-                            old_doc.marks = std::mem::take(&mut self.marks);
-                            old_doc.has_ever_edited = self.has_ever_edited;
-                            old_doc.last_cursor = (self.cursor.line, self.cursor.col);
-                            old_doc.syntax = self.syntax.take();
-                            old_doc.language_override = self.language_override.take();
-                            self.other_docs.insert(self.active_doc, old_doc);
-
+                            self.save_active_doc();
                             let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
-                            self.active_doc = new_doc.id;
-                            self.buffer = new_doc.buffer;
-                            self.history = new_doc.history;
-                            self.marks = new_doc.marks;
-                            self.has_ever_edited = new_doc.has_ever_edited;
-                            self.syntax = new_doc.syntax;
-                            self.language_override = new_doc.language_override;
+                            let _ = self.restore_active_doc(new_doc);
                             self.search.recompute_confirmed(&self.buffer);
                         }
 
@@ -3626,6 +4697,11 @@ impl AppState {
                         self.visual_anchor = next_pane.visual_anchor;
                         self.last_visual = next_pane.last_visual;
                         self.last_visual_lines = next_pane.last_visual_lines;
+
+                        if self.terminal.is_some() && self.mode != Mode::Terminal {
+                            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+                            self.sync_terminal_scrollback_buffer(was_at_bottom);
+                        }
 
                         let line_count = self.buffer.line_count();
                         if self.cursor.line >= line_count {
@@ -3637,6 +4713,7 @@ impl AppState {
                         {
                             self.cursor.col = line_len.saturating_sub(1);
                         }
+                        self.clear_attention_for_active_doc();
                         self.ensure_cursor_visible();
                     }
                 } else {
@@ -3655,25 +4732,46 @@ impl AppState {
                 self.other_panes.clear();
             }
             Command::NextBuffer => {
-                let mut all = vec![self.active_doc];
-                all.extend(self.other_docs.keys().copied());
-                all.sort();
-                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
-                    let target = all[(pos + 1) % all.len()];
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
+                if !summaries.is_empty() {
+                    let target =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == self.active_doc) {
+                            summaries[(pos + 1) % summaries.len()].id
+                        } else {
+                            summaries
+                                .iter()
+                                .find(|s| s.id > self.active_doc)
+                                .unwrap_or(&summaries[0])
+                                .id
+                        };
                     self.switch_to_doc(target);
                 }
             }
             Command::PrevBuffer => {
-                let mut all = vec![self.active_doc];
-                all.extend(self.other_docs.keys().copied());
-                all.sort();
-                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
-                    let target = if pos == 0 {
-                        all.last().unwrap()
-                    } else {
-                        &all[pos - 1]
-                    };
-                    self.switch_to_doc(*target);
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
+                if !summaries.is_empty() {
+                    let target =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == self.active_doc) {
+                            if pos == 0 {
+                                summaries.last().unwrap().id
+                            } else {
+                                summaries[pos - 1].id
+                            }
+                        } else {
+                            summaries
+                                .iter()
+                                .rev()
+                                .find(|s| s.id < self.active_doc)
+                                .unwrap_or_else(|| summaries.last().unwrap())
+                                .id
+                        };
+                    self.switch_to_doc(target);
                 }
             }
             Command::SwitchBuffer(n) => {
@@ -3688,7 +4786,10 @@ impl AppState {
                 }
             }
             Command::SelectBufferByIndex(idx) => {
-                let summaries = self.buffer_summaries();
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
                 if idx >= 1 && idx <= summaries.len() {
                     let target = summaries[idx - 1].id;
                     self.switch_to_doc(target);
@@ -3713,6 +4814,21 @@ impl AppState {
                 }
 
                 let deleted_id = self.active_doc;
+                if let Some(mut term) = self.terminal.take() {
+                    term.kill();
+                }
+                if self
+                    .attention_toast
+                    .as_ref()
+                    .is_some_and(|t| t.doc_id == deleted_id)
+                {
+                    self.attention_toast = None;
+                }
+                if self.mode == Mode::Terminal {
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                }
+
                 let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
                     first_id
                 } else {
@@ -3737,13 +4853,7 @@ impl AppState {
                 }
 
                 let new_doc = self.other_docs.remove(&fallback_id).unwrap();
-                self.active_doc = new_doc.id;
-                self.buffer = new_doc.buffer;
-                self.history = new_doc.history;
-                self.marks = new_doc.marks;
-                self.has_ever_edited = new_doc.has_ever_edited;
-                self.syntax = new_doc.syntax;
-                self.language_override = new_doc.language_override;
+                let _ = self.restore_active_doc(new_doc);
                 self.cursor = Cursor::default();
                 self.viewport.top_line = 0;
                 self.viewport.left_col = 0;
@@ -3751,8 +4861,13 @@ impl AppState {
                 self.visual_anchor = None;
                 self.last_visual = None;
                 self.last_visual_lines = None;
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    self.sync_terminal_scrollback_buffer(false);
+                }
+                self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
                 self.ensure_cursor_visible();
+                self.refresh_agents_panel();
             }
             Command::ListBuffers => {
                 let summaries = self.buffer_summaries();
@@ -3845,18 +4960,44 @@ impl AppState {
                                 } else {
                                     format!("{}: {}", s.id.0, s.display_name)
                                 };
-                                let mut badge = String::new();
+                                let mut parts: Vec<&str> = Vec::new();
+                                match s.kind {
+                                    crate::terminal_buf::BufferKind::Agent => {
+                                        let status_tag = match s.agent_status {
+                                            Some(crate::osc::AgentState::Blocked) => "[BLOCKED]",
+                                            Some(crate::osc::AgentState::Error) => "[ERR]",
+                                            Some(crate::osc::AgentState::Working) => "[WORK]",
+                                            Some(crate::osc::AgentState::Done) => "[DONE]",
+                                            Some(crate::osc::AgentState::Idle) | None => "[AGENT]",
+                                        };
+                                        parts.push(status_tag);
+                                        if s.exited.is_some() {
+                                            parts.push("[EXITED]");
+                                        }
+                                    }
+                                    crate::terminal_buf::BufferKind::Terminal => {
+                                        parts.push("[TERM]");
+                                        if s.needs_attention {
+                                            parts.push("[!]");
+                                        }
+                                        if s.exited.is_some() {
+                                            parts.push("[EXITED]");
+                                        }
+                                    }
+                                    crate::terminal_buf::BufferKind::File => {}
+                                }
                                 if s.is_dirty {
-                                    badge.push_str("[+]");
+                                    parts.push("[+]");
                                 }
                                 if s.is_active {
-                                    badge.push_str(" *");
+                                    parts.push("*");
                                 }
                                 PickerItem {
                                     label,
                                     path: None,
                                     doc_id: Some(s.id),
-                                    badge: badge.trim().to_string(),
+                                    badge: parts.join(" "),
+                                    kind_tag: Some(s.kind),
                                 }
                             })
                             .collect();
@@ -3876,6 +5017,7 @@ impl AppState {
                                 } else {
                                     String::new()
                                 },
+                                kind_tag: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Themes, items);
@@ -3914,6 +5056,7 @@ impl AppState {
                                 } else {
                                     String::new()
                                 },
+                                kind_tag: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Languages, items);
@@ -4178,6 +5321,9 @@ impl AppState {
             }
             Command::ClearSearchHighlight => {
                 self.search.highlighted = false;
+                if let Some(session) = self.terminal.as_mut() {
+                    session.vi_clear_search();
+                }
                 self.search.recompute_confirmed(&self.buffer);
             }
             Command::ToggleCase { count } => {
@@ -5030,6 +6176,17 @@ impl AppState {
                 }
             }
             Command::Motion { motion, count } => {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
+                    let write_res = self
+                        .terminal
+                        .as_mut()
+                        .map(|session| session.vi_apply_motion(motion, count.unwrap_or(1)));
+                    if let Some(Err(err)) = write_res {
+                        self.handle_terminal_write_error(err);
+                    }
+                    self.sync_cursor_from_terminal_vi();
+                    return DispatchOutcome::Continue;
+                }
                 self.apply_motion(motion, count);
             }
             Command::SwapVisualAnchor => {
@@ -5100,6 +6257,352 @@ impl AppState {
                         is_change: false,
                         typed: String::new(),
                     });
+                }
+            }
+            Command::OpenTerminal {
+                command,
+                as_agent,
+                split,
+            } => {
+                let cols = if self.viewport.width > 0 {
+                    self.viewport.width.min(u16::MAX as usize) as u16
+                } else {
+                    80
+                };
+                let rows = if self.viewport.height > 0 {
+                    self.viewport.height.min(u16::MAX as usize) as u16
+                } else {
+                    24
+                };
+                let cwd = if self.explorer.root.is_dir() {
+                    Some(self.explorer.root.as_path())
+                } else {
+                    None
+                };
+                let kind = if as_agent {
+                    crate::terminal_buf::BufferKind::Agent
+                } else {
+                    crate::terminal_buf::BufferKind::Terminal
+                };
+                match crate::terminal_buf::TerminalSession::spawn(
+                    command.as_deref(),
+                    cwd,
+                    cols,
+                    rows,
+                    kind,
+                ) {
+                    Ok(session) => {
+                        self.attach_terminal_session(session, split);
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, e);
+                    }
+                }
+            }
+            Command::EnterTerminalMode => {
+                if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
+                    self.set_message(
+                        MessageKind::Info,
+                        format!("Process exited (code {code}) — read-only scrollback"),
+                    );
+                } else {
+                    self.enter_live_terminal_mode();
+                }
+            }
+            Command::ExitTerminalMode => {
+                self.key_mapper.clear_pending();
+                if let Some(session) = self.terminal.as_mut() {
+                    session.enter_vi_mode();
+                    self.sync_terminal_scrollback_buffer(true);
+                    self.sync_cursor_from_terminal_vi();
+                    self.mode = Mode::Normal;
+                } else if self.mode == Mode::Terminal {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::SendTerminalKey(event) => {
+                if let Some(session) = self.terminal.as_mut() {
+                    if let Some(code) = session.meta.exited {
+                        session.enter_vi_mode();
+                        self.sync_terminal_scrollback_buffer(true);
+                        self.mode = Mode::Normal;
+                        self.key_mapper.clear_pending();
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Process exited (code {code}) — read-only scrollback"),
+                        );
+                        return DispatchOutcome::Continue;
+                    }
+                    if event.modifiers.shift
+                        && !event.modifiers.has_non_shift()
+                        && matches!(
+                            event.code,
+                            crate::key::KeyCode::PageUp | crate::key::KeyCode::PageDown
+                        )
+                        && !session.is_alt_screen()
+                    {
+                        session.scroll_page(event.code == crate::key::KeyCode::PageUp);
+                        return DispatchOutcome::Continue;
+                    }
+                    let app_cursor = session.app_cursor_mode();
+                    if let Some(bytes) =
+                        crate::terminal_buf::encode_key_for_pty_with_mode(event, app_cursor)
+                    {
+                        session.scroll_bottom();
+                        match session.write_bytes(&bytes) {
+                            Ok(()) => {
+                                self.clear_attention_for_active_doc();
+                            }
+                            Err(err) => {
+                                self.handle_terminal_write_error(err);
+                            }
+                        }
+                    }
+                }
+            }
+            Command::KillTerminal { doc_id } => {
+                let target_id = doc_id.unwrap_or(self.active_doc);
+                if target_id == self.active_doc {
+                    if self.terminal.is_none() {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                        return DispatchOutcome::Continue;
+                    }
+                    return self.dispatch(Command::DeleteBuffer { force: true });
+                } else if let Some(mut doc) = self.other_docs.remove(&target_id) {
+                    if let Some(mut term) = doc.terminal.take() {
+                        term.kill();
+                    } else {
+                        self.other_docs.insert(target_id, doc);
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                        return DispatchOutcome::Continue;
+                    }
+                    if self
+                        .attention_toast
+                        .as_ref()
+                        .is_some_and(|t| t.doc_id == target_id)
+                    {
+                        self.attention_toast = None;
+                    }
+                    let fallback = self.active_doc;
+                    for pane in self.other_panes.values_mut() {
+                        if pane.doc_id == target_id {
+                            pane.doc_id = fallback;
+                            pane.cursor = Cursor::default();
+                            pane.viewport.top_line = 0;
+                            pane.viewport.left_col = 0;
+                            pane.jump_list = JumpList::default();
+                            pane.visual_anchor = None;
+                            pane.last_visual = None;
+                            pane.last_visual_lines = None;
+                        }
+                    }
+                    self.refresh_agents_panel();
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E86: Buffer {} does not exist", target_id.0),
+                    );
+                }
+            }
+            Command::RenameSession { doc_id, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    self.set_message(MessageKind::Error, "Session name cannot be empty");
+                    return DispatchOutcome::Continue;
+                }
+                let target_id = doc_id.unwrap_or(self.active_doc);
+                if target_id == self.active_doc {
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.meta.custom_name = Some(trimmed.to_string());
+                        let title = session.meta.display_title();
+                        self.buffer.set_virtual_name(title.clone());
+                        if let Some(toast) = self.attention_toast.as_mut()
+                            && toast.doc_id == target_id
+                        {
+                            toast.title = title;
+                        }
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Renamed session to {trimmed}"),
+                        );
+                        self.refresh_agents_panel();
+                    } else {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                    }
+                } else if let Some(doc) = self.other_docs.get_mut(&target_id) {
+                    if let Some(session) = doc.terminal.as_mut() {
+                        session.meta.custom_name = Some(trimmed.to_string());
+                        let title = session.meta.display_title();
+                        doc.buffer.set_virtual_name(title.clone());
+                        if let Some(toast) = self.attention_toast.as_mut()
+                            && toast.doc_id == target_id
+                        {
+                            toast.title = title;
+                        }
+                        self.set_message(
+                            MessageKind::Info,
+                            format!("Renamed session to {trimmed}"),
+                        );
+                        self.refresh_agents_panel();
+                    } else {
+                        self.set_message(MessageKind::Error, "Not a terminal buffer");
+                    }
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("E86: Buffer {} does not exist", target_id.0),
+                    );
+                }
+            }
+            Command::JumpPromptZone { next } => {
+                if let Some(session) = self.terminal.as_mut()
+                    && session.vi_jump_prompt(next)
+                {
+                    self.sync_cursor_from_terminal_vi();
+                }
+            }
+            Command::DismissAttentionToast => {
+                self.attention_toast = None;
+            }
+            Command::ToggleAgentsPanel => {
+                if self.sidebar != SidebarKind::Agents {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
+                    self.explorer.visible = false;
+                    self.explorer.prompt = None;
+                    self.git.active = false;
+                    self.git.prompt = None;
+                    self.sidebar = SidebarKind::Agents;
+                    self.agents_panel.prompt = None;
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
+                    self.key_mapper.clear_pending();
+                } else if self.mode != Mode::AgentsSidebar {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
+                    self.agents_panel.prompt = None;
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
+                    self.key_mapper.clear_pending();
+                } else {
+                    self.sidebar = SidebarKind::None;
+                    self.agents_panel.prompt = None;
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                }
+            }
+            Command::AgentsMoveUp => {
+                self.agents_panel.move_up();
+            }
+            Command::AgentsMoveDown => {
+                self.agents_panel.move_down();
+            }
+            Command::AgentsOpenSelected => {
+                if let Some(entry) = self.agents_panel.selected_entry().cloned() {
+                    self.agents_panel.prompt = None;
+                    self.switch_to_doc(entry.doc_id);
+                    if !self.enter_live_terminal_mode() {
+                        self.mode = Mode::Normal;
+                        self.key_mapper.clear_pending();
+                    }
+                    if self.sidebar == SidebarKind::Agents {
+                        self.refresh_agents_panel();
+                    }
+                }
+            }
+            Command::AgentsNewTerminal => {
+                self.agents_panel.prompt = None;
+                return self.dispatch(Command::OpenTerminal {
+                    command: None,
+                    as_agent: false,
+                    split: None,
+                });
+            }
+            Command::AgentsPromptNewAgent => {
+                self.agents_panel.start_new_agent();
+            }
+            Command::AgentsPromptRename => {
+                if self.agents_panel.selected_entry().is_some() {
+                    self.agents_panel.start_rename();
+                }
+            }
+            Command::AgentsPromptKill => {
+                if self.agents_panel.selected_entry().is_some() {
+                    self.agents_panel.start_confirm_kill();
+                }
+            }
+            Command::AgentsCycleFilter => {
+                self.agents_panel.cycle_filter();
+                self.refresh_agents_panel();
+            }
+            Command::AgentsFocusEditor => {
+                self.agents_panel.prompt = None;
+                if self.mode == Mode::AgentsSidebar {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::AgentsPromptPushChar(c) => {
+                if let Some(p) = self.agents_panel.prompt.as_mut() {
+                    p.prompt.push_char(c);
+                }
+            }
+            Command::AgentsPromptBackspace => {
+                if let Some(p) = self.agents_panel.prompt.as_mut() {
+                    p.prompt.backspace();
+                }
+            }
+            Command::AgentsPromptCancel => {
+                self.agents_panel.cancel_prompt();
+            }
+            Command::AgentsPromptSubmit => {
+                let Some(prompt_state) = self.agents_panel.prompt.take() else {
+                    return DispatchOutcome::Continue;
+                };
+                match prompt_state.kind {
+                    crate::agents_panel::AgentsPanelPromptKind::NewAgent => {
+                        let input = prompt_state.prompt.input().trim().to_string();
+                        let command = if input.is_empty() { None } else { Some(input) };
+                        return self.dispatch(Command::OpenTerminal {
+                            command,
+                            as_agent: true,
+                            split: None,
+                        });
+                    }
+                    crate::agents_panel::AgentsPanelPromptKind::Rename { doc_id } => {
+                        let name = prompt_state.prompt.input().trim().to_string();
+                        if name.is_empty() {
+                            self.set_message(MessageKind::Error, "Session name cannot be empty");
+                        } else {
+                            let _ = self.dispatch(Command::RenameSession {
+                                doc_id: Some(doc_id),
+                                name,
+                            });
+                        }
+                        self.refresh_agents_panel();
+                    }
+                    crate::agents_panel::AgentsPanelPromptKind::ConfirmKill { doc_id, .. } => {
+                        let _ = self.dispatch(Command::KillTerminal {
+                            doc_id: Some(doc_id),
+                        });
+                        self.refresh_agents_panel();
+                    }
+                }
+            }
+            Command::SetTablineFilter(filter) => {
+                self.tabline_filter = filter;
+                let count = self.visible_tabline_summaries().len();
+                self.set_message(
+                    MessageKind::Info,
+                    format!("Tabline filter: {} ({count})", filter.label()),
+                );
+            }
+            Command::PickerCycleFilter => {
+                if let Some(p) = self.picker.as_mut()
+                    && p.kind == PickerKind::Buffers
+                {
+                    p.cycle_filter();
                 }
             }
         }
@@ -5180,10 +6683,81 @@ impl AppState {
             }
         }
 
+        if self.mode == Mode::AgentsSidebar && self.agents_panel.prompt.is_some() {
+            let is_confirm_kill = matches!(
+                self.agents_panel.prompt.as_ref().map(|p| &p.kind),
+                Some(crate::agents_panel::AgentsPanelPromptKind::ConfirmKill { .. })
+            );
+            if is_confirm_kill {
+                match key.code {
+                    crate::key::KeyCode::Enter => {
+                        return self.dispatch(Command::AgentsPromptSubmit);
+                    }
+                    crate::key::KeyCode::Char('y' | 'Y') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::AgentsPromptSubmit);
+                    }
+                    crate::key::KeyCode::Esc => {
+                        return self.dispatch(Command::AgentsPromptCancel);
+                    }
+                    crate::key::KeyCode::Char('n' | 'N') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::AgentsPromptCancel);
+                    }
+                    _ => return DispatchOutcome::Continue,
+                }
+            } else {
+                let cmd = match key.code {
+                    crate::key::KeyCode::Enter => Some(Command::AgentsPromptSubmit),
+                    crate::key::KeyCode::Esc => Some(Command::AgentsPromptCancel),
+                    crate::key::KeyCode::Backspace => Some(Command::AgentsPromptBackspace),
+                    crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                        Some(Command::AgentsPromptPushChar(c))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = cmd {
+                    return self.dispatch(c);
+                }
+                return DispatchOutcome::Continue;
+            }
+        }
+
+        if matches!(
+            self.mode,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) && self.terminal.is_some()
+            && key.modifiers.ctrl
+            && !key.modifiers.alt
+            && !key.modifiers.super_key
+            && matches!(
+                key.code,
+                crate::key::KeyCode::Char(' ') | crate::key::KeyCode::Char('\0')
+            )
+        {
+            self.key_mapper.clear_pending();
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
+        if self.mode == Mode::Normal
+            && self.terminal.is_some()
+            && self.key_mapper.pending_keys().is_none()
+            && key.code == crate::key::KeyCode::Enter
+            && !key.modifiers.has_non_shift()
+        {
+            self.key_mapper.clear_pending();
+            return self.dispatch(Command::EnterTerminalMode);
+        }
+
         let mode = self.mode;
         if let Some(cmd) = self.key_mapper.map(mode, key) {
             self.dispatch(cmd)
         } else {
+            if mode == Mode::Normal
+                && key.code == crate::key::KeyCode::Esc
+                && !key.modifiers.has_non_shift()
+                && self.attention_toast.is_some()
+            {
+                return self.dispatch(Command::DismissAttentionToast);
+            }
             DispatchOutcome::Continue
         }
     }
@@ -10658,6 +12232,7 @@ hi
                 last_cursor: (0, 0),
                 syntax: None,
                 language_override: None,
+                terminal: None,
             },
         );
         app.other_panes.insert(
@@ -10700,6 +12275,7 @@ hi
                 last_cursor: (0, 0),
                 syntax: None,
                 language_override: None,
+                terminal: None,
             },
         );
         app.other_panes.insert(
@@ -12098,6 +13674,7 @@ mod theme_picker_and_write_tests {
             Mode::Search,
             Mode::Picker,
             Mode::Explorer,
+            Mode::Terminal,
         ] {
             app.mode = mode;
             assert_eq!(
@@ -12106,5 +13683,1721 @@ mod theme_picker_and_write_tests {
                 "expected None in mode {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn terminal_scrollback_sync_search_visual_yank_and_reenter_modes() {
+        use crate::key::{KeyCode, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file content", None), &Config::default());
+        app.set_pane_viewport_size(app.active_pane, 80, 20);
+
+        let mut session = TerminalSession::new_headless(80, 10, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"alpha line\r\nfind_me_target\r\nomega line");
+        let term_doc = app.attach_terminal_session(session, None);
+
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(app.terminal.is_some());
+        assert!(app.has_live_terminals());
+        assert!(!app.show_welcome());
+
+        // Ctrl+Space exits Mode::Terminal -> Mode::Normal with read-only scrollback synced
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.buffer.is_read_only());
+        assert_eq!(app.buffer.line_str(0), "alpha line");
+        assert_eq!(app.buffer.line_str(1), "find_me_target");
+        assert_eq!(app.buffer.line_str(2), "omega line");
+        assert_eq!(app.cursor.line, 2);
+
+        // Editing in Normal mode is blocked because scrollback is read-only
+        app.handle_key(KeyEvent::plain(KeyCode::Char('x')));
+        assert_eq!(
+            app.message.as_ref().map(|m| m.kind.clone()),
+            Some(MessageKind::Error)
+        );
+        assert_eq!(app.buffer.line_str(2), "omega line");
+
+        // `/` search works natively on full scrollback
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "find_me_target".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 1);
+
+        // Visual Line (`V`) + yank (`y`) copies the line into the default register
+        app.handle_key(KeyEvent::plain(KeyCode::Char('V')));
+        assert_eq!(app.mode, Mode::VisualLine);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        let yanked = app.registers.unnamed().expect("yanked register content");
+        assert_eq!(yanked.text, "find_me_target");
+        assert!(yanked.linewise);
+
+        // Re-entering Mode::Terminal via i, a, A, I, and Enter
+        for key in [
+            KeyEvent::plain(KeyCode::Char('i')),
+            KeyEvent::plain(KeyCode::Char('a')),
+            KeyEvent::plain(KeyCode::Char('A')),
+            KeyEvent::plain(KeyCode::Char('I')),
+            KeyEvent::plain(KeyCode::Enter),
+        ] {
+            app.terminal.as_mut().unwrap().meta.needs_attention = true;
+            app.handle_key(key);
+            assert_eq!(
+                app.mode,
+                Mode::Terminal,
+                "key {key:?} should enter Terminal"
+            );
+            assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+            // Exit with Ctrl+\ Ctrl+n
+            app.handle_key(KeyEvent::new(KeyCode::Char('\\'), Modifiers::CTRL));
+            assert_eq!(app.mode, Mode::Terminal);
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), Modifiers::CTRL));
+            assert_eq!(app.mode, Mode::Normal);
+        }
+
+        // Scrollback stays stable while user is in Mode::Normal even if new bytes arrive
+        app.cursor.line = 0;
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\nfourth line");
+        assert!(app.poll_terminals());
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.buffer.line_count(), 3);
+
+        // Re-entering and exiting Mode::Terminal refreshes scrollback to include new bytes
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.buffer.line_str(3), "fourth line");
+        assert_eq!(app.cursor.line, 3);
+
+        // PasteText in Mode::Terminal never mutates the ropey buffer
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        let before_paste = app.buffer.line_str(3).into_owned();
+        app.dispatch(Command::PasteText("pasted text".to_string()));
+        assert_eq!(app.buffer.line_str(3), before_paste);
+
+        // Exited process refuses Mode::Terminal and displays read-only scrollback info
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        app.terminal.as_mut().unwrap().meta.exited = Some(42);
+        assert!(!app.has_live_terminals());
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 42) — read-only scrollback")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 42) — read-only scrollback")
+        );
+    }
+
+    #[test]
+    fn terminal_background_poll_attention_toast_rename_and_prompt_zones() {
+        use crate::key::KeyCode;
+        use crate::osc::{AgentState, AttentionKind};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("hello.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Attach headless agent session with OSC 133 prompt zones
+        let mut session =
+            TerminalSession::new_headless(80, 12, "/usr/bin/claude", BufferKind::Agent);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\nout1\r\n\x1b]133;A\x07$ second\r\nout2\r\n\x1b]133;A\x07$ third",
+        );
+        let agent_doc = app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Exit to Normal mode -> cursor on line 4 ($ third); test [c and ]c prompt zone jumping
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.cursor.line, 4);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 2);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 0);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 2);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_eq!(app.cursor.line, 4);
+
+        // Rename session via `:rename Refactor Agent`
+        app.dispatch(Command::ExecuteExCommand(
+            "rename Refactor Agent".to_string(),
+        ));
+        assert_eq!(app.buffer.display_name(), "Refactor Agent");
+        let summary = app
+            .buffer_summaries()
+            .into_iter()
+            .find(|s| s.id == agent_doc)
+            .unwrap();
+        assert_eq!(summary.display_name, "Refactor Agent");
+        assert_eq!(summary.kind, BufferKind::Agent);
+        assert_eq!(summary.agent_status, Some(AgentState::Idle));
+
+        // Switch back to file buffer so agent runs in the background
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.is_none());
+        assert!(app.has_live_terminals());
+
+        // Background agent emits OSC 7501 blocked/permission attention event
+        app.other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgYmFzaD8=\x07");
+
+        assert!(app.poll_terminals());
+        assert_eq!(
+            app.attention_toast,
+            Some(AttentionToast {
+                doc_id: agent_doc,
+                title: "Refactor Agent".to_string(),
+                message: "Allow bash?".to_string(),
+                kind: AttentionKind::Permission,
+            })
+        );
+        let bg_summary = app
+            .buffer_summaries()
+            .into_iter()
+            .find(|s| s.id == agent_doc)
+            .unwrap();
+        assert!(bg_summary.needs_attention);
+        assert_eq!(bg_summary.agent_status, Some(AgentState::Blocked));
+
+        // Pressing Esc in Normal mode dismisses the attention toast
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.attention_toast, None);
+
+        // Another attention event -> focusing the agent doc auto-clears toast AND needs_attention
+        app.other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]9;Needs review\x07");
+        assert!(app.poll_terminals());
+        assert!(app.attention_toast.is_some());
+
+        app.dispatch(Command::SwitchBuffer(agent_doc.0));
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.attention_toast, None);
+        assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+    }
+
+    #[test]
+    fn terminal_split_pane_switching_resize_delete_and_real_ex_term() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("main.rs", None), &Config::default());
+        let file_pane = app.active_pane;
+        let file_doc = app.active_doc;
+
+        // Open a headless terminal in a vertical split
+        let session = TerminalSession::new_headless(40, 12, "/bin/zsh", BufferKind::Terminal);
+        let term_doc = app.attach_terminal_session(session, Some(SplitAxis::Vertical));
+        let term_pane = app.active_pane;
+        assert_ne!(term_pane, file_pane);
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Verify PaneView exposes terminal only on the terminal pane
+        assert!(app.pane_view(term_pane).unwrap().terminal.is_some());
+        assert!(app.pane_view(file_pane).unwrap().terminal.is_none());
+
+        // sync_terminal_sizes resizes visible terminal panes cleanly
+        app.sync_terminal_sizes(&[(file_pane, 50, 20), (term_pane, 95, 28)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 95);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 28);
+
+        // Focusing the file pane from Mode::Terminal exits to Mode::Normal & preserves terminal in other_docs
+        app.focus_pane(file_pane);
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.is_none());
+        assert!(app.other_docs.get(&term_doc).unwrap().terminal.is_some());
+
+        // Resizing inactive terminal pane still works via sync_terminal_sizes
+        app.sync_terminal_sizes(&[(term_pane, 70, 18)]);
+        assert_eq!(
+            app.other_docs
+                .get(&term_doc)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .cols(),
+            70
+        );
+
+        // KillTerminal on background terminal removes it cleanly
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(term_doc),
+        });
+        assert!(!app.other_docs.contains_key(&term_doc));
+        assert!(!app.has_live_terminals());
+
+        // Real `:term` ex-command with fast-exiting shell command
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"printf 'hello_ex_term\\n'\"".to_string(),
+        ));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(app.terminal.is_some());
+        assert!(app.has_live_terminals());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(!app.has_live_terminals());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("hello_ex_term")
+        );
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("hello_ex_term")
+        );
+
+        // `:bd` (DeleteBuffer) kills and removes the active terminal buffer cleanly
+        let ex_term_doc = app.active_doc;
+        app.dispatch(Command::DeleteBuffer { force: false });
+        assert_ne!(app.active_doc, ex_term_doc);
+        assert!(!app.other_docs.contains_key(&ex_term_doc));
+        assert!(app.terminal.is_none());
+    }
+
+    #[test]
+    fn terminal_post_exit_trailing_bytes_and_normal_mode_exit_sync() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        // 1. Deterministic simulation of trailing PTY bytes arriving AFTER child exit:
+        let mut app = AppState::new(Buffer::from_text("file.txt", None), &Config::default());
+        let mut session = TerminalSession::new_headless(80, 10, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"line_one\r\nline_two");
+        let _term_doc = app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 1);
+
+        // Simulate child already exited before final bytes drain through PTY reader
+        app.terminal.as_mut().unwrap().meta.exited = Some(0);
+        let feed_out = app
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\ntrailing_final_line");
+        assert!(feed_out.dirty);
+        assert_eq!(
+            feed_out.exited, None,
+            "feed_bytes must not report a synthetic exit transition"
+        );
+
+        // poll_terminals must refresh self.buffer with the trailing bytes!
+        assert!(app.poll_terminals());
+        let buf_text = app.buffer.slice_chars(0, app.buffer.len_chars());
+        assert!(
+            buf_text.contains("trailing_final_line"),
+            "expected post-exit trailing bytes in buffer, got: {buf_text:?}"
+        );
+        assert_eq!(app.cursor.line, 2);
+
+        // When user scrolled up (not at bottom) and another trailing chunk arrives,
+        // buffer refreshes while clamping cursor safely and recomputing search matches.
+        app.cursor.line = 0;
+        app.cursor.col = 50; // deliberately beyond line length to verify clamping
+        app.search.query = "final_chunk".to_string();
+        app.search.highlighted = true;
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\r\nfinal_chunk");
+        assert!(app.poll_terminals());
+        assert_eq!(app.cursor.line, 0);
+        assert!(app.cursor.col < app.buffer.line_grapheme_count(0));
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("final_chunk")
+        );
+        assert_eq!(app.search.matches.len(), 1);
+
+        // 2. Real PTY: active terminal exits while user is ALREADY in Mode::Normal
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"sleep 0.05; printf 'exited_while_normal\\n'\"".to_string(),
+        ));
+        assert_eq!(app.mode, Mode::Terminal);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!app.has_live_terminals());
+        assert_eq!(app.mode, Mode::Normal);
+        let normal_exit_text = app.buffer.slice_chars(0, app.buffer.len_chars());
+        assert!(
+            normal_exit_text.contains("exited_while_normal"),
+            "expected active terminal exiting in Mode::Normal to sync scrollback, got: {normal_exit_text:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_background_exit_syncs_scrollback_and_virtual_name_guards() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("work.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Spawn a real PTY command and immediately switch back to the file buffer
+        app.dispatch(Command::ExecuteExCommand(
+            "term /bin/sh -c \"printf 'bg_pty_line\\n'\"".to_string(),
+        ));
+        let bg_doc = app.active_doc;
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.active_doc, file_doc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.has_live_terminals() && Instant::now() < deadline {
+            let _ = app.poll_terminals();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!app.has_live_terminals());
+
+        // Background doc.buffer must already be synced with the final scrollback
+        let bg_buf = &app.other_docs.get(&bg_doc).unwrap().buffer;
+        let bg_text = bg_buf.slice_chars(0, bg_buf.len_chars());
+        assert!(
+            bg_text.contains("bg_pty_line"),
+            "expected background doc.buffer to contain 'bg_pty_line', got: {bg_text:?}"
+        );
+
+        // Focusing the background-exited terminal displays its full output in Normal mode
+        app.dispatch(Command::SwitchBuffer(bg_doc.0));
+        assert_eq!(app.active_doc, bg_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.buffer
+                .slice_chars(0, app.buffer.len_chars())
+                .contains("bg_pty_line")
+        );
+
+        // Also test headless background terminal renamed to "[Help]" / "[Perf]" is never clobbered
+        let s_help = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let help_term_doc = app.attach_terminal_session(s_help, None);
+        app.dispatch(Command::RenameSession {
+            doc_id: Some(help_term_doc),
+            name: "[Help]".to_string(),
+        });
+        let s_perf = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let perf_term_doc = app.attach_terminal_session(s_perf, None);
+        app.dispatch(Command::RenameSession {
+            doc_id: Some(perf_term_doc),
+            name: "[Perf]".to_string(),
+        });
+
+        app.dispatch(Command::OpenHelp(None));
+        assert_ne!(app.active_doc, help_term_doc);
+        assert!(app.terminal.is_none());
+        assert!(
+            app.other_docs
+                .get(&help_term_doc)
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+
+        app.dispatch(Command::OpenPerf);
+        assert_ne!(app.active_doc, perf_term_doc);
+        assert!(app.terminal.is_none());
+        assert!(
+            app.other_docs
+                .get(&perf_term_doc)
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+    }
+
+    fn make_agents_test_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn agents_sidebar_open_sort_filter_rename_kill_and_hop() {
+        use crate::agents_panel::{AgentsPanelPromptKind, SessionFilter};
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::osc::AgentState;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("hello world");
+        let file_doc = app.active_doc;
+
+        // Attach a plain terminal, an idle agent, and a blocked agent.
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("shell".to_string());
+        let term_doc = app.attach_terminal_session(s_term, None);
+
+        let mut s_idle = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_idle.meta.title = Some("idle-claude".to_string());
+        let idle_doc = app.attach_terminal_session(s_idle, None);
+
+        let mut s_blocked = TerminalSession::new_headless(80, 24, "codex", BufferKind::Agent);
+        s_blocked.meta.title = Some("blocked-codex".to_string());
+        let blocked_doc = app.attach_terminal_session(s_blocked, None);
+
+        // Return to file buffer in Normal mode
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Feed OSC 7501 Blocked status to blocked_doc in background
+        app.other_docs
+            .get_mut(&blocked_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+
+        // Open Agents sidebar via <leader>a
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Blocked agent is pinned at index 0, idle agent at 1, terminal at 2
+        let ids: Vec<DocId> = app.agents_panel.entries.iter().map(|e| e.doc_id).collect();
+        assert_eq!(ids, vec![blocked_doc, idle_doc, term_doc]);
+        assert_eq!(app.agents_panel.entries[0].status, AgentState::Blocked);
+
+        // Cycle filter with 'f': All -> Agents -> Terminals -> All
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::Agents);
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::Terminals);
+        assert_eq!(app.agents_panel.entries.len(), 1);
+        assert_eq!(app.agents_panel.entries[0].doc_id, term_doc);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::All);
+        assert_eq!(app.agents_panel.entries.len(), 3);
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, term_doc);
+
+        // Move up from term_doc to idle_doc and rename via 'r' prompt
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, idle_doc);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::Rename { doc_id: idle_doc }
+        );
+        // Clear prefilled text with Backspace then type "Fixer"
+        let prefill_len = app
+            .agents_panel
+            .prompt
+            .as_ref()
+            .unwrap()
+            .prompt
+            .input()
+            .chars()
+            .count();
+        for _ in 0..prefill_len {
+            app.handle_key(KeyEvent::plain(KeyCode::Backspace));
+        }
+        for c in "Fixer".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(app.agents_panel.prompt.is_none());
+        assert_eq!(
+            app.agents_panel
+                .entries
+                .iter()
+                .find(|e| e.doc_id == idle_doc)
+                .unwrap()
+                .title,
+            "Fixer"
+        );
+
+        // ConfirmKill cancel with 'n' then confirm with 'y' on term_doc
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, term_doc);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('x')));
+        assert!(matches!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::ConfirmKill { doc_id, .. } if doc_id == term_doc
+        ));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')));
+        assert!(app.agents_panel.prompt.is_none());
+        assert!(app.other_docs.contains_key(&term_doc));
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert!(app.agents_panel.prompt.is_none());
+        assert!(!app.other_docs.contains_key(&term_doc));
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        // Focus editor via Ctrl+l (sidebar stays open), then re-focus via :Agents
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+
+        app.dispatch(Command::ExecuteExCommand("Agents".to_string()));
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Select blocked_doc (index 0) and press Enter -> enters Mode::Terminal (live)
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(
+            app.agents_panel.selected_entry().unwrap().doc_id,
+            blocked_doc
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.active_doc, blocked_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Exit terminal mode, mark idle_doc exited, open it from sidebar -> Mode::Normal
+        app.dispatch(Command::ExitTerminalMode);
+        app.other_docs
+            .get_mut(&idle_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .meta
+            .exited = Some(0);
+        app.dispatch(Command::ExecuteExCommand("Agent".to_string()));
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        // Move to idle_doc
+        while app.agents_panel.selected_entry().unwrap().doc_id != idle_doc {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.active_doc, idle_doc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Re-focus and close sidebar with 'q'
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')));
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn agents_sidebar_spawn_terminal_and_new_agent_prompt() {
+        use crate::agents_panel::AgentsPanelPromptKind;
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::BufferKind;
+
+        let mut app = make_agents_test_app("hello");
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Spawn new terminal with 'n'
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')));
+        assert!(app.terminal.is_some());
+        let spawned_term_doc = app.active_doc;
+        assert_eq!(app.agents_panel.entries.len(), 1);
+        assert_eq!(app.agents_panel.entries[0].doc_id, spawned_term_doc);
+
+        // Re-focus Agents sidebar, press 'a' to prompt for new agent, cancel with Esc
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::NewAgent
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.agents_panel.prompt.is_none());
+
+        // Press 'a', type "/bin/sh -c 'echo hi'", press Enter -> spawns as BufferKind::Agent
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        for c in "/bin/sh -c 'echo hi'".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(app.agents_panel.prompt.is_none());
+        assert_eq!(app.terminal.as_ref().unwrap().meta.kind, BufferKind::Agent);
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        // Clean up spawned PTYs
+        let all_term_ids: Vec<DocId> = app.agents_panel.entries.iter().map(|e| e.doc_id).collect();
+        for id in all_term_ids {
+            app.dispatch(Command::KillTerminal { doc_id: Some(id) });
+        }
+    }
+
+    #[test]
+    fn buffer_picker_tab_cycles_type_filter_and_shows_rich_badges() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::picker::{PickerBufferFilter, PickerKind};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("file content");
+        let file_doc = app.active_doc;
+
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission\x07");
+        s_agent.meta.title = Some("claude-auth".to_string());
+        let agent_doc = app.attach_terminal_session(s_agent, None);
+
+        let mut s_work = TerminalSession::new_headless(80, 24, "agy", BufferKind::Agent);
+        s_work.feed_bytes(b"\x1b]7501;state=working\x07");
+        s_work.meta.title = Some("agy-build".to_string());
+        let work_doc = app.attach_terminal_session(s_work, None);
+
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("zsh".to_string());
+        let term_doc = app.attach_terminal_session(s_term, None);
+
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+
+        // Open buffer picker via <leader>fb
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('b')));
+        assert_eq!(app.mode, Mode::Picker);
+
+        let picker = app.picker().unwrap();
+        assert_eq!(picker.kind(), PickerKind::Buffers);
+        assert_eq!(picker.filter(), PickerBufferFilter::All);
+        assert_eq!(picker.filtered().len(), 4);
+
+        // Verify rich badges on items
+        let badge_for = |id: DocId| {
+            app.picker()
+                .unwrap()
+                .all_items
+                .iter()
+                .find(|it| it.doc_id == Some(id))
+                .unwrap()
+                .badge
+                .clone()
+        };
+        assert!(badge_for(agent_doc).contains("[BLOCKED]"));
+        assert!(badge_for(work_doc).contains("[WORK]"));
+        assert!(badge_for(term_doc).contains("[TERM]"));
+        assert!(badge_for(file_doc).contains('*'));
+
+        // Tab -> Files
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::Files);
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+        assert_eq!(
+            app.picker().unwrap().selected_item().unwrap().doc_id,
+            Some(file_doc)
+        );
+
+        // Tab -> Agents
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::Agents);
+        assert_eq!(app.picker().unwrap().filtered().len(), 2);
+
+        // Tab -> Terminals
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(
+            app.picker().unwrap().filter(),
+            PickerBufferFilter::Terminals
+        );
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+        assert_eq!(
+            app.picker().unwrap().selected_item().unwrap().doc_id,
+            Some(term_doc)
+        );
+
+        // Tab -> All
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::All);
+        assert_eq!(app.picker().unwrap().filtered().len(), 4);
+
+        // Non-buffer picker ignores Tab
+        app.dispatch(Command::ClosePicker);
+        app.dispatch(Command::OpenPicker(PickerKind::Themes));
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::All);
+    }
+
+    #[test]
+    fn tabline_filter_and_navigation_operate_on_visible_summaries() {
+        use crate::command::TablineFilter;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("file 1");
+        let file1 = app.active_doc;
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("file2.rs"),
+            force: false,
+        });
+        let file2 = app.active_doc;
+
+        let s_agent1 = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        let agent1 = app.attach_terminal_session(s_agent1, None);
+        let s_agent2 = TerminalSession::new_headless(80, 24, "codex", BufferKind::Agent);
+        let agent2 = app.attach_terminal_session(s_agent2, None);
+        let s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let term1 = app.attach_terminal_session(s_term, None);
+
+        app.dispatch(Command::SwitchBuffer(file1.0));
+        assert_eq!(app.tabline_filter, TablineFilter::All);
+        assert_eq!(app.visible_tabline_summaries().len(), 5);
+
+        // :tabs files
+        app.dispatch(Command::ExecuteExCommand("tabs files".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Files);
+        let vis_files: Vec<DocId> = app
+            .visible_tabline_summaries()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(vis_files, vec![file1, file2]);
+
+        // NextBuffer / PrevBuffer stay within visible files
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file2);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file1);
+        app.dispatch(Command::PrevBuffer);
+        assert_eq!(app.active_doc, file2);
+
+        // :tabs agents -> <leader>1 / <leader>2 select agent1 / agent2
+        app.dispatch(Command::ExecuteExCommand("tabs agents".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Agents);
+        assert_eq!(
+            app.visible_tabline_summaries()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![agent1, agent2]
+        );
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, agent1);
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, agent2);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, agent1);
+
+        // :tabs terms
+        app.dispatch(Command::ExecuteExCommand("tabs terms".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Terminals);
+        assert_eq!(
+            app.visible_tabline_summaries()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![term1]
+        );
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, term1);
+
+        // Kill the only terminal -> visible_tabline_summaries() is empty, navigation falls back cleanly
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(term1),
+        });
+        assert!(app.visible_tabline_summaries().is_empty());
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, file1);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file2);
+
+        // :tabs all restores full list
+        app.dispatch(Command::ExecuteExCommand("tabs all".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::All);
+        assert_eq!(app.visible_tabline_summaries().len(), 4);
+    }
+
+    #[test]
+    fn poll_terminals_refreshes_agents_panel_when_visible() {
+        use crate::osc::AgentState;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = make_agents_test_app("root");
+        let file_doc = app.active_doc;
+
+        // First attach an idle agent (DocId 2)
+        let s_idle = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        let idle_doc = app.attach_terminal_session(s_idle, None);
+
+        // Spawn a real PTY agent that emits OSC 7501 state=blocked
+        let pty_session = TerminalSession::spawn(
+            Some(r#"/bin/sh -c 'printf "\033]7501;state=blocked:kind=permission:msg=NeedApproval\007"; sleep 0.2'"#),
+            None,
+            80,
+            24,
+            BufferKind::Agent,
+        )
+        .expect("spawn pty agent");
+        let pty_doc = app.attach_terminal_session(pty_session, None);
+
+        // Return to file buffer and open Agents sidebar
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut promoted = false;
+        while Instant::now() < deadline {
+            if app.poll_terminals()
+                && app
+                    .agents_panel
+                    .entries
+                    .first()
+                    .is_some_and(|e| e.doc_id == pty_doc && e.status == AgentState::Blocked)
+            {
+                promoted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            promoted,
+            "expected poll_terminals to refresh agents_panel and pin blocked agent first; entries={:?}",
+            app.agents_panel.entries
+        );
+        assert_eq!(app.agents_panel.entries[1].doc_id, idle_doc);
+
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(pty_doc),
+        });
+    }
+
+    #[test]
+    fn focus_pane_refreshes_agents_panel_active_and_attention() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let first_pane = app.active_pane;
+
+        // Attach a blocked agent into a vertical split
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+        let agent_doc = app.attach_terminal_session(s_agent, Some(SplitAxis::Vertical));
+        let agent_pane = app.active_pane;
+        assert_ne!(first_pane, agent_pane);
+
+        // Switch focus back to first_pane and re-flag attention on background agent
+        app.focus_pane(first_pane);
+        if let Some(doc) = app.other_docs.get_mut(&agent_doc)
+            && let Some(term) = doc.terminal.as_mut()
+        {
+            term.meta.needs_attention = true;
+        }
+
+        // Open Agents sidebar (starts in Mode::AgentsSidebar, sidebar == Agents)
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        let entry_before = app
+            .agents_panel
+            .entries
+            .iter()
+            .find(|e| e.doc_id == agent_doc)
+            .unwrap();
+        assert!(!entry_before.is_active);
+        assert!(entry_before.needs_attention);
+
+        // Focusing the agent split must immediately sync is_active & clear needs_attention
+        app.focus_pane(agent_pane);
+        let entry_after = app
+            .agents_panel
+            .entries
+            .iter()
+            .find(|e| e.doc_id == agent_doc)
+            .unwrap();
+        assert!(entry_after.is_active);
+        assert!(!entry_after.needs_attention);
+    }
+
+    #[test]
+    fn send_terminal_key_honors_decckm_and_paste_honors_bracketed_paste() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(16);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Normal cursor mode -> CSI A; normal paste -> raw bytes
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Up)));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[A".to_vec());
+        app.dispatch(Command::PasteText("plain".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), b"plain".to_vec());
+
+        // Enable DECCKM (?1h) and bracketed paste (?2004h)
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[?1h\x1b[?2004h");
+
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Up)));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1bOA".to_vec());
+
+        app.dispatch(Command::PasteText("hi\x1b[201~evil".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[200~hievil\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn jump_prompt_zone_lands_on_exact_physical_row_after_wrapped_output() {
+        use crate::command::Motion;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        // 10-col terminal: "0123456789abcdefghijklmno" wraps across 3 physical rows!
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\n0123456789abcdefghijklmno\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ second",
+        );
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Put Vi cursor on physical row 0 ("$ first") via `gg` and jump forward with ]c
+        app.dispatch(Command::Motion {
+            motion: Motion::FileStart,
+            count: None,
+        });
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 0);
+        app.dispatch(Command::JumpPromptZone { next: true });
+        let snap_second = app.terminal.as_ref().unwrap().snapshot();
+        assert_eq!(snap_second.vi_cursor, Some((4, 0)));
+        let row4: String = snap_second.cells[4].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row4, "$ second");
+
+        // Jump backward with [c
+        app.dispatch(Command::JumpPromptZone { next: false });
+        let snap_first = app.terminal.as_ref().unwrap().snapshot();
+        assert_eq!(snap_first.vi_cursor, Some((0, 0)));
+        let row0: String = snap_first.cells[0].iter().take(7).map(|c| c.ch).collect();
+        assert_eq!(row0, "$ first");
+    }
+
+    #[test]
+    fn perf_recorder_redacts_terminal_keys_and_paste_payloads() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'Z',
+        ))));
+        app.dispatch(Command::PasteText("TOP_SECRET_TOKEN_999".to_string()));
+
+        let labels: Vec<&str> = app
+            .perf
+            .recent_commands()
+            .iter()
+            .map(|r| r.command.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"SendTerminalKey"),
+            "expected redacted SendTerminalKey label, got {labels:?}"
+        );
+        assert!(
+            labels.contains(&"PasteText(20B)"),
+            "expected redacted PasteText(20B) label, got {labels:?}"
+        );
+        for label in &labels {
+            assert!(
+                !label.contains("Char('Z')") && !label.contains("TOP_SECRET_TOKEN_999"),
+                "secret payload leaked into perf log: {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_write_exports_transcript_without_mutating_buffer_identity() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"line one\r\nline two");
+        let term_doc = app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // `:w` with no path must return an export guidance error
+        app.dispatch(Command::SaveFile { path: None });
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((
+                MessageKind::Error,
+                "E32: Use :w <path> to export terminal scrollback"
+            ))
+        );
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_term_export_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let export_path = dir.join("transcript.txt");
+
+        app.dispatch(Command::SaveFile {
+            path: Some(export_path.clone()),
+        });
+        assert_eq!(
+            app.message.as_ref().map(|m| m.kind.clone()),
+            Some(MessageKind::Info)
+        );
+        assert!(
+            app.message.as_ref().unwrap().text.contains("exported"),
+            "msg={:?}",
+            app.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "line one\nline two"
+        );
+        // Terminal buffer remains virtual, read-only, and path-less
+        assert!(app.buffer.path().is_none());
+        assert!(app.buffer.is_read_only());
+        assert_eq!(app.active_doc, term_doc);
+
+        // Opening transcript.txt later opens a separate normal file buffer, NOT the terminal buffer
+        app.dispatch(Command::OpenFile {
+            path: export_path.clone(),
+            force: false,
+        });
+        assert_ne!(app.active_doc, term_doc);
+        assert!(app.terminal.is_none());
+        assert!(!app.buffer.is_read_only());
+        assert_eq!(app.buffer.rope().to_string(), "line one\nline two");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_and_switch_refresh_live_terminal_scrollback_in_normal_mode() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root file");
+        let file_pane = app.active_pane;
+        let file_doc = app.active_doc;
+
+        // Open a live terminal in a split
+        let mut session = TerminalSession::new_headless(60, 10, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"initial line\r\n");
+        let term_doc = app.attach_terminal_session(session, Some(SplitAxis::Vertical));
+        let term_pane = app.active_pane;
+
+        // Move focus back to file_pane (exiting Mode::Terminal on term_pane)
+        app.focus_pane(file_pane);
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Live terminal produces new output while unfocused in another split
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"fresh_split_output\r\n");
+
+        // Focusing the live terminal pane in Normal mode must immediately sync latest output!
+        app.focus_pane(term_pane);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.buffer.rope().to_string().contains("fresh_split_output"),
+            "expected refreshed scrollback on focus_pane, got: {:?}",
+            app.buffer.rope().to_string()
+        );
+
+        // Now switch back to file_doc in the same pane, feed more live output, and switch_to_doc
+        app.switch_to_doc(file_doc);
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"fresh_switch_output\r\n");
+        app.switch_to_doc(term_doc);
+        assert!(
+            app.buffer
+                .rope()
+                .to_string()
+                .contains("fresh_switch_output"),
+            "expected refreshed scrollback on switch_to_doc, got: {:?}",
+            app.buffer.rope().to_string()
+        );
+    }
+
+    #[test]
+    fn agents_prompt_combining_diacritics_no_panic() {
+        let mut app = make_agents_test_app("root");
+        app.dispatch(Command::ToggleAgentsPanel);
+        app.dispatch(Command::AgentsPromptNewAgent);
+
+        app.dispatch(Command::AgentsPromptPushChar('e'));
+        app.dispatch(Command::AgentsPromptPushChar('\u{0301}'));
+        app.dispatch(Command::AgentsPromptPushChar('x'));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().prompt.input(),
+            "e\u{0301}x"
+        );
+        app.dispatch(Command::AgentsPromptBackspace);
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().prompt.input(),
+            "e\u{0301}"
+        );
+        app.dispatch(Command::AgentsPromptBackspace);
+        assert_eq!(app.agents_panel.prompt.as_ref().unwrap().prompt.input(), "");
+    }
+
+    #[test]
+    fn sync_terminal_sizes_deduplicates_shared_doc_and_prefers_active_pane() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        // Zero scrollback so any transient shrink to 10 cols would permanently evict row 0.
+        let mut session = TerminalSession::new_headless_with_scrollback(
+            60,
+            2,
+            0,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        session.feed_bytes(b"KEEP_LINE_0_01234567890123456789\r\nLINE_1");
+        let term_doc = app.attach_terminal_session(session, None);
+        let first_pane = app.active_pane;
+
+        // Exit terminal mode and open a vertical split viewing the exact same terminal DocId.
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::ExecuteExCommand("vsp".to_string()));
+        let active_pane = app.active_pane;
+        assert_ne!(active_pane, first_pane);
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.other_panes.get(&first_pane).unwrap().doc_id, term_doc);
+
+        // Inactive narrow pane appears BEFORE active wide pane: must NOT transiently shrink to 10x2.
+        app.sync_terminal_sizes(&[(first_pane, 10, 2), (active_pane, 60, 2)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 60);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 2);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("KEEP_LINE_0_01234567890123456789"),
+            "transient resize to inactive pane width should never occur"
+        );
+
+        // Active pane wins regardless of tuple ordering when resizing to new unequal sizes.
+        app.sync_terminal_sizes(&[(first_pane, 24, 6), (active_pane, 48, 8)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 48);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 8);
+
+        app.sync_terminal_sizes(&[(active_pane, 52, 9), (first_pane, 20, 5)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 52);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 9);
+
+        // When active pane has zero dimension, fall back to inactive pane's nonzero dimensions.
+        app.sync_terminal_sizes(&[(active_pane, 0, 9), (first_pane, 26, 7)]);
+        assert_eq!(app.terminal.as_ref().unwrap().cols(), 26);
+        assert_eq!(app.terminal.as_ref().unwrap().rows(), 7);
+    }
+
+    #[test]
+    fn terminal_write_error_reports_without_leaking_payload_and_preserves_attention() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(1);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Fill the 1-slot bounded writer queue.
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'a',
+        ))));
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+
+        // Next key enqueue fails with Full -> attention stays true and error is reported without key payload.
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'Z',
+        ))));
+        assert!(app.terminal.as_ref().unwrap().meta.needs_attention);
+        let key_msg = app.message.as_ref().expect("error message on full queue");
+        assert_eq!(key_msg.kind, MessageKind::Error);
+        assert_eq!(key_msg.text, "Terminal input buffer full");
+
+        // Next paste enqueue also fails with Full -> attention stays true and secret paste is never leaked.
+        app.dispatch(Command::PasteText("SUPER_SECRET_PASTE_PAYLOAD".to_string()));
+        assert!(app.terminal.as_ref().unwrap().meta.needs_attention);
+        let paste_msg = app.message.as_ref().expect("error message on failed paste");
+        assert_eq!(paste_msg.kind, MessageKind::Error);
+        assert_eq!(paste_msg.text, "Terminal input buffer full");
+        assert!(!paste_msg.text.contains("SUPER_SECRET_PASTE_PAYLOAD"));
+
+        // Draining the queue lets the next paste succeed and clear attention.
+        assert_eq!(rx.try_recv().unwrap(), b"a".to_vec());
+        app.dispatch(Command::PasteText("ok".to_string()));
+        assert!(!app.terminal.as_ref().unwrap().meta.needs_attention);
+        assert_eq!(rx.try_recv().unwrap(), b"ok".to_vec());
+    }
+
+    #[test]
+    fn terminal_export_uses_0600_and_cleans_up_on_rename_failure() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"secret transcript line");
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_term_export_0600_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let export_path = dir.join("private_transcript.txt");
+        app.export_terminal_scrollback(&export_path)
+            .expect("export succeeds");
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "secret transcript line"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&export_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "exported transcript must be owner-only 0600");
+        }
+
+        // Exporting over an existing directory must fail cleanly without leaving temp files behind.
+        let blocking_dir = dir.join("existing_dir");
+        std::fs::create_dir(&blocking_dir).unwrap();
+        let err = app
+            .export_terminal_scrollback(&blocking_dir)
+            .expect_err("rename over directory must fail without direct-write fallback");
+        assert!(err.contains("Failed to export"));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".vix-export-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed export must clean up sibling temp file, found {leftover_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_page_up_down_shift_local_scrollback_and_snap_to_bottom() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(16);
+        for i in 0..30 {
+            session.feed_bytes(format!("history_line_{i:02}\r\n").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+
+        // Shift+PageUp on primary screen scrolls local scrollback instead of writing to PTY
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 6);
+        assert!(rx.try_recv().is_err());
+
+        // Shift+PageDown scrolls back down locally
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert!(rx.try_recv().is_err());
+
+        // Scroll up again, then press unmodified PageUp -> snaps to bottom and forwards \x1b[5~ to PTY
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 6);
+        app.handle_key(KeyEvent::plain(KeyCode::PageUp));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[5~".to_vec());
+
+        // Unmodified PageDown forwards \x1b[6~ to PTY
+        app.handle_key(KeyEvent::plain(KeyCode::PageDown));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[6~".to_vec());
+
+        // Typing any regular key while scrolled snaps display_offset to 0 before forwarding
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert!(app.terminal.as_ref().unwrap().display_offset() > 0);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert_eq!(rx.try_recv().unwrap(), b"a".to_vec());
+
+        // In alt-screen mode (?1049h), Shift+PageUp forwards \x1b[5;2~ to PTY instead of scrolling
+        app.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+        assert!(app.terminal.as_ref().unwrap().is_alt_screen());
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[5;2~".to_vec());
+    }
+
+    #[test]
+    fn terminal_colored_vi_copy_mode_scrollback_yank_search_and_return_to_live() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 8, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ first_cmd\r\n");
+        for i in 1..=105 {
+            if i == 20 {
+                session.feed_bytes(b"\x1b[38;2;10;200;50mALPHA_ROW\x1b[0m\r\n");
+            } else if i == 21 {
+                session.feed_bytes(b"\x1b[38;2;20;180;60mBRAVO_ROW\x1b[0m\r\n");
+            } else if i == 50 {
+                session.feed_bytes(b"\x1b]133;A\x07$ mid_cmd\r\n");
+            } else {
+                session.feed_bytes(format!("hist_{i:03} content\r\n").as_bytes());
+            }
+        }
+        session.feed_bytes(b"\x1b]133;A\x07$ live_cmd");
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Ctrl+Space enters colored Vi copy mode
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // gg -> top of 100+ line scrollback; Ctrl+d / Ctrl+u / PageDown / PageUp / j / k move Vi cursor
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        let top_offset = app.terminal.as_ref().unwrap().display_offset();
+        assert!(top_offset >= 95, "top_offset={top_offset}");
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 0));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL));
+        assert!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0 > 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 0);
+
+        // G -> back to bottom
+        app.handle_key(KeyEvent::plain(KeyCode::Char('G')));
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+
+        // `/` search jumps into scrollback to ALPHA_ROW and highlights it
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "alpha_row".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Normal);
+        let found = app.terminal.as_ref().unwrap().snapshot();
+        assert!(found.display_offset > 0);
+        let (vrow, vcol) = found.vi_cursor.expect("vi_cursor on search match");
+        assert_eq!(vcol, 0);
+        assert!(found.cells[vrow][0].search_match);
+
+        // Visual Char (`v`) + `4l` + `y` yanks "ALPHA" into unnamed register (without clobbering OSC 52 clipboard)
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('4')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.registers.unnamed().unwrap().text, "ALPHA");
+        assert_eq!(app.take_pending_clipboard_write(), None);
+
+        // Visual Block (`Ctrl+v`) + `j` + `2l` -> Esc clears selection without yanking
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::VisualBlock);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        let blk_snap = app.terminal.as_ref().unwrap().snapshot();
+        assert!(blk_snap.cells.iter().flatten().any(|c| c.selected));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            !app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.selected)
+        );
+
+        // Visual Block (`Ctrl+v`) + `k` + `2l` + `"+y` yanks rectangular block "ALP\nBRA" AND queues OSC 52
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), Modifiers::CTRL));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('"')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('+')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.registers.unnamed().unwrap().text, "ALP\nBRA");
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("ALP\nBRA")
+        );
+
+        // Plain Normal `yy` yanks linewise without clobbering host clipboard; `"+yy` queues OSC 52
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        let yy_reg = app.registers.unnamed().unwrap();
+        assert_eq!(yy_reg.text, "ALPHA_ROW");
+        assert!(yy_reg.linewise);
+        assert_eq!(app.take_pending_clipboard_write(), None);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('"')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('+')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("ALPHA_ROW")
+        );
+
+        // `:noh` clears search highlight on the terminal grid
+        app.dispatch(Command::ClearSearchHighlight);
+        assert!(
+            !app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .cells
+                .iter()
+                .flatten()
+                .any(|c| c.search_match)
+        );
+
+        // `]c` jumps to `$ mid_cmd`, `[c` jumps to `$ first_cmd`
+        app.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        let mid_snap = app.terminal.as_ref().unwrap().snapshot();
+        let (mrow, _) = mid_snap.vi_cursor.unwrap();
+        let mid_line: String = mid_snap.cells[mrow].iter().take(9).map(|c| c.ch).collect();
+        assert_eq!(mid_line, "$ mid_cmd");
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('[')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        let first_snap = app.terminal.as_ref().unwrap().snapshot();
+        let (frow, _) = first_snap.vi_cursor.unwrap();
+        let first_line: String = first_snap.cells[frow]
+            .iter()
+            .take(11)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(first_line, "$ first_cmd");
+
+        // Pressing `i` exits Vi mode, snaps display_offset back to 0, and re-enters Mode::Terminal
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+    }
+
+    #[test]
+    fn mouse_routing_focuses_panes_forwards_sgr_and_scrolls_files_and_sidebars() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let content: String = (0..20)
+            .map(|i| format!("file line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = AppState::new(Buffer::from_text(&content, None), &Config::default());
+        app.viewport.width = 40;
+        app.viewport.height = 10;
+        let file_pane = app.active_pane;
+
+        // Open an alt-screen agent terminal with SGR 1006 mouse tracking in a vertical split
+        let mut agent = TerminalSession::new_headless(40, 10, "claude", BufferKind::Agent);
+        agent.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        app.attach_terminal_session(agent, Some(SplitAxis::Vertical));
+        let agent_pane = app.active_pane;
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Wheel over live agent pane forwards SGR 1006 wheel up/down
+        assert!(app.handle_pane_mouse(agent_pane, MouseKind::ScrollUp, 8, 4, Modifiers::NONE));
+        assert_eq!(
+            app.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<64;8;4M".to_vec()]
+        );
+
+        // Wheel over inactive file pane scrolls it without stealing Mode::Terminal focus
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollDown, 2, 2, Modifiers::NONE));
+        assert_eq!(app.active_pane, agent_pane);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.other_panes.get(&file_pane).unwrap().cursor.line, 3);
+
+        // Left-clicking file pane focuses it and switches to Mode::Normal
+        assert!(app.handle_pane_mouse(
+            file_pane,
+            MouseKind::Down(MouseButton::Left),
+            2,
+            2,
+            Modifiers::NONE
+        ));
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Wheel on active file pane scrolls by 3 lines
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollDown, 2, 2, Modifiers::NONE));
+        assert_eq!(app.cursor.line, 6);
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollUp, 2, 2, Modifiers::NONE));
+        assert_eq!(app.cursor.line, 3);
+
+        // Left-clicking live agent pane focuses it, enters Mode::Terminal, and forwards the click
+        assert!(app.handle_pane_mouse(
+            agent_pane,
+            MouseKind::Down(MouseButton::Left),
+            5,
+            3,
+            Modifiers::NONE
+        ));
+        assert_eq!(app.active_pane, agent_pane);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;5;3M".to_vec()]
+        );
+
+        // Agents sidebar scroll moves selection by 3
+        for idx in 0..5 {
+            let s =
+                TerminalSession::new_headless(40, 10, &format!("term_{idx}"), BufferKind::Terminal);
+            app.attach_terminal_session(s, None);
+        }
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!(app.agents_panel.selected, 0);
+        assert!(app.handle_sidebar_mouse(MouseKind::ScrollDown));
+        assert_eq!(app.agents_panel.selected, 3);
+        assert!(app.handle_sidebar_mouse(MouseKind::ScrollUp));
+        assert_eq!(app.agents_panel.selected, 0);
+    }
+
+    #[test]
+    fn agents_sidebar_open_exits_vi_mode_and_clearing_attention_refreshes_sidebar() {
+        use crate::{BufferKind, KeyCode, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Agent);
+        for i in 0..30 {
+            session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // Enter Vi copy mode and scroll to top (display_offset > 0), then mark attention
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::Motion {
+            motion: Motion::FileStart,
+            count: Some(1),
+        });
+        assert!(app.terminal.as_ref().unwrap().display_offset() > 0);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+
+        // Open Agents sidebar -> shows needs_attention == true
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert!(app.agents_panel.entries[0].needs_attention);
+
+        // Press Enter on the same scrolled session -> exits Vi copy mode, snaps to live bottom, clears badge
+        app.dispatch(Command::AgentsOpenSelected);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+        assert!(!app.agents_panel.entries[0].needs_attention);
+
+        // Re-mark attention while in Normal mode with Agents sidebar visible; pressing `i` refreshes sidebar
+        app.dispatch(Command::ExitTerminalMode);
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+        app.refresh_agents_panel();
+        assert!(app.agents_panel.entries[0].needs_attention);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.agents_panel.entries[0].needs_attention);
+
+        // Ctrl+Space toggles BOTH ways on a terminal buffer: Terminal -> Normal -> Terminal (and Visual -> Terminal)
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.terminal.as_ref().unwrap().is_vi_mode());
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // From Visual mode on a terminal buffer, Ctrl+Space also toggles back into live Mode::Terminal
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
+
+        // On a regular file buffer, Ctrl+Space stays a harmless no-op in Normal mode
+        let mut file_app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        file_app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
+        assert_eq!(file_app.mode, Mode::Normal);
     }
 }

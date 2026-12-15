@@ -38,6 +38,12 @@ BUFFERS, SPLITS & PICKER:
     <leader>e, :Ex, vix <dir>
                      Open file explorer
     <leader>g, :Git  Open Git Paired Workbench
+    <leader>t, :term / :vterm / :sterm / :agent
+                     Open PTY terminal or AI agent buffer (Ctrl+Space: scrollback)
+    <leader>a, :Agents
+                     Toggle unified Agents & Terminals sidebar
+    :tabs all|files|agents|terms
+                     Filter tabline by buffer kind (Tab filters <leader>fb picker)
 
 OPTIONS & HELP:
     :set rnu         Enable relative line numbers

@@ -7,6 +7,8 @@ pub struct Theme {
     pub command_accent: Color,
     pub insert_accent: Color,
     pub visual_accent: Color,
+    pub terminal_accent: Color,
+    pub agents_accent: Color,
     pub gutter_fg: Color,
     pub error_fg: Color,
     pub pill_fg: Color,
@@ -48,6 +50,8 @@ impl Default for Theme {
             command_accent: Color::Rgb(255, 200, 0),
             insert_accent: Color::Rgb(255, 100, 100),
             visual_accent: Color::Rgb(100, 100, 255),
+            terminal_accent: Color::Rgb(45, 212, 191),
+            agents_accent: Color::Rgb(217, 119, 255),
             gutter_fg: Color::DarkGray,
             error_fg: Color::Red,
             pill_fg: Color::Black,
@@ -102,6 +106,8 @@ impl Theme {
             command_accent: Color::Rgb(249, 226, 175),     // Yellow
             insert_accent: Color::Rgb(243, 139, 168),      // Red
             visual_accent: Color::Rgb(137, 180, 250),      // Blue
+            terminal_accent: Color::Rgb(148, 226, 213),    // Teal
+            agents_accent: Color::Rgb(203, 166, 247),      // Mauve
             gutter_fg: Color::Rgb(108, 112, 134),          // Overlay0
             error_fg: Color::Rgb(243, 139, 168),           // Red
             pill_fg: Color::Rgb(17, 17, 27),               // Crust
@@ -143,6 +149,8 @@ impl Theme {
             command_accent: Color::Rgb(223, 142, 29),    // Yellow
             insert_accent: Color::Rgb(210, 15, 57),      // Red
             visual_accent: Color::Rgb(30, 102, 245),     // Blue
+            terminal_accent: Color::Rgb(23, 146, 153),   // Teal
+            agents_accent: Color::Rgb(136, 57, 239),     // Mauve
             gutter_fg: Color::Rgb(156, 160, 176),        // Overlay0
             error_fg: Color::Rgb(210, 15, 57),           // Red
             pill_fg: Color::Rgb(255, 255, 255), // Clean white for high contrast on dark/vibrant accents
@@ -184,6 +192,8 @@ impl Theme {
             command_accent: Color::Rgb(224, 175, 104),     // Yellow
             insert_accent: Color::Rgb(247, 118, 142),      // Red
             visual_accent: Color::Rgb(187, 154, 247),      // Purple
+            terminal_accent: Color::Rgb(42, 195, 222),     // Cyan
+            agents_accent: Color::Rgb(255, 158, 100),      // Orange
             gutter_fg: Color::Rgb(59, 66, 82),             // Comment bg
             error_fg: Color::Rgb(219, 75, 75),             // Error red
             pill_fg: Color::Rgb(26, 27, 38),               // Background
@@ -225,6 +235,8 @@ impl Theme {
             command_accent: Color::Rgb(215, 153, 33),      // yellow
             insert_accent: Color::Rgb(204, 36, 29),        // red
             visual_accent: Color::Rgb(69, 133, 136),       // blue
+            terminal_accent: Color::Rgb(104, 157, 106),    // aqua
+            agents_accent: Color::Rgb(214, 93, 14),        // orange
             gutter_fg: Color::Rgb(146, 131, 116),          // gray
             error_fg: Color::Rgb(204, 36, 29),             // red
             pill_fg: Color::Rgb(40, 40, 40),               // bg
@@ -271,6 +283,8 @@ impl Theme {
             Mode::Explorer => Style::default().fg(self.syntax_property),
             Mode::GitSidebar => Style::default().fg(self.syntax_keyword),
             Mode::GitDiff => Style::default().fg(self.syntax_property),
+            Mode::AgentsSidebar => Style::default().fg(self.agents_accent),
+            Mode::Terminal => Style::default().fg(self.terminal_accent),
         }
     }
 
@@ -288,6 +302,8 @@ impl Theme {
             Mode::Explorer => Style::default().bg(self.syntax_property).fg(self.pill_fg),
             Mode::GitSidebar => Style::default().bg(self.syntax_keyword).fg(self.pill_fg),
             Mode::GitDiff => Style::default().bg(self.syntax_property).fg(self.pill_fg),
+            Mode::AgentsSidebar => Style::default().bg(self.agents_accent).fg(self.pill_fg),
+            Mode::Terminal => Style::default().bg(self.terminal_accent).fg(self.pill_fg),
         }
     }
 
@@ -368,5 +384,36 @@ mod tests {
     #[test]
     fn test_invalid_theme() {
         assert!(Theme::by_name("unknown").is_none());
+    }
+
+    #[test]
+    fn test_terminal_and_agents_accents_across_all_themes() {
+        for name in vix_core::config::VALID_THEMES {
+            let theme = Theme::by_name(name).expect("valid theme");
+            assert_eq!(
+                theme.border_style(Mode::Terminal).fg,
+                Some(theme.terminal_accent),
+                "theme {name} Mode::Terminal border"
+            );
+            assert_eq!(
+                theme.mode_pill_style(Mode::Terminal).bg,
+                Some(theme.terminal_accent),
+                "theme {name} Mode::Terminal pill"
+            );
+            assert_eq!(
+                theme.border_style(Mode::AgentsSidebar).fg,
+                Some(theme.agents_accent),
+                "theme {name} Mode::AgentsSidebar border"
+            );
+            assert_eq!(
+                theme.mode_pill_style(Mode::AgentsSidebar).bg,
+                Some(theme.agents_accent),
+                "theme {name} Mode::AgentsSidebar pill"
+            );
+            assert_ne!(
+                theme.terminal_accent, theme.insert_accent,
+                "theme {name} terminal accent should be distinct from insert accent"
+            );
+        }
     }
 }

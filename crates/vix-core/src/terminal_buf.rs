@@ -1,0 +1,3291 @@
+//! Terminal & agent buffer engine backed by `alacritty_terminal` and `portable-pty`.
+//!
+//! Designed strictly inside `vix-core` with zero TUI/rendering crate dependencies.
+//! PTY reads run on a dedicated lightweight thread feeding an `mpsc` channel so
+//! UI rendering and polling never contend on a mutex.
+
+use crate::command::{CharFindKind, Direction, Motion, OperatorTarget, VisualKind};
+use crate::key::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseKind};
+use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
+use alacritty_terminal::event::{Event as TermEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vi_mode::ViMotion;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
+
+/// Kind of buffer managed by the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BufferKind {
+    #[default]
+    File,
+    Terminal,
+    Agent,
+}
+
+/// Metadata tracked for a terminal or agent buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalMeta {
+    pub kind: BufferKind,
+    pub title: Option<String>,
+    pub custom_name: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub command: String,
+    pub status: AgentState,
+    pub attention_kind: Option<AttentionKind>,
+    pub status_msg: Option<String>,
+    pub progress: Option<u8>,
+    pub needs_attention: bool,
+    pub exited: Option<i32>,
+    pub last_exit_code: Option<i32>,
+    pub prompt_lines: Vec<usize>,
+}
+
+impl TerminalMeta {
+    /// Construct initial metadata for a terminal or agent session.
+    pub fn new(command: impl Into<String>, kind: BufferKind, cwd: Option<PathBuf>) -> Self {
+        let command = command.into();
+        let promoted_kind = if kind == BufferKind::Terminal && is_known_agent_command(&command) {
+            BufferKind::Agent
+        } else {
+            kind
+        };
+        Self {
+            kind: promoted_kind,
+            title: None,
+            custom_name: None,
+            cwd,
+            command,
+            status: AgentState::Idle,
+            attention_kind: None,
+            status_msg: None,
+            progress: None,
+            needs_attention: false,
+            exited: None,
+            last_exit_code: None,
+            prompt_lines: Vec::new(),
+        }
+    }
+
+    /// Best human-readable display title: `custom_name` -> `title` -> command basename.
+    pub fn display_title(&self) -> String {
+        if let Some(name) = self.custom_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            return name.to_string();
+        }
+        if let Some(title) = self.title.as_deref().filter(|s| !s.trim().is_empty()) {
+            return title.to_string();
+        }
+        command_basename(&self.command)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "terminal".to_string())
+    }
+}
+
+/// Terminal-agnostic color representation decoupled from any renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TermColor {
+    #[default]
+    Default,
+    Named(u8),
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Single rendered cell snapshot from the terminal grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermCell {
+    pub ch: char,
+    pub zerowidth: Option<Vec<char>>,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub dim: bool,
+    pub inverse: bool,
+    pub wide_spacer: bool,
+    pub selected: bool,
+    pub search_match: bool,
+}
+
+impl TermCell {
+    /// Full display symbol for this cell, including any combining / zero-width code points.
+    pub fn symbol(&self) -> String {
+        let mut s = String::with_capacity(
+            self.ch.len_utf8() + self.zerowidth.as_ref().map_or(0, |zw| zw.len() * 4),
+        );
+        s.push(self.ch);
+        if let Some(zw) = self.zerowidth.as_deref() {
+            for &extra in zw {
+                s.push(extra);
+            }
+        }
+        s
+    }
+}
+
+impl Default for TermCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            zerowidth: None,
+            fg: TermColor::Default,
+            bg: TermColor::Default,
+            bold: false,
+            italic: false,
+            underline: false,
+            dim: false,
+            inverse: false,
+            wide_spacer: false,
+            selected: false,
+            search_match: false,
+        }
+    }
+}
+
+/// Immutable snapshot of the visible terminal grid for rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermSnapshot {
+    pub rows: usize,
+    pub cols: usize,
+    pub cells: Vec<Vec<TermCell>>,
+    pub cursor: (usize, usize),
+    pub cursor_visible: bool,
+    pub in_alt_screen: bool,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub vi_mode: bool,
+    pub vi_cursor: Option<(usize, usize)>,
+}
+
+/// Outcome returned by `feed_bytes` / `poll`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PollOutcome {
+    pub dirty: bool,
+    pub attention_toast: Option<String>,
+    pub exited: Option<i32>,
+}
+
+impl PollOutcome {
+    fn merge(&mut self, other: Self) {
+        self.dirty |= other.dirty;
+        if let Some(toast) = other.attention_toast {
+            self.attention_toast = Some(toast);
+        }
+        if let Some(code) = other.exited {
+            self.exited = Some(code);
+        }
+    }
+}
+
+/// Dimensions adapter implementing `alacritty_terminal::grid::Dimensions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalDimensions {
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl TerminalDimensions {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            cols: cols.max(2),
+            rows: rows.max(1),
+        }
+    }
+}
+
+impl Dimensions for TerminalDimensions {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+enum PtyMsg {
+    Bytes(Vec<u8>),
+    Eof,
+}
+
+#[derive(Clone)]
+struct PtyEventListener {
+    writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    captured_writes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl EventListener for PtyEventListener {
+    fn send_event(&self, event: TermEvent) {
+        if let TermEvent::PtyWrite(reply) = event {
+            let bytes = reply.into_bytes();
+            if let Some(captured) = self.captured_writes.as_ref()
+                && let Ok(mut guard) = captured.lock()
+            {
+                guard.push(bytes.clone());
+            }
+            if let Ok(guard) = self.writer_tx.lock()
+                && let Some(tx) = guard.as_ref()
+            {
+                let _ = tx.try_send(bytes);
+            }
+        }
+    }
+}
+
+struct ChildCleanupGuard {
+    child: Option<Box<dyn Child + Send + Sync>>,
+}
+
+impl ChildCleanupGuard {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn disarm(mut self) -> Box<dyn Child + Send + Sync> {
+        self.child.take().expect("child guard already disarmed")
+    }
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Live or headless terminal/agent session wrapping `alacritty_terminal::Term` and an optional PTY.
+pub struct TerminalSession {
+    term: Term<PtyEventListener>,
+    processor: Processor,
+    osc: OscInterceptor,
+    pub meta: TerminalMeta,
+    cols: u16,
+    rows: u16,
+    scrollback_limit: usize,
+    prompt_phys_rows: Vec<usize>,
+    search_query: Option<String>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer_tx: Option<SyncSender<Vec<u8>>>,
+    event_writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    captured_pty_writes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    rx: Option<Receiver<PtyMsg>>,
+    eof_seen: bool,
+    pending_outcome: PollOutcome,
+}
+
+impl std::fmt::Debug for TerminalSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalSession")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("meta", &self.meta)
+            .field("has_pty", &self.master.is_some())
+            .field("eof_seen", &self.eof_seen)
+            .finish()
+    }
+}
+
+impl TerminalSession {
+    const DEFAULT_SCROLLBACK: usize = 10_000;
+    const PTY_OUTPUT_QUEUE_CAPACITY: usize = 256;
+    const PTY_INPUT_QUEUE_CAPACITY: usize = 256;
+    const MAX_BYTES_PER_POLL: usize = 256 * 1024;
+
+    /// Spawn a real PTY-backed terminal or agent session.
+    pub fn spawn(
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        kind: BufferKind,
+    ) -> Result<Self, String> {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("failed to open PTY: {e}"))?;
+
+        // Acquire master reader and writer BEFORE spawning the child so any failure
+        // here returns early without leaving an orphan child process behind.
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("failed to take PTY writer: {e}"))?;
+
+        let (mut cmd_builder, display_cmd) = build_pty_command(command);
+        if let Some(dir) = cwd {
+            cmd_builder.cwd(dir);
+        }
+        cmd_builder.env("TERM", "xterm-256color");
+        cmd_builder.env("COLORTERM", "truecolor");
+        cmd_builder.env("VIX_TERMINAL", "1");
+
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(Self::PTY_INPUT_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<PtyMsg>(Self::PTY_OUTPUT_QUEUE_CAPACITY);
+
+        let child = pair
+            .slave
+            .spawn_command(cmd_builder)
+            .map_err(|e| format!("failed to spawn PTY command `{display_cmd}`: {e}"))?;
+        // Declared after master/channels so on any startup failure the child is
+        // killed and reaped BEFORE channels/master are dropped.
+        let child_guard = ChildCleanupGuard::new(child);
+
+        // Drop the slave side immediately in the parent so the reader observes EOF
+        // as soon as the child process exits.
+        drop(pair.slave);
+
+        std::thread::Builder::new()
+            .name("vix-pty-writer".into())
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn PTY writer thread: {e}"))?;
+
+        std::thread::Builder::new()
+            .name("vix-pty-reader".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = tx.send(PtyMsg::Eof);
+                            break;
+                        }
+                        Ok(n) => {
+                            if tx.send(PtyMsg::Bytes(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            let _ = tx.send(PtyMsg::Eof);
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn PTY reader thread: {e}"))?;
+
+        let child = child_guard.disarm();
+
+        let dims = TerminalDimensions::new(cols as usize, rows as usize);
+        let config = TermConfig {
+            scrolling_history: Self::DEFAULT_SCROLLBACK,
+            ..TermConfig::default()
+        };
+        let event_writer_tx = Arc::new(Mutex::new(Some(writer_tx.clone())));
+        let listener = PtyEventListener {
+            writer_tx: Arc::clone(&event_writer_tx),
+            captured_writes: None,
+        };
+        let term = Term::new(config, &dims, listener);
+
+        Ok(Self {
+            term,
+            processor: Processor::new(),
+            osc: OscInterceptor::new(),
+            meta: TerminalMeta::new(display_cmd, kind, cwd.map(Path::to_path_buf)),
+            cols,
+            rows,
+            scrollback_limit: Self::DEFAULT_SCROLLBACK,
+            prompt_phys_rows: Vec::new(),
+            search_query: None,
+            master: Some(pair.master),
+            writer_tx: Some(writer_tx),
+            event_writer_tx,
+            captured_pty_writes: None,
+            child: Some(child),
+            rx: Some(rx),
+            eof_seen: false,
+            pending_outcome: PollOutcome::default(),
+        })
+    }
+
+    /// Create a headless terminal session with no spawned PTY (ideal for deterministic tests).
+    pub fn new_headless(cols: u16, rows: u16, command: &str, kind: BufferKind) -> Self {
+        Self::new_headless_with_scrollback(cols, rows, Self::DEFAULT_SCROLLBACK, command, kind)
+    }
+
+    pub(crate) fn new_headless_with_scrollback(
+        cols: u16,
+        rows: u16,
+        scrollback_limit: usize,
+        command: &str,
+        kind: BufferKind,
+    ) -> Self {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let dims = TerminalDimensions::new(cols as usize, rows as usize);
+        let config = TermConfig {
+            scrolling_history: scrollback_limit,
+            ..TermConfig::default()
+        };
+        let event_writer_tx = Arc::new(Mutex::new(None));
+        let captured_pty_writes = Arc::new(Mutex::new(Vec::new()));
+        let listener = PtyEventListener {
+            writer_tx: Arc::clone(&event_writer_tx),
+            captured_writes: Some(Arc::clone(&captured_pty_writes)),
+        };
+        let term = Term::new(config, &dims, listener);
+
+        Self {
+            term,
+            processor: Processor::new(),
+            osc: OscInterceptor::new(),
+            meta: TerminalMeta::new(command, kind, None),
+            cols,
+            rows,
+            scrollback_limit,
+            prompt_phys_rows: Vec::new(),
+            search_query: None,
+            master: None,
+            writer_tx: None,
+            event_writer_tx,
+            captured_pty_writes: Some(captured_pty_writes),
+            child: None,
+            rx: None,
+            eof_seen: false,
+            pending_outcome: PollOutcome::default(),
+        }
+    }
+
+    /// Returns `true` when DECCKM (Application Cursor Keys) mode is active.
+    pub fn app_cursor_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is active.
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Returns `true` when the terminal is currently displaying its alternate screen buffer.
+    pub fn is_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Returns `true` when any VT mouse tracking mode (`?1000` / `?1002` / `?1003`) is active.
+    pub fn mouse_tracking_active(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Returns `true` when SGR 1006 extended mouse coordinates (`CSI ? 1006 h`) are active.
+    pub fn sgr_mouse_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::SGR_MOUSE)
+    }
+
+    /// Returns `true` when Alternate Scroll mode (`CSI ? 1007 h`) is active.
+    pub fn alternate_scroll_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    /// Route a mouse event to the PTY (SGR 1006 / X10 / Alternate Scroll) or local colored scrollback.
+    ///
+    /// Returns `Ok(true)` when the UI should redraw.
+    pub fn handle_mouse_event(
+        &mut self,
+        kind: MouseKind,
+        col_1based: u16,
+        row_1based: u16,
+        modifiers: Modifiers,
+        in_terminal_mode: bool,
+    ) -> Result<bool, String> {
+        let mode = *self.term.mode();
+        let can_write_pty = in_terminal_mode && self.meta.exited.is_none();
+
+        // Case 1: Live terminal with mouse tracking active (CSI ?1000h / ?1002h / ?1003h)
+        if can_write_pty && mode.intersects(TermMode::MOUSE_MODE) {
+            if matches!(kind, MouseKind::Drag(_))
+                && !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+            {
+                return Ok(false);
+            }
+            if let Some(bytes) = encode_mouse_for_pty(
+                kind,
+                col_1based,
+                row_1based,
+                modifiers,
+                self.sgr_mouse_mode(),
+            ) {
+                self.write_bytes(&bytes)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Case 2: Wheel scrolling on a live alt-screen app (in Terminal mode, or in Normal/Vi Copy
+        // mode when no Visual selection is active). Alt-screen has 0 local scrollback, so forward
+        // wheel via SGR/X10 mouse mode (when active in Normal mode) or Alternate Scroll arrows.
+        if self.meta.exited.is_none()
+            && mode.contains(TermMode::ALT_SCREEN)
+            && matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown)
+            && (in_terminal_mode || self.term.selection.is_none())
+        {
+            if mode.intersects(TermMode::MOUSE_MODE) {
+                if let Some(bytes) = encode_mouse_for_pty(
+                    kind,
+                    col_1based,
+                    row_1based,
+                    modifiers,
+                    self.sgr_mouse_mode(),
+                ) {
+                    self.write_bytes(&bytes)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if mode.contains(TermMode::ALTERNATE_SCROLL) {
+                let key = if kind == MouseKind::ScrollUp {
+                    KeyEvent::plain(KeyCode::Up)
+                } else {
+                    KeyEvent::plain(KeyCode::Down)
+                };
+                if let Some(seq) = encode_key_for_pty_with_mode(key, self.app_cursor_mode()) {
+                    let mut bytes = Vec::with_capacity(seq.len() * 3);
+                    for _ in 0..3 {
+                        bytes.extend_from_slice(&seq);
+                    }
+                    self.write_bytes(&bytes)?;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
+        // Case 3: Wheel scrolling on primary screen (live without mouse tracking, or Normal/Vi Copy mode)
+        if matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown)
+            && !mode.contains(TermMode::ALT_SCREEN)
+        {
+            let delta = if kind == MouseKind::ScrollUp { 3 } else { -3 };
+            self.scroll_display(delta);
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    /// Returns `true` when grid-native Vi scrollback/copy mode is active.
+    pub fn is_vi_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::VI)
+    }
+
+    /// Current scrollback viewport offset in lines above the live bottom (0 = bottom).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// Total number of scrollback history lines currently retained above the visible screen.
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Enter grid-native Vi scrollback/copy mode without altering scrollback history or colors.
+    pub fn enter_vi_mode(&mut self) {
+        self.term.selection = None;
+        if !self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        } else {
+            let top = self.term.topmost_line();
+            let bottom = self.term.bottommost_line();
+            let last_col = self.term.last_column();
+            let pt = &mut self.term.vi_mode_cursor.point;
+            pt.line = pt.line.clamp(top, bottom);
+            pt.column = pt.column.min(last_col);
+        }
+    }
+
+    /// Leave grid-native Vi copy mode, clearing selection & search highlight and snapping to bottom.
+    pub fn exit_vi_mode(&mut self) {
+        self.term.selection = None;
+        self.search_query = None;
+        if self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        }
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    /// Scroll the viewport by `scroll` lines (positive = UP into history, negative = DOWN toward bottom).
+    pub fn scroll_display(&mut self, scroll: i32) {
+        self.term.scroll_display(Scroll::Delta(scroll));
+    }
+
+    /// Scroll the viewport by one full page up into history (`up == true`) or down (`up == false`).
+    pub fn scroll_page(&mut self, up: bool) {
+        self.term
+            .scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
+    }
+
+    /// Scroll the viewport by half a page up (`up == true`) or down (`up == false`).
+    pub fn scroll_half_page(&mut self, up: bool) {
+        let half = (self.term.grid().screen_lines() / 2).max(1) as i32;
+        self.term
+            .scroll_display(Scroll::Delta(if up { half } else { -half }));
+    }
+
+    /// Scroll the viewport to the oldest line in scrollback history.
+    pub fn scroll_top(&mut self) {
+        self.term.scroll_display(Scroll::Top);
+    }
+
+    /// Snap the viewport back to the live bottom (`display_offset == 0`).
+    pub fn scroll_bottom(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+    }
+
+    fn ensure_vi_mode(&mut self) {
+        if !self.term.mode().contains(TermMode::VI) {
+            self.term.toggle_vi_mode();
+        }
+    }
+
+    /// Forward Normal/Copy-mode scroll requests to a live alt-screen child (such as `π`, `claude`,
+    /// or `codex`) via synthetic SGR 1006 / X10 mouse wheel events targeted at the viewport center,
+    /// or `ALTERNATE_SCROLL` Up/Down arrows when mouse tracking is disabled.
+    ///
+    /// Returns `Ok(true)` if bytes were forwarded, `Ok(false)` if alt-screen forwarding is not
+    /// applicable (e.g. primary screen, exited process, or neither mouse nor alternate-scroll mode
+    /// enabled), and `Err(msg)` if the PTY writer rejected the write (backpressure/disconnected).
+    fn forward_alt_screen_scroll(&mut self, up: bool, ticks: usize) -> Result<bool, String> {
+        if !self.is_alt_screen() || self.meta.exited.is_some() || ticks == 0 {
+            return Ok(false);
+        }
+        let ticks = ticks.min(20);
+        let mode = *self.term.mode();
+
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            let kind = if up {
+                MouseKind::ScrollUp
+            } else {
+                MouseKind::ScrollDown
+            };
+            let col = (self.cols / 2).max(1);
+            let row = (self.rows / 2).max(1);
+            if let Some(seq) =
+                encode_mouse_for_pty(kind, col, row, Modifiers::NONE, self.sgr_mouse_mode())
+            {
+                let mut bytes = Vec::with_capacity(seq.len() * ticks);
+                for _ in 0..ticks {
+                    bytes.extend_from_slice(&seq);
+                }
+                self.write_bytes(&bytes)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        if mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let key = if up {
+                KeyEvent::plain(KeyCode::Up)
+            } else {
+                KeyEvent::plain(KeyCode::Down)
+            };
+            if let Some(seq) = encode_key_for_pty_with_mode(key, self.app_cursor_mode()) {
+                let mut bytes = Vec::with_capacity(seq.len() * ticks);
+                for _ in 0..ticks {
+                    bytes.extend_from_slice(&seq);
+                }
+                self.write_bytes(&bytes)?;
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Move the Vi cursor in a cardinal direction by `count` steps (clamped & early-exited).
+    ///
+    /// Returns `Err` if forwarding an alt-screen edge-scroll failed due to PTY write backpressure.
+    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) -> Result<(), String> {
+        self.ensure_vi_mode();
+        let motion = match dir {
+            Direction::Up => ViMotion::Up,
+            Direction::Down => ViMotion::Down,
+            Direction::Left => ViMotion::Left,
+            Direction::Right => ViMotion::Right,
+        };
+        let grid = self.term.grid();
+        let max_steps = match dir {
+            Direction::Up | Direction::Down => grid.total_lines(),
+            Direction::Left | Direction::Right => {
+                grid.columns().saturating_mul(grid.total_lines().min(64))
+            }
+        };
+        let steps = count.max(1).min(max_steps.max(1));
+        for step_idx in 0..steps {
+            let before = self.term.vi_mode_cursor.point;
+            self.term.vi_motion(motion);
+            if self.term.vi_mode_cursor.point == before {
+                if matches!(dir, Direction::Up | Direction::Down)
+                    && self.is_alt_screen()
+                    && self.term.selection.is_none()
+                {
+                    let remaining = steps - step_idx;
+                    self.forward_alt_screen_scroll(dir == Direction::Up, remaining)?;
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a Vim `Motion` directly on the colored terminal grid in Vi copy mode.
+    ///
+    /// Returns `Err` if forwarding an alt-screen page-scroll failed due to PTY write backpressure.
+    pub fn vi_apply_motion(&mut self, motion: Motion, count: usize) -> Result<(), String> {
+        self.ensure_vi_mode();
+        let count = count.max(1);
+        match motion {
+            Motion::FileStart => {
+                let top = self.term.topmost_line();
+                let bottom = self.term.bottommost_line();
+                let target_line = if count > 1 {
+                    Line(
+                        (top.0
+                            .saturating_add(count.saturating_sub(1).min(i32::MAX as usize) as i32))
+                        .min(bottom.0),
+                    )
+                } else {
+                    self.term.scroll_display(Scroll::Top);
+                    top
+                };
+                self.term.vi_goto_point(Point::new(target_line, Column(0)));
+            }
+            Motion::FileEnd => {
+                self.term.scroll_display(Scroll::Bottom);
+                let bottom = self.term.bottommost_line();
+                self.term.vi_goto_point(Point::new(bottom, Column(0)));
+            }
+            Motion::HalfPageUp | Motion::HalfPageDown | Motion::PageUp | Motion::PageDown => {
+                if self.is_alt_screen() && self.term.selection.is_none() {
+                    let up = matches!(motion, Motion::HalfPageUp | Motion::PageUp);
+                    let base_ticks: usize = match motion {
+                        Motion::HalfPageUp | Motion::HalfPageDown => 3,
+                        Motion::PageUp | Motion::PageDown => 6,
+                        _ => unreachable!(),
+                    };
+                    if self.forward_alt_screen_scroll(up, base_ticks.saturating_mul(count))? {
+                        return Ok(());
+                    }
+                }
+                let screen_lines = self.term.grid().screen_lines().max(1);
+                let step = match motion {
+                    Motion::HalfPageUp | Motion::HalfPageDown => (screen_lines / 2).max(1),
+                    Motion::PageUp | Motion::PageDown => screen_lines,
+                    _ => unreachable!(),
+                };
+                let total_delta = step
+                    .saturating_mul(count)
+                    .min(self.term.grid().total_lines()) as i32;
+                let signed_delta = match motion {
+                    Motion::HalfPageUp | Motion::PageUp => total_delta,
+                    Motion::HalfPageDown | Motion::PageDown => -total_delta,
+                    _ => unreachable!(),
+                };
+                let next_cursor = self.term.vi_mode_cursor.scroll(&self.term, signed_delta);
+                self.term.scroll_display(Scroll::Delta(signed_delta));
+                self.term.vi_goto_point(next_cursor.point);
+            }
+            Motion::CharFind { kind, target } => {
+                let line = self.term.vi_mode_cursor.point.line;
+                let cols = self.term.grid().columns();
+                let cur_col = self.term.vi_mode_cursor.point.column.0;
+                let mut found_col = None;
+                let mut remaining = count;
+                match kind {
+                    CharFindKind::FindForward | CharFindKind::TillForward => {
+                        for c in (cur_col + 1)..cols {
+                            if self.term.grid()[line][Column(c)].c == target {
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    found_col = Some(if kind == CharFindKind::TillForward {
+                                        c.saturating_sub(1)
+                                    } else {
+                                        c
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    CharFindKind::FindBackward | CharFindKind::TillBackward => {
+                        for c in (0..cur_col).rev() {
+                            if self.term.grid()[line][Column(c)].c == target {
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    found_col = Some(if kind == CharFindKind::TillBackward {
+                                        (c + 1).min(cols.saturating_sub(1))
+                                    } else {
+                                        c
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(col) = found_col {
+                    self.term.vi_goto_point(Point::new(line, Column(col)));
+                }
+            }
+            Motion::RepeatCharFind { .. } => {}
+            other => {
+                let vi_motion = match other {
+                    Motion::WordForward => ViMotion::SemanticRight,
+                    Motion::WordBackward => ViMotion::SemanticLeft,
+                    Motion::WordEnd => ViMotion::SemanticRightEnd,
+                    Motion::WordEndBackward => ViMotion::SemanticLeftEnd,
+                    Motion::BigWordForward => ViMotion::WordRight,
+                    Motion::BigWordBackward => ViMotion::WordLeft,
+                    Motion::BigWordEnd => ViMotion::WordRightEnd,
+                    Motion::LineStart => ViMotion::First,
+                    Motion::LineEnd | Motion::LineLastNonBlank => ViMotion::Last,
+                    Motion::LineFirstNonBlank => ViMotion::FirstOccupied,
+                    Motion::ScreenTop => ViMotion::High,
+                    Motion::ScreenMiddle => ViMotion::Middle,
+                    Motion::ScreenBottom => ViMotion::Low,
+                    Motion::MatchBracket => ViMotion::Bracket,
+                    Motion::ParagraphForward => ViMotion::ParagraphDown,
+                    Motion::ParagraphBackward => ViMotion::ParagraphUp,
+                    _ => return Ok(()),
+                };
+                let repeats = match vi_motion {
+                    ViMotion::First
+                    | ViMotion::Last
+                    | ViMotion::FirstOccupied
+                    | ViMotion::High
+                    | ViMotion::Middle
+                    | ViMotion::Low
+                    | ViMotion::Bracket => 1,
+                    _ => count.min(self.term.grid().total_lines().saturating_mul(8).max(64)),
+                };
+                for step_idx in 0..repeats {
+                    let before = self.term.vi_mode_cursor.point;
+                    self.term.vi_motion(vi_motion);
+                    let is_paragraph =
+                        matches!(vi_motion, ViMotion::ParagraphUp | ViMotion::ParagraphDown);
+                    let stalled = if is_paragraph {
+                        self.term.vi_mode_cursor.point.line == before.line
+                    } else {
+                        self.term.vi_mode_cursor.point == before
+                    };
+                    if stalled {
+                        if is_paragraph && self.is_alt_screen() && self.term.selection.is_none() {
+                            let remaining = repeats - step_idx;
+                            self.forward_alt_screen_scroll(
+                                vi_motion == ViMotion::ParagraphUp,
+                                remaining.saturating_mul(3),
+                            )?;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Begin or switch a Visual selection (`Char`, `Line`, or `Block`) at the current Vi cursor.
+    pub fn vi_start_selection(&mut self, kind: VisualKind) {
+        self.ensure_vi_mode();
+        let ty = match kind {
+            VisualKind::Char => SelectionType::Simple,
+            VisualKind::Line => SelectionType::Lines,
+            VisualKind::Block => SelectionType::Block,
+        };
+        let point = self.term.vi_mode_cursor.point;
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.ty = ty;
+            selection.update(point, Side::Left);
+            selection.include_all();
+        } else {
+            let mut selection = Selection::new(ty, point, Side::Left);
+            selection.include_all();
+            self.term.selection = Some(selection);
+        }
+    }
+
+    /// Clear any active Vi Visual selection.
+    pub fn vi_clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Extract the active Vi Visual selection as text and clear the selection.
+    pub fn vi_yank_selection(&mut self) -> Option<String> {
+        let text = self.term.selection_to_string();
+        self.term.selection = None;
+        text
+    }
+
+    /// Yank `count` full logical lines starting at the current Vi cursor line (`yy`).
+    pub fn vi_yank_lines(&mut self, count: usize) -> Option<String> {
+        self.ensure_vi_mode();
+        let start = self.term.vi_mode_cursor.point;
+        let extra = count.saturating_sub(1).min(i32::MAX as usize) as i32;
+        let end_line = Line(
+            start
+                .line
+                .0
+                .saturating_add(extra)
+                .min(self.term.bottommost_line().0),
+        );
+        let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
+        selection.update(Point::new(end_line, Column(0)), Side::Right);
+        selection.include_all();
+        self.term.selection = Some(selection);
+        let text = self.term.selection_to_string();
+        self.term.selection = None;
+        text
+    }
+
+    /// Yank a Normal-mode operator target (`Line`, `Direction`, or `Motion`) from the Vi grid.
+    /// Returns `(yanked_text, linewise)`.
+    pub fn vi_yank_target(
+        &mut self,
+        target: OperatorTarget,
+        count: usize,
+    ) -> Option<(String, bool)> {
+        self.ensure_vi_mode();
+        match target {
+            OperatorTarget::Line => self.vi_yank_lines(count).map(|t| (t, true)),
+            OperatorTarget::VisualSelection => self.vi_yank_selection().map(|t| (t, false)),
+            OperatorTarget::Direction(dir) => {
+                let orig_point = self.term.vi_mode_cursor.point;
+                let orig_offset = self.term.grid().display_offset();
+                let linewise = matches!(dir, Direction::Up | Direction::Down);
+                self.vi_start_selection(if linewise {
+                    VisualKind::Line
+                } else {
+                    VisualKind::Char
+                });
+                let _ = self.vi_move_dir(dir, count);
+                let text = self.vi_yank_selection();
+                self.term.scroll_display(Scroll::Bottom);
+                if orig_offset > 0 {
+                    self.term.scroll_display(Scroll::Delta(orig_offset as i32));
+                }
+                self.term.vi_mode_cursor.point = orig_point;
+                text.map(|t| (t, linewise))
+            }
+            OperatorTarget::Motion(motion) => {
+                let orig_point = self.term.vi_mode_cursor.point;
+                let orig_offset = self.term.grid().display_offset();
+                let linewise = matches!(
+                    motion,
+                    Motion::FileStart
+                        | Motion::FileEnd
+                        | Motion::ParagraphForward
+                        | Motion::ParagraphBackward
+                        | Motion::ScreenTop
+                        | Motion::ScreenMiddle
+                        | Motion::ScreenBottom
+                        | Motion::HalfPageUp
+                        | Motion::HalfPageDown
+                        | Motion::PageUp
+                        | Motion::PageDown
+                );
+                self.vi_start_selection(if linewise {
+                    VisualKind::Line
+                } else {
+                    VisualKind::Char
+                });
+                let _ = self.vi_apply_motion(motion, count);
+                let text = self.vi_yank_selection();
+                self.term.scroll_display(Scroll::Bottom);
+                if orig_offset > 0 {
+                    self.term.scroll_display(Scroll::Delta(orig_offset as i32));
+                }
+                self.term.vi_mode_cursor.point = orig_point;
+                text.map(|t| (t, linewise))
+            }
+            OperatorTarget::TextObject { .. } => None,
+        }
+    }
+
+    /// Search the entire terminal grid (scrollback + visible screen, case-insensitive literal,
+    /// wrapping around) from the current Vi cursor position, moving the cursor and scrolling
+    /// `display_offset` to reveal the match.
+    pub fn vi_search(&mut self, query: &str, forward: bool) -> bool {
+        self.ensure_vi_mode();
+        if query.is_empty() {
+            self.search_query = None;
+            return false;
+        }
+        self.search_query = Some(query.to_string());
+        let needle = query.to_lowercase();
+
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let mut all_matches: Vec<Point> = Vec::new();
+        for line_idx in top..=bottom {
+            let line = Line(line_idx);
+            for (start_col, _) in find_row_matches(&grid[line], cols, &needle) {
+                all_matches.push(Point::new(line, Column(start_col)));
+            }
+        }
+        if all_matches.is_empty() {
+            return false;
+        }
+
+        let cur = self.term.vi_mode_cursor.point;
+        let target = if forward {
+            all_matches
+                .iter()
+                .copied()
+                .find(|&pt| pt > cur)
+                .unwrap_or(all_matches[0])
+        } else {
+            all_matches
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pt| pt < cur)
+                .unwrap_or(*all_matches.last().unwrap())
+        };
+        self.term.vi_goto_point(target);
+        true
+    }
+
+    /// Update the active search highlight query without moving the Vi cursor (for incremental search).
+    pub fn vi_set_search_highlight(&mut self, query: Option<&str>) {
+        self.search_query = query
+            .filter(|q| !q.is_empty())
+            .map(std::string::ToString::to_string);
+    }
+
+    /// Clear active search highlighting in Vi copy mode.
+    pub fn vi_clear_search(&mut self) {
+        self.search_query = None;
+    }
+
+    /// Jump Vi cursor and viewport to the next (`next == true`) or previous (`next == false`)
+    /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
+    pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
+        self.ensure_vi_mode();
+        if self.prompt_phys_rows.is_empty() {
+            return false;
+        }
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cur_phys = (self.term.vi_mode_cursor.point.line.0 - top).max(0) as usize;
+        let target_phys = if next {
+            self.prompt_phys_rows
+                .iter()
+                .copied()
+                .find(|&p| p > cur_phys)
+        } else {
+            self.prompt_phys_rows
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p < cur_phys)
+        };
+        let Some(phys) = target_phys else {
+            return false;
+        };
+        let target_line = Line((top + phys as i32).clamp(top, bottom));
+        self.term.vi_goto_point(Point::new(target_line, Column(0)));
+        true
+    }
+
+    /// Drain any VT query replies captured in headless mode (e.g. `CSI 6n` DSR / DA responses).
+    pub fn drain_captured_pty_writes(&self) -> Vec<Vec<u8>> {
+        self.captured_pty_writes
+            .as_ref()
+            .and_then(|buf| buf.lock().ok())
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_writer(&mut self, capacity: usize) -> Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        self.writer_tx = Some(tx.clone());
+        if let Ok(mut guard) = self.event_writer_tx.lock() {
+            *guard = Some(tx);
+        }
+        rx
+    }
+
+    /// Current terminal width in columns.
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    /// Current terminal height in rows.
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    /// Returns `true` while the session has not exited OR its PTY reader has not yet reached EOF.
+    ///
+    /// Keeping polling active until both child exit and reader EOF ensures fast-exiting commands
+    /// never drop their final output bytes before polling stops.
+    pub fn is_live(&self) -> bool {
+        self.meta.exited.is_none() || (self.rx.is_some() && !self.eof_seen)
+    }
+
+    /// Feed raw PTY output bytes through the OSC tee and `alacritty_terminal` parser.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> PollOutcome {
+        let outcome = self.feed_bytes_inner(bytes);
+        self.pending_outcome.merge(outcome.clone());
+        outcome
+    }
+
+    fn feed_bytes_inner(&mut self, bytes: &[u8]) -> PollOutcome {
+        if bytes.is_empty() {
+            return PollOutcome::default();
+        }
+
+        let mut outcome = PollOutcome {
+            dirty: true,
+            attention_toast: None,
+            exited: None,
+        };
+
+        // Process slices bounded by OSC terminators (BEL `0x07`, 7-bit ST `\x1b\\`,
+        // 8-bit ST `0x9c`) so cursor-relative events like `OSC 133;A` capture the
+        // exact cursor row even when multiple prompts arrive in one PTY chunk.
+        let mut start = 0;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if matches!(b, 0x07 | 0x9c | b'\\') {
+                self.feed_slice(&bytes[start..=idx], &mut outcome);
+                start = idx + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.feed_slice(&bytes[start..], &mut outcome);
+        }
+
+        outcome
+    }
+
+    fn feed_slice(&mut self, slice: &[u8], outcome: &mut PollOutcome) {
+        let events = self.osc.feed(slice);
+        let hist_before = self.term.grid().history_size();
+        let in_alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
+        let screen_lines = self.term.grid().screen_lines();
+
+        self.processor.advance(&mut self.term, slice);
+
+        let mut prompts_changed = false;
+        if !in_alt_before
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && !self.prompt_phys_rows.is_empty()
+            && self.scrollback_limit > 0
+        {
+            let hist_after = self.term.grid().history_size();
+            if hist_after == self.scrollback_limit {
+                let grew = hist_after.saturating_sub(hist_before);
+                let newlines = slice.iter().filter(|&&b| b == b'\n').count();
+                let headroom = screen_lines
+                    .saturating_sub(1)
+                    .saturating_sub(cursor_line_before);
+                let scrolled = newlines.saturating_sub(headroom);
+                let evicted = scrolled.saturating_sub(grew);
+                if evicted > 0 {
+                    self.prompt_phys_rows.retain_mut(|row| {
+                        if *row < evicted {
+                            false
+                        } else {
+                            *row -= evicted;
+                            true
+                        }
+                    });
+                    prompts_changed = true;
+                }
+            }
+        }
+
+        for event in events {
+            match event {
+                OscEvent::Title(title) => {
+                    self.meta.title = Some(title);
+                }
+                OscEvent::Cwd(cwd) => {
+                    self.meta.cwd = Some(cwd);
+                }
+                OscEvent::Notification { title, body } => {
+                    self.meta.needs_attention = true;
+                    self.meta.attention_kind = Some(AttentionKind::Notification);
+                    let toast = match title.as_deref().filter(|t| !t.is_empty()) {
+                        Some(t) if !body.is_empty() => format!("{t}: {body}"),
+                        Some(t) => t.to_string(),
+                        None => body,
+                    };
+                    self.meta.status_msg = Some(toast.clone());
+                    outcome.attention_toast = Some(toast);
+                }
+                OscEvent::Progress { state, pct } => match state {
+                    ProgressState::Clear | ProgressState::Indeterminate => {
+                        self.meta.progress = None;
+                    }
+                    ProgressState::Normal | ProgressState::Error | ProgressState::Paused => {
+                        self.meta.progress = pct;
+                    }
+                },
+                OscEvent::PromptZone(zone) => match zone {
+                    PromptZone::PromptStart => {
+                        let grid = self.term.grid();
+                        let phys_row = grid
+                            .history_size()
+                            .saturating_add(grid.cursor.point.line.0.max(0) as usize);
+                        if self.prompt_phys_rows.last().copied() != Some(phys_row) {
+                            self.prompt_phys_rows.push(phys_row);
+                            prompts_changed = true;
+                        }
+                    }
+                    PromptZone::CommandEnd { exit_code } => {
+                        self.meta.last_exit_code = exit_code;
+                    }
+                    PromptZone::PromptEnd | PromptZone::CommandStart => {}
+                },
+                OscEvent::AgentStatus(status) => {
+                    if self.meta.kind == BufferKind::Terminal {
+                        self.meta.kind = BufferKind::Agent;
+                    }
+                    if status.clear {
+                        self.meta.status = AgentState::Idle;
+                        self.meta.attention_kind = None;
+                        self.meta.status_msg = None;
+                        self.meta.progress = None;
+                        self.meta.needs_attention = false;
+                        continue;
+                    }
+
+                    if let Some(title) = status.title {
+                        self.meta.title = Some(title);
+                    }
+                    if let Some(msg) = status.msg {
+                        self.meta.status_msg = Some(msg);
+                    }
+                    if let Some(progress) = status.progress {
+                        self.meta.progress = Some(progress);
+                    }
+                    if let Some(kind) = status.kind {
+                        self.meta.attention_kind = Some(kind);
+                    }
+                    if let Some(state) = status.state {
+                        self.meta.status = state;
+                        match state {
+                            AgentState::Blocked | AgentState::Error => {
+                                self.meta.needs_attention = true;
+                                let toast = self
+                                    .meta
+                                    .status_msg
+                                    .clone()
+                                    .or_else(|| self.meta.title.clone())
+                                    .unwrap_or_else(|| {
+                                        format!("{}: {state:?}", self.meta.display_title())
+                                    });
+                                outcome.attention_toast = Some(toast);
+                            }
+                            AgentState::Working | AgentState::Done | AgentState::Idle => {
+                                self.meta.needs_attention = false;
+                                if status.kind.is_none() {
+                                    self.meta.attention_kind = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if prompts_changed {
+            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        }
+    }
+
+    /// Non-blockingly drain pending PTY bytes (up to `MAX_BYTES_PER_POLL`) and update exit status.
+    pub fn poll(&mut self) -> PollOutcome {
+        let mut outcome = std::mem::take(&mut self.pending_outcome);
+        let mut pending_chunks = Vec::new();
+        let mut bytes_processed = 0usize;
+        let mut saw_eof = false;
+
+        if let Some(rx) = self.rx.as_ref() {
+            while bytes_processed < Self::MAX_BYTES_PER_POLL {
+                match rx.try_recv() {
+                    Ok(PtyMsg::Bytes(chunk)) => {
+                        bytes_processed = bytes_processed.saturating_add(chunk.len());
+                        pending_chunks.push(chunk);
+                    }
+                    Ok(PtyMsg::Eof) | Err(TryRecvError::Disconnected) => {
+                        saw_eof = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        for chunk in pending_chunks {
+            let sub = self.feed_bytes_inner(&chunk);
+            outcome.merge(sub);
+        }
+
+        if saw_eof {
+            self.eof_seen = true;
+            self.rx = None;
+        }
+
+        if self.meta.exited.is_none()
+            && let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            let code = status.exit_code() as i32;
+            self.meta.exited = Some(code);
+            self.meta.last_exit_code = Some(code);
+            outcome.exited = Some(code);
+            outcome.dirty = true;
+            self.child = None;
+            self.writer_tx = None;
+            if let Ok(mut guard) = self.event_writer_tx.lock() {
+                *guard = None;
+            }
+            self.master = None;
+        }
+
+        outcome
+    }
+
+    /// Enqueue raw bytes to the PTY input stream without blocking the UI thread.
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(writer_tx) = self.writer_tx.as_ref() {
+            return match writer_tx.try_send(bytes.to_vec()) {
+                Ok(()) => {
+                    if let Some(captured) = self.captured_pty_writes.as_ref()
+                        && let Ok(mut guard) = captured.lock()
+                    {
+                        guard.push(bytes.to_vec());
+                    }
+                    Ok(())
+                }
+                Err(TrySendError::Full(_)) => Err("Terminal input buffer full".to_string()),
+                Err(TrySendError::Disconnected(_)) => {
+                    Err("terminal session PTY writer closed".to_string())
+                }
+            };
+        }
+        if self.meta.exited.is_none()
+            && let Some(captured) = self.captured_pty_writes.as_ref()
+        {
+            if let Ok(mut guard) = captured.lock() {
+                guard.push(bytes.to_vec());
+            }
+            return Ok(());
+        }
+        Err("terminal session has no active PTY writer".to_string())
+    }
+
+    /// Resize both the terminal grid (with full scrollback reflow) and the PTY master.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        let logical_prompts_before = if !self.prompt_phys_rows.is_empty() {
+            Some(self.compute_logical_prompt_lines())
+        } else {
+            None
+        };
+        self.cols = cols;
+        self.rows = rows;
+        let dims = TerminalDimensions::new(cols as usize, rows as usize);
+        self.term.resize(dims);
+        if let Some(logical_prompts) = logical_prompts_before {
+            let grid = self.term.grid();
+            let g_cols = grid.columns();
+            let top = grid.topmost_line().0;
+            let bottom = grid.screen_lines() as i32 - 1;
+            let mut logical_to_first_phys = Vec::new();
+            let mut at_logical_start = true;
+            for (phys_idx, line_idx) in (top..=bottom).enumerate() {
+                if at_logical_start {
+                    logical_to_first_phys.push(phys_idx);
+                }
+                let row = &grid[Line(line_idx)];
+                let wraps = g_cols > 0 && row[Column(g_cols - 1)].flags.contains(Flags::WRAPLINE);
+                at_logical_start = !wraps;
+            }
+            self.prompt_phys_rows = logical_prompts
+                .into_iter()
+                .filter_map(|lp| logical_to_first_phys.get(lp).copied())
+                .collect();
+            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        }
+        if let Some(master) = self.master.as_ref() {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    /// Capture an immutable snapshot of the currently visible screen cells and cursor state.
+    /// Lightweight O(1) cursor position getter (row, col) clamped to visible screen bounds.
+    pub fn cursor_pos(&self) -> (usize, usize) {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let cursor_pt = grid.cursor.point;
+        let cursor_row = (cursor_pt.line.0.max(0) as usize).min(rows.saturating_sub(1));
+        let cursor_col = cursor_pt.column.0.min(cols.saturating_sub(1));
+        (cursor_row, cursor_col)
+    }
+
+    /// Lightweight O(1) Vi cursor position getter `(abs_row, col)` across scrollback + screen.
+    pub fn vi_cursor_abs_pos(&self) -> (usize, usize) {
+        if !self.term.mode().contains(TermMode::VI) {
+            return self.cursor_pos();
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let vi_pt = self.term.vi_mode_cursor.point;
+        let abs_row = (grid.history_size() as i32 + vi_pt.line.0).max(0) as usize;
+        let col = vi_pt.column.0.min(cols.saturating_sub(1));
+        (abs_row, col)
+    }
+
+    pub fn snapshot(&self) -> TermSnapshot {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let display_offset = grid.display_offset();
+        let history_size = grid.history_size();
+        let topmost = grid.topmost_line().0;
+        let bottommost = rows as i32 - 1;
+        let selection_range = self
+            .term
+            .selection
+            .as_ref()
+            .and_then(|s| s.to_range(&self.term));
+        let search_lower = self
+            .search_query
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let mut cells = Vec::with_capacity(rows);
+
+        for row_idx in 0..rows {
+            let raw_line = row_idx as i32 - display_offset as i32;
+            let grid_line = Line(raw_line.clamp(topmost, bottommost));
+            let grid_row = &grid[grid_line];
+
+            let mut row_search = if search_lower.is_some() {
+                vec![false; cols]
+            } else {
+                Vec::new()
+            };
+            if let Some(needle) = search_lower.as_deref() {
+                for (start_col, end_col) in find_row_matches(grid_row, cols, needle) {
+                    for c_idx in start_col..=end_col.min(cols.saturating_sub(1)) {
+                        row_search[c_idx] = true;
+                        if grid_row[Column(c_idx)].flags.contains(Flags::WIDE_CHAR)
+                            && c_idx + 1 < cols
+                        {
+                            row_search[c_idx + 1] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut row_cells = Vec::with_capacity(cols);
+            for col_idx in 0..cols {
+                let cell = &grid_row[Column(col_idx)];
+                let flags = cell.flags;
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let zerowidth = if cell.c == '\0' {
+                    None
+                } else {
+                    cell.zerowidth()
+                        .filter(|zw| !zw.is_empty())
+                        .map(<[char]>::to_vec)
+                };
+                let pt = Point::new(grid_line, Column(col_idx));
+                let selected = selection_range.is_some_and(|r| {
+                    r.contains(pt)
+                        || (flags.contains(Flags::WIDE_CHAR)
+                            && col_idx + 1 < cols
+                            && r.contains(Point::new(grid_line, Column(col_idx + 1))))
+                });
+                let search_match = row_search.get(col_idx).copied().unwrap_or(false);
+                row_cells.push(TermCell {
+                    ch,
+                    zerowidth,
+                    fg: map_ansi_color(cell.fg),
+                    bg: map_ansi_color(cell.bg),
+                    bold: flags.contains(Flags::BOLD),
+                    italic: flags.contains(Flags::ITALIC),
+                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    dim: flags.contains(Flags::DIM),
+                    inverse: flags.contains(Flags::INVERSE),
+                    wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                    selected,
+                    search_match,
+                });
+            }
+            cells.push(row_cells);
+        }
+
+        let cursor_pt = grid.cursor.point;
+        let cursor_vis_row = cursor_pt.line.0 + display_offset as i32;
+        let cursor_in_viewport = cursor_vis_row >= 0 && cursor_vis_row < rows as i32;
+        let cursor_row = (cursor_vis_row.max(0) as usize).min(rows.saturating_sub(1));
+        let cursor_col = cursor_pt.column.0.min(cols.saturating_sub(1));
+        let mode = *self.term.mode();
+        let vi_mode = mode.contains(TermMode::VI);
+        let vi_cursor = if vi_mode && rows > 0 && cols > 0 {
+            let vi_pt = self.term.vi_mode_cursor.point;
+            let vis_row = vi_pt.line.0 + display_offset as i32;
+            if vis_row >= 0 && vis_row < rows as i32 {
+                Some((vis_row as usize, vi_pt.column.0.min(cols - 1)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        TermSnapshot {
+            rows,
+            cols,
+            cells,
+            cursor: (cursor_row, cursor_col),
+            cursor_visible: mode.contains(TermMode::SHOW_CURSOR) && cursor_in_viewport,
+            in_alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            display_offset,
+            history_size,
+            vi_mode,
+            vi_cursor,
+        }
+    }
+
+    fn compute_logical_prompt_lines(&self) -> Vec<usize> {
+        if self.prompt_phys_rows.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let phys_count = (bottom - top + 1).max(0) as usize;
+        let mut phys_to_logical = Vec::with_capacity(phys_count);
+        let mut logical_idx = 0usize;
+        for line_idx in top..=bottom {
+            phys_to_logical.push(logical_idx);
+            let row = &grid[Line(line_idx)];
+            let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                logical_idx += 1;
+            }
+        }
+        let mut prompt_lines: Vec<usize> = self
+            .prompt_phys_rows
+            .iter()
+            .filter_map(|&phys| phys_to_logical.get(phys).copied())
+            .collect();
+        prompt_lines.sort_unstable();
+        prompt_lines.dedup();
+        prompt_lines
+    }
+
+    /// Export full scrollback + visible screen as logical lines for Vim Normal mode navigation.
+    ///
+    /// Lines whose rightmost cell carries `Flags::WRAPLINE` are joined back into a single
+    /// logical line, trailing spaces per logical line are trimmed, and trailing empty lines
+    /// strictly below the cursor are removed.
+    pub fn scrollback_text(&self) -> String {
+        self.scrollback_text_with_prompts().0
+    }
+
+    /// Export full scrollback + visible screen along with exact logical line indices of
+    /// `OSC 133;A` prompt markers mapped across wrapped rows and scrollback eviction.
+    pub fn scrollback_text_with_prompts(&self) -> (String, Vec<usize>) {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cursor_line = grid.cursor.point.line;
+
+        let mut logical_lines: Vec<String> = Vec::new();
+        let mut current_line = String::new();
+        let mut cursor_logical_idx: usize = 0;
+        let phys_count = (bottom - top + 1).max(0) as usize;
+        let mut phys_to_logical: Vec<usize> = Vec::with_capacity(phys_count);
+
+        for line_idx in top..=bottom {
+            let line = Line(line_idx);
+            let row = &grid[line];
+            let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let cur_logical = logical_lines.len();
+            phys_to_logical.push(cur_logical);
+
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                current_line.push(ch);
+                if let Some(zw) = cell.zerowidth() {
+                    for &extra in zw {
+                        current_line.push(extra);
+                    }
+                }
+            }
+
+            if line == cursor_line {
+                cursor_logical_idx = cur_logical;
+            }
+
+            if !wraps {
+                let trimmed = current_line.trim_end_matches(' ').to_string();
+                logical_lines.push(trimmed);
+                current_line.clear();
+            }
+        }
+
+        if !current_line.is_empty() {
+            logical_lines.push(current_line.trim_end_matches(' ').to_string());
+        }
+
+        while logical_lines.len() > cursor_logical_idx + 1
+            && logical_lines.last().is_some_and(String::is_empty)
+        {
+            logical_lines.pop();
+        }
+
+        let final_line_count = logical_lines.len();
+        let mut prompt_lines: Vec<usize> = self
+            .prompt_phys_rows
+            .iter()
+            .filter_map(|&phys| phys_to_logical.get(phys).copied())
+            .filter(|&logical| logical < final_line_count)
+            .collect();
+        prompt_lines.sort_unstable();
+        prompt_lines.dedup();
+
+        (logical_lines.join("\n"), prompt_lines)
+    }
+
+    /// Gracefully terminate any running PTY child process and release PTY handles.
+    pub fn kill(&mut self) {
+        // Kill and reap the child process FIRST before dropping the writer channel or
+        // master PTY so portable-pty's writer-drop EOT write cannot deadlock on a paused child.
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let code = status.exit_code() as i32;
+                    self.meta.exited.get_or_insert(code);
+                    self.meta.last_exit_code.get_or_insert(code);
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.meta.exited.get_or_insert(-1);
+                }
+            }
+        }
+        self.writer_tx = None;
+        if let Ok(mut guard) = self.event_writer_tx.lock() {
+            *guard = None;
+        }
+        self.master = None;
+        self.rx = None;
+        self.eof_seen = true;
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Translate a logical editor `KeyEvent` into standard VT/xterm PTY input bytes
+/// assuming normal cursor key mode (`DECCKM` off).
+pub fn encode_key_for_pty(event: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_for_pty_with_mode(event, false)
+}
+
+/// Translate a logical editor `KeyEvent` into VT/xterm PTY input bytes, honoring
+/// `DECCKM` (`TermMode::APP_CURSOR`) for unmodified cursor/Home/End keys.
+pub fn encode_key_for_pty_with_mode(event: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    let mods = event.modifiers;
+    let mod_bits = u8::from(mods.shift) | (u8::from(mods.alt) << 1) | (u8::from(mods.ctrl) << 2);
+    let xterm_mod = 1 + mod_bits;
+
+    match event.code {
+        KeyCode::Enter => {
+            if mods.alt {
+                Some(vec![0x1b, b'\r'])
+            } else {
+                Some(vec![b'\r'])
+            }
+        }
+        KeyCode::Backspace => {
+            if mods.alt {
+                Some(vec![0x1b, 0x7f])
+            } else if mods.ctrl {
+                Some(vec![0x08])
+            } else {
+                Some(vec![0x7f])
+            }
+        }
+        KeyCode::Tab => {
+            if mods.shift {
+                Some(b"\x1b[Z".to_vec())
+            } else {
+                Some(vec![b'\t'])
+            }
+        }
+        KeyCode::BackTab => Some(b"\x1b[Z".to_vec()),
+        KeyCode::Esc => Some(vec![0x1b]),
+        KeyCode::Up => Some(encode_cursor_key(b'A', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Down => Some(encode_cursor_key(b'B', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Right => Some(encode_cursor_key(b'C', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Left => Some(encode_cursor_key(b'D', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Home => Some(encode_cursor_key(b'H', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::End => Some(encode_cursor_key(b'F', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::PageUp => Some(encode_csi_tilde(5, mod_bits, xterm_mod)),
+        KeyCode::PageDown => Some(encode_csi_tilde(6, mod_bits, xterm_mod)),
+        KeyCode::Delete => Some(encode_csi_tilde(3, mod_bits, xterm_mod)),
+        KeyCode::F(n) => encode_function_key(n, mod_bits, xterm_mod),
+        KeyCode::Char(c) => {
+            if mods.ctrl {
+                let ctrl_byte = match c {
+                    'a'..='z' => Some((c as u8) - b'a' + 1),
+                    'A'..='Z' => Some((c as u8) - b'A' + 1),
+                    '@' | ' ' => Some(0x00),
+                    '[' => Some(0x1b),
+                    '\\' => Some(0x1c),
+                    ']' => Some(0x1d),
+                    '^' => Some(0x1e),
+                    '_' => Some(0x1f),
+                    '?' => Some(0x7f),
+                    _ => None,
+                }?;
+                if mods.alt {
+                    Some(vec![0x1b, ctrl_byte])
+                } else {
+                    Some(vec![ctrl_byte])
+                }
+            } else if mods.alt {
+                let mut out = Vec::with_capacity(5);
+                out.push(0x1b);
+                let mut utf8 = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                Some(out)
+            } else {
+                let mut utf8 = [0u8; 4];
+                Some(c.encode_utf8(&mut utf8).as_bytes().to_vec())
+            }
+        }
+    }
+}
+
+/// Encode pasted text for PTY delivery, wrapping in bracketed-paste markers (`CSI 200~` /
+/// `CSI 201~`) when enabled and stripping any embedded `\x1b[201~` breakout sequences.
+pub fn encode_paste_for_pty(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    const START_MARKER: &[u8] = b"\x1b[200~";
+    const END_MARKER: &[u8] = b"\x1b[201~";
+    let mut out = Vec::with_capacity(text.len() + START_MARKER.len() + END_MARKER.len());
+    out.extend_from_slice(START_MARKER);
+    let body_start = out.len();
+    for &b in text.as_bytes() {
+        out.push(b);
+        if out.len() - body_start >= END_MARKER.len() && out.ends_with(END_MARKER) {
+            out.truncate(out.len() - END_MARKER.len());
+        }
+    }
+    out.extend_from_slice(END_MARKER);
+    out
+}
+
+/// Encode a mouse event into SGR 1006 (`\x1b[<{cb};{col};{row}M|m`) or X10 (`\x1b[M...`) PTY bytes.
+pub fn encode_mouse_for_pty(
+    kind: MouseKind,
+    col_1based: u16,
+    row_1based: u16,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let base_cb: u8 = match kind {
+        MouseKind::Down(MouseButton::Left) => 0,
+        MouseKind::Down(MouseButton::Middle) => 1,
+        MouseKind::Down(MouseButton::Right) => 2,
+        MouseKind::Up(btn) => {
+            if sgr {
+                match btn {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                }
+            } else {
+                3
+            }
+        }
+        MouseKind::Drag(MouseButton::Left) => 32,
+        MouseKind::Drag(MouseButton::Middle) => 33,
+        MouseKind::Drag(MouseButton::Right) => 34,
+        MouseKind::ScrollUp => 64,
+        MouseKind::ScrollDown => 65,
+    };
+
+    let mut cb = base_cb;
+    if modifiers.shift {
+        cb |= 4;
+    }
+    if modifiers.alt {
+        cb |= 8;
+    }
+    if modifiers.ctrl {
+        cb |= 16;
+    }
+
+    if sgr {
+        let col = col_1based.max(1);
+        let row = row_1based.max(1);
+        let suffix = if matches!(kind, MouseKind::Up(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        Some(format!("\x1b[<{cb};{col};{row}{suffix}").into_bytes())
+    } else {
+        let col = col_1based.clamp(1, 223) as u8;
+        let row = row_1based.clamp(1, 223) as u8;
+        Some(vec![0x1b, b'[', b'M', cb + 32, col + 32, row + 32])
+    }
+}
+
+fn encode_cursor_key(final_byte: u8, mod_bits: u8, xterm_mod: u8, app_cursor: bool) -> Vec<u8> {
+    if mod_bits == 0 {
+        if app_cursor {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
+    } else {
+        format!("\x1b[1;{xterm_mod}{}", final_byte as char).into_bytes()
+    }
+}
+
+fn encode_csi_tilde(code: u8, mod_bits: u8, xterm_mod: u8) -> Vec<u8> {
+    if mod_bits == 0 {
+        format!("\x1b[{code}~").into_bytes()
+    } else {
+        format!("\x1b[{code};{xterm_mod}~").into_bytes()
+    }
+}
+
+fn encode_function_key(n: u8, mod_bits: u8, xterm_mod: u8) -> Option<Vec<u8>> {
+    match n {
+        1..=4 => {
+            let suffix = match n {
+                1 => 'P',
+                2 => 'Q',
+                3 => 'R',
+                4 => 'S',
+                _ => unreachable!(),
+            };
+            if mod_bits == 0 {
+                Some(format!("\x1bO{suffix}").into_bytes())
+            } else {
+                Some(format!("\x1b[1;{xterm_mod}{suffix}").into_bytes())
+            }
+        }
+        5 => Some(encode_csi_tilde(15, mod_bits, xterm_mod)),
+        6 => Some(encode_csi_tilde(17, mod_bits, xterm_mod)),
+        7 => Some(encode_csi_tilde(18, mod_bits, xterm_mod)),
+        8 => Some(encode_csi_tilde(19, mod_bits, xterm_mod)),
+        9 => Some(encode_csi_tilde(20, mod_bits, xterm_mod)),
+        10 => Some(encode_csi_tilde(21, mod_bits, xterm_mod)),
+        11 => Some(encode_csi_tilde(23, mod_bits, xterm_mod)),
+        12 => Some(encode_csi_tilde(24, mod_bits, xterm_mod)),
+        _ => None,
+    }
+}
+
+fn find_row_matches(
+    grid_row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+    cols: usize,
+    needle_lower: &str,
+) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() || cols == 0 {
+        return Vec::new();
+    }
+    let mut row_lower = String::with_capacity(cols);
+    let mut byte_to_col: Vec<usize> = Vec::with_capacity(cols);
+    for col_idx in 0..cols {
+        let cell = &grid_row[Column(col_idx)];
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let ch = if cell.c == '\0' { ' ' } else { cell.c };
+        for lc in ch.to_lowercase() {
+            let mut utf8 = [0u8; 4];
+            let s = lc.encode_utf8(&mut utf8);
+            row_lower.push_str(s);
+            for _ in 0..s.len() {
+                byte_to_col.push(col_idx);
+            }
+        }
+        if let Some(zw) = cell.zerowidth() {
+            for &extra in zw {
+                for lc in extra.to_lowercase() {
+                    let mut utf8 = [0u8; 4];
+                    let s = lc.encode_utf8(&mut utf8);
+                    row_lower.push_str(s);
+                    for _ in 0..s.len() {
+                        byte_to_col.push(col_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut matches = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < row_lower.len() {
+        let Some(rel) = row_lower[search_from..].find(needle_lower) else {
+            break;
+        };
+        let match_start = search_from + rel;
+        let match_end = match_start + needle_lower.len();
+        if let (Some(&start_col), Some(&end_col)) = (
+            byte_to_col.get(match_start),
+            byte_to_col.get(match_end.saturating_sub(1)),
+        ) {
+            matches.push((start_col, end_col));
+        }
+        search_from = match_end;
+    }
+    matches
+}
+
+fn map_ansi_color(color: AnsiColor) -> TermColor {
+    match color {
+        AnsiColor::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
+        AnsiColor::Indexed(idx) => TermColor::Indexed(idx),
+        AnsiColor::Named(named) => match named {
+            NamedColor::Black | NamedColor::DimBlack => TermColor::Named(0),
+            NamedColor::Red | NamedColor::DimRed => TermColor::Named(1),
+            NamedColor::Green | NamedColor::DimGreen => TermColor::Named(2),
+            NamedColor::Yellow | NamedColor::DimYellow => TermColor::Named(3),
+            NamedColor::Blue | NamedColor::DimBlue => TermColor::Named(4),
+            NamedColor::Magenta | NamedColor::DimMagenta => TermColor::Named(5),
+            NamedColor::Cyan | NamedColor::DimCyan => TermColor::Named(6),
+            NamedColor::White | NamedColor::DimWhite => TermColor::Named(7),
+            NamedColor::BrightBlack => TermColor::Named(8),
+            NamedColor::BrightRed => TermColor::Named(9),
+            NamedColor::BrightGreen => TermColor::Named(10),
+            NamedColor::BrightYellow => TermColor::Named(11),
+            NamedColor::BrightBlue => TermColor::Named(12),
+            NamedColor::BrightMagenta => TermColor::Named(13),
+            NamedColor::BrightCyan => TermColor::Named(14),
+            NamedColor::BrightWhite => TermColor::Named(15),
+            NamedColor::Foreground
+            | NamedColor::Background
+            | NamedColor::Cursor
+            | NamedColor::BrightForeground
+            | NamedColor::DimForeground => TermColor::Default,
+        },
+    }
+}
+
+fn command_basename(command: &str) -> Option<String> {
+    let first = split_shell_words(command)
+        .ok()
+        .and_then(|words| words.into_iter().next())
+        .or_else(|| command.split_whitespace().next().map(str::to_string))?;
+    Path::new(&first)
+        .file_name()
+        .map(|os| os.to_string_lossy().into_owned())
+}
+
+fn is_known_agent_command(command: &str) -> bool {
+    const KNOWN_AGENTS: &[&str] = &["claude", "agy", "codex", "aider", "opencode"];
+    let Some(base) = command_basename(command) else {
+        return false;
+    };
+    let lower = base.to_ascii_lowercase();
+    KNOWN_AGENTS.contains(&lower.as_str())
+}
+
+fn build_pty_command(command: Option<&str>) -> (CommandBuilder, String) {
+    let trimmed = command.map(str::trim).filter(|s| !s.is_empty());
+    let Some(cmd_str) = trimmed else {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        return (CommandBuilder::new(&shell), shell);
+    };
+
+    if has_unquoted_shell_operators(cmd_str) {
+        let mut builder = CommandBuilder::new("/bin/sh");
+        builder.args(["-lc", cmd_str]);
+        return (builder, cmd_str.to_string());
+    }
+
+    match split_shell_words(cmd_str) {
+        Ok(words) if !words.is_empty() => {
+            let mut builder = CommandBuilder::new(&words[0]);
+            if words.len() > 1 {
+                builder.args(&words[1..]);
+            }
+            (builder, cmd_str.to_string())
+        }
+        _ => {
+            let mut builder = CommandBuilder::new("/bin/sh");
+            builder.args(["-lc", cmd_str]);
+            (builder, cmd_str.to_string())
+        }
+    }
+}
+
+fn has_unquoted_shell_operators(input: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '|' | '&' | ';' | '<' | '>' | '$' | '`' | '(' | ')' if !in_single && !in_double => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Minimal POSIX-style word splitter supporting single quotes, double quotes, and escapes.
+fn split_shell_words(input: &str) -> Result<Vec<String>, ()> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => match chars.peek().copied() {
+                    Some(next @ ('"' | '\\' | '$' | '`')) => {
+                        chars.next();
+                        current.push(next);
+                    }
+                    _ => current.push('\\'),
+                },
+                _ => current.push(ch),
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                in_token = true;
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_token {
+                    words.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            _ => {
+                in_token = true;
+                current.push(ch);
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err(());
+    }
+    if in_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::Modifiers;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn headless_ansi_colors_attributes_and_wide_cjk() {
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        // Bold red RGB fg + CJK characters ("你好")
+        let outcome =
+            session.feed_bytes("\x1b[1;38;2;255;100;50mHi\x1b[0m \u{4f60}\u{597d}".as_bytes());
+        assert!(outcome.dirty);
+
+        let snap = session.snapshot();
+        assert_eq!(snap.rows, 4);
+        assert_eq!(snap.cols, 20);
+        assert_eq!(snap.cells[0][0].ch, 'H');
+        assert!(snap.cells[0][0].bold);
+        assert_eq!(snap.cells[0][0].fg, TermColor::Rgb(255, 100, 50));
+        assert_eq!(snap.cells[0][1].ch, 'i');
+        assert_eq!(snap.cells[0][2].ch, ' ');
+        // Wide CJK chars occupy 2 columns each: char cell + wide_spacer cell
+        assert_eq!(snap.cells[0][3].ch, '你');
+        assert!(!snap.cells[0][3].wide_spacer);
+        assert!(snap.cells[0][4].wide_spacer);
+        assert_eq!(snap.cells[0][5].ch, '好');
+        assert!(snap.cells[0][6].wide_spacer);
+
+        // scrollback_text skips wide spacers so CJK text is clean
+        assert_eq!(session.scrollback_text(), "Hi 你好");
+    }
+
+    #[test]
+    fn headless_osc7501_auto_promotes_and_triggers_attention() {
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        assert_eq!(session.meta.kind, BufferKind::Terminal);
+        assert_eq!(session.meta.display_title(), "zsh");
+
+        // Auto-promote from Terminal -> Agent via OSC 7501
+        let out = session.feed_bytes(
+            b"\x1b]7501;state=blocked:kind=permission:progress=60:title=Q2xhdWRl:msg=QWxsb3cgdG9vbD8=\x07",
+        );
+        assert_eq!(session.meta.kind, BufferKind::Agent);
+        assert_eq!(session.meta.status, AgentState::Blocked);
+        assert_eq!(session.meta.attention_kind, Some(AttentionKind::Permission));
+        assert_eq!(session.meta.progress, Some(60));
+        assert_eq!(session.meta.title.as_deref(), Some("Claude"));
+        assert_eq!(session.meta.display_title(), "Claude");
+        assert!(session.meta.needs_attention);
+        assert_eq!(out.attention_toast.as_deref(), Some("Allow tool?"));
+
+        // Custom name overrides OSC title
+        session.meta.custom_name = Some("Refactor Agent".into());
+        assert_eq!(session.meta.display_title(), "Refactor Agent");
+
+        // Transition Blocked -> Working clears attention
+        let working = session.feed_bytes(b"\x1b]7501;state=working:progress=80\x07");
+        assert_eq!(session.meta.status, AgentState::Working);
+        assert!(!session.meta.needs_attention);
+        assert_eq!(session.meta.attention_kind, None);
+        assert_eq!(session.meta.progress, Some(80));
+        assert_eq!(working.attention_toast, None);
+
+        // Clear resets agent fields cleanly
+        session.feed_bytes(b"\x1b]7501;state=clear\x07");
+        assert_eq!(session.meta.status, AgentState::Idle);
+        assert_eq!(session.meta.progress, None);
+        assert_eq!(session.meta.status_msg, None);
+        assert!(!session.meta.needs_attention);
+
+        // Known agent command auto-promotes at creation time
+        let agent_session = TerminalSession::new_headless(
+            40,
+            6,
+            "/usr/local/bin/claude --resume",
+            BufferKind::Terminal,
+        );
+        assert_eq!(agent_session.meta.kind, BufferKind::Agent);
+        assert_eq!(agent_session.meta.display_title(), "claude");
+    }
+
+    #[test]
+    fn headless_resize_reflow_and_scrollback_logical_lines() {
+        let mut session = TerminalSession::new_headless(10, 4, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"abcdefghijklmno\r\nsecond");
+        // At 10 cols, "abcdefghijklmno" wraps across row 0 and row 1,
+        // yet scrollback_text must join wrapped rows into one logical line.
+        assert_eq!(session.scrollback_text(), "abcdefghijklmno\nsecond");
+
+        // Resize wider -> alacritty_terminal reflows the wrapped line back onto row 0
+        session.resize(20, 4);
+        assert_eq!(session.cols(), 20);
+        assert_eq!(session.rows(), 4);
+        let snap = session.snapshot();
+        let first_row: String = snap.cells[0].iter().map(|c| c.ch).collect();
+        assert!(first_row.starts_with("abcdefghijklmno"));
+        assert_eq!(session.scrollback_text(), "abcdefghijklmno\nsecond");
+    }
+
+    #[test]
+    fn headless_osc133_prompt_lines_and_exit_code() {
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ echo hi\r\nhi\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(session.meta.last_exit_code, Some(0));
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+    }
+
+    #[test]
+    fn encode_key_for_pty_standard_vt_sequences() {
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Enter)),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Backspace)),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Tab)),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::BackTab)),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Esc)),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Up)),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Right, Modifiers::CTRL)),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Home)),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::End)),
+            Some(b"\x1b[F".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Delete)),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Char('c'), Modifiers::CTRL)),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Char('['), Modifiers::CTRL)),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Char(']'), Modifiers::CTRL)),
+            Some(vec![0x1d])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Char('\\'), Modifiers::CTRL)),
+            Some(vec![0x1c])
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::Char('x'), Modifiers::ALT)),
+            Some(b"\x1bx".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::Char('λ'))),
+            Some("λ".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn real_pty_smoke_test_bounded_timeout() {
+        let mut session = TerminalSession::spawn(
+            Some("/bin/sh -c \"printf 'hello_vix_pty\\n'\""),
+            None,
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn PTY");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_output = false;
+        let mut saw_exit = false;
+
+        while Instant::now() < deadline {
+            let outcome = session.poll();
+            if session.scrollback_text().contains("hello_vix_pty") {
+                saw_output = true;
+            }
+            if outcome.exited.is_some() || session.meta.exited.is_some() {
+                saw_exit = true;
+            }
+            if saw_output && saw_exit {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            saw_output,
+            "expected 'hello_vix_pty' in PTY scrollback, got: {:?}",
+            session.scrollback_text()
+        );
+        assert!(
+            saw_exit,
+            "expected PTY child to exit cleanly within timeout"
+        );
+        assert_eq!(session.meta.exited, Some(0));
+    }
+
+    #[test]
+    fn is_live_tracks_child_exit_and_pty_eof() {
+        let mut headless = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        assert!(headless.is_live());
+        headless.meta.exited = Some(0);
+        assert!(!headless.is_live());
+
+        let mut session = TerminalSession::spawn(
+            Some("/bin/sh -c \"printf 'fast_exit_output\\n'\""),
+            None,
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn PTY");
+        assert!(session.is_live());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while session.is_live() && Instant::now() < deadline {
+            let _ = session.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            !session.is_live(),
+            "expected fast-exiting PTY session to finish both exit and EOF"
+        );
+        assert_eq!(session.meta.exited, Some(0));
+        assert!(session.scrollback_text().contains("fast_exit_output"));
+    }
+
+    #[test]
+    fn poll_enforces_per_poll_byte_budget() {
+        let mut session = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let (tx, rx) = mpsc::sync_channel::<PtyMsg>(TerminalSession::PTY_OUTPUT_QUEUE_CAPACITY);
+        session.rx = Some(rx);
+
+        // Enqueue 70 chunks of 4 KiB (280 KiB > 256 KiB MAX_BYTES_PER_POLL) followed by a marker.
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..70 {
+            tx.send(PtyMsg::Bytes(chunk.clone())).unwrap();
+        }
+        tx.send(PtyMsg::Bytes(b"\r\nTAIL_MARKER\r\n".to_vec()))
+            .unwrap();
+        tx.send(PtyMsg::Eof).unwrap();
+
+        let first = session.poll();
+        assert!(first.dirty);
+        assert!(
+            !session.scrollback_text().contains("TAIL_MARKER"),
+            "first poll should stop at MAX_BYTES_PER_POLL before draining tail marker"
+        );
+        assert!(!session.eof_seen);
+
+        let second = session.poll();
+        assert!(second.dirty);
+        assert!(
+            session.scrollback_text().contains("TAIL_MARKER"),
+            "second poll should drain remaining queued bytes"
+        );
+        assert!(session.eof_seen);
+    }
+
+    #[test]
+    fn write_bytes_is_non_blocking_when_input_buffer_is_full() {
+        let mut session = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        session.writer_tx = Some(tx);
+
+        assert!(session.write_bytes(b"first").is_ok());
+        let err = session
+            .write_bytes(b"second")
+            .expect_err("expected bounded channel full error");
+        assert_eq!(err, "Terminal input buffer full");
+    }
+
+    #[test]
+    fn kill_and_cleanup_guard_reap_child_without_deadlock() {
+        let mut session = TerminalSession::spawn(
+            Some("/bin/sh -c \"sleep 30\""),
+            None,
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn sleeping child");
+        assert!(session.is_live());
+        let start = Instant::now();
+        session.kill();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "kill() should terminate & reap child promptly without writer-drop deadlock"
+        );
+        assert!(session.meta.exited.is_some());
+        assert!(!session.is_live());
+
+        // Verify ChildCleanupGuard kills and reaps a live child when dropped on startup error.
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        let child = pair.slave.spawn_command(cmd).expect("spawn");
+        drop(pair.slave);
+        let guard_start = Instant::now();
+        {
+            let _guard = ChildCleanupGuard::new(child);
+        }
+        assert!(
+            guard_start.elapsed() < Duration::from_secs(2),
+            "ChildCleanupGuard drop should kill and reap child promptly"
+        );
+    }
+
+    #[test]
+    fn forwards_csi_6n_and_da_pty_write_replies() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        *session.event_writer_tx.lock().unwrap() = Some(tx);
+
+        // Print "abc" (cursor moves to row 1, col 4 in 1-based VT coordinates) then send DSR CSI 6n
+        session.feed_bytes(b"abc\x1b[6n");
+        let captured = session.drain_captured_pty_writes();
+        assert_eq!(captured, vec![b"\x1b[1;4R".to_vec()]);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;4R".to_vec());
+
+        // Primary Device Attributes query CSI c
+        session.feed_bytes(b"\x1b[c");
+        let da_captured = session.drain_captured_pty_writes();
+        assert_eq!(da_captured.len(), 1);
+        assert!(
+            da_captured[0].starts_with(b"\x1b[?"),
+            "expected DA1 reply starting with CSI ?, got {:?}",
+            String::from_utf8_lossy(&da_captured[0])
+        );
+        assert_eq!(rx.try_recv().unwrap(), da_captured[0]);
+    }
+
+    #[test]
+    fn minimum_two_columns_prevents_wide_char_panic() {
+        assert_eq!(
+            TerminalDimensions::new(0, 0),
+            TerminalDimensions { cols: 2, rows: 1 }
+        );
+        assert_eq!(
+            TerminalDimensions::new(1, 1),
+            TerminalDimensions { cols: 2, rows: 1 }
+        );
+
+        let mut session = TerminalSession::new_headless(1, 1, "/bin/sh", BufferKind::Terminal);
+        assert_eq!(session.cols(), 2);
+        assert_eq!(session.rows(), 1);
+        session.feed_bytes("你好".as_bytes());
+        let snap = session.snapshot();
+        assert_eq!(snap.cols, 2);
+        assert_eq!(snap.rows, 1);
+
+        // Resizing down to 1 column must clamp to 2 and stay panic-free on wide chars
+        session.resize(10, 4);
+        assert_eq!(session.cols(), 10);
+        session.resize(1, 2);
+        assert_eq!(session.cols(), 2);
+        assert_eq!(session.rows(), 2);
+        session.feed_bytes("界".as_bytes());
+    }
+
+    #[test]
+    fn app_cursor_mode_decckm_encoding() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        assert!(!session.app_cursor_mode());
+        session.feed_bytes(b"\x1b[?1h");
+        assert!(session.app_cursor_mode());
+
+        // Unmodified cursor / Home / End emit SS3 (ESC O ...) in DECCKM mode
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Up), true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Down), true),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Right), true),
+            Some(b"\x1bOC".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Left), true),
+            Some(b"\x1bOD".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Home), true),
+            Some(b"\x1bOH".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::End), true),
+            Some(b"\x1bOF".to_vec())
+        );
+
+        // Modified cursor keys always use CSI 1;<mod><final> even in DECCKM mode
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::new(KeyCode::Up, Modifiers::CTRL), true),
+            Some(b"\x1b[1;5A".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::new(KeyCode::Left, Modifiers::SHIFT), true),
+            Some(b"\x1b[1;2D".to_vec())
+        );
+
+        session.feed_bytes(b"\x1b[?1l");
+        assert!(!session.app_cursor_mode());
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Up), false),
+            Some(b"\x1b[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_mode_and_sanitization() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        assert!(!session.bracketed_paste_mode());
+        session.feed_bytes(b"\x1b[?2004h");
+        assert!(session.bracketed_paste_mode());
+
+        assert_eq!(encode_paste_for_pty("hello", false), b"hello".to_vec());
+        assert_eq!(
+            encode_paste_for_pty("hello", true),
+            b"\x1b[200~hello\x1b[201~".to_vec()
+        );
+        // Embedded end-of-paste marker must be stripped to prevent breakout injection
+        assert_eq!(
+            encode_paste_for_pty("safe\x1b[201~rm -rf /", true),
+            b"\x1b[200~saferm -rf /\x1b[201~".to_vec()
+        );
+        // Nested breakout attempt must also be completely neutralized
+        assert_eq!(
+            encode_paste_for_pty("a\x1b[20\x1b[201~1~b", true),
+            b"\x1b[200~ab\x1b[201~".to_vec()
+        );
+        // Deeply nested breakout attempts collapse in a single linear pass
+        let deeply_nested = format!("{}{}", "\x1b[20".repeat(200), "1~".repeat(200));
+        assert_eq!(
+            encode_paste_for_pty(&deeply_nested, true),
+            b"\x1b[200~\x1b[201~".to_vec()
+        );
+
+        session.feed_bytes(b"\x1b[?2004l");
+        assert!(!session.bracketed_paste_mode());
+    }
+
+    #[test]
+    fn snapshot_preserves_combining_zerowidth_characters() {
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes("e\u{0301}x".as_bytes());
+
+        let snap = session.snapshot();
+        assert_eq!(snap.cells[0][0].ch, 'e');
+        assert_eq!(snap.cells[0][0].zerowidth, Some(vec!['\u{0301}']));
+        assert_eq!(snap.cells[0][0].symbol(), "e\u{0301}");
+        assert_eq!(snap.cells[0][1].ch, 'x');
+        assert_eq!(snap.cells[0][1].zerowidth, None);
+        assert_eq!(snap.cells[0][1].symbol(), "x");
+    }
+
+    #[test]
+    fn osc133_prompt_markers_map_to_logical_lines_across_wrap_resize_and_eviction() {
+        // 10 cols wide: "0123456789abcdefghijklmno" (25 chars) wraps onto 3 physical rows!
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\n0123456789abcdefghijklmno\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ second",
+        );
+
+        let (text, prompts) = session.scrollback_text_with_prompts();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["$ first", "0123456789abcdefghijklmno", "$ second"]
+        );
+        assert_eq!(prompts, vec![0, 2]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+
+        // Resizing wider reflows the wrapped output line, yet logical prompt indices stay exact.
+        session.resize(20, 6);
+        let (text_after, prompts_after) = session.scrollback_text_with_prompts();
+        assert_eq!(text_after, "$ first\n0123456789abcdefghijklmno\n$ second");
+        assert_eq!(prompts_after, vec![0, 2]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+
+        // Eviction test: small scrollback limit = 2, rows = 3 -> total capacity = 5 rows.
+        let mut bounded = TerminalSession::new_headless_with_scrollback(
+            20,
+            3,
+            2,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        bounded.feed_bytes(b"\x1b]133;A\x07$ old_prompt\r\n");
+        bounded.feed_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n");
+        bounded.feed_bytes(b"\x1b]133;A\x07$ live_prompt");
+
+        let (evicted_text, evicted_prompts) = bounded.scrollback_text_with_prompts();
+        let evicted_lines: Vec<&str> = evicted_text.lines().collect();
+        let expected_idx = evicted_lines
+            .iter()
+            .position(|&l| l == "$ live_prompt")
+            .expect("live_prompt present in scrollback");
+        assert_eq!(
+            evicted_prompts,
+            vec![expected_idx],
+            "evicted old prompt should be dropped and surviving prompt should map to exact line; lines={evicted_lines:?}"
+        );
+    }
+
+    #[test]
+    fn encode_key_for_pty_page_up_and_page_down_with_modifiers() {
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::PageUp)),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::plain(KeyCode::PageDown)),
+            Some(b"\x1b[6~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT)),
+            Some(b"\x1b[5;2~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty(KeyEvent::new(KeyCode::PageDown, Modifiers::CTRL)),
+            Some(b"\x1b[6;5~".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::PageUp), true),
+            Some(b"\x1b[5~".to_vec())
+        );
+    }
+
+    #[test]
+    fn colored_snapshot_at_display_offset_preserves_rgb_and_ansi_colors() {
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        for i in 0..120u8 {
+            let line = format!("\x1b[1;38;2;{};{};200mline_{i:03}\x1b[0m\r\n", i, 255 - i);
+            session.feed_bytes(line.as_bytes());
+        }
+
+        let live = session.snapshot();
+        assert_eq!(live.display_offset, 0);
+        assert!(live.history_size >= 100, "history={}", live.history_size);
+
+        // Scroll all the way to the top of scrollback and confirm RGB color & bold survive!
+        session.scroll_top();
+        let top = session.snapshot();
+        assert_eq!(top.display_offset, top.history_size);
+        let row0: String = top.cells[0].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row0, "line_000");
+        assert_eq!(top.cells[0][0].fg, TermColor::Rgb(0, 255, 200));
+        assert!(top.cells[0][0].bold);
+
+        // Scroll down a page and verify offset decreased
+        session.scroll_page(false);
+        let mid = session.snapshot();
+        assert_eq!(mid.display_offset, top.history_size.saturating_sub(6));
+        let row0_mid: String = mid.cells[0].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row0_mid, "line_006");
+        assert_eq!(mid.cells[0][0].fg, TermColor::Rgb(6, 249, 200));
+
+        // Snap back to bottom
+        session.scroll_bottom();
+        assert_eq!(session.snapshot().display_offset, 0);
+    }
+
+    #[test]
+    fn vi_mode_motions_selections_search_and_prompt_jump_in_scrollback() {
+        let mut session = TerminalSession::new_headless(30, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ prompt_zero\r\n");
+        for i in 1..=60 {
+            if i == 10 {
+                session.feed_bytes(b"\x1b[38;2;255;0;0mNEEDLE_ALPHA target\x1b[0m\r\n");
+            } else if i == 30 {
+                session.feed_bytes(b"\x1b]133;A\x07$ prompt_mid\r\n");
+            } else {
+                session.feed_bytes(format!("row_{i:02} alpha beta\r\n").as_bytes());
+            }
+        }
+        session.feed_bytes(b"\x1b]133;A\x07$ prompt_live");
+
+        session.enter_vi_mode();
+        assert!(session.is_vi_mode());
+        let snap0 = session.snapshot();
+        assert!(snap0.vi_mode);
+        assert!(snap0.vi_cursor.is_some());
+
+        // gg jumps to top of scrollback
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        let top = session.snapshot();
+        assert_eq!(top.display_offset, top.history_size);
+        assert_eq!(top.vi_cursor, Some((0, 0)));
+        let top_row: String = top.cells[0].iter().take(13).map(|c| c.ch).collect();
+        assert_eq!(top_row, "$ prompt_zero");
+
+        // G jumps back to bottom
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert_eq!(session.display_offset(), 0);
+
+        // Case-insensitive search jumps into scrollback & highlights cells
+        assert!(session.vi_search("needle_alpha", true));
+        let found_snap = session.snapshot();
+        assert!(found_snap.display_offset > 0);
+        let (vrow, vcol) = found_snap.vi_cursor.expect("vi_cursor visible on match");
+        assert_eq!(vcol, 0);
+        assert!(found_snap.cells[vrow][0].search_match);
+        assert!(found_snap.cells[vrow][11].search_match);
+        assert!(!found_snap.cells[vrow][12].search_match);
+        assert_eq!(found_snap.cells[vrow][0].fg, TermColor::Rgb(255, 0, 0));
+
+        // Visual Char selection + yank extracts exact slice and sets cell.selected
+        session.vi_start_selection(VisualKind::Char);
+        session.vi_move_dir(Direction::Right, 5).unwrap();
+        let sel_snap = session.snapshot();
+        assert!(sel_snap.cells[vrow][0].selected);
+        assert!(sel_snap.cells[vrow][5].selected);
+        assert!(!sel_snap.cells[vrow][6].selected);
+        assert_eq!(session.vi_yank_selection().as_deref(), Some("NEEDLE"));
+        assert!(!session.snapshot().cells[vrow][0].selected);
+
+        // Prompt jump forward -> $ prompt_mid, backward -> $ prompt_zero
+        assert!(session.vi_jump_prompt(true));
+        let mid_snap = session.snapshot();
+        let (mrow, _) = mid_snap.vi_cursor.unwrap();
+        let mid_txt: String = mid_snap.cells[mrow].iter().take(12).map(|c| c.ch).collect();
+        assert_eq!(mid_txt, "$ prompt_mid");
+
+        assert!(session.vi_jump_prompt(false));
+        let zero_snap = session.snapshot();
+        let (zrow, _) = zero_snap.vi_cursor.unwrap();
+        let zero_txt: String = zero_snap.cells[zrow]
+            .iter()
+            .take(13)
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(zero_txt, "$ prompt_zero");
+
+        // exit_vi_mode clears search & selection and snaps to Scroll::Bottom
+        session.exit_vi_mode();
+        assert!(!session.is_vi_mode());
+        let exited = session.snapshot();
+        assert_eq!(exited.display_offset, 0);
+        assert_eq!(exited.vi_cursor, None);
+    }
+
+    #[test]
+    fn encode_mouse_for_pty_sgr_1006_and_x10_fallback() {
+        // SGR 1006 press / release / drag / wheel
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;12;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Middle),
+                1,
+                1,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<1;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Right),
+                300,
+                250,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<2;300;250M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Left),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;12;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Right),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<2;12;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Left),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<32;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Middle),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<33;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Right),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<34;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollUp, 40, 10, Modifiers::NONE, true),
+            Some(b"\x1b[<64;40;10M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollDown, 40, 10, Modifiers::NONE, true),
+            Some(b"\x1b[<65;40;10M".to_vec())
+        );
+
+        // SGR 1006 modifiers (Shift=+4, Alt=+8, Ctrl=+16) and 0-coordinate clamping to 1
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                0,
+                0,
+                Modifiers {
+                    shift: true,
+                    alt: true,
+                    ctrl: true,
+                    super_key: false,
+                },
+                true
+            ),
+            Some(b"\x1b[<28;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollUp, 10, 20, Modifiers::CTRL, true),
+            Some(b"\x1b[<80;10;20M".to_vec())
+        );
+
+        // X10 fallback: button+32, col+32, row+32; release uses button 3; coords clamped to 1..=223
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                1,
+                2,
+                Modifiers::NONE,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 34])
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Right),
+                1,
+                2,
+                Modifiers::SHIFT,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 3 + 4 + 32, 33, 34])
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollDown, 500, 0, Modifiers::ALT, false),
+            Some(vec![0x1b, b'[', b'M', 65 + 8 + 32, 223 + 32, 1 + 32])
+        );
+    }
+
+    #[test]
+    fn handle_mouse_event_routes_sgr_alt_scroll_and_primary_scrollback() {
+        // 1. SGR 1006 mouse tracking (CSI ?1000h + CSI ?1006h) forwards wheel/click and drops drag
+        let mut session = TerminalSession::new_headless(80, 24, "pi", BufferKind::Agent);
+        assert!(!session.mouse_tracking_active());
+        assert!(!session.sgr_mouse_mode());
+        session.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert!(session.is_alt_screen());
+        assert!(session.mouse_tracking_active());
+        assert!(session.sgr_mouse_mode());
+
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 10, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 10, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Down(MouseButton::Left),
+                12,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(true)
+        );
+        // Drag is dropped when only ?1000h click-tracking is active
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Drag(MouseButton::Left),
+                13,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1b[<64;10;5M".to_vec(),
+                b"\x1b[<65;10;5M".to_vec(),
+                b"\x1b[<0;12;3M".to_vec(),
+            ]
+        );
+
+        // Enabling ?1002h button-event drag tracking forwards Drag events
+        session.feed_bytes(b"\x1b[?1002h");
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Drag(MouseButton::Left),
+                13,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<32;13;3M".to_vec()]
+        );
+
+        // 2. ALT_SCREEN + ALTERNATE_SCROLL (mouse tracking off) translates wheel to 3x Up/Down
+        session.feed_bytes(b"\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1007h");
+        assert!(!session.mouse_tracking_active());
+        assert!(session.alternate_scroll_mode());
+
+        // Normal cursor mode (DECCKM off): \x1b[A / \x1b[B
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1b[A\x1b[A\x1b[A".to_vec(),
+                b"\x1b[B\x1b[B\x1b[B".to_vec()
+            ]
+        );
+
+        // Application cursor mode (DECCKM on): \x1bOA / \x1bOB
+        session.feed_bytes(b"\x1b[?1h");
+        assert!(session.app_cursor_mode());
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1bOA\x1bOA\x1bOA".to_vec(),
+                b"\x1bOB\x1bOB\x1bOB".to_vec()
+            ]
+        );
+
+        // 3. Primary screen OR Vi Copy mode scrolls colored scrollback by +/-3 lines
+        let mut primary = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        for i in 0..30 {
+            primary.feed_bytes(format!("\x1b[38;2;0;200;100mline_{i:02}\x1b[0m\r\n").as_bytes());
+        }
+        assert_eq!(primary.display_offset(), 0);
+
+        // Live primary screen without mouse tracking scrolls local grid
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollUp, 5, 3, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 3);
+        assert!(primary.drain_captured_pty_writes().is_empty());
+
+        // Even with mouse tracking enabled, Vi Copy Mode (in_terminal_mode = false) scrolls locally!
+        primary.feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+        primary.enter_vi_mode();
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollUp, 5, 3, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 6);
+        assert!(primary.drain_captured_pty_writes().is_empty());
+
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollDown, 5, 3, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 3);
+        // Preserves RGB color on scrolled snapshot
+        assert_eq!(
+            primary.snapshot().cells[0][0].fg,
+            TermColor::Rgb(0, 200, 100)
+        );
+    }
+
+    #[test]
+    fn alt_screen_normal_mode_scroll_forwards_sgr_wheel_and_respects_selection() {
+        let mut session = TerminalSession::new_headless(80, 20, "pi", BufferKind::Agent);
+        session.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        session.enter_vi_mode();
+        assert!(session.is_alt_screen());
+        assert!(session.is_vi_mode());
+        let _ = session.drain_captured_pty_writes();
+
+        // Moving inside the visible page moves the Vi cursor locally without sending PTY bytes.
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_move_dir(Direction::Down, 2).unwrap(); // now at row 2
+        assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(2));
+        assert!(session.drain_captured_pty_writes().is_empty());
+
+        // 5k from row 2 moves 2 rows locally to row 0, then forwards 3 SGR wheel-up ticks at center (40, 10).
+        session.vi_move_dir(Direction::Up, 5).unwrap();
+        assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(0));
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<64;40;10M\x1b[<64;40;10M\x1b[<64;40;10M".to_vec()]
+        );
+
+        // Single k at row 0 emits 1 SGR wheel-up tick.
+        session.vi_move_dir(Direction::Up, 1).unwrap();
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<64;40;10M".to_vec()]
+        );
+
+        // Move to bottom row (G) -> j at bottom edge emits 1 SGR wheel-down tick.
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert_eq!(session.snapshot().vi_cursor.map(|(r, _)| r), Some(19));
+        assert!(session.drain_captured_pty_writes().is_empty());
+        session.vi_move_dir(Direction::Down, 1).unwrap();
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<65;40;10M".to_vec()]
+        );
+
+        // HalfPageUp/HalfPageDown emit 3 ticks; PageUp/PageDown emit 6 ticks; huge counts cap at 20.
+        session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
+        session.vi_apply_motion(Motion::PageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::PageDown, 10).unwrap();
+        let writes = session.drain_captured_pty_writes();
+        assert_eq!(writes.len(), 4);
+        assert_eq!(writes[0], b"\x1b[<64;40;10M".repeat(3));
+        assert_eq!(writes[1], b"\x1b[<65;40;10M".repeat(3));
+        assert_eq!(writes[2], b"\x1b[<64;40;10M".repeat(6));
+        assert_eq!(writes[3], b"\x1b[<65;40;10M".repeat(20));
+
+        // Mouse wheel while in Normal mode (in_terminal_mode = false) forwards SGR wheel at clicked coords.
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 15, 7, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<64;15;7M".to_vec()]
+        );
+
+        // `{` (ParagraphBackward) and `}` (ParagraphForward) jump locally within visible screen,
+        // then forward 3 SGR wheel ticks per remaining count once at top/bottom edge.
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 1)
+            .unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 2)
+            .unwrap();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphForward, 1)
+            .unwrap();
+        let para_writes = session.drain_captured_pty_writes();
+        assert_eq!(
+            para_writes,
+            vec![
+                b"\x1b[<64;40;10M".repeat(3),
+                b"\x1b[<64;40;10M".repeat(6),
+                b"\x1b[<65;40;10M".repeat(3),
+            ]
+        );
+
+        // Active Visual selection protects the viewport from scrolling out from under the selection.
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_start_selection(VisualKind::Line);
+        session.vi_move_dir(Direction::Up, 3).unwrap();
+        session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
+        session.vi_apply_motion(Motion::PageDown, 1).unwrap();
+        session
+            .vi_apply_motion(Motion::ParagraphBackward, 1)
+            .unwrap();
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 15, 7, Modifiers::NONE, false),
+            Ok(false)
+        );
+        assert!(session.drain_captured_pty_writes().is_empty());
+        session.vi_clear_selection();
+
+        // Primary-screen `{` / `}` scrolls across paragraphs into scrollback history.
+        let mut primary = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        for p in 0..10 {
+            primary.feed_bytes(format!("para_{p}_a\r\npara_{p}_b\r\n\r\n").as_bytes());
+        }
+        primary.enter_vi_mode();
+        assert_eq!(primary.display_offset(), 0);
+        primary
+            .vi_apply_motion(Motion::ParagraphBackward, 4)
+            .unwrap();
+        assert!(primary.display_offset() > 0);
+        let offset_up = primary.display_offset();
+        primary
+            .vi_apply_motion(Motion::ParagraphForward, 4)
+            .unwrap();
+        assert!(primary.display_offset() < offset_up);
+
+        // ALTERNATE_SCROLL fallback (alt-screen with mouse tracking off) emits Up/Down arrows (respecting DECCKM).
+        session.feed_bytes(b"\x1b[?1000l\x1b[?1006l\x1b[?1007h\x1b[?1h");
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_move_dir(Direction::Up, 2).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1bOA\x1bOA".to_vec(),
+                b"\x1bOB\x1bOB\x1bOB".to_vec(),
+                b"\x1bOA\x1bOA\x1bOA".to_vec(),
+            ]
+        );
+
+        // Dead/exited alt-screen session must NOT emit PTY bytes and falls back to local Vi cursor motion.
+        session.meta.exited = Some(0);
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_apply_motion(Motion::HalfPageDown, 1).unwrap();
+        assert!(session.drain_captured_pty_writes().is_empty());
+        assert!(session.snapshot().vi_cursor.map(|(r, _)| r).unwrap_or(0) > 0);
+    }
+}

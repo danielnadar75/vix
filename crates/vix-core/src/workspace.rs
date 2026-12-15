@@ -2,7 +2,9 @@ use crate::app::{Cursor, JumpList, LastVisual, Viewport};
 use crate::buffer::Buffer;
 use crate::history::History;
 use crate::layout_tree::{DocId, PaneId};
+use crate::osc::AgentState;
 use crate::syntax::{LanguageId, SyntaxState};
+use crate::terminal_buf::{BufferKind, TerminalSession};
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -15,6 +17,7 @@ pub struct Document {
     pub last_cursor: (usize, usize),
     pub syntax: Option<SyntaxState>,
     pub language_override: Option<Option<LanguageId>>,
+    pub terminal: Option<TerminalSession>,
 }
 
 impl Document {
@@ -28,6 +31,7 @@ impl Document {
             last_cursor: (0, 0),
             syntax: None,
             language_override: None,
+            terminal: None,
         }
     }
 
@@ -69,6 +73,10 @@ pub struct BufferSummary {
     pub is_dirty: bool,
     pub is_active: bool,
     pub is_read_only: bool,
+    pub kind: BufferKind,
+    pub agent_status: Option<AgentState>,
+    pub needs_attention: bool,
+    pub exited: Option<i32>,
 }
 
 pub struct PaneView<'a> {
@@ -80,6 +88,7 @@ pub struct PaneView<'a> {
     pub is_dirty: bool,
     pub is_active: bool,
     pub show_welcome: bool,
+    pub terminal: Option<&'a TerminalSession>,
 }
 
 #[cfg(test)]

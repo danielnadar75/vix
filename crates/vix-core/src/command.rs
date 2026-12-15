@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::layout_tree::SplitAxis;
+use crate::key::KeyEvent;
+use crate::layout_tree::{DocId, SplitAxis};
 use crate::picker::PickerKind;
 use crate::search::SearchDirection;
 
@@ -122,6 +123,36 @@ pub enum SubstituteRange {
     CurrentLine,
     AllLines,
     VisualRange,
+}
+
+/// Filter controlling which buffer kinds appear in the top tabline and tab navigation.
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum TablineFilter {
+    #[default]
+    All,
+    Files,
+    Agents,
+    Terminals,
+}
+
+impl TablineFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Files => "files",
+            Self::Agents => "agents",
+            Self::Terminals => "terms",
+        }
+    }
+
+    pub fn matches(self, kind: crate::terminal_buf::BufferKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Files => kind == crate::terminal_buf::BufferKind::File,
+            Self::Agents => kind == crate::terminal_buf::BufferKind::Agent,
+            Self::Terminals => kind == crate::terminal_buf::BufferKind::Terminal,
+        }
+    }
 }
 
 /// Canonical serializable command bus representing all state mutations.
@@ -393,6 +424,41 @@ pub enum Command {
         count: usize,
     },
     OpenPerf,
+    OpenTerminal {
+        command: Option<String>,
+        as_agent: bool,
+        split: Option<SplitAxis>,
+    },
+    EnterTerminalMode,
+    ExitTerminalMode,
+    SendTerminalKey(KeyEvent),
+    KillTerminal {
+        doc_id: Option<DocId>,
+    },
+    RenameSession {
+        doc_id: Option<DocId>,
+        name: String,
+    },
+    JumpPromptZone {
+        next: bool,
+    },
+    DismissAttentionToast,
+    ToggleAgentsPanel,
+    AgentsMoveUp,
+    AgentsMoveDown,
+    AgentsOpenSelected,
+    AgentsNewTerminal,
+    AgentsPromptNewAgent,
+    AgentsPromptRename,
+    AgentsPromptKill,
+    AgentsCycleFilter,
+    AgentsFocusEditor,
+    AgentsPromptSubmit,
+    AgentsPromptCancel,
+    AgentsPromptPushChar(char),
+    AgentsPromptBackspace,
+    SetTablineFilter(TablineFilter),
+    PickerCycleFilter,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -447,6 +513,14 @@ pub enum ExCommand {
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
+    OpenTerminal {
+        command: Option<String>,
+        as_agent: bool,
+        split: Option<SplitAxis>,
+    },
+    RenameSession(String),
+    Agents,
+    SetTablineFilter(TablineFilter),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -741,6 +815,87 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Some(crate::expand_tilde(std::path::Path::new(rest)))
             };
             Ok(ExCommand::ReloadConfig(path))
+        }
+        "term" | "terminal" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: None,
+            })
+        }
+        "vterm" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: Some(SplitAxis::Vertical),
+            })
+        }
+        "sterm" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        }
+        "agent" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::OpenTerminal {
+                command,
+                as_agent: true,
+                split: None,
+            })
+        }
+        "rename" => {
+            if rest.is_empty() {
+                Err(ExParseError::MissingArgument {
+                    command: cmd.to_string(),
+                })
+            } else {
+                Ok(ExCommand::RenameSession(rest.to_string()))
+            }
+        }
+        "Agents" | "Agent" | "agents" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Agents)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabs" => {
+            if rest.is_empty() {
+                Err(ExParseError::UnknownOption(
+                    "tabs requires all|files|agents|terms".to_string(),
+                ))
+            } else {
+                match rest.to_lowercase().as_str() {
+                    "all" => Ok(ExCommand::SetTablineFilter(TablineFilter::All)),
+                    "files" => Ok(ExCommand::SetTablineFilter(TablineFilter::Files)),
+                    "agents" => Ok(ExCommand::SetTablineFilter(TablineFilter::Agents)),
+                    "terms" | "terminals" => {
+                        Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+                    }
+                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                }
+            }
         }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
@@ -1518,5 +1673,161 @@ mod help_tests {
             let deserialized: Command = serde_json::from_str(&serialized).unwrap();
             assert_eq!(cmd, deserialized);
         }
+    }
+
+    #[test]
+    fn parse_ex_command_terminal_and_rename() {
+        assert_eq!(
+            parse_ex_command("term"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("terminal ls -la"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("ls -la".to_string()),
+                as_agent: false,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("vterm htop"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("htop".to_string()),
+                as_agent: false,
+                split: Some(SplitAxis::Vertical),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("sterm"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("sterm echo hi"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("echo hi".to_string()),
+                as_agent: false,
+                split: Some(SplitAxis::Horizontal),
+            })
+        );
+        assert_eq!(
+            parse_ex_command("agent"),
+            Ok(ExCommand::OpenTerminal {
+                command: None,
+                as_agent: true,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("agent claude --resume"),
+            Ok(ExCommand::OpenTerminal {
+                command: Some("claude --resume".to_string()),
+                as_agent: true,
+                split: None,
+            })
+        );
+        assert_eq!(
+            parse_ex_command("rename Build Watch"),
+            Ok(ExCommand::RenameSession("Build Watch".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("rename"),
+            Err(ExParseError::MissingArgument {
+                command: "rename".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn serde_terminal_commands_roundtrip() {
+        use crate::key::{KeyCode, Modifiers};
+        let cmds = vec![
+            Command::OpenTerminal {
+                command: None,
+                as_agent: false,
+                split: None,
+            },
+            Command::OpenTerminal {
+                command: Some("claude --resume".to_string()),
+                as_agent: true,
+                split: Some(SplitAxis::Vertical),
+            },
+            Command::EnterTerminalMode,
+            Command::ExitTerminalMode,
+            Command::SendTerminalKey(KeyEvent::new(KeyCode::Char('c'), Modifiers::CTRL)),
+            Command::KillTerminal { doc_id: None },
+            Command::KillTerminal {
+                doc_id: Some(DocId(4)),
+            },
+            Command::RenameSession {
+                doc_id: Some(DocId(2)),
+                name: "Refactor".to_string(),
+            },
+            Command::JumpPromptZone { next: true },
+            Command::JumpPromptZone { next: false },
+            Command::DismissAttentionToast,
+            Command::ToggleAgentsPanel,
+            Command::AgentsMoveUp,
+            Command::AgentsMoveDown,
+            Command::AgentsOpenSelected,
+            Command::AgentsNewTerminal,
+            Command::AgentsPromptNewAgent,
+            Command::AgentsPromptRename,
+            Command::AgentsPromptKill,
+            Command::AgentsCycleFilter,
+            Command::AgentsFocusEditor,
+            Command::AgentsPromptSubmit,
+            Command::AgentsPromptCancel,
+            Command::AgentsPromptPushChar('c'),
+            Command::AgentsPromptBackspace,
+            Command::SetTablineFilter(TablineFilter::All),
+            Command::SetTablineFilter(TablineFilter::Files),
+            Command::SetTablineFilter(TablineFilter::Agents),
+            Command::SetTablineFilter(TablineFilter::Terminals),
+            Command::PickerCycleFilter,
+        ];
+        for cmd in cmds {
+            let serialized = serde_json::to_string(&cmd).unwrap();
+            let deserialized: Command = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(cmd, deserialized);
+        }
+    }
+
+    #[test]
+    fn parse_ex_command_agents_and_tabs() {
+        assert_eq!(parse_ex_command("Agents"), Ok(ExCommand::Agents));
+        assert_eq!(parse_ex_command("Agent"), Ok(ExCommand::Agents));
+        assert_eq!(parse_ex_command("agents"), Ok(ExCommand::Agents));
+        assert!(parse_ex_command("Agents extra").is_err());
+
+        assert_eq!(
+            parse_ex_command("tabs all"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::All))
+        );
+        assert_eq!(
+            parse_ex_command("tabs files"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Files))
+        );
+        assert_eq!(
+            parse_ex_command("tabs agents"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Agents))
+        );
+        assert_eq!(
+            parse_ex_command("tabs terms"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+        );
+        assert_eq!(
+            parse_ex_command("tabs TERMINALS"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+        );
+        assert!(parse_ex_command("tabs").is_err());
+        assert!(parse_ex_command("tabs invalid").is_err());
     }
 }

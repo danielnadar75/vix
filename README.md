@@ -126,6 +126,8 @@ The workspace is organized into three decoupled crates:
 | **Insert** | Red status, bar cursor |
 | **Visual / V-Line / V-Block** | Blue status, blue selection bounds |
 | **Command / Search** | Amber status, bar cursor |
+| **Terminal** | Teal/cyan status, live PTY hardware cursor (block) |
+| **Agents Sidebar** | Magenta/violet/orange accent, docked left session manager |
 
 `vix` supports 5 built-in color themes: `default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Run `:theme` (or `:colo` / `:colorscheme`) without arguments to open the interactive **Theme Picker** with live preview (`Enter` to apply, `Ctrl+s` to save to `~/.vixrc`, `Esc` to revert), pass a name directly with `Tab` completion (`:theme <name>` / `:colo <name>` / `:colorscheme <name>`), or configure `theme = "<name>"` in `~/.vixrc`.
 
@@ -229,6 +231,12 @@ Format: `[count][register][operator][motion|text-object]`
 | `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
 | `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; opt-in buffer tabline) |
+| `:tabs all\|files\|agents\|terms` | Filter visible tabline buffers by kind (shows active filter pill & Agent/Terminal status badges) |
+| `:term [cmd]` | Open a PTY terminal buffer in the active pane (`:terminal` alias; defaults to `$SHELL`) |
+| `:vterm [cmd]` / `:sterm [cmd]` | Open a PTY terminal buffer in a vertical / horizontal split |
+| `:agent [cmd]` | Open a PTY session tagged as an AI Agent (known CLIs like `claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
+| `:rename <name>` | Rename the active terminal or agent session |
+| `:Agents` | Toggle unified `Agents & Terminals` left-dock sidebar (`:Agent` / `:agents` aliases) |
 | `:theme [name]` | Open interactive live-preview theme picker (no args) or apply `<name>` with `Tab` completion (`:colorscheme`, `:colo` aliases) |
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
@@ -262,7 +270,7 @@ Format: `[count][register][operator][motion|text-object]`
 | Key / Command | Action |
 |---|---|
 | `<leader>ff` | Fuzzy find files in project |
-| `<leader>fb` | Fuzzy find active buffers |
+| `<leader>fb` | Fuzzy find active buffers (`Tab` cycles type filter: `All` → `Files` → `Agents` → `Terms`) |
 | `:theme` / `:colo` | Interactive theme picker with live preview |
 | `:lang` / `:ft` | Interactive syntax language picker for the current buffer |
 | `Enter` | Open in current pane (Files/Buffers), apply theme (Themes), or apply language override (Languages) |
@@ -272,6 +280,33 @@ Format: `[count][register][operator][motion|text-object]`
 | `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate results |
 | `Esc` | Close picker (reverts live preview in Themes picker) |
 
+
+### Terminal & Agent Buffers (`<leader>t`, `<leader>a`)
+
+`vix` embeds first-class PTY-backed Terminal and AI Agent buffers powered by `alacritty_terminal` and `portable-pty`, with colored grid-native Vim Vi Copy Mode, SGR 1006 mouse forwarding, and rich OSC agent telemetry:
+
+| Command / Key | Action |
+|---|---|
+| `<leader>t` / `:term [cmd]` | Open a live terminal buffer in the active pane (`:terminal` alias) |
+| `:vterm [cmd]` / `:sterm [cmd]` | Open a live terminal buffer in a vertical / horizontal split |
+| `:agent [cmd]` | Launch an AI agent buffer (`claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
+| `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Toggle between live `Mode::Terminal` and colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
+| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `{`/`}`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `Ctrl+b`/`Ctrl+f`, `PageUp`/`PageDown`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
+| `Ctrl+Space` / `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
+| `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
+| Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
+| `<leader>a` / `:Agents` | Toggle the unified **Agents & Terminals** sidebar (Blocked-first urgency sorting) |
+| Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
+| `:tabs all\|files\|agents\|terms` | Filter the top tabline by buffer kind with live Agent/Terminal status badges |
+| `<leader>fb` + `Tab` | Cycle the Buffer Picker type filter (`All` → `Files` → `Agents` → `Terms`) |
+
+**Supported OSC Escape Sequences:**
+- **`OSC 0` / `OSC 2`**: Live session title updates
+- **`OSC 7`**: Working directory (`CWD`) tracking
+- **`OSC 9` / `OSC 99` / `OSC 777`**: Notifications & non-blocking top-right floating attention toast for background sessions (`⚠ <title>: <msg> · <leader>a`)
+- **`OSC 9;4`**: Progress percentage indicator (displayed in the Agents sidebar for `Working` sessions)
+- **`OSC 133`**: Semantic prompt zones (`]c` / `[c` navigation) and command exit codes
+- **`OSC 7501`**: Structured agent status (`state=blocked|error|working|done|idle|clear`, `kind=permission|question|auth|notification`, `progress`, `title`, `msg`)
 
 ### Git Paired Workbench & Inline Diff Review
 
@@ -329,5 +364,5 @@ Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear center
 
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
-- Macros (`q` / `@`), folding, mouse support
+- Macros (`q` / `@`), folding
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

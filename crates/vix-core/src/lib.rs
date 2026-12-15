@@ -6,6 +6,7 @@ pub mod review;
 pub use review::{
     ReviewComment, ReviewSide, ReviewStore, comments_to_json_pretty, resolve_review_store_path,
 };
+pub mod agents_panel;
 pub mod app;
 pub mod buffer;
 pub mod command;
@@ -25,18 +26,23 @@ pub mod workspace;
 pub mod wrap;
 pub use wrap::VisualRow;
 
+pub use agents_panel::{
+    AgentsPanelPrompt, AgentsPanelPromptKind, AgentsPanelState, SessionEntry, SessionFilter,
+};
 pub use app::{
-    AppState, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage, Viewport,
+    AppState, AttentionToast, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage,
+    Viewport,
 };
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
     CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,
-    SubstituteRange, TextObjectKind, TextObjectScope, ViewportAlign, parse_ex_command,
+    SubstituteRange, TablineFilter, TextObjectKind, TextObjectScope, ViewportAlign,
+    parse_ex_command,
 };
 pub use config::{Config, ConfigError, VALID_ICON_STYLES, is_valid_icon_style};
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
-pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
+pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers, MouseButton, MouseEvent, MouseKind};
 pub use motion::{
     find_matching_bracket_bounded, line_last_non_blank_col, paragraph_backward, paragraph_forward,
     word_under_cursor,
@@ -53,7 +59,8 @@ pub use syntax::{ALL_LANGUAGE_NAMES, LanguageId, SyntaxState};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
 pub use picker::{
-    FilteredItem, PickerItem, PickerKind, PickerState, collect_project_files, fuzzy_match,
+    FilteredItem, PickerBufferFilter, PickerItem, PickerKind, PickerState, collect_project_files,
+    fuzzy_match,
 };
 pub use workspace::{BufferSummary, Document, Pane, PaneView};
 
@@ -61,3 +68,14 @@ pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
 pub mod git;
 pub use git::*;
+pub mod osc;
+pub use osc::{
+    AgentState, AttentionKind, Osc7501Status, OscEvent, OscInterceptor, ProgressState, PromptZone,
+    decode_base64,
+};
+pub mod terminal_buf;
+pub use terminal_buf::{
+    BufferKind, PollOutcome, TermCell, TermColor, TermSnapshot, TerminalDimensions, TerminalMeta,
+    TerminalSession, encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty,
+    encode_paste_for_pty,
+};

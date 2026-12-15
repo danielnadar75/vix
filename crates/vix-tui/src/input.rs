@@ -1,11 +1,37 @@
-use crossterm::event::{Event, KeyEventKind};
-use vix_core::{KeyCode, KeyEvent, Modifiers};
+use crossterm::event::{Event, KeyEventKind, KeyModifiers, MouseEventKind};
+use vix_core::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuiInput {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Paste(String),
     Resize { width: u16, height: u16 },
+}
+
+fn map_modifiers(mods: KeyModifiers) -> Modifiers {
+    let mut modifiers = Modifiers::NONE;
+    if mods.contains(KeyModifiers::SHIFT) {
+        modifiers.shift = true;
+    }
+    if mods.contains(KeyModifiers::CONTROL) {
+        modifiers.ctrl = true;
+    }
+    if mods.contains(KeyModifiers::ALT) {
+        modifiers.alt = true;
+    }
+    if mods.contains(KeyModifiers::SUPER) {
+        modifiers.super_key = true;
+    }
+    modifiers
+}
+
+fn map_mouse_button(btn: crossterm::event::MouseButton) -> MouseButton {
+    match btn {
+        crossterm::event::MouseButton::Left => MouseButton::Left,
+        crossterm::event::MouseButton::Right => MouseButton::Right,
+        crossterm::event::MouseButton::Middle => MouseButton::Middle,
+    }
 }
 
 pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
@@ -14,23 +40,13 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
             if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 return None;
             }
-            let mut modifiers = Modifiers::NONE;
-            if k.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
-                modifiers.shift = true;
-            }
-            if k.modifiers
-                .contains(crossterm::event::KeyModifiers::CONTROL)
-            {
-                modifiers.ctrl = true;
-            }
-            if k.modifiers.contains(crossterm::event::KeyModifiers::ALT) {
-                modifiers.alt = true;
-            }
-            if k.modifiers.contains(crossterm::event::KeyModifiers::SUPER) {
-                modifiers.super_key = true;
-            }
+            let mut modifiers = map_modifiers(k.modifiers);
 
             let code = match k.code {
+                crossterm::event::KeyCode::Null | crossterm::event::KeyCode::Char('\0') => {
+                    modifiers.ctrl = true;
+                    KeyCode::Char(' ')
+                }
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
                 crossterm::event::KeyCode::Enter => KeyCode::Enter,
                 crossterm::event::KeyCode::Esc => KeyCode::Esc,
@@ -40,6 +56,8 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                 crossterm::event::KeyCode::BackTab => KeyCode::BackTab,
                 crossterm::event::KeyCode::Home => KeyCode::Home,
                 crossterm::event::KeyCode::End => KeyCode::End,
+                crossterm::event::KeyCode::PageUp => KeyCode::PageUp,
+                crossterm::event::KeyCode::PageDown => KeyCode::PageDown,
                 crossterm::event::KeyCode::Left => KeyCode::Left,
                 crossterm::event::KeyCode::Right => KeyCode::Right,
                 crossterm::event::KeyCode::Up => KeyCode::Up,
@@ -48,6 +66,24 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                 _ => return None,
             };
             Some(TuiInput::Key(KeyEvent::new(code, modifiers)))
+        }
+        Event::Mouse(m) => {
+            let kind = match m.kind {
+                MouseEventKind::Down(b) => MouseKind::Down(map_mouse_button(b)),
+                MouseEventKind::Up(b) => MouseKind::Up(map_mouse_button(b)),
+                MouseEventKind::Drag(b) => MouseKind::Drag(map_mouse_button(b)),
+                MouseEventKind::ScrollUp => MouseKind::ScrollUp,
+                MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+                MouseEventKind::Moved
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight => return None,
+            };
+            Some(TuiInput::Mouse(MouseEvent {
+                kind,
+                col: m.column,
+                row: m.row,
+                modifiers: map_modifiers(m.modifiers),
+            }))
         }
         Event::Resize(width, height) => Some(TuiInput::Resize { width, height }),
         Event::Paste(text) => Some(TuiInput::Paste(text)),
@@ -83,6 +119,28 @@ mod tests {
         let mut release_event = CTKeyEvent::new(CTKeyCode::Char('j'), KeyModifiers::empty());
         release_event.kind = KeyEventKind::Release;
         assert_eq!(map_crossterm_event(Event::Key(release_event)), None);
+
+        // Legacy terminals sending NUL (`KeyCode::Null` or `Char('\0')`) for Ctrl+Space
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Null,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                Modifiers::CTRL
+            )))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('\0'),
+                KeyModifiers::CONTROL
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                Modifiers::CTRL
+            )))
+        );
 
         assert_eq!(
             map_crossterm_event(Event::Key(CTKeyEvent::new(
@@ -136,6 +194,23 @@ mod tests {
             ))),
             Some(TuiInput::Key(KeyEvent::plain(KeyCode::BackTab)))
         );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::PageUp,
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::plain(KeyCode::PageUp)))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::PageDown,
+                KeyModifiers::SHIFT
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::PageDown,
+                Modifiers::SHIFT
+            )))
+        );
     }
 
     #[test]
@@ -144,6 +219,104 @@ mod tests {
         assert_eq!(
             map_crossterm_event(Event::Paste(paste_text.clone())),
             Some(TuiInput::Paste(paste_text))
+        );
+    }
+
+    #[test]
+    fn input_adapter_maps_mouse_events_and_ignores_bare_moved() {
+        use crossterm::event::{
+            MouseButton as CTMouseButton, MouseEvent as CTMouseEvent, MouseEventKind,
+        };
+
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::Down(CTMouseButton::Left),
+                column: 14,
+                row: 7,
+                modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            })),
+            Some(TuiInput::Mouse(MouseEvent {
+                kind: MouseKind::Down(MouseButton::Left),
+                col: 14,
+                row: 7,
+                modifiers: Modifiers {
+                    shift: true,
+                    ctrl: true,
+                    alt: false,
+                    super_key: false,
+                },
+            }))
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::Up(CTMouseButton::Right),
+                column: 3,
+                row: 9,
+                modifiers: KeyModifiers::ALT,
+            })),
+            Some(TuiInput::Mouse(MouseEvent {
+                kind: MouseKind::Up(MouseButton::Right),
+                col: 3,
+                row: 9,
+                modifiers: Modifiers::ALT,
+            }))
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::Drag(CTMouseButton::Middle),
+                column: 5,
+                row: 6,
+                modifiers: KeyModifiers::SUPER,
+            })),
+            Some(TuiInput::Mouse(MouseEvent {
+                kind: MouseKind::Drag(MouseButton::Middle),
+                col: 5,
+                row: 6,
+                modifiers: Modifiers::SUPER,
+            }))
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 20,
+                row: 10,
+                modifiers: KeyModifiers::empty(),
+            })),
+            Some(TuiInput::Mouse(MouseEvent {
+                kind: MouseKind::ScrollUp,
+                col: 20,
+                row: 10,
+                modifiers: Modifiers::NONE,
+            }))
+        );
+
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 20,
+                row: 10,
+                modifiers: KeyModifiers::empty(),
+            })),
+            Some(TuiInput::Mouse(MouseEvent {
+                kind: MouseKind::ScrollDown,
+                col: 20,
+                row: 10,
+                modifiers: Modifiers::NONE,
+            }))
+        );
+
+        // Bare Moved events are dropped to avoid useless redraw churn
+        assert_eq!(
+            map_crossterm_event(Event::Mouse(CTMouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 21,
+                row: 10,
+                modifiers: KeyModifiers::empty(),
+            })),
+            None
         );
     }
 }

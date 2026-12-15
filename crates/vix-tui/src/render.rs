@@ -269,10 +269,530 @@ fn wrap_comment_visual_lines(
     out
 }
 
+fn map_term_color(c: vix_core::TermColor) -> ratatui::style::Color {
+    use ratatui::style::Color;
+    use vix_core::TermColor;
+    match c {
+        TermColor::Default => Color::Reset,
+        TermColor::Named(idx) => match idx {
+            0 => Color::Black,
+            1 => Color::Red,
+            2 => Color::Green,
+            3 => Color::Yellow,
+            4 => Color::Blue,
+            5 => Color::Magenta,
+            6 => Color::Cyan,
+            7 => Color::Gray,
+            8 => Color::DarkGray,
+            9 => Color::LightRed,
+            10 => Color::LightGreen,
+            11 => Color::LightYellow,
+            12 => Color::LightBlue,
+            13 => Color::LightMagenta,
+            14 => Color::LightCyan,
+            15 => Color::White,
+            other => Color::Indexed(other),
+        },
+        TermColor::Indexed(idx) => Color::Indexed(idx),
+        TermColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn render_terminal_snapshot(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    snap: &vix_core::TermSnapshot,
+    theme: &Theme,
+    mode: Mode,
+    is_active: bool,
+) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let buf = frame.buffer_mut();
+    let show_vi_cursor = is_active && mode != Mode::Terminal;
+
+    for row_idx in 0..inner.height as usize {
+        let Some(row_cells) = snap.cells.get(row_idx) else {
+            break;
+        };
+        let y = inner.y + row_idx as u16;
+        for col_idx in 0..inner.width as usize {
+            let Some(tcell) = row_cells.get(col_idx) else {
+                break;
+            };
+            if tcell.wide_spacer {
+                continue;
+            }
+            let mut combined_sym = None;
+            let sym_width = if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
+                let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
+                sym.push(tcell.ch);
+                for &extra in zw {
+                    sym.push(extra);
+                }
+                let w = unicode_width::UnicodeWidthStr::width(sym.as_str());
+                combined_sym = Some(sym);
+                w
+            } else {
+                unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1)
+            };
+            let clip_wide = sym_width > 1 && col_idx + sym_width > inner.width as usize;
+
+            let mut style = Style::default()
+                .fg(map_term_color(tcell.fg))
+                .bg(map_term_color(tcell.bg));
+            if tcell.bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            if tcell.italic {
+                style = style.add_modifier(Modifier::ITALIC);
+            }
+            if tcell.underline {
+                style = style.add_modifier(Modifier::UNDERLINED);
+            }
+            if tcell.dim {
+                style = style.add_modifier(Modifier::DIM);
+            }
+            if tcell.inverse {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            if tcell.selected {
+                style = style.bg(theme.selection_bg);
+            } else if tcell.search_match {
+                style = style
+                    .bg(theme.search_current_bg)
+                    .fg(theme.search_current_fg);
+            }
+            if show_vi_cursor && snap.vi_cursor == Some((row_idx, col_idx)) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+
+            let x = inner.x + col_idx as u16;
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                if clip_wide {
+                    cell.set_symbol(" ");
+                } else if let Some(sym) = combined_sym.as_deref() {
+                    cell.set_symbol(sym);
+                } else {
+                    let mut utf8 = [0u8; 4];
+                    cell.set_symbol(tcell.ch.encode_utf8(&mut utf8));
+                }
+                cell.set_style(style);
+            }
+        }
+    }
+
+    if is_active {
+        if mode == Mode::Terminal {
+            if snap.cursor_visible {
+                let (cur_row, cur_col) = snap.cursor;
+                if cur_row < inner.height as usize && cur_col < inner.width as usize {
+                    frame.set_cursor_position((inner.x + cur_col as u16, inner.y + cur_row as u16));
+                }
+            }
+        } else if matches!(
+            mode,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) && let Some((vi_row, vi_col)) = snap.vi_cursor
+            && vi_row < inner.height as usize
+            && vi_col < inner.width as usize
+        {
+            frame.set_cursor_position((inner.x + vi_col as u16, inner.y + vi_row as u16));
+        }
+    }
+}
+
+fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState, theme: &Theme) {
+    use vix_core::{AgentState, AttentionKind, BufferKind, SessionFilter};
+
+    let border_style = if state.mode == Mode::AgentsSidebar {
+        theme.border_style(Mode::AgentsSidebar)
+    } else {
+        Style::default().fg(theme.gutter_fg)
+    };
+    let filter_tag = match state.agents_panel.filter {
+        SessionFilter::All => "All",
+        SessionFilter::Agents => "Agents",
+        SessionFilter::Terminals => "Terms",
+    };
+    let max_title_w = exp_rect.width.saturating_sub(2) as usize;
+    let title = truncate_to_width(&format!(" Agents & Terms [{filter_tag}] "), max_title_w);
+    let bottom_hint = truncate_to_width(" n:term a:agent r:ren x:kill f:filter ", max_title_w);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style)
+        .title(title)
+        .title_bottom(Line::from(bottom_hint).style(Style::default().fg(theme.gutter_fg)));
+    let inner_rect = block.inner(exp_rect);
+    frame.render_widget(block, exp_rect);
+
+    if inner_rect.width == 0 || inner_rect.height == 0 {
+        return;
+    }
+
+    let max_w = inner_rect.width as usize;
+
+    if state.agents_panel.entries.is_empty() {
+        let empty_lines = vec![
+            Line::from(Span::styled(
+                truncate_to_width(" No active sessions", max_w),
+                Style::default().fg(theme.gutter_fg),
+            )),
+            Line::from(Span::styled(
+                truncate_to_width(" n: term · a: agent", max_w),
+                Style::default().fg(theme.gutter_fg),
+            )),
+        ];
+        frame.render_widget(Paragraph::new(empty_lines), inner_rect);
+        return;
+    }
+
+    let agent_count = state.agents_panel.agent_count();
+    let term_count = state.agents_panel.terminal_count();
+    let mut visual_rows: Vec<(Option<usize>, Line<'static>)> = Vec::new();
+    let mut emitted_agents_hdr = false;
+    let mut emitted_terms_hdr = false;
+
+    for (entry_idx, entry) in state.agents_panel.entries.iter().enumerate() {
+        if entry.kind == BufferKind::Agent && !emitted_agents_hdr {
+            emitted_agents_hdr = true;
+            let hdr = truncate_to_width(&format!(" ── Agents ({agent_count}) ──"), max_w);
+            visual_rows.push((
+                None,
+                Line::from(Span::styled(
+                    hdr,
+                    Style::default()
+                        .fg(theme.agents_accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ));
+        } else if entry.kind == BufferKind::Terminal && !emitted_terms_hdr {
+            emitted_terms_hdr = true;
+            let hdr = truncate_to_width(&format!(" ── Terminals ({term_count}) ──"), max_w);
+            visual_rows.push((
+                None,
+                Line::from(Span::styled(
+                    hdr,
+                    Style::default()
+                        .fg(theme.terminal_accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ));
+        }
+
+        let is_selected = entry_idx == state.agents_panel.selected;
+        let mut row_style = Style::default();
+        if is_selected {
+            row_style = row_style.bg(theme.selection_bg);
+            if state.mode == Mode::AgentsSidebar {
+                row_style = row_style.add_modifier(Modifier::BOLD);
+            }
+        }
+
+        let (icon, icon_color, mut badge, mut badge_color) = match entry.status {
+            AgentState::Blocked => {
+                let kind_badge = match entry.attention_kind {
+                    Some(AttentionKind::Permission) => "[perm]".to_string(),
+                    Some(AttentionKind::Question) => "[ask]".to_string(),
+                    Some(AttentionKind::Auth) => "[auth]".to_string(),
+                    Some(AttentionKind::Notification) | None => "[BLOCKED]".to_string(),
+                };
+                ("!", theme.error_fg, kind_badge, theme.command_accent)
+            }
+            AgentState::Error => ("✖", theme.error_fg, "[ERR]".to_string(), theme.error_fg),
+            AgentState::Working => {
+                let pct_badge = entry.progress.map(|p| format!("{p}%")).unwrap_or_default();
+                ("◐", theme.terminal_accent, pct_badge, theme.terminal_accent)
+            }
+            AgentState::Done => ("✓", theme.diff_add_fg, String::new(), theme.diff_add_fg),
+            AgentState::Idle => {
+                if entry.kind == BufferKind::Terminal && entry.needs_attention {
+                    (
+                        "!",
+                        theme.command_accent,
+                        "[ATTN]".to_string(),
+                        theme.command_accent,
+                    )
+                } else {
+                    ("○", theme.gutter_fg, String::new(), theme.gutter_fg)
+                }
+            }
+        };
+
+        if let Some(code) = entry.exited {
+            badge = format!("[exit {code}]");
+            badge_color = theme.gutter_fg;
+        }
+
+        let active_marker = if entry.is_active { "▸" } else { " " };
+        let prefix = format!("{active_marker}{icon} ");
+        let prefix_w = unicode_width::UnicodeWidthStr::width(prefix.as_str());
+        let badge_part = if badge.is_empty() {
+            String::new()
+        } else {
+            format!(" {badge}")
+        };
+        let badge_w = unicode_width::UnicodeWidthStr::width(badge_part.as_str());
+
+        let mut spans = vec![
+            Span::styled(active_marker.to_string(), row_style),
+            Span::styled(
+                icon.to_string(),
+                row_style.patch(Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+            ),
+            Span::styled(" ".to_string(), row_style),
+        ];
+
+        if max_w > prefix_w {
+            let avail = max_w - prefix_w;
+            if !badge_part.is_empty() && avail > badge_w + 1 {
+                let title_budget = avail - badge_w;
+                let display_title = truncate_to_width(&entry.title, title_budget);
+                let title_w = unicode_width::UnicodeWidthStr::width(display_title.as_str());
+                let pad = " ".repeat(title_budget.saturating_sub(title_w));
+                let title_style = if entry.exited.is_some() {
+                    row_style.patch(
+                        Style::default()
+                            .fg(theme.gutter_fg)
+                            .add_modifier(Modifier::DIM),
+                    )
+                } else {
+                    row_style
+                };
+                spans.push(Span::styled(format!("{display_title}{pad}"), title_style));
+                let mut b_style = row_style.patch(Style::default().fg(badge_color));
+                if entry.exited.is_some() {
+                    b_style = b_style.add_modifier(Modifier::DIM);
+                }
+                spans.push(Span::styled(badge_part, b_style));
+            } else {
+                let combined = format!("{}{}", entry.title, badge_part);
+                let display = truncate_to_width(&combined, avail);
+                let disp_w = unicode_width::UnicodeWidthStr::width(display.as_str());
+                let pad = " ".repeat(avail.saturating_sub(disp_w));
+                spans.push(Span::styled(format!("{display}{pad}"), row_style));
+            }
+        }
+
+        visual_rows.push((Some(entry_idx), Line::from(spans)));
+
+        if let Some(msg) = entry.status_msg.as_deref().filter(|m| !m.trim().is_empty()) {
+            let preview_budget = max_w.saturating_sub(3);
+            if preview_budget > 0 {
+                let preview = truncate_to_width(msg.trim(), preview_budget);
+                let preview_w = unicode_width::UnicodeWidthStr::width(preview.as_str());
+                let pad = " ".repeat(preview_budget.saturating_sub(preview_w));
+                visual_rows.push((
+                    Some(entry_idx),
+                    Line::from(Span::styled(
+                        format!("   {preview}{pad}"),
+                        row_style.patch(Style::default().fg(theme.gutter_fg)),
+                    )),
+                ));
+            }
+        }
+    }
+
+    let vis_h = inner_rect.height as usize;
+    let selected_idx = state.agents_panel.selected;
+    let selected_first_row = visual_rows
+        .iter()
+        .position(|(idx, _)| *idx == Some(selected_idx))
+        .unwrap_or(0);
+    let selected_last_row = visual_rows
+        .iter()
+        .rposition(|(idx, _)| *idx == Some(selected_idx))
+        .unwrap_or(selected_first_row);
+
+    let mut start_row = state
+        .agents_panel
+        .scroll
+        .min(visual_rows.len().saturating_sub(1));
+    if selected_last_row - selected_first_row + 1 > vis_h {
+        start_row = selected_first_row;
+    } else {
+        if selected_first_row < start_row {
+            start_row = selected_first_row;
+        }
+        if selected_last_row >= start_row + vis_h {
+            start_row = selected_last_row + 1 - vis_h;
+        }
+        if start_row > 0
+            && visual_rows[start_row - 1].0.is_none()
+            && selected_last_row < start_row - 1 + vis_h
+        {
+            start_row -= 1;
+        }
+    }
+
+    let lines: Vec<Line<'static>> = visual_rows
+        .into_iter()
+        .skip(start_row)
+        .take(vis_h)
+        .map(|(_, line)| line)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner_rect);
+}
+
+fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(ref prompt) = state.agents_panel.prompt else {
+        return;
+    };
+    if state.mode != Mode::AgentsSidebar || area.width < 10 || area.height < 5 {
+        return;
+    }
+
+    use vix_core::AgentsPanelPromptKind;
+    let popup_width = 52u16.min(area.width.saturating_sub(4));
+    let popup_height = 5u16;
+    let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+    let inner_rect = Rect::new(
+        popup_rect.x + 1,
+        popup_rect.y + 1,
+        popup_rect.width.saturating_sub(2),
+        popup_rect.height.saturating_sub(2),
+    );
+    let max_w = inner_rect.width as usize;
+
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+
+    match &prompt.kind {
+        AgentsPanelPromptKind::NewAgent => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_style(Mode::AgentsSidebar))
+                .title(truncate_to_width(" New Agent Session ", max_w));
+            frame.render_widget(block, popup_rect);
+
+            let input = prompt.prompt.input();
+            let cursor_col = prompt.prompt.cursor_display_width() as u16;
+            let display_input = truncate_to_width(input, max_w);
+            frame.render_widget(
+                Paragraph::new(display_input),
+                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(
+                    "cmd (claude, agy, ...) · Enter: run · Esc: cancel",
+                    max_w,
+                ))
+                .style(Style::default().fg(theme.gutter_fg)),
+                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+            );
+            frame.set_cursor_position(ratatui::layout::Position {
+                x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                y: inner_rect.y,
+            });
+        }
+        AgentsPanelPromptKind::Rename { .. } => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(theme.border_style(Mode::AgentsSidebar))
+                .title(truncate_to_width(" Rename Session ", max_w));
+            frame.render_widget(block, popup_rect);
+
+            let input = prompt.prompt.input();
+            let cursor_col = prompt.prompt.cursor_display_width() as u16;
+            let display_input = truncate_to_width(input, max_w);
+            frame.render_widget(
+                Paragraph::new(display_input),
+                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(truncate_to_width("Enter: rename · Esc: cancel", max_w))
+                    .style(Style::default().fg(theme.gutter_fg)),
+                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+            );
+            frame.set_cursor_position(ratatui::layout::Position {
+                x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
+                y: inner_rect.y,
+            });
+        }
+        AgentsPanelPromptKind::ConfirmKill { title, .. } => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.error_fg))
+                .title(truncate_to_width(" Confirm Kill Session ", max_w));
+            frame.render_widget(block, popup_rect);
+
+            let msg = truncate_to_width(&format!("Terminate '{title}'?"), max_w);
+            frame.render_widget(
+                Paragraph::new(msg),
+                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
+            );
+            frame.render_widget(
+                Paragraph::new(truncate_to_width("y: kill · n/Esc: cancel", max_w))
+                    .style(Style::default().fg(theme.gutter_fg)),
+                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+            );
+        }
+    }
+}
+
+fn render_attention_toast(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    workspace_y: u16,
+    status_y: u16,
+    toast: &vix_core::AttentionToast,
+    theme: &Theme,
+) {
+    if area.width < 20 || area.height < 5 {
+        return;
+    }
+    let toast_h = 3u16;
+    let toast_y = workspace_y.saturating_add(1);
+    if toast_y.saturating_add(toast_h) > status_y {
+        return;
+    }
+
+    let raw = format!(" ⚠ {}: {} · <leader>a ", toast.title, toast.message);
+    let max_w = area.width.saturating_sub(2).min(64);
+    let content_w = unicode_width::UnicodeWidthStr::width(raw.as_str()) as u16;
+    let toast_w = content_w.saturating_add(2).clamp(18.min(max_w), max_w);
+    if toast_w < 6 {
+        return;
+    }
+    let toast_x = area.x + area.width.saturating_sub(toast_w).saturating_sub(1);
+    let toast_rect = Rect::new(toast_x, toast_y, toast_w, toast_h);
+
+    frame.render_widget(ratatui::widgets::Clear, toast_rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.command_accent));
+    let inner = block.inner(toast_rect);
+    frame.render_widget(block, toast_rect);
+
+    if inner.width > 0 && inner.height > 0 {
+        let display = truncate_to_width(&raw, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                display,
+                Style::default()
+                    .fg(theme.command_accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            inner,
+        );
+    }
+}
+
 fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
     if tab_rect.width == 0 || tab_rect.height == 0 {
         return;
     }
+
+    use vix_core::{AgentState, BufferKind, TablineFilter};
 
     let active_style = Style::default()
         .bg(theme.normal_accent)
@@ -282,42 +802,114 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
     let sep_style = Style::default().fg(theme.gutter_fg);
 
     let mut segments: Vec<(String, Style)> = Vec::new();
-    for (idx, summary) in state.buffer_summaries().into_iter().enumerate() {
+    if state.tabline_filter != TablineFilter::All {
+        let pill_style = theme
+            .mode_pill_style(Mode::AgentsSidebar)
+            .add_modifier(Modifier::BOLD);
+        segments.push((format!(" [{}] ", state.tabline_filter.label()), pill_style));
+        segments.push(("│".to_string(), sep_style));
+    }
+
+    let visible_tabs = state.visible_tabline_summaries();
+    let tab_summaries = if visible_tabs.is_empty() && state.tabline_filter == TablineFilter::All {
+        state.buffer_summaries()
+    } else {
+        visible_tabs
+    };
+
+    if tab_summaries.is_empty() {
+        segments.push((" (none) ".to_string(), inactive_style));
+    }
+
+    for (idx, summary) in tab_summaries.into_iter().enumerate() {
         if idx > 0 {
             segments.push(("│".to_string(), sep_style));
         }
 
         let basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
             "[No Name]".to_string()
-        } else {
+        } else if summary.kind == BufferKind::File {
             std::path::Path::new(&summary.display_name)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&summary.display_name)
                 .to_string()
-        };
-
-        let icon_prefix = if state.icon_style != "ascii" {
-            let icon = crate::icons::entry_icon(false, false, &basename, &state.icon_style, theme);
-            let glyph = icon.glyph.trim();
-            if glyph.is_empty() {
-                String::new()
-            } else {
-                format!("{glyph} ")
-            }
         } else {
-            String::new()
+            summary.display_name.clone()
         };
 
-        let dirty = if summary.is_dirty { "[+]" } else { "" };
-        let label = format!(" {}: {icon_prefix}{basename}{dirty} ", idx + 1);
         let style = if summary.is_active {
             active_style
         } else {
             inactive_style
         };
-        segments.push((label, style));
+
+        match summary.kind {
+            BufferKind::Agent => {
+                let (dot, dot_fg) = match summary.agent_status {
+                    Some(AgentState::Blocked) => ("!", theme.error_fg),
+                    Some(AgentState::Error) => ("✖", theme.error_fg),
+                    Some(AgentState::Working) => ("◐", theme.terminal_accent),
+                    Some(AgentState::Done) => ("✓", theme.diff_add_fg),
+                    Some(AgentState::Idle) | None => {
+                        if summary.needs_attention {
+                            ("!", theme.command_accent)
+                        } else {
+                            ("○", theme.gutter_fg)
+                        }
+                    }
+                };
+                let badge_style = if summary.is_active {
+                    active_style
+                } else {
+                    Style::default().fg(dot_fg).add_modifier(Modifier::BOLD)
+                };
+                let exited = if summary.exited.is_some() { " [x]" } else { "" };
+                segments.push((format!(" {}: ", idx + 1), style));
+                segments.push((format!("{dot} "), badge_style));
+                segments.push((format!("{basename}{exited} "), style));
+            }
+            BufferKind::Terminal => {
+                let shell_icon = if state.icon_style == "ascii" {
+                    ">_"
+                } else {
+                    "\u{f489}"
+                };
+                let shell_style = if summary.is_active {
+                    active_style
+                } else if summary.needs_attention {
+                    Style::default()
+                        .fg(theme.command_accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.terminal_accent)
+                };
+                let attn = if summary.needs_attention { "!" } else { "" };
+                let exited = if summary.exited.is_some() { " [x]" } else { "" };
+                segments.push((format!(" {}: ", idx + 1), style));
+                segments.push((format!("{shell_icon}{attn} "), shell_style));
+                segments.push((format!("{basename}{exited} "), style));
+            }
+            BufferKind::File => {
+                let icon_prefix = if state.icon_style != "ascii" {
+                    let icon =
+                        crate::icons::entry_icon(false, false, &basename, &state.icon_style, theme);
+                    let glyph = icon.glyph.trim();
+                    if glyph.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{glyph} ")
+                    }
+                } else {
+                    String::new()
+                };
+
+                let dirty = if summary.is_dirty { "[+]" } else { "" };
+                let label = format!(" {}: {icon_prefix}{basename}{dirty} ", idx + 1);
+                segments.push((label, style));
+            }
+        }
     }
 
     let max_w = tab_rect.width as usize;
@@ -793,6 +1385,54 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 .border_type(BorderType::Rounded)
                 .border_style(border_style);
 
+            if let Some(session) = view.terminal {
+                let snap = session.snapshot();
+                let base_title = session.meta.display_title();
+                let raw_title = if view.is_active && state.mode == Mode::Terminal {
+                    if snap.display_offset > 0 {
+                        format!(" {base_title} [scrolled -{}] ", snap.display_offset)
+                    } else {
+                        format!(" {base_title} ")
+                    }
+                } else if view.is_active {
+                    if snap.in_alt_screen {
+                        format!(" {base_title} [COPY · ALT SCREEN · i:live] ")
+                    } else if let Some(code) = session.meta.exited {
+                        format!(" {base_title} [EXITED {code} · SCROLLBACK] ")
+                    } else if snap.display_offset > 0 {
+                        format!(
+                            " {base_title} [SCROLLBACK · -{}/{} · i:live] ",
+                            snap.display_offset, snap.history_size
+                        )
+                    } else {
+                        format!(" {base_title} [SCROLLBACK · i:live] ")
+                    }
+                } else if let Some(code) = session.meta.exited {
+                    format!(" {base_title} [EXITED {code}] ")
+                } else if multi_pane {
+                    format!(" {base_title} ")
+                } else {
+                    String::new()
+                };
+                if !raw_title.is_empty() {
+                    let title =
+                        truncate_to_width(&raw_title, pane_rect.width.saturating_sub(2) as usize);
+                    block = block.title(title);
+                }
+
+                let term_inner = block.inner(pane_rect);
+                frame.render_widget(block, pane_rect);
+                render_terminal_snapshot(
+                    frame,
+                    term_inner,
+                    &snap,
+                    theme,
+                    state.mode,
+                    view.is_active,
+                );
+                continue;
+            }
+
             if multi_pane {
                 let title = format!(
                     " {}{} ",
@@ -1242,6 +1882,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     }
                 }
                 frame.render_widget(Paragraph::new(lines), inner_rect);
+            } else if state.sidebar == vix_core::SidebarKind::Agents {
+                render_agents_sidebar(frame, exp_rect, state, theme);
             } else {
                 let border_style = if state.mode == Mode::Explorer {
                     theme.border_style(Mode::Explorer)
@@ -1349,6 +1991,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
             Mode::GitDiff => " GIT DIFF ",
+            Mode::AgentsSidebar => " AGENTS ",
+            Mode::Terminal => " TERMINAL ",
         };
         let file_name =
             if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
@@ -1376,12 +2020,21 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             "".to_string()
         };
 
-        let cursor = &state.cursor;
+        let (cur_line_num, cur_col_num) = if let Some(term) = state.terminal.as_ref() {
+            let (row, col) = if state.mode == Mode::Terminal {
+                term.cursor_pos()
+            } else {
+                term.vi_cursor_abs_pos()
+            };
+            (row + 1, col + 1)
+        } else {
+            (state.cursor.line + 1, state.cursor.col + 1)
+        };
 
         let right_status = if let Some(pending) = state.key_mapper.pending_keys() {
-            format!("{}  {}:{} ", pending, cursor.line + 1, cursor.col + 1)
+            format!("{}  {}:{} ", pending, cur_line_num, cur_col_num)
         } else {
-            format!("{}:{} ", cursor.line + 1, cursor.col + 1)
+            format!("{}:{} ", cur_line_num, cur_col_num)
         };
 
         let status_line = Line::from(vec![
@@ -1824,7 +2477,27 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
             }
-            Mode::Normal | Mode::Insert => {
+            Mode::AgentsSidebar => {
+                if let Some(msg) = &state.message {
+                    let style = match msg.kind {
+                        MessageKind::Error => Style::default().fg(theme.error_fg),
+                        MessageKind::Info => Style::default(),
+                    };
+                    frame.render_widget(
+                        Paragraph::new(msg.text.as_str()).style(style),
+                        areas.command,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new(
+                            "(Enter:open n:term a:agent r:rename x:kill f:filter q:close)",
+                        )
+                        .style(Style::default().fg(theme.gutter_fg)),
+                        areas.command,
+                    );
+                }
+            }
+            Mode::Normal | Mode::Insert | Mode::Terminal => {
                 if let Some(msg) = &state.message {
                     let style = match msg.kind {
                         MessageKind::Error => Style::default().fg(theme.error_fg),
@@ -1849,6 +2522,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         _ => {}
     }
 
+    render_agents_prompt(frame, area, state, theme);
+
+    if let Some(ref toast) = state.attention_toast {
+        render_attention_toast(frame, area, areas.workspace.y, areas.status.y, toast, theme);
+    }
+
     #[allow(clippy::collapsible_if)]
     if state.mode == Mode::Picker {
         if let Some(picker) = state.picker() {
@@ -1869,16 +2548,35 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     vix_core::picker::PickerKind::Languages => "Language / Syntax",
                 };
 
-                let mut block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(theme.border_style(Mode::Picker))
-                    .title(format!(
+                let modal_title = if picker.kind == vix_core::picker::PickerKind::Buffers {
+                    let filter_tag = match picker.filter() {
+                        vix_core::PickerBufferFilter::All => "All",
+                        vix_core::PickerBufferFilter::Files => "Files",
+                        vix_core::PickerBufferFilter::Agents => "Agents",
+                        vix_core::PickerBufferFilter::Terminals => "Terms",
+                    };
+                    truncate_to_width(
+                        &format!(
+                            " Buffers [{filter_tag} · Tab:filter] ({}/{}) ",
+                            picker.filtered().len(),
+                            picker.total_count()
+                        ),
+                        modal_rect.width.saturating_sub(2) as usize,
+                    )
+                } else {
+                    format!(
                         " {} ({}/{}) ",
                         title_str,
                         picker.filtered().len(),
                         picker.total_count()
-                    ));
+                    )
+                };
+
+                let mut block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.border_style(Mode::Picker))
+                    .title(modal_title);
 
                 if picker.kind == vix_core::picker::PickerKind::Themes {
                     block = block.title_bottom(
@@ -2850,7 +3548,7 @@ mod tests {
 
         for i in 0..24 {
             let l = get_line(&buffer, i);
-            if l.contains(" Buffers (1/1) ") {
+            if l.contains(" Buffers [All · Tab:filter] (1/1) ") {
                 found_title = true;
             }
             if l.contains("> main") {
@@ -2911,6 +3609,7 @@ mod tests {
             path: None,
             doc_id: None,
             badge: "".to_string(),
+            kind_tag: None,
         }];
         state.picker = Some(vix_core::picker::PickerState::new(PickerKind::Files, items));
         state.mode = Mode::Picker;
@@ -4178,6 +4877,417 @@ mod tests {
         assert_eq!(
             match_paren_cells, 2,
             "only the active pane's pair of brackets should have match_paren highlight"
+        );
+    }
+
+    #[test]
+    fn renders_live_terminal_snapshot_colors_modifiers_cursor_and_tiny_safety() {
+        use ratatui::style::Color;
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+        let mut session = TerminalSession::new_headless(38, 6, "/bin/sh", BufferKind::Terminal);
+        // Write 24-bit RGB bold "A", ANSI red inverse "B", 256-indexed "C", and wide char "界"
+        session
+            .feed_bytes(b"\x1b[1;38;2;12;34;56mA\x1b[0;7;31mB\x1b[0;38;5;208mC\x1b[0m\xe7\x95\x8c");
+        state.attach_terminal_session(session, None);
+        assert_eq!(state.mode, Mode::Terminal);
+
+        let theme = Theme::default();
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 40, 10);
+
+        // Border uses terminal_accent
+        assert_eq!(buf.cell((0, 0)).unwrap().fg, theme.terminal_accent);
+        // Status bar shows TERMINAL pill
+        let status = get_line(&buf, 8);
+        assert!(status.contains(" TERMINAL "), "status={status:?}");
+
+        // Inner area starts at (1, 1)
+        let cell_a = buf.cell((1, 1)).unwrap();
+        assert_eq!(cell_a.symbol(), "A");
+        assert_eq!(cell_a.fg, Color::Rgb(12, 34, 56));
+        assert!(cell_a.modifier.contains(Modifier::BOLD));
+
+        let cell_b = buf.cell((2, 1)).unwrap();
+        assert_eq!(cell_b.symbol(), "B");
+        assert_eq!(cell_b.fg, Color::Red);
+        assert!(cell_b.modifier.contains(Modifier::REVERSED));
+
+        let cell_c = buf.cell((3, 1)).unwrap();
+        assert_eq!(cell_c.symbol(), "C");
+        assert_eq!(cell_c.fg, Color::Indexed(208));
+
+        let cell_wide = buf.cell((4, 1)).unwrap();
+        assert_eq!(cell_wide.symbol(), "界");
+
+        // Hardware cursor placed right after '界' (A=0, B=1, C=2, 界=3..4 -> col 5, row 0 -> screen x=1+5=6, y=1)
+        assert_eq!(cursor, Some((6, 1)));
+
+        // Tiny terminal safety (must not panic)
+        let _ = render_to_buffer_and_cursor(&mut state, 4, 3);
+        let _ = render_to_buffer_and_cursor(&mut state, 1, 1);
+    }
+
+    #[test]
+    fn renders_terminal_scrollback_mode_preserves_colors_no_gutter_badges_and_highlights() {
+        use ratatui::style::Color;
+        use vix_core::{BufferKind, KeyCode, KeyEvent, Modifiers, TerminalSession};
+
+        let config = Config::default();
+        let theme = Theme::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+        let mut session = TerminalSession::new_headless(68, 8, "zsh", BufferKind::Terminal);
+        for i in 0..20 {
+            if i == 0 {
+                session.feed_bytes(b"\x1b[1;38;2;255;80;40mFIRST_RGB\x1b[0m findme\r\n");
+            } else {
+                session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+            }
+        }
+        state.attach_terminal_session(session, None);
+        assert_eq!(state.mode, Mode::Terminal);
+        crate::terminal::sync_viewport(&mut state, Rect::new(0, 0, 70, 12));
+
+        // Shift+PageUp in live Mode::Terminal shows [scrolled -N] badge
+        state.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
+        let (buf_live_scrolled, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let live_scrolled_border = get_line(&buf_live_scrolled, 0);
+        assert!(
+            live_scrolled_border.contains("[scrolled -"),
+            "expected [scrolled -N] badge in live Terminal mode, got: {live_scrolled_border:?}"
+        );
+
+        // Snap back to bottom and exit into Normal scrollback/copy mode
+        state.handle_key(KeyEvent::new(KeyCode::PageDown, Modifiers::SHIFT));
+        state.dispatch(Command::ExitTerminalMode);
+        assert_eq!(state.mode, Mode::Normal);
+
+        let (buf_bottom, cursor_bottom) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let top_border = get_line(&buf_bottom, 0);
+        assert!(
+            top_border.contains("[SCROLLBACK · i:live]"),
+            "expected scrollback badge in border, got: {top_border:?}"
+        );
+        assert!(
+            cursor_bottom.is_some(),
+            "expected Vi hardware cursor in Normal copy mode"
+        );
+        // Must NOT render the 6-col file gutter inside the terminal pane
+        let inner_rows: String = (1..9)
+            .map(|y| {
+                (1..69)
+                    .map(|x| buf_bottom.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !inner_rows.contains("│"),
+            "terminal copy mode must NOT have a line-number gutter: {inner_rows:?}"
+        );
+
+        // Jump to top (`gg`) -> scrolled badge + RGB color preserved on row 0 + search highlight + selection highlight
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for c in "findme".chars() {
+            state.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        state.handle_key(KeyEvent::plain(KeyCode::Enter));
+        let (buf_search, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let scrolled_border = get_line(&buf_search, 0);
+        assert!(
+            scrolled_border.contains("[SCROLLBACK · -"),
+            "expected scrolled offset badge, got: {scrolled_border:?}"
+        );
+        // RGB color preserved at col 0 ('F' at x=1, y=1)
+        let f_cell = buf_search.cell((1, 1)).unwrap();
+        assert_eq!(f_cell.symbol(), "F");
+        assert_eq!(f_cell.fg, Color::Rgb(255, 80, 40));
+        assert!(f_cell.modifier.contains(Modifier::BOLD));
+        // Search match highlight applied on "findme" (starting at col 10 -> x=11, y=1)
+        let match_cell = buf_search.cell((12, 1)).unwrap();
+        assert_eq!(match_cell.symbol(), "i");
+        assert_eq!(match_cell.bg, theme.search_current_bg);
+        assert_eq!(match_cell.fg, theme.search_current_fg);
+
+        // Visual selection highlights with theme.selection_bg
+        state.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        let (buf_sel, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        assert_eq!(buf_sel.cell((1, 1)).unwrap().bg, theme.selection_bg);
+        assert_eq!(buf_sel.cell((4, 1)).unwrap().bg, theme.selection_bg);
+        state.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Alt-screen copy mode shows [COPY · ALT SCREEN · i:live]
+        state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
+        let (buf_alt, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let alt_border = get_line(&buf_alt, 0);
+        assert!(
+            alt_border.contains("[COPY · ALT SCREEN · i:live]"),
+            "expected alt-screen copy badge, got: {alt_border:?}"
+        );
+        state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
+
+        // Exited process shows [EXITED <code> · SCROLLBACK]
+        state.terminal.as_mut().unwrap().meta.exited = Some(7);
+        let (buf_exit, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let exit_border = get_line(&buf_exit, 0);
+        assert!(
+            exit_border.contains("[EXITED 7 · SCROLLBACK]"),
+            "expected exited scrollback badge, got: {exit_border:?}"
+        );
+    }
+
+    #[test]
+    fn renders_agents_sidebar_blocked_first_progress_headers_and_popups() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        let file_doc = state.active_doc;
+
+        // Working agent with 42% progress
+        let mut s_work = TerminalSession::new_headless(80, 24, "agy", BufferKind::Agent);
+        s_work.feed_bytes(b"\x1b]7501;state=working:progress=42:msg=Running tests\x07");
+        s_work.meta.title = Some("agy-worker".to_string());
+        state.attach_terminal_session(s_work, None);
+
+        // Blocked agent (should sort above Working!)
+        let mut s_blocked = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_blocked.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Allow rm -rf?\x07");
+        s_blocked.meta.title = Some("claude-auth".to_string());
+        state.attach_terminal_session(s_blocked, None);
+
+        // Plain terminal
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("zsh".to_string());
+        state.attach_terminal_session(s_term, None);
+
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        state.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let rows: Vec<String> = (0..24).map(|y| get_line(&buf, y)).collect();
+        let full = rows.join("\n");
+
+        assert!(full.contains("Agents & Terms [All]"), "full={full}");
+        assert!(full.contains("── Agents (2) ──"), "full={full}");
+        assert!(full.contains("── Terminals (1) ──"), "full={full}");
+        assert!(full.contains("42%"), "expected progress %, full={full}");
+        assert!(full.contains("[perm]"), "full={full}");
+        assert!(full.contains("Allow rm -rf?"), "full={full}");
+
+        // Verify blocked agent appears on an earlier row than working agent
+        let blocked_row = rows
+            .iter()
+            .position(|r| r.contains("claude-auth"))
+            .expect("claude-auth row");
+        let work_row = rows
+            .iter()
+            .position(|r| r.contains("agy-worker"))
+            .expect("agy-worker row");
+        assert!(
+            blocked_row < work_row,
+            "blocked ({blocked_row}) should render above working ({work_row})"
+        );
+
+        // Test NewAgent popup rendering
+        state.agents_panel.start_new_agent();
+        state
+            .agents_panel
+            .prompt
+            .as_mut()
+            .unwrap()
+            .prompt
+            .set_input_end("claude");
+        let (buf_new, cursor_new) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_new: String = (0..24)
+            .map(|y| get_line(&buf_new, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_new.contains("New Agent Session"), "full={full_new}");
+        assert!(full_new.contains("claude"), "full={full_new}");
+        assert!(cursor_new.is_some());
+
+        // Test Rename popup rendering
+        state.agents_panel.start_rename();
+        let (buf_ren, cursor_ren) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_ren: String = (0..24)
+            .map(|y| get_line(&buf_ren, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(full_ren.contains("Rename Session"), "full={full_ren}");
+        assert!(cursor_ren.is_some());
+
+        // Test ConfirmKill popup rendering
+        state.agents_panel.start_confirm_kill();
+        let (buf_kill, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_kill: String = (0..24)
+            .map(|y| get_line(&buf_kill, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_kill.contains("Confirm Kill Session"),
+            "full={full_kill}"
+        );
+        assert!(full_kill.contains("y: kill"), "full={full_kill}");
+    }
+
+    #[test]
+    fn renders_tabline_status_badges_filter_pill_and_buffer_picker_filter_header() {
+        use vix_core::{BufferKind, TablineFilter, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(
+            VixBuffer::from_text("hello", Some(PathBuf::from("main.rs"))),
+            &config,
+        );
+        state.tabline = true;
+        state.icon_style = "ascii".to_string();
+        let file_doc = state.active_doc;
+
+        let mut s_blocked = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_blocked.feed_bytes(b"\x1b]7501;state=blocked:kind=permission\x07");
+        s_blocked.meta.title = Some("claude".to_string());
+        state.attach_terminal_session(s_blocked, None);
+
+        let mut s_work = TerminalSession::new_headless(80, 24, "agy", BufferKind::Agent);
+        s_work.feed_bytes(b"\x1b]7501;state=working\x07");
+        s_work.meta.title = Some("agy".to_string());
+        state.attach_terminal_session(s_work, None);
+
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("zsh".to_string());
+        state.attach_terminal_session(s_term, None);
+
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+
+        // All tabs visible with status badges
+        let (buf_all, _) = render_to_buffer_and_cursor(&mut state, 100, 12);
+        let tab_row = get_line(&buf_all, 0);
+        assert!(tab_row.contains("main.rs"), "tab_row={tab_row:?}");
+        assert!(tab_row.contains("! claude"), "tab_row={tab_row:?}");
+        assert!(tab_row.contains("◐ agy"), "tab_row={tab_row:?}");
+        assert!(tab_row.contains(">_ zsh"), "tab_row={tab_row:?}");
+
+        // Filtered tabline (:tabs agents)
+        state.dispatch(Command::SetTablineFilter(TablineFilter::Agents));
+        let (buf_agents, _) = render_to_buffer_and_cursor(&mut state, 100, 12);
+        let tab_agents = get_line(&buf_agents, 0);
+        assert!(tab_agents.contains("[agents]"), "tab_agents={tab_agents:?}");
+        assert!(tab_agents.contains("claude"), "tab_agents={tab_agents:?}");
+        assert!(!tab_agents.contains("main.rs"), "tab_agents={tab_agents:?}");
+        assert!(!tab_agents.contains("zsh"), "tab_agents={tab_agents:?}");
+
+        // Buffer picker filter header (All -> Files -> Agents -> Terms)
+        state.dispatch(Command::OpenPicker(vix_core::PickerKind::Buffers));
+        for expected in [
+            "Buffers [All · Tab:filter]",
+            "Buffers [Files · Tab:filter]",
+            "Buffers [Agents · Tab:filter]",
+            "Buffers [Terms · Tab:filter]",
+        ] {
+            let (pbuf, _) = render_to_buffer_and_cursor(&mut state, 90, 20);
+            let full: String = (0..20)
+                .map(|y| get_line(&pbuf, y))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                full.contains(expected),
+                "expected {expected:?} in picker render:\n{full}"
+            );
+            state.dispatch(Command::PickerCycleFilter);
+        }
+    }
+
+    #[test]
+    fn renders_floating_attention_toast_without_obscuring_command_bar() {
+        use vix_core::{AttentionKind, AttentionToast, DocId};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("hello", None), &config);
+        state.set_message(MessageKind::Info, "cmd-bar-visible");
+        state.attention_toast = Some(AttentionToast {
+            doc_id: DocId(2),
+            title: "claude".to_string(),
+            message: "Permission needed".to_string(),
+            kind: AttentionKind::Permission,
+        });
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 90, 16);
+        let full: String = (0..16)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full.contains("⚠ claude: Permission needed · <leader>a"),
+            "expected toast content, got:\n{full}"
+        );
+        // Command bar at last row (y = 15) must remain unobstructed
+        let cmd_row = get_line(&buf, 15);
+        assert!(cmd_row.contains("cmd-bar-visible"), "cmd_row={cmd_row:?}");
+
+        // Tiny terminal safety (toast skipped cleanly, no panic)
+        let _ = render_to_buffer_and_cursor(&mut state, 12, 4);
+    }
+
+    #[test]
+    fn renders_combining_characters_in_live_terminal_snapshot() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes("e\u{0301}x".as_bytes());
+        state.attach_terminal_session(session, None);
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 24, 8);
+        assert_eq!(buf.cell((1, 1)).unwrap().symbol(), "e\u{0301}");
+        assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "x");
+
+        // Complete symbol width (e.g. `#\u{FE0F}` = width 2) in last inner column must clip to " "
+        let mut s2 = TerminalSession::new_headless(4, 2, "/bin/sh", BufferKind::Terminal);
+        s2.feed_bytes("abc#\u{FE0F}".as_bytes());
+        state.attach_terminal_session(s2, None);
+        // Width 6 -> inner width 4 (cols 1..=4), right border at x=5
+        let (buf2, _) = render_to_buffer_and_cursor(&mut state, 6, 6);
+        assert_eq!(buf2.cell((1, 1)).unwrap().symbol(), "a");
+        assert_eq!(buf2.cell((4, 1)).unwrap().symbol(), " ");
+        assert_eq!(buf2.cell((5, 1)).unwrap().symbol(), "│");
+    }
+
+    #[test]
+    fn renders_selected_session_title_in_one_row_agents_sidebar() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        let file_doc = state.active_doc;
+
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Preview details\x07");
+        s_agent.meta.title = Some("claude-one".to_string());
+        state.attach_terminal_session(s_agent, None);
+
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        state.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        // Total height 5 => workspace height 3 => sidebar block inner height = 1 row!
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 80, 5);
+        let inner_row = get_line(&buf, 1);
+        assert!(
+            inner_row.contains("claude-one"),
+            "expected selected session title in 1-row sidebar, got: {inner_row:?}"
+        );
+        assert!(
+            !inner_row.contains("Preview details"),
+            "1-row sidebar should anchor on title row, not preview row: {inner_row:?}"
         );
     }
 }
