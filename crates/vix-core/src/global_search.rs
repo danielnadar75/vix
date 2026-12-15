@@ -131,6 +131,7 @@ pub enum SearchTarget {
         abs_phys_row: usize,
         phys_col: usize,
         history_at_capture: usize,
+        evicted_at_capture: usize,
     },
 }
 
@@ -298,6 +299,8 @@ impl GlobalSearchState {
             .name("vix-global-search".into())
             .spawn(move || search_worker_loop(req_rx, msg_tx, worker_gen))
             .ok();
+        let req_tx = worker.as_ref().map(|_| req_tx);
+        let msg_rx = worker.as_ref().map(|_| msg_rx);
 
         Self {
             prompt,
@@ -317,8 +320,8 @@ impl GlobalSearchState {
             generation,
             current_gen: 0,
             pending_debounce: None,
-            req_tx: Some(req_tx),
-            msg_rx: Some(msg_rx),
+            req_tx,
+            msg_rx,
             worker,
             terminal_cache: HashMap::new(),
             preview_key: None,
@@ -1173,6 +1176,7 @@ fn search_terminal_snapshot(
                 abs_phys_row,
                 phys_col,
                 history_at_capture: term.snapshot.history_size,
+                evicted_at_capture: term.snapshot.evicted_at_capture,
             },
             line: logical.logical_idx,
             match_byte_range,
@@ -1361,12 +1365,17 @@ fn build_disk_preview(
     {
         let stripped = strip_line_endings(match_raw);
         let s = String::from_utf8_lossy(stripped);
-        let (text, _, range) = window_line_snippet(
-            s.as_ref(),
-            hit.orig_match_byte_start(),
-            hit.orig_match_byte_end(),
-            MAX_SNIPPET_BYTES,
-        );
+        let (text, range) = if hit.orig_match_byte_end() > s.len() {
+            (hit.line_text.clone(), hit.match_byte_range)
+        } else {
+            let (text, _, range) = window_line_snippet(
+                s.as_ref(),
+                hit.orig_match_byte_start(),
+                hit.orig_match_byte_end(),
+                MAX_SNIPPET_BYTES,
+            );
+            (text, range)
+        };
         lines.push(PreviewLine {
             line_num: match_line_num_1based,
             text,
@@ -1839,6 +1848,42 @@ mod tests {
         let res = run_search_sync(base_request(dir.clone(), "match_token"));
         assert!(res.truncated);
         assert_eq!(res.hits.len(), MAX_HITS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_preview_handles_minified_line_beyond_read_window() {
+        let dir = make_temp_dir("minified_preview");
+        // Line 0 is short, line 1 has >8 KB before the match (beyond the 3 KB after-slice read).
+        let huge_prefix = "x".repeat(5_000);
+        let huge_suffix = "y".repeat(3_500);
+        let content =
+            format!("intro_line\n{huge_prefix}MINIFIED_NEEDLE{huge_suffix}\noutro_line\n");
+        fs::write(dir.join("bundle.min.js"), content).unwrap();
+
+        let mut state = GlobalSearchState::new(dir.clone(), PromptState::new());
+        state.prompt.open("MINIFIED_NEEDLE");
+        state.dispatch_now(Vec::new(), Vec::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.needs_poll() && Instant::now() < deadline {
+            state.poll_messages();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(state.hits.len(), 1);
+        assert!(state.hits[0].orig_match_byte_end() > PREVIEW_DISK_READ_BYTES / 2);
+
+        state.refresh_preview(|_| None);
+        let preview = state.preview.as_ref().expect("preview should be built");
+        let match_line = preview
+            .lines
+            .iter()
+            .find(|l| l.is_match)
+            .expect("match line should be present in preview");
+        let (rs, re) = match_line
+            .match_byte_range
+            .expect("match highlight range should be present");
+        assert_eq!(&match_line.text[rs..re], "MINIFIED_NEEDLE");
 
         let _ = fs::remove_dir_all(&dir);
     }

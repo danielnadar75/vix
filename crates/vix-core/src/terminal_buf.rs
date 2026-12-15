@@ -236,6 +236,7 @@ impl TermLogicalLine {
 pub struct TerminalSearchSnapshot {
     pub output_rev: u64,
     pub history_size: usize,
+    pub evicted_at_capture: usize,
     pub cols: usize,
     pub lines: Vec<TermLogicalLine>,
 }
@@ -679,6 +680,7 @@ pub struct TerminalSession {
     cols: u16,
     rows: u16,
     output_rev: u64,
+    evicted_rows: usize,
     scrollback_limit: usize,
     prompt_phys_rows: Vec<usize>,
     primary_logical_prompts: Vec<usize>,
@@ -826,6 +828,7 @@ impl TerminalSession {
             cols,
             rows,
             output_rev: 0,
+            evicted_rows: 0,
             scrollback_limit: Self::DEFAULT_SCROLLBACK,
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
@@ -878,6 +881,7 @@ impl TerminalSession {
             cols,
             rows,
             output_rev: 0,
+            evicted_rows: 0,
             scrollback_limit,
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
@@ -1695,6 +1699,11 @@ impl TerminalSession {
         self.output_rev
     }
 
+    /// Monotonically increasing count of scrollback rows evicted at `scrollback_limit`.
+    pub fn evicted_rows(&self) -> usize {
+        self.evicted_rows
+    }
+
     /// Jump Vi cursor and viewport to the next (`next == true`) or previous (`next == false`)
     /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
     pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
@@ -1889,20 +1898,22 @@ impl TerminalSession {
         }
 
         let mut prompts_changed = false;
-        if !in_alt_before && !in_alt_after && !self.prompt_phys_rows.is_empty() {
+        if !in_alt_before && !in_alt_after {
             let hist_after = self.term.grid().history_size();
             if hist_after < hist_before {
                 // Scrollback history was cleared/truncated (e.g. `CSI 3 J` / `RIS`).
                 let dropped = hist_before - hist_after;
-                self.prompt_phys_rows.retain_mut(|row| {
-                    if *row < dropped {
-                        false
-                    } else {
-                        *row -= dropped;
-                        true
-                    }
-                });
-                prompts_changed = true;
+                if !self.prompt_phys_rows.is_empty() {
+                    self.prompt_phys_rows.retain_mut(|row| {
+                        if *row < dropped {
+                            false
+                        } else {
+                            *row -= dropped;
+                            true
+                        }
+                    });
+                    prompts_changed = true;
+                }
             } else if self.scrollback_limit > 0 && hist_after == self.scrollback_limit {
                 let grew = hist_after.saturating_sub(hist_before);
                 let newlines = slice.iter().filter(|&&b| b == b'\n').count();
@@ -1914,15 +1925,18 @@ impl TerminalSession {
                     .saturating_add(clear_viewport_scroll);
                 let evicted = scrolled.saturating_sub(grew);
                 if evicted > 0 {
-                    self.prompt_phys_rows.retain_mut(|row| {
-                        if *row < evicted {
-                            false
-                        } else {
-                            *row -= evicted;
-                            true
-                        }
-                    });
-                    prompts_changed = true;
+                    self.evicted_rows = self.evicted_rows.saturating_add(evicted);
+                    if !self.prompt_phys_rows.is_empty() {
+                        self.prompt_phys_rows.retain_mut(|row| {
+                            if *row < evicted {
+                                false
+                            } else {
+                                *row -= evicted;
+                                true
+                            }
+                        });
+                        prompts_changed = true;
+                    }
                 }
             }
         }
@@ -2611,6 +2625,7 @@ impl TerminalSession {
         TerminalSearchSnapshot {
             output_rev: self.output_rev,
             history_size,
+            evicted_at_capture: self.evicted_rows,
             cols,
             lines,
         }
