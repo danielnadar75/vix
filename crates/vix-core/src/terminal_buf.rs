@@ -6,7 +6,7 @@
 
 use crate::key::{KeyCode, KeyEvent};
 use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
@@ -16,7 +16,8 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 
 /// Kind of buffer managed by the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -96,9 +97,10 @@ pub enum TermColor {
 }
 
 /// Single rendered cell snapshot from the terminal grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermCell {
     pub ch: char,
+    pub zerowidth: Option<Vec<char>>,
     pub fg: TermColor,
     pub bg: TermColor,
     pub bold: bool,
@@ -109,10 +111,27 @@ pub struct TermCell {
     pub wide_spacer: bool,
 }
 
+impl TermCell {
+    /// Full display symbol for this cell, including any combining / zero-width code points.
+    pub fn symbol(&self) -> String {
+        let mut s = String::with_capacity(
+            self.ch.len_utf8() + self.zerowidth.as_ref().map_or(0, |zw| zw.len() * 4),
+        );
+        s.push(self.ch);
+        if let Some(zw) = self.zerowidth.as_deref() {
+            for &extra in zw {
+                s.push(extra);
+            }
+        }
+        s
+    }
+}
+
 impl Default for TermCell {
     fn default() -> Self {
         Self {
             ch: ' ',
+            zerowidth: None,
             fg: TermColor::Default,
             bg: TermColor::Default,
             bold: false,
@@ -166,7 +185,7 @@ pub struct TerminalDimensions {
 impl TerminalDimensions {
     pub fn new(cols: usize, rows: usize) -> Self {
         Self {
-            cols: cols.max(1),
+            cols: cols.max(2),
             rows: rows.max(1),
         }
     }
@@ -191,16 +210,67 @@ enum PtyMsg {
     Eof,
 }
 
+#[derive(Clone)]
+struct PtyEventListener {
+    writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    captured_writes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl EventListener for PtyEventListener {
+    fn send_event(&self, event: TermEvent) {
+        if let TermEvent::PtyWrite(reply) = event {
+            let bytes = reply.into_bytes();
+            if let Some(captured) = self.captured_writes.as_ref()
+                && let Ok(mut guard) = captured.lock()
+            {
+                guard.push(bytes.clone());
+            }
+            if let Ok(guard) = self.writer_tx.lock()
+                && let Some(tx) = guard.as_ref()
+            {
+                let _ = tx.try_send(bytes);
+            }
+        }
+    }
+}
+
+struct ChildCleanupGuard {
+    child: Option<Box<dyn Child + Send + Sync>>,
+}
+
+impl ChildCleanupGuard {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn disarm(mut self) -> Box<dyn Child + Send + Sync> {
+        self.child.take().expect("child guard already disarmed")
+    }
+}
+
+impl Drop for ChildCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Live or headless terminal/agent session wrapping `alacritty_terminal::Term` and an optional PTY.
 pub struct TerminalSession {
-    term: Term<VoidListener>,
+    term: Term<PtyEventListener>,
     processor: Processor,
     osc: OscInterceptor,
     pub meta: TerminalMeta,
     cols: u16,
     rows: u16,
+    scrollback_limit: usize,
+    prompt_phys_rows: Vec<usize>,
     master: Option<Box<dyn MasterPty + Send>>,
-    writer: Option<Box<dyn Write + Send>>,
+    writer_tx: Option<SyncSender<Vec<u8>>>,
+    event_writer_tx: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    captured_pty_writes: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     rx: Option<Receiver<PtyMsg>>,
     eof_seen: bool,
@@ -221,6 +291,9 @@ impl std::fmt::Debug for TerminalSession {
 
 impl TerminalSession {
     const DEFAULT_SCROLLBACK: usize = 10_000;
+    const PTY_OUTPUT_QUEUE_CAPACITY: usize = 256;
+    const PTY_INPUT_QUEUE_CAPACITY: usize = 256;
+    const MAX_BYTES_PER_POLL: usize = 256 * 1024;
 
     /// Spawn a real PTY-backed terminal or agent session.
     pub fn spawn(
@@ -230,7 +303,7 @@ impl TerminalSession {
         rows: u16,
         kind: BufferKind,
     ) -> Result<Self, String> {
-        let cols = cols.max(1);
+        let cols = cols.max(2);
         let rows = rows.max(1);
 
         let pty_system = native_pty_system();
@@ -243,6 +316,17 @@ impl TerminalSession {
             })
             .map_err(|e| format!("failed to open PTY: {e}"))?;
 
+        // Acquire master reader and writer BEFORE spawning the child so any failure
+        // here returns early without leaving an orphan child process behind.
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("failed to take PTY writer: {e}"))?;
+
         let (mut cmd_builder, display_cmd) = build_pty_command(command);
         if let Some(dir) = cwd {
             cmd_builder.cwd(dir);
@@ -251,25 +335,32 @@ impl TerminalSession {
         cmd_builder.env("COLORTERM", "truecolor");
         cmd_builder.env("VIX_TERMINAL", "1");
 
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(Self::PTY_INPUT_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::sync_channel::<PtyMsg>(Self::PTY_OUTPUT_QUEUE_CAPACITY);
+
         let child = pair
             .slave
             .spawn_command(cmd_builder)
             .map_err(|e| format!("failed to spawn PTY command `{display_cmd}`: {e}"))?;
+        // Declared after master/channels so on any startup failure the child is
+        // killed and reaped BEFORE channels/master are dropped.
+        let child_guard = ChildCleanupGuard::new(child);
 
         // Drop the slave side immediately in the parent so the reader observes EOF
         // as soon as the child process exits.
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("failed to take PTY writer: {e}"))?;
+        std::thread::Builder::new()
+            .name("vix-pty-writer".into())
+            .spawn(move || {
+                while let Ok(bytes) = writer_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn PTY writer thread: {e}"))?;
 
-        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("vix-pty-reader".into())
             .spawn(move || {
@@ -295,12 +386,19 @@ impl TerminalSession {
             })
             .map_err(|e| format!("failed to spawn PTY reader thread: {e}"))?;
 
+        let child = child_guard.disarm();
+
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         let config = TermConfig {
             scrolling_history: Self::DEFAULT_SCROLLBACK,
             ..TermConfig::default()
         };
-        let term = Term::new(config, &dims, VoidListener);
+        let event_writer_tx = Arc::new(Mutex::new(Some(writer_tx.clone())));
+        let listener = PtyEventListener {
+            writer_tx: Arc::clone(&event_writer_tx),
+            captured_writes: None,
+        };
+        let term = Term::new(config, &dims, listener);
 
         Ok(Self {
             term,
@@ -309,8 +407,12 @@ impl TerminalSession {
             meta: TerminalMeta::new(display_cmd, kind, cwd.map(Path::to_path_buf)),
             cols,
             rows,
+            scrollback_limit: Self::DEFAULT_SCROLLBACK,
+            prompt_phys_rows: Vec::new(),
             master: Some(pair.master),
-            writer: Some(writer),
+            writer_tx: Some(writer_tx),
+            event_writer_tx,
+            captured_pty_writes: None,
             child: Some(child),
             rx: Some(rx),
             eof_seen: false,
@@ -320,14 +422,30 @@ impl TerminalSession {
 
     /// Create a headless terminal session with no spawned PTY (ideal for deterministic tests).
     pub fn new_headless(cols: u16, rows: u16, command: &str, kind: BufferKind) -> Self {
-        let cols = cols.max(1);
+        Self::new_headless_with_scrollback(cols, rows, Self::DEFAULT_SCROLLBACK, command, kind)
+    }
+
+    fn new_headless_with_scrollback(
+        cols: u16,
+        rows: u16,
+        scrollback_limit: usize,
+        command: &str,
+        kind: BufferKind,
+    ) -> Self {
+        let cols = cols.max(2);
         let rows = rows.max(1);
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         let config = TermConfig {
-            scrolling_history: Self::DEFAULT_SCROLLBACK,
+            scrolling_history: scrollback_limit,
             ..TermConfig::default()
         };
-        let term = Term::new(config, &dims, VoidListener);
+        let event_writer_tx = Arc::new(Mutex::new(None));
+        let captured_pty_writes = Arc::new(Mutex::new(Vec::new()));
+        let listener = PtyEventListener {
+            writer_tx: Arc::clone(&event_writer_tx),
+            captured_writes: Some(Arc::clone(&captured_pty_writes)),
+        };
+        let term = Term::new(config, &dims, listener);
 
         Self {
             term,
@@ -336,13 +454,46 @@ impl TerminalSession {
             meta: TerminalMeta::new(command, kind, None),
             cols,
             rows,
+            scrollback_limit,
+            prompt_phys_rows: Vec::new(),
             master: None,
-            writer: None,
+            writer_tx: None,
+            event_writer_tx,
+            captured_pty_writes: Some(captured_pty_writes),
             child: None,
             rx: None,
             eof_seen: false,
             pending_outcome: PollOutcome::default(),
         }
+    }
+
+    /// Returns `true` when DECCKM (Application Cursor Keys) mode is active.
+    pub fn app_cursor_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Returns `true` when bracketed paste mode (`CSI ? 2004 h`) is active.
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Drain any VT query replies captured in headless mode (e.g. `CSI 6n` DSR / DA responses).
+    pub fn drain_captured_pty_writes(&self) -> Vec<Vec<u8>> {
+        self.captured_pty_writes
+            .as_ref()
+            .and_then(|buf| buf.lock().ok())
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_writer(&mut self, capacity: usize) -> Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        self.writer_tx = Some(tx.clone());
+        if let Ok(mut guard) = self.event_writer_tx.lock() {
+            *guard = Some(tx);
+        }
+        rx
     }
 
     /// Current terminal width in columns.
@@ -400,7 +551,41 @@ impl TerminalSession {
 
     fn feed_slice(&mut self, slice: &[u8], outcome: &mut PollOutcome) {
         let events = self.osc.feed(slice);
+        let hist_before = self.term.grid().history_size();
+        let in_alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
+        let screen_lines = self.term.grid().screen_lines();
+
         self.processor.advance(&mut self.term, slice);
+
+        let mut prompts_changed = false;
+        if !in_alt_before
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && !self.prompt_phys_rows.is_empty()
+            && self.scrollback_limit > 0
+        {
+            let hist_after = self.term.grid().history_size();
+            if hist_after == self.scrollback_limit {
+                let grew = hist_after.saturating_sub(hist_before);
+                let newlines = slice.iter().filter(|&&b| b == b'\n').count();
+                let headroom = screen_lines
+                    .saturating_sub(1)
+                    .saturating_sub(cursor_line_before);
+                let scrolled = newlines.saturating_sub(headroom);
+                let evicted = scrolled.saturating_sub(grew);
+                if evicted > 0 {
+                    self.prompt_phys_rows.retain_mut(|row| {
+                        if *row < evicted {
+                            false
+                        } else {
+                            *row -= evicted;
+                            true
+                        }
+                    });
+                    prompts_changed = true;
+                }
+            }
+        }
 
         for event in events {
             match event {
@@ -432,11 +617,12 @@ impl TerminalSession {
                 OscEvent::PromptZone(zone) => match zone {
                     PromptZone::PromptStart => {
                         let grid = self.term.grid();
-                        let abs_line = grid
+                        let phys_row = grid
                             .history_size()
                             .saturating_add(grid.cursor.point.line.0.max(0) as usize);
-                        if self.meta.prompt_lines.last().copied() != Some(abs_line) {
-                            self.meta.prompt_lines.push(abs_line);
+                        if self.prompt_phys_rows.last().copied() != Some(phys_row) {
+                            self.prompt_phys_rows.push(phys_row);
+                            prompts_changed = true;
                         }
                     }
                     PromptZone::CommandEnd { exit_code } => {
@@ -495,18 +681,26 @@ impl TerminalSession {
                 }
             }
         }
+
+        if prompts_changed {
+            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        }
     }
 
-    /// Non-blockingly drain any pending PTY bytes and update child exit status.
+    /// Non-blockingly drain pending PTY bytes (up to `MAX_BYTES_PER_POLL`) and update exit status.
     pub fn poll(&mut self) -> PollOutcome {
         let mut outcome = std::mem::take(&mut self.pending_outcome);
         let mut pending_chunks = Vec::new();
+        let mut bytes_processed = 0usize;
         let mut saw_eof = false;
 
         if let Some(rx) = self.rx.as_ref() {
-            loop {
+            while bytes_processed < Self::MAX_BYTES_PER_POLL {
                 match rx.try_recv() {
-                    Ok(PtyMsg::Bytes(chunk)) => pending_chunks.push(chunk),
+                    Ok(PtyMsg::Bytes(chunk)) => {
+                        bytes_processed = bytes_processed.saturating_add(chunk.len());
+                        pending_chunks.push(chunk);
+                    }
                     Ok(PtyMsg::Eof) | Err(TryRecvError::Disconnected) => {
                         saw_eof = true;
                         break;
@@ -536,36 +730,70 @@ impl TerminalSession {
             outcome.exited = Some(code);
             outcome.dirty = true;
             self.child = None;
-            self.writer = None;
+            self.writer_tx = None;
+            if let Ok(mut guard) = self.event_writer_tx.lock() {
+                *guard = None;
+            }
             self.master = None;
         }
 
         outcome
     }
 
-    /// Write raw bytes to the PTY input stream.
+    /// Enqueue raw bytes to the PTY input stream without blocking the UI thread.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Some(writer) = self.writer.as_mut() else {
+        let Some(writer_tx) = self.writer_tx.as_ref() else {
             return Err("terminal session has no active PTY writer".to_string());
         };
-        writer
-            .write_all(bytes)
-            .map_err(|e| format!("failed to write to PTY: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("failed to flush PTY writer: {e}"))?;
-        Ok(())
+        match writer_tx.try_send(bytes.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => Err("Terminal input buffer full".to_string()),
+            Err(TrySendError::Disconnected(_)) => {
+                Err("terminal session PTY writer closed".to_string())
+            }
+        }
     }
 
     /// Resize both the terminal grid (with full scrollback reflow) and the PTY master.
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        if cols == 0 || rows == 0 || (cols == self.cols && rows == self.rows) {
+        if cols == 0 || rows == 0 {
             return;
         }
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        let logical_prompts_before = if !self.prompt_phys_rows.is_empty() {
+            Some(self.compute_logical_prompt_lines())
+        } else {
+            None
+        };
         self.cols = cols;
         self.rows = rows;
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         self.term.resize(dims);
+        if let Some(logical_prompts) = logical_prompts_before {
+            let grid = self.term.grid();
+            let g_cols = grid.columns();
+            let top = grid.topmost_line().0;
+            let bottom = grid.screen_lines() as i32 - 1;
+            let mut logical_to_first_phys = Vec::new();
+            let mut at_logical_start = true;
+            for (phys_idx, line_idx) in (top..=bottom).enumerate() {
+                if at_logical_start {
+                    logical_to_first_phys.push(phys_idx);
+                }
+                let row = &grid[Line(line_idx)];
+                let wraps = g_cols > 0 && row[Column(g_cols - 1)].flags.contains(Flags::WRAPLINE);
+                at_logical_start = !wraps;
+            }
+            self.prompt_phys_rows = logical_prompts
+                .into_iter()
+                .filter_map(|lp| logical_to_first_phys.get(lp).copied())
+                .collect();
+            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        }
         if let Some(master) = self.master.as_ref() {
             let _ = master.resize(PtySize {
                 rows,
@@ -601,8 +829,16 @@ impl TerminalSession {
                 let cell = &grid_row[Column(col_idx)];
                 let flags = cell.flags;
                 let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                let zerowidth = if cell.c == '\0' {
+                    None
+                } else {
+                    cell.zerowidth()
+                        .filter(|zw| !zw.is_empty())
+                        .map(<[char]>::to_vec)
+                };
                 row_cells.push(TermCell {
                     ch,
+                    zerowidth,
                     fg: map_ansi_color(cell.fg),
                     bg: map_ansi_color(cell.bg),
                     bold: flags.contains(Flags::BOLD),
@@ -631,12 +867,47 @@ impl TerminalSession {
         }
     }
 
+    fn compute_logical_prompt_lines(&self) -> Vec<usize> {
+        if self.prompt_phys_rows.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let phys_count = (bottom - top + 1).max(0) as usize;
+        let mut phys_to_logical = Vec::with_capacity(phys_count);
+        let mut logical_idx = 0usize;
+        for line_idx in top..=bottom {
+            phys_to_logical.push(logical_idx);
+            let row = &grid[Line(line_idx)];
+            let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                logical_idx += 1;
+            }
+        }
+        let mut prompt_lines: Vec<usize> = self
+            .prompt_phys_rows
+            .iter()
+            .filter_map(|&phys| phys_to_logical.get(phys).copied())
+            .collect();
+        prompt_lines.sort_unstable();
+        prompt_lines.dedup();
+        prompt_lines
+    }
+
     /// Export full scrollback + visible screen as logical lines for Vim Normal mode navigation.
     ///
     /// Lines whose rightmost cell carries `Flags::WRAPLINE` are joined back into a single
     /// logical line, trailing spaces per logical line are trimmed, and trailing empty lines
     /// strictly below the cursor are removed.
     pub fn scrollback_text(&self) -> String {
+        self.scrollback_text_with_prompts().0
+    }
+
+    /// Export full scrollback + visible screen along with exact logical line indices of
+    /// `OSC 133;A` prompt markers mapped across wrapped rows and scrollback eviction.
+    pub fn scrollback_text_with_prompts(&self) -> (String, Vec<usize>) {
         let grid = self.term.grid();
         let cols = grid.columns();
         let top = grid.topmost_line().0;
@@ -646,11 +917,15 @@ impl TerminalSession {
         let mut logical_lines: Vec<String> = Vec::new();
         let mut current_line = String::new();
         let mut cursor_logical_idx: usize = 0;
+        let phys_count = (bottom - top + 1).max(0) as usize;
+        let mut phys_to_logical: Vec<usize> = Vec::with_capacity(phys_count);
 
         for line_idx in top..=bottom {
             let line = Line(line_idx);
             let row = &grid[line];
             let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            let cur_logical = logical_lines.len();
+            phys_to_logical.push(cur_logical);
 
             for col_idx in 0..cols {
                 let cell = &row[Column(col_idx)];
@@ -669,7 +944,7 @@ impl TerminalSession {
             }
 
             if line == cursor_line {
-                cursor_logical_idx = logical_lines.len();
+                cursor_logical_idx = cur_logical;
             }
 
             if !wraps {
@@ -689,12 +964,23 @@ impl TerminalSession {
             logical_lines.pop();
         }
 
-        logical_lines.join("\n")
+        let final_line_count = logical_lines.len();
+        let mut prompt_lines: Vec<usize> = self
+            .prompt_phys_rows
+            .iter()
+            .filter_map(|&phys| phys_to_logical.get(phys).copied())
+            .filter(|&logical| logical < final_line_count)
+            .collect();
+        prompt_lines.sort_unstable();
+        prompt_lines.dedup();
+
+        (logical_lines.join("\n"), prompt_lines)
     }
 
     /// Gracefully terminate any running PTY child process and release PTY handles.
     pub fn kill(&mut self) {
-        self.writer = None;
+        // Kill and reap the child process FIRST before dropping the writer channel or
+        // master PTY so portable-pty's writer-drop EOT write cannot deadlock on a paused child.
         if let Some(mut child) = self.child.take() {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -709,6 +995,10 @@ impl TerminalSession {
                 }
             }
         }
+        self.writer_tx = None;
+        if let Ok(mut guard) = self.event_writer_tx.lock() {
+            *guard = None;
+        }
         self.master = None;
         self.rx = None;
         self.eof_seen = true;
@@ -721,8 +1011,15 @@ impl Drop for TerminalSession {
     }
 }
 
-/// Translate a logical editor `KeyEvent` into standard VT/xterm PTY input bytes.
+/// Translate a logical editor `KeyEvent` into standard VT/xterm PTY input bytes
+/// assuming normal cursor key mode (`DECCKM` off).
 pub fn encode_key_for_pty(event: KeyEvent) -> Option<Vec<u8>> {
+    encode_key_for_pty_with_mode(event, false)
+}
+
+/// Translate a logical editor `KeyEvent` into VT/xterm PTY input bytes, honoring
+/// `DECCKM` (`TermMode::APP_CURSOR`) for unmodified cursor/Home/End keys.
+pub fn encode_key_for_pty_with_mode(event: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let mods = event.modifiers;
     let mod_bits = u8::from(mods.shift) | (u8::from(mods.alt) << 1) | (u8::from(mods.ctrl) << 2);
     let xterm_mod = 1 + mod_bits;
@@ -753,12 +1050,12 @@ pub fn encode_key_for_pty(event: KeyEvent) -> Option<Vec<u8>> {
         }
         KeyCode::BackTab => Some(b"\x1b[Z".to_vec()),
         KeyCode::Esc => Some(vec![0x1b]),
-        KeyCode::Up => Some(encode_csi_final(b'A', mod_bits, xterm_mod)),
-        KeyCode::Down => Some(encode_csi_final(b'B', mod_bits, xterm_mod)),
-        KeyCode::Right => Some(encode_csi_final(b'C', mod_bits, xterm_mod)),
-        KeyCode::Left => Some(encode_csi_final(b'D', mod_bits, xterm_mod)),
-        KeyCode::Home => Some(encode_csi_final(b'H', mod_bits, xterm_mod)),
-        KeyCode::End => Some(encode_csi_final(b'F', mod_bits, xterm_mod)),
+        KeyCode::Up => Some(encode_cursor_key(b'A', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Down => Some(encode_cursor_key(b'B', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Right => Some(encode_cursor_key(b'C', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Left => Some(encode_cursor_key(b'D', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::Home => Some(encode_cursor_key(b'H', mod_bits, xterm_mod, app_cursor)),
+        KeyCode::End => Some(encode_cursor_key(b'F', mod_bits, xterm_mod, app_cursor)),
         KeyCode::Delete => Some(encode_csi_tilde(3, mod_bits, xterm_mod)),
         KeyCode::F(n) => encode_function_key(n, mod_bits, xterm_mod),
         KeyCode::Char(c) => {
@@ -794,9 +1091,30 @@ pub fn encode_key_for_pty(event: KeyEvent) -> Option<Vec<u8>> {
     }
 }
 
-fn encode_csi_final(final_byte: u8, mod_bits: u8, xterm_mod: u8) -> Vec<u8> {
+/// Encode pasted text for PTY delivery, wrapping in bracketed-paste markers (`CSI 200~` /
+/// `CSI 201~`) when enabled and stripping any embedded `\x1b[201~` breakout sequences.
+pub fn encode_paste_for_pty(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut sanitized = text.to_string();
+    while sanitized.contains("\x1b[201~") {
+        sanitized = sanitized.replace("\x1b[201~", "");
+    }
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+fn encode_cursor_key(final_byte: u8, mod_bits: u8, xterm_mod: u8, app_cursor: bool) -> Vec<u8> {
     if mod_bits == 0 {
-        vec![0x1b, b'[', final_byte]
+        if app_cursor {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            vec![0x1b, b'[', final_byte]
+        }
     } else {
         format!("\x1b[1;{xterm_mod}{}", final_byte as char).into_bytes()
     }
@@ -1258,5 +1576,287 @@ mod tests {
         );
         assert_eq!(session.meta.exited, Some(0));
         assert!(session.scrollback_text().contains("fast_exit_output"));
+    }
+
+    #[test]
+    fn poll_enforces_per_poll_byte_budget() {
+        let mut session = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let (tx, rx) = mpsc::sync_channel::<PtyMsg>(TerminalSession::PTY_OUTPUT_QUEUE_CAPACITY);
+        session.rx = Some(rx);
+
+        // Enqueue 70 chunks of 4 KiB (280 KiB > 256 KiB MAX_BYTES_PER_POLL) followed by a marker.
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..70 {
+            tx.send(PtyMsg::Bytes(chunk.clone())).unwrap();
+        }
+        tx.send(PtyMsg::Bytes(b"\r\nTAIL_MARKER\r\n".to_vec()))
+            .unwrap();
+        tx.send(PtyMsg::Eof).unwrap();
+
+        let first = session.poll();
+        assert!(first.dirty);
+        assert!(
+            !session.scrollback_text().contains("TAIL_MARKER"),
+            "first poll should stop at MAX_BYTES_PER_POLL before draining tail marker"
+        );
+        assert!(!session.eof_seen);
+
+        let second = session.poll();
+        assert!(second.dirty);
+        assert!(
+            session.scrollback_text().contains("TAIL_MARKER"),
+            "second poll should drain remaining queued bytes"
+        );
+        assert!(session.eof_seen);
+    }
+
+    #[test]
+    fn write_bytes_is_non_blocking_when_input_buffer_is_full() {
+        let mut session = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let (tx, _rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        session.writer_tx = Some(tx);
+
+        assert!(session.write_bytes(b"first").is_ok());
+        let err = session
+            .write_bytes(b"second")
+            .expect_err("expected bounded channel full error");
+        assert_eq!(err, "Terminal input buffer full");
+    }
+
+    #[test]
+    fn kill_and_cleanup_guard_reap_child_without_deadlock() {
+        let mut session = TerminalSession::spawn(
+            Some("/bin/sh -c \"sleep 30\""),
+            None,
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn sleeping child");
+        assert!(session.is_live());
+        let start = Instant::now();
+        session.kill();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "kill() should terminate & reap child promptly without writer-drop deadlock"
+        );
+        assert!(session.meta.exited.is_some());
+        assert!(!session.is_live());
+
+        // Verify ChildCleanupGuard kills and reaps a live child when dropped on startup error.
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        let child = pair.slave.spawn_command(cmd).expect("spawn");
+        drop(pair.slave);
+        let guard_start = Instant::now();
+        {
+            let _guard = ChildCleanupGuard::new(child);
+        }
+        assert!(
+            guard_start.elapsed() < Duration::from_secs(2),
+            "ChildCleanupGuard drop should kill and reap child promptly"
+        );
+    }
+
+    #[test]
+    fn forwards_csi_6n_and_da_pty_write_replies() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
+        *session.event_writer_tx.lock().unwrap() = Some(tx);
+
+        // Print "abc" (cursor moves to row 1, col 4 in 1-based VT coordinates) then send DSR CSI 6n
+        session.feed_bytes(b"abc\x1b[6n");
+        let captured = session.drain_captured_pty_writes();
+        assert_eq!(captured, vec![b"\x1b[1;4R".to_vec()]);
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[1;4R".to_vec());
+
+        // Primary Device Attributes query CSI c
+        session.feed_bytes(b"\x1b[c");
+        let da_captured = session.drain_captured_pty_writes();
+        assert_eq!(da_captured.len(), 1);
+        assert!(
+            da_captured[0].starts_with(b"\x1b[?"),
+            "expected DA1 reply starting with CSI ?, got {:?}",
+            String::from_utf8_lossy(&da_captured[0])
+        );
+        assert_eq!(rx.try_recv().unwrap(), da_captured[0]);
+    }
+
+    #[test]
+    fn minimum_two_columns_prevents_wide_char_panic() {
+        assert_eq!(
+            TerminalDimensions::new(0, 0),
+            TerminalDimensions { cols: 2, rows: 1 }
+        );
+        assert_eq!(
+            TerminalDimensions::new(1, 1),
+            TerminalDimensions { cols: 2, rows: 1 }
+        );
+
+        let mut session = TerminalSession::new_headless(1, 1, "/bin/sh", BufferKind::Terminal);
+        assert_eq!(session.cols(), 2);
+        assert_eq!(session.rows(), 1);
+        session.feed_bytes("你好".as_bytes());
+        let snap = session.snapshot();
+        assert_eq!(snap.cols, 2);
+        assert_eq!(snap.rows, 1);
+
+        // Resizing down to 1 column must clamp to 2 and stay panic-free on wide chars
+        session.resize(10, 4);
+        assert_eq!(session.cols(), 10);
+        session.resize(1, 2);
+        assert_eq!(session.cols(), 2);
+        assert_eq!(session.rows(), 2);
+        session.feed_bytes("界".as_bytes());
+    }
+
+    #[test]
+    fn app_cursor_mode_decckm_encoding() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        assert!(!session.app_cursor_mode());
+        session.feed_bytes(b"\x1b[?1h");
+        assert!(session.app_cursor_mode());
+
+        // Unmodified cursor / Home / End emit SS3 (ESC O ...) in DECCKM mode
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Up), true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Down), true),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Right), true),
+            Some(b"\x1bOC".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Left), true),
+            Some(b"\x1bOD".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Home), true),
+            Some(b"\x1bOH".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::End), true),
+            Some(b"\x1bOF".to_vec())
+        );
+
+        // Modified cursor keys always use CSI 1;<mod><final> even in DECCKM mode
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::new(KeyCode::Up, Modifiers::CTRL), true),
+            Some(b"\x1b[1;5A".to_vec())
+        );
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::new(KeyCode::Left, Modifiers::SHIFT), true),
+            Some(b"\x1b[1;2D".to_vec())
+        );
+
+        session.feed_bytes(b"\x1b[?1l");
+        assert!(!session.app_cursor_mode());
+        assert_eq!(
+            encode_key_for_pty_with_mode(KeyEvent::plain(KeyCode::Up), false),
+            Some(b"\x1b[A".to_vec())
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_mode_and_sanitization() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        assert!(!session.bracketed_paste_mode());
+        session.feed_bytes(b"\x1b[?2004h");
+        assert!(session.bracketed_paste_mode());
+
+        assert_eq!(encode_paste_for_pty("hello", false), b"hello".to_vec());
+        assert_eq!(
+            encode_paste_for_pty("hello", true),
+            b"\x1b[200~hello\x1b[201~".to_vec()
+        );
+        // Embedded end-of-paste marker must be stripped to prevent breakout injection
+        assert_eq!(
+            encode_paste_for_pty("safe\x1b[201~rm -rf /", true),
+            b"\x1b[200~saferm -rf /\x1b[201~".to_vec()
+        );
+        // Nested breakout attempt must also be completely neutralized
+        assert_eq!(
+            encode_paste_for_pty("a\x1b[20\x1b[201~1~b", true),
+            b"\x1b[200~ab\x1b[201~".to_vec()
+        );
+
+        session.feed_bytes(b"\x1b[?2004l");
+        assert!(!session.bracketed_paste_mode());
+    }
+
+    #[test]
+    fn snapshot_preserves_combining_zerowidth_characters() {
+        let mut session = TerminalSession::new_headless(20, 4, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes("e\u{0301}x".as_bytes());
+
+        let snap = session.snapshot();
+        assert_eq!(snap.cells[0][0].ch, 'e');
+        assert_eq!(snap.cells[0][0].zerowidth, Some(vec!['\u{0301}']));
+        assert_eq!(snap.cells[0][0].symbol(), "e\u{0301}");
+        assert_eq!(snap.cells[0][1].ch, 'x');
+        assert_eq!(snap.cells[0][1].zerowidth, None);
+        assert_eq!(snap.cells[0][1].symbol(), "x");
+    }
+
+    #[test]
+    fn osc133_prompt_markers_map_to_logical_lines_across_wrap_resize_and_eviction() {
+        // 10 cols wide: "0123456789abcdefghijklmno" (25 chars) wraps onto 3 physical rows!
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\n0123456789abcdefghijklmno\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ second",
+        );
+
+        let (text, prompts) = session.scrollback_text_with_prompts();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["$ first", "0123456789abcdefghijklmno", "$ second"]
+        );
+        assert_eq!(prompts, vec![0, 2]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+
+        // Resizing wider reflows the wrapped output line, yet logical prompt indices stay exact.
+        session.resize(20, 6);
+        let (text_after, prompts_after) = session.scrollback_text_with_prompts();
+        assert_eq!(text_after, "$ first\n0123456789abcdefghijklmno\n$ second");
+        assert_eq!(prompts_after, vec![0, 2]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+
+        // Eviction test: small scrollback limit = 2, rows = 3 -> total capacity = 5 rows.
+        let mut bounded = TerminalSession::new_headless_with_scrollback(
+            20,
+            3,
+            2,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        bounded.feed_bytes(b"\x1b]133;A\x07$ old_prompt\r\n");
+        bounded.feed_bytes(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n");
+        bounded.feed_bytes(b"\x1b]133;A\x07$ live_prompt");
+
+        let (evicted_text, evicted_prompts) = bounded.scrollback_text_with_prompts();
+        let evicted_lines: Vec<&str> = evicted_text.lines().collect();
+        let expected_idx = evicted_lines
+            .iter()
+            .position(|&l| l == "$ live_prompt")
+            .expect("live_prompt present in scrollback");
+        assert_eq!(
+            evicted_prompts,
+            vec![expected_idx],
+            "evicted old prompt should be dropped and surviving prompt should map to exact line; lines={evicted_lines:?}"
+        );
     }
 }

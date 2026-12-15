@@ -76,5 +76,5 @@ pub use osc::{
 pub mod terminal_buf;
 pub use terminal_buf::{
     BufferKind, PollOutcome, TermCell, TermColor, TermSnapshot, TerminalDimensions, TerminalMeta,
-    TerminalSession, encode_key_for_pty,
+    TerminalSession, encode_key_for_pty, encode_key_for_pty_with_mode, encode_paste_for_pty,
 };
