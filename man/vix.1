@@ -29,7 +29,7 @@ Update vix in-place to latest release or specified VERSION (e.g. 0.2.4) with pro
 \fB\-\-log\fR \fIPATH\fR
 Enable JSONL telemetry logging to PATH (or via VIX_LOG)
 .SH MODES
-Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker, Explorer.
+Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker, Explorer, GitSidebar, GitDiff, AgentsSidebar, Terminal.
 Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
 Run :theme (or :colo / :colorscheme) with no arguments for an interactive live-preview theme picker (Enter applies, Ctrl+s saves to ~/.vixrc, Esc reverts), or pass a theme name with Tab completion.
 .SH KEYBINDINGS
@@ -44,13 +44,17 @@ v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
 .SS Splits, Tabline & <leader>
-<leader>e (toggle file explorer), <leader>v, <leader>s, <leader>q, <leader>h / <leader>l (prev/next buffer, also gT/gt), <leader>1\-9 (jump to tabline buffer 1\-9)
+<leader>e (toggle file explorer), <leader>g (Git Paired Workbench), <leader>a (toggle Agents & Terminals sidebar), <leader>t (open terminal buffer), <leader>v, <leader>s, <leader>q, <leader>h / <leader>l (prev/next buffer, also gT/gt), <leader>1\-9 (jump to tabline buffer 1\-9)
 .SS Fuzzy Picker
-<leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes), :lang / :ft (Languages). Enter opens file/buffer or applies theme/language; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
+<leader>ff (Files), <leader>fb (Buffers; press Tab to cycle type filter All/Files/Agents/Terms), :theme / :colo (Themes), :lang / :ft (Languages). Enter opens file/buffer or applies theme/language; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
+.SS Terminal & Agent Buffers
+<leader>t, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>. Press Ctrl+Space or Ctrl+\\ Ctrl+n to switch from live Terminal mode into Normal scrollback mode (with full Vim navigation, Visual yank, / search, and ]c/[c OSC 133 prompt-zone jumps); press i or Enter to return to live Terminal mode. Supports OSC 0/2 (title), OSC 7 (CWD), OSC 9/99/777 (notifications & floating attention toast), OSC 9;4 (progress %), OSC 133 (prompt zones), and OSC 7501 (structured agent status).
+.SS Agents & Terminals Sidebar
+<leader>a or :Agents opens the unified left-dock sidebar with AI agents pinned at the top (sorted Blocked, Error, Working, Done, Idle) and plain terminals below. Keys: j/k (navigate), Enter (focus session), n (new terminal), a (new agent prompt), r (rename), x/d (kill with confirmation), f (cycle All/Agents/Terms filter), Ctrl+l (focus editor), q/Esc (close).
 .SS File Explorer
 <leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u. Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh), a (create file or directory), r (rename), d (delete), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd, :ls, :Ex, :Explorer, :Git, :G, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :Agents, :tabs all|files|agents|terms, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion for file paths, help topics, theme names, and language names)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:

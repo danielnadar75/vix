@@ -1,4 +1,5 @@
 pub const HELP_TOPICS: &[&str] = &[
+    "agents",
     "buffers",
     "colorscheme",
     "commands",
@@ -19,6 +20,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "substitute",
     "syntax",
     "telemetry",
+    "terminal",
     "theme",
     "visual",
     "vixrc",
@@ -63,6 +65,8 @@ Visual paste: p/P replaces the visual selection
 Tabline / Buffer Switching:
   <leader>h / <leader>l   Previous / next buffer (also gT / gt)
   <leader>1 .. <leader>9  Jump directly to buffer 1..9 in tabline order
+  :tabs all|files|agents|terms
+                          Filter visible tabline buffers by kind (files, agents, terminals)
 
 *splits* *windows*
 :sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w ..., <leader>v/s/q
@@ -96,6 +100,7 @@ Fuzzy Picker:
   <leader>ff (Files), <leader>fb (Buffers), :theme / :colo (Themes), :lang / :ft (Languages)
   Navigation: Up/Down/Ctrl+p/Ctrl+n, Esc (cancel)
   Files/Buffers: Enter (open), Ctrl+v (vertical split), Ctrl+s / Ctrl+x (horizontal split)
+  Buffers (<leader>fb): Tab cycles type filter (All -> Files -> Agents -> Terms)
   Themes: Enter (apply), Ctrl+s (save to ~/.vixrc), Esc (revert & close)
   Languages: Enter (apply language override for current buffer), Esc (cancel)
 
@@ -120,6 +125,8 @@ Options:
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer)
+  :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :Agents
+  :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
   :lang (:ft, :filetype) [name|none|auto]
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
@@ -215,6 +222,59 @@ Review CLI (`vix review`):
     clear [--resolved]
                   Clear all (or only resolved) comments.
     path          Print path to .git/vix-review.json store.
+
+==============================================================================
+*terminal* *agents*   Terminal & Agent Buffers, Agents Sidebar & OSC Integration
+
+Vix embeds first-class PTY-backed Terminal & AI Agent buffers powered by
+alacritty_terminal and portable-pty with full scrollback inspection in Vim
+Normal mode.
+
+Spawning Terminals & Agents:
+    <leader>t           Open a new terminal buffer in the active pane
+    :term [cmd]         Open a terminal buffer (:terminal alias; defaults to $SHELL)
+    :vterm [cmd]        Open a terminal buffer in a vertical split
+    :sterm [cmd]        Open a terminal buffer in a horizontal split
+    :agent [cmd]        Open a session explicitly tagged as an AI Agent
+                        (known CLIs like claude, agy, codex, aider, opencode are
+                        also auto-promoted to Agent buffers)
+    :rename <name>      Rename the active terminal or agent session
+
+Live Mode vs. Normal Scrollback Mode:
+    Ctrl+Space          Exit live Mode::Terminal into Mode::Normal scrollback
+    Ctrl+\ Ctrl+n       Standard Vim terminal-normal escape into scrollback
+    i / Enter           Return from Normal scrollback to live Mode::Terminal
+    ]c / [c             Jump to next / previous shell prompt zone (OSC 133;A)
+    In Normal scrollback mode, all Vim motions, Visual selection, yanking ("+y),
+    and / search highlights work on the full scrollback history.
+
+Agents & Terminals Sidebar:
+    <leader>a / :Agents Toggle the unified Agents & Terminals sidebar
+                        (Agents pinned at top, sorted Blocked -> Error -> Working
+                        -> Done -> Idle, followed by plain Terminals)
+    j / k               Select next / previous session
+    Enter               Focus selected session in the editor
+    n                   Spawn a new shell terminal
+    a                   Open New Agent prompt (launch agent command)
+    r                   Rename selected session
+    x / d               Kill selected session (with confirmation popup)
+    f                   Cycle sidebar filter (All -> Agents -> Terminals)
+    Ctrl+l              Return focus to active editor pane
+    q / Esc             Close Agents & Terminals sidebar
+
+Tabline & Buffer Picker Filtering:
+    :tabs all|files|agents|terms
+                        Filter the top tabline with live Agent/Terminal badges
+    <leader>fb + Tab    Cycle Buffer Picker filter (All -> Files -> Agents -> Terms)
+
+Supported OSC Sequences:
+    OSC 0 / 2           Session window / pane title updates
+    OSC 7               Working directory (CWD) tracking
+    OSC 9 / 99 / 777    Notifications & floating top-right attention toast
+    OSC 9;4             Progress bar percentage (shown in Agents sidebar)
+    OSC 133             Semantic prompt zones (]c / [c) and command exit codes
+    OSC 7501            Structured agent status (state=blocked|error|working|done|idle,
+                        kind=permission|question|auth|notification, progress, title, msg)
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -246,6 +306,8 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "ex" | "filetree" => "explorer",
         "diff" | "g" | "review" | "commits" => "git",
         "lang" | "ft" | "filetype" => "syntax",
+        "term" | "vterm" | "sterm" | "scrollback" | "osc" | "osc7501" => "terminal",
+        "agent" | "tabs" => "agents",
         _ => "",
     };
 
@@ -274,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 25);
+        assert_eq!(HELP_TOPICS.len(), 27);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -320,6 +382,14 @@ mod tests {
             "lang",
             "ft",
             "filetype",
+            "term",
+            "vterm",
+            "sterm",
+            "scrollback",
+            "osc",
+            "osc7501",
+            "agent",
+            "tabs",
         ];
         for alias in aliases {
             assert!(

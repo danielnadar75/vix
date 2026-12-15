@@ -10,7 +10,15 @@
 # wrap = true
 
 # Show top buffer tabline (default is false; toggle with :set tabline / :set notabline / :set tabline!)
+# Filter visible tabs at runtime with :tabs all|files|agents|terms
 # tabline = false
+
+# Tip: Terminal & Agent buffers are built-in:
+#   <leader>t / :term / :vterm / :sterm / :agent   Spawn PTY terminal or AI agent buffers
+#   <leader>a / :Agents                            Toggle unified Agents & Terminals sidebar
+#   Ctrl+Space or Ctrl+\ Ctrl+n                    Switch to Vim Normal scrollback (i/Enter returns live)
+#   ]c / [c                                        Jump between OSC 133 prompt zones in scrollback
+#   <leader>fb + Tab                               Filter buffers by All / Files / Agents / Terms
 
 # Set color theme (default is "default")
 # Available themes: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
