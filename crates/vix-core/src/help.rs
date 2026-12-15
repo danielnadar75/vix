@@ -58,7 +58,29 @@ Visual paste: p/P replaces the visual selection
 "", "a–"z, "A–"Z, "+ OSC 52 system clipboard
 
 *search* *substitute*
-/, ?, *, #, n/N, :noh, :s, :%s, :'<,'>s
+In-Buffer Search & Substitute:
+  /, ?, *, #, n/N, :noh, :s, :%s, :'<,'>s
+
+Unified Global Search (Project Files, Open Buffers, Live Agents & Terminals):
+  <leader>fg            Open interactive unified search modal with live preview
+  :Rg [query]           Open unified search modal (aliases: :rg, :Grep, :grep)
+  Navigation:
+    Up / Down / Ctrl+p / Ctrl+n       Select previous / next hit
+    PageUp / PageDown / Ctrl+u / Ctrl+d
+                                      Scroll hits by page
+    Alt+Up / Alt+Down                 Recall previous / next search history
+    Left / Right / Home / End / Ctrl+a / Ctrl+e
+                                      Move cursor in search prompt
+  Open & Split:
+    Enter                             Jump to selected match in active pane
+    Ctrl+v                            Open selected match in vertical split
+    Ctrl+x / Ctrl+s                   Open selected match in horizontal split
+    Esc / Ctrl+c                      Close modal
+  Filters & Toggles:
+    Tab / Shift+Tab                   Cycle source filter (All -> Files -> Buffers -> Agents -> Terms)
+    Ctrl+t / Alt+c                    Cycle case sensitivity (Smart -> Exact -> Ignore)
+    Ctrl+r / Alt+r                    Toggle Regex vs Literal matching
+    Alt+h                             Toggle hidden files (dotfiles)
 
 *buffers*
 :e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
@@ -124,7 +146,7 @@ Options:
 *commands*
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
-  :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer)
+  :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer), :Rg [query] (:rg, :Grep, :grep)
   :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :Agents
   :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
@@ -305,6 +327,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "s" | "%s" => "substitute",
         "leader" => "config",
         "ff" | "fb" | "fuzzy" => "picker",
+        "rg" | "grep" | "fg" | "global-search" => "search",
         "colo" => "colorscheme",
         "nowrap" => "wrap",
         "tabline" | "tl" | "notabline" | "notl" => "options",
@@ -375,6 +398,10 @@ mod tests {
             "ff",
             "fb",
             "fuzzy",
+            "rg",
+            "grep",
+            "fg",
+            "global-search",
             "colo",
             "nowrap",
             "reload",

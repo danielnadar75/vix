@@ -215,14 +215,34 @@ Format: `[count][register][operator][motion|text-object]`
 ### Search & Substitute
 | Command | Action |
 |---|---|
-| `/` / `?` | Search forward / backward |
+| `/` / `?` | Search forward / backward in current buffer |
 | `*` / `#` | Whole-word search under cursor |
 | `n` / `N` | Next / Previous match |
 | `:noh` | Clear search highlights |
 | `:s/old/new/[g]` | Substitute on current line |
 | `:%s/old/new/[g]` | Substitute across file |
 | `:'<,'>s/old/new/[g]` | Substitute in visual selection |
-*(Note: Search matching currently uses literal string matching, not Regex.)*
+
+*(Note: In-buffer `/` search currently uses literal string matching; use `<leader>fg` / `:Rg` with `Ctrl+r` for project-wide regex search.)*
+
+### Unified Global Search (`<leader>fg`, `:Rg` / `:Grep`)
+Live streaming search across **project files** (`.gitignore`-aware), **open buffers** (including unsaved edits), and **live AI Agents & Terminals** (full scrollback), with a responsive side-by-side preview pane (`inner width >= 72`).
+
+| Key / Command | Action |
+|---|---|
+| `<leader>fg` | Open Unified Global Search modal |
+| `:Rg [query]` / `:Grep [query]` | Open Unified Global Search with optional initial query (`:rg` / `:grep` aliases) |
+| `Enter` | Jump to selected match in active pane (switches buffer/file or enters Terminal Vi Copy Mode on exact hit) |
+| `Ctrl+v` | Open selected match in a vertical split |
+| `Ctrl+x` / `Ctrl+s` | Open selected match in a horizontal split |
+| `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate hits |
+| `PageUp` / `PageDown` / `Ctrl+u` / `Ctrl+d` | Page through hits |
+| `Alt+Up` / `Alt+Down` | Recall search query history |
+| `Tab` / `Shift+Tab` | Cycle source filter (`All` → `Files` → `Buffers` → `Agents` → `Terms`) |
+| `Ctrl+t` / `Alt+c` | Cycle case sensitivity (`Smart` → `Exact` → `Ignore`) |
+| `Ctrl+r` / `Alt+r` | Toggle Regex vs Literal matching |
+| `Alt+h` | Toggle searching hidden files (dotfiles) |
+| `Esc` / `Ctrl+c` | Close modal |
 
 ### Ex Commands & Prompt Editing
 | Command | Action |
@@ -241,6 +261,7 @@ Format: `[count][register][operator][motion|text-object]`
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
+| `:Rg [query]` / `:Grep [query]` | Open Unified Global Search across files, open buffers, agents & terminals (`:rg`, `:grep` aliases) |
 | `:syntax on|off|toggle` | Enable, disable, or toggle syntax highlighting |
 | `:set syntax|nosyntax` | Alias for `:syntax on|off` |
 | `:lang [name]` | Open interactive language picker (no args) or override current buffer language (`:ft`, `:filetype` aliases; supports `none`, `auto`, and `Tab` completion) |
@@ -343,6 +364,7 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 | `vix <dir>` | Launch vix with file explorer opened and focused on `<dir>` |
 | `<leader>e` | Toggle file explorer sidebar |
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
+| `:Rg [query]` / `:Grep [query]` | Open Unified Global Search across files, open buffers, agents & terminals (`:rg`, `:grep` aliases) |
 | `Ctrl+h` / `Ctrl+l` | Switch focus between editor panes and file explorer |
 | `j` / `k` (or arrows) | Move cursor down / up (supports `[count]j` / `[count]k`) |
 | `gg` / `G` | Jump to top / bottom entry |
@@ -363,6 +385,6 @@ Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear center
 ## Not Yet Supported / Upcoming Roadmap
 
 The following standard Vim features are **not** supported yet:
-- Regex search & substitute (currently literal strings)
+- In-buffer regex `/` search & `:s` substitute (project-wide regex is available via `<leader>fg` / `:Rg`)
 - Macros (`q` / `@`), folding
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**
