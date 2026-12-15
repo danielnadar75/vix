@@ -35,6 +35,10 @@ fn map_mouse_button(btn: crossterm::event::MouseButton) -> MouseButton {
 }
 
 pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
+    map_crossterm_event_with_kitty(event, true)
+}
+
+pub fn map_crossterm_event_with_kitty(event: Event, kitty_enabled: bool) -> Option<TuiInput> {
     match event {
         Event::Key(k) => {
             if !matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -48,9 +52,19 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                     KeyCode::Char(' ')
                 }
                 // Legacy non-CSI-u Unix terminals transmit Ctrl+\ as ASCII FS (0x1C).
-                // Only normalize '\x1c' so explicit Ctrl+4 on CSI-u terminals stays distinct.
+                // On Unix, crossterm 0.29 decodes raw 0x1C as Ctrl+4 when Kitty CSI-u is not
+                // active, so only normalize Ctrl+4 when `!kitty_enabled` to keep CSI-u Ctrl+4 distinct.
                 crossterm::event::KeyCode::Char('\x1c') => {
                     modifiers.ctrl = true;
+                    KeyCode::Char('\\')
+                }
+                crossterm::event::KeyCode::Char('4')
+                    if !kitty_enabled
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.super_key
+                        && !modifiers.shift =>
+                {
                     KeyCode::Char('\\')
                 }
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
@@ -169,14 +183,25 @@ mod tests {
                 Modifiers::CTRL
             )))
         );
-        // Explicit Ctrl+4 must NOT be aliased to Ctrl+\
+        // Explicit Ctrl+4 on CSI-u/Kitty terminals must NOT be aliased to Ctrl+\
         assert_eq!(
-            map_crossterm_event(Event::Key(CTKeyEvent::new(
-                CTKeyCode::Char('4'),
-                KeyModifiers::CONTROL
-            ))),
+            map_crossterm_event_with_kitty(
+                Event::Key(CTKeyEvent::new(CTKeyCode::Char('4'), KeyModifiers::CONTROL)),
+                true
+            ),
             Some(TuiInput::Key(KeyEvent::new(
                 KeyCode::Char('4'),
+                Modifiers::CTRL
+            )))
+        );
+        // On legacy non-CSI-u Unix terminals, crossterm 0.29 decodes raw 0x1c (Ctrl+\) as Ctrl+4.
+        assert_eq!(
+            map_crossterm_event_with_kitty(
+                Event::Key(CTKeyEvent::new(CTKeyCode::Char('4'), KeyModifiers::CONTROL)),
+                false
+            ),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('\\'),
                 Modifiers::CTRL
             )))
         );

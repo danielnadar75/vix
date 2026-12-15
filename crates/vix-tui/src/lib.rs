@@ -8,7 +8,7 @@ pub mod terminal;
 pub mod theme;
 
 pub use clipboard::{encode_base64, format_osc52, write_osc52};
-pub use input::{TuiInput, map_crossterm_event};
+pub use input::{TuiInput, map_crossterm_event, map_crossterm_event_with_kitty};
 pub use layout::{
     PaneInnerLayout, PaneLayout, WorkspaceAreas, compute_layout, compute_pane_layout,
     compute_workspace_areas, compute_workspace_areas_full, compute_workspace_areas_with_explorer,
@@ -238,7 +238,7 @@ pub fn run_with_log(
 
         if !state.has_live_terminals() {
             let event = crossterm::event::read()?;
-            if let Some(tui_input) = map_crossterm_event(event) {
+            if let Some(tui_input) = map_crossterm_event_with_kitty(event, guard.kitty_enabled()) {
                 let sz = guard.terminal_mut().size()?;
                 let outcome = handle_tui_input(
                     &mut state,
@@ -256,7 +256,9 @@ pub fn run_with_log(
         } else {
             if crossterm::event::poll(LIVE_TERMINAL_POLL_INTERVAL)? {
                 let event = crossterm::event::read()?;
-                if let Some(tui_input) = map_crossterm_event(event) {
+                if let Some(tui_input) =
+                    map_crossterm_event_with_kitty(event, guard.kitty_enabled())
+                {
                     let sz = guard.terminal_mut().size()?;
                     let outcome = handle_tui_input(
                         &mut state,
