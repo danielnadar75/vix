@@ -2,6 +2,7 @@
 name = "vix-tui"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 
 [features]
 default = ["syntax"]

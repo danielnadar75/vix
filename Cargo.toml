@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 edition = "2024"
 version = "0.2.5"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 ratatui = "0.30"
