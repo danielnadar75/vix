@@ -786,13 +786,15 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
 
         let basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
             "[No Name]".to_string()
-        } else {
+        } else if summary.kind == BufferKind::File {
             std::path::Path::new(&summary.display_name)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
                 .unwrap_or(&summary.display_name)
                 .to_string()
+        } else {
+            summary.display_name.clone()
         };
 
         let style = if summary.is_active {
@@ -1967,8 +1969,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         let (cur_line_num, cur_col_num) = if state.mode == Mode::Terminal
             && let Some(term) = state.terminal.as_ref()
         {
-            let snap = term.snapshot();
-            (snap.cursor.0 + 1, snap.cursor.1 + 1)
+            let (row, col) = term.cursor_pos();
+            (row + 1, col + 1)
         } else {
             (state.cursor.line + 1, state.cursor.col + 1)
         };

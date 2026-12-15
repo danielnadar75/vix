@@ -577,6 +577,17 @@ impl TerminalSession {
     }
 
     /// Capture an immutable snapshot of the currently visible screen cells and cursor state.
+    /// Lightweight O(1) cursor position getter (row, col) clamped to visible screen bounds.
+    pub fn cursor_pos(&self) -> (usize, usize) {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let cursor_pt = grid.cursor.point;
+        let cursor_row = (cursor_pt.line.0.max(0) as usize).min(rows.saturating_sub(1));
+        let cursor_col = cursor_pt.column.0.min(cols.saturating_sub(1));
+        (cursor_row, cursor_col)
+    }
+
     pub fn snapshot(&self) -> TermSnapshot {
         let grid = self.term.grid();
         let rows = grid.screen_lines();
