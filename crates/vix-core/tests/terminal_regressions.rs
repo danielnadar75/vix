@@ -519,9 +519,18 @@ fn cat4_adversarial_malformed_unterminated_and_oversized_osc_fuzzing() {
     for step in [1usize, 2, 3, 5] {
         let mut split_session =
             TerminalSession::new_headless(40, 8, "/bin/sh", BufferKind::Terminal);
+        let mut toasts = Vec::new();
         for chunk in stream.chunks(step) {
-            split_session.feed_bytes(chunk);
+            let outcome = split_session.feed_bytes(chunk);
+            if let Some(toast) = outcome.attention_toast {
+                toasts.push(toast);
+            }
         }
+        assert_eq!(
+            toasts,
+            vec!["你好: 世界👨‍👩‍👧‍👦".to_string()],
+            "split step={step} should emit exactly one complete OSC 99 toast"
+        );
         assert_eq!(split_session.meta.title.as_deref(), Some("日本語タイトル"));
         assert_eq!(
             split_session.meta.cwd.as_deref(),
