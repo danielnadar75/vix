@@ -231,10 +231,32 @@ impl AppState {
     }
 
     fn collect_global_search_inputs(&mut self) -> (Vec<OpenBufferInput>, Vec<TerminalInput>) {
-        let Some(root) = self.global_search.as_ref().map(|gs| gs.root.clone()) else {
+        let Some((root, filter)) = self
+            .global_search
+            .as_ref()
+            .map(|gs| (gs.root.clone(), gs.filter))
+        else {
             return (Vec::new(), Vec::new());
         };
         let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+
+        let want_open_buffers = matches!(
+            filter,
+            crate::global_search::GlobalSearchFilter::All
+                | crate::global_search::GlobalSearchFilter::Files
+                | crate::global_search::GlobalSearchFilter::Buffers
+        );
+        let want_terminal_kind = |kind: crate::terminal_buf::BufferKind| match filter {
+            crate::global_search::GlobalSearchFilter::All => true,
+            crate::global_search::GlobalSearchFilter::Agents => {
+                kind == crate::terminal_buf::BufferKind::Agent
+            }
+            crate::global_search::GlobalSearchFilter::Terminals => {
+                kind == crate::terminal_buf::BufferKind::Terminal
+            }
+            crate::global_search::GlobalSearchFilter::Files
+            | crate::global_search::GlobalSearchFilter::Buffers => false,
+        };
 
         let mut open_buffers = Vec::new();
         let mut live_term_ids = std::collections::HashSet::new();
@@ -256,7 +278,7 @@ impl AppState {
 
         if self.terminal.is_some() {
             live_term_ids.insert(self.active_doc);
-        } else {
+        } else if want_open_buffers {
             let (canon_path, display_name) = make_display_name(&self.buffer);
             open_buffers.push(OpenBufferInput {
                 doc_id: self.active_doc,
@@ -271,7 +293,7 @@ impl AppState {
         for (&doc_id, doc) in &self.other_docs {
             if doc.terminal.is_some() {
                 live_term_ids.insert(doc_id);
-            } else {
+            } else if want_open_buffers {
                 let (canon_path, display_name) = make_display_name(&doc.buffer);
                 open_buffers.push(OpenBufferInput {
                     doc_id,
@@ -287,7 +309,9 @@ impl AppState {
         let mut terminals = Vec::new();
         if let Some(gs) = self.global_search.as_mut() {
             gs.prune_terminal_cache(&live_term_ids);
-            if let Some(session) = self.terminal.as_ref() {
+            if let Some(session) = self.terminal.as_ref()
+                && want_terminal_kind(session.meta.kind)
+            {
                 let snap = gs.cached_terminal_snapshot(self.active_doc, session);
                 terminals.push(TerminalInput {
                     doc_id: self.active_doc,
@@ -297,7 +321,9 @@ impl AppState {
                 });
             }
             for (&doc_id, doc) in &self.other_docs {
-                if let Some(session) = doc.terminal.as_ref() {
+                if let Some(session) = doc.terminal.as_ref()
+                    && want_terminal_kind(session.meta.kind)
+                {
                     let snap = gs.cached_terminal_snapshot(doc_id, session);
                     terminals.push(TerminalInput {
                         doc_id,
@@ -5634,17 +5660,43 @@ impl AppState {
                         doc_id,
                         abs_phys_row,
                         phys_col,
-                        history_at_capture,
                         evicted_at_capture,
+                        in_alt_screen,
                         ..
                     } => {
-                        if doc_id != self.active_doc && !self.other_docs.contains_key(&doc_id) {
+                        let target_session = if doc_id == self.active_doc {
+                            self.terminal.as_ref()
+                        } else {
+                            self.other_docs
+                                .get(&doc_id)
+                                .and_then(|d| d.terminal.as_ref())
+                        };
+                        let Some(session_check) = target_session else {
                             self.set_message(
                                 MessageKind::Error,
                                 format!("E86: Buffer {} does not exist", doc_id.0),
                             );
                             return DispatchOutcome::Continue;
+                        };
+                        if session_check.is_alt_screen() != in_alt_screen {
+                            self.set_message(
+                                MessageKind::Info,
+                                "Terminal switched screens since search; re-run <leader>fg",
+                            );
+                            return DispatchOutcome::Continue;
                         }
+                        let evicted_delta = session_check
+                            .evicted_rows()
+                            .saturating_sub(evicted_at_capture);
+                        if abs_phys_row < evicted_delta {
+                            self.set_message(
+                                MessageKind::Info,
+                                "Matched terminal line was evicted from scrollback",
+                            );
+                            return DispatchOutcome::Continue;
+                        }
+                        let adjusted_row = abs_phys_row - evicted_delta;
+
                         if let Some(axis) = split {
                             self.split_to_existing_doc(axis, doc_id);
                         } else if doc_id != self.active_doc {
@@ -5654,13 +5706,6 @@ impl AppState {
                         self.mode = Mode::Normal;
                         self.key_mapper.clear_pending();
                         if let Some(session) = self.terminal.as_mut() {
-                            let current_history = session.history_size();
-                            let evicted_delta =
-                                session.evicted_rows().saturating_sub(evicted_at_capture);
-                            let history_shrink = history_at_capture.saturating_sub(current_history);
-                            let adjusted_row = abs_phys_row
-                                .saturating_sub(evicted_delta)
-                                .saturating_sub(history_shrink);
                             let hl = if term_highlight.is_empty() {
                                 None
                             } else {
@@ -16582,6 +16627,164 @@ mod theme_picker_and_write_tests {
         let (vis_row, _) = snap.vi_cursor.expect("vi cursor visible on jumped row");
         let row_text: String = snap.cells[vis_row].iter().take(10).map(|c| c.ch).collect();
         assert_eq!(row_text, "TARGET_ROW");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_typing_clears_stale_hits_during_debounce() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_app_gs_debounce_stale_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.rs"), "needle_one\n").unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.open_global_search_in(dir.clone(), Some("needle_one".to_string()));
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+        assert!(app.global_search().unwrap().selected_hit().is_some());
+
+        // Typing another character enters debounce -> stale hits must be cleared & non-selectable!
+        app.dispatch(Command::GlobalSearchPushChar('z'));
+        assert!(app.global_search().unwrap().hits.is_empty());
+        assert!(app.global_search().unwrap().selected_hit().is_none());
+
+        // Pressing Enter during debounce must NOT jump to the stale `alpha.rs` hit!
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.mode, Mode::GlobalSearch);
+        assert!(app.buffer.path().is_none());
+
+        app.dispatch(Command::CloseGlobalSearch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_search_grow_lines_preserves_row_and_detects_alt_screen_and_evicted_rows() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_app_gs_term_edge_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        let file_doc = app.active_doc;
+
+        // 1. Growing terminal height pulls history lines onto visible screen WITHOUT changing abs_phys_row.
+        let mut session = TerminalSession::new_headless_with_scrollback(
+            20,
+            4,
+            5,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        // 6 lines -> history_size = 2 (L0, L1), screen = (L2_MATCH, L3, L4, L5). L2_MATCH is abs_phys_row 2.
+        session.feed_bytes(b"L0\r\nL1\r\nL2_MATCH\r\nL3\r\nL4\r\nL5");
+        assert_eq!(session.history_size(), 2);
+        let term_doc = app.attach_terminal_session(session, None);
+
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.open_global_search_in(dir.clone(), Some("L2_MATCH".to_string()));
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+
+        // Grow height from 4 -> 6 rows: history_size drops 2 -> 0, but L2_MATCH stays at abs_phys_row 2!
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .resize(20, 6);
+        assert_eq!(
+            app.other_docs
+                .get(&term_doc)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .history_size(),
+            0
+        );
+
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.active_doc, term_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        let jumped = app.terminal.as_ref().unwrap();
+        assert_eq!(jumped.vi_cursor_abs_pos(), (2, 0));
+        let snap = jumped.snapshot();
+        let (vis_row, _) = snap.vi_cursor.expect("vi cursor visible");
+        let row_text: String = snap.cells[vis_row].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row_text, "L2_MATCH");
+
+        // 2. Switching to alt-screen after capture refuses the stale jump cleanly with status message.
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.open_global_search_in(dir.clone(), Some("L2_MATCH".to_string()));
+        drain_global_search(&mut app);
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[?1049h");
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.active_doc, file_doc);
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("switched screens")),
+            "expected screen-switch status message, got {:?}",
+            app.message
+        );
+
+        // Leave alt-screen and test eviction refusal (CSI 3 J clears scrollback history).
+        let term = app
+            .other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap();
+        term.feed_bytes(b"\x1b[?1049l");
+        term.resize(20, 4);
+        term.feed_bytes(b"\r\nEVICT_ME\r\nX1\r\nX2\r\nX3\r\nX4\r\nX5");
+
+        app.open_global_search_in(dir.clone(), Some("EVICT_ME".to_string()));
+        drain_global_search(&mut app);
+        assert_eq!(app.global_search().unwrap().hits.len(), 1);
+
+        // Emit CSI 3 J (clear saved scrollback history) so EVICT_ME is evicted!
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[3J");
+
+        app.dispatch(Command::GlobalSearchSelect { split: None });
+        assert_eq!(app.active_doc, file_doc);
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("evicted from scrollback")),
+            "expected eviction status message, got {:?}",
+            app.message
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

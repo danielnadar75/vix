@@ -237,6 +237,7 @@ pub struct TerminalSearchSnapshot {
     pub output_rev: u64,
     pub history_size: usize,
     pub evicted_at_capture: usize,
+    pub in_alt_screen: bool,
     pub cols: usize,
     pub lines: Vec<TermLogicalLine>,
 }
@@ -1920,20 +1921,9 @@ impl TerminalSession {
         let mut prompts_changed = false;
         if !in_alt_before && !in_alt_after {
             let hist_after = self.term.grid().history_size();
-            if hist_after < hist_before {
-                // Scrollback history was cleared/truncated (e.g. `CSI 3 J` / `RIS`).
-                let dropped = hist_before - hist_after;
-                if !self.prompt_phys_rows.is_empty() {
-                    self.prompt_phys_rows.retain_mut(|row| {
-                        if *row < dropped {
-                            false
-                        } else {
-                            *row -= dropped;
-                            true
-                        }
-                    });
-                    prompts_changed = true;
-                }
+            let evicted = if hist_after < hist_before {
+                // Explicit scrollback clear (e.g. `CSI 3 J` / `RIS`) dropped top history rows.
+                hist_before - hist_after
             } else if self.scrollback_limit > 0 && hist_after == self.scrollback_limit {
                 let grew = hist_after.saturating_sub(hist_before);
                 let grid = self.term.grid();
@@ -1942,7 +1932,7 @@ impl TerminalSession {
                 let headroom = screen_lines
                     .saturating_sub(1)
                     .saturating_sub(cursor_line_before);
-                let evicted = if let Some(anchor) = pre_anchor.as_deref() {
+                if let Some(anchor) = pre_anchor.as_deref() {
                     // Find the exact number of rows scrolled into history by locating the
                     // immutable pre-advance history anchor inside `Line(-1)..=Line(-limit)`.
                     // This accurately captures `\n`, automatic line-wraps without `\n`,
@@ -1984,20 +1974,23 @@ impl TerminalSession {
                         .saturating_sub(headroom)
                         .saturating_add(clear_viewport_scroll)
                         .saturating_sub(grew)
-                };
-                if evicted > 0 {
-                    self.evicted_rows = self.evicted_rows.saturating_add(evicted);
-                    if !self.prompt_phys_rows.is_empty() {
-                        self.prompt_phys_rows.retain_mut(|row| {
-                            if *row < evicted {
-                                false
-                            } else {
-                                *row -= evicted;
-                                true
-                            }
-                        });
-                        prompts_changed = true;
-                    }
+                }
+            } else {
+                0
+            };
+
+            if evicted > 0 {
+                self.evicted_rows = self.evicted_rows.saturating_add(evicted);
+                if !self.prompt_phys_rows.is_empty() {
+                    self.prompt_phys_rows.retain_mut(|row| {
+                        if *row < evicted {
+                            false
+                        } else {
+                            *row -= evicted;
+                            true
+                        }
+                    });
+                    prompts_changed = true;
                 }
             }
         }
@@ -2687,6 +2680,7 @@ impl TerminalSession {
             output_rev: self.output_rev,
             history_size,
             evicted_at_capture: self.evicted_rows,
+            in_alt_screen: self.is_alt_screen(),
             cols,
             lines,
         }
