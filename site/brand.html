@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Brand &amp; Design System — vix ("Obsidian Signal")</title>
+  <meta name="description" content="The Obsidian Signal brand and design system for vix: Convergent Vi-Cursor mark geometry, 5-theme semantic color tokens, typography, TUI chrome primitives, and engineering voice." />
+  <meta name="theme-color" content="#06080d" />
+  <link rel="canonical" href="https://vix.run/brand.html" />
+  <link rel="icon" type="image/svg+xml" href="assets/brand/favicon.svg" />
+
+  <!-- OpenGraph / Twitter -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="vix" />
+  <meta property="og:title" content="Brand &amp; Design System — vix (Obsidian Signal)" />
+  <meta property="og:description" content="Machined obsidian &amp; semantic light: mark geometry, 5-theme token explorer, TUI surface primitives, and copy rules." />
+  <meta property="og:url" content="https://vix.run/brand.html" />
+  <meta property="og:image" content="https://vix.run/assets/brand/og-card.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Brand &amp; Design System — vix (Obsidian Signal)" />
+  <meta name="twitter:description" content="Machined obsidian &amp; semantic light: mark geometry, 5-theme token explorer, and TUI surface primitives." />
+  <meta name="twitter:image" content="https://vix.run/assets/brand/og-card.svg" />
+
+  <!-- Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- Shared & Page Styles -->
+  <link rel="stylesheet" href="assets/tokens.css" />
+  <link rel="stylesheet" href="assets/chrome.css" />
+  <link rel="stylesheet" href="assets/brand.css" />
+</head>
+<body>
+  <div class="site-backdrop" aria-hidden="true"></div>
+  <div class="site-grid-lines" aria-hidden="true"></div>
+
+  <!-- Shared Top Navigation -->
+  <nav class="site-nav" aria-label="Primary">
+    <div class="site-nav__inner">
+      <a class="site-brand" href="index.html">
+        <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+        <span>vix</span>
+        <span class="site-brand__ver">v0.3.0</span>
+      </a>
+      <div class="site-nav__links">
+        <a class="site-nav__link" href="index.html">Overview</a>
+        <a class="site-nav__link" href="index.html#agents">Agents</a>
+        <a class="site-nav__link" href="index.html#git-review">Git Review</a>
+        <a class="site-nav__link" href="index.html#craft">Craft</a>
+        <a class="site-nav__link" href="changelog.html">Changelog</a>
+        <a class="site-nav__link is-active" href="brand.html" aria-current="page">Brand</a>
+      </div>
+      <div class="site-nav__actions">
+        <button type="button" class="cmdk-trigger" data-open-cmdk aria-label="Quick Jump">
+          <span>Quick jump</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <a class="gh-link" href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a class="nav-cta" href="index.html#install">Install</a>
+        <button type="button" class="nav-burger" aria-label="Toggle menu" aria-expanded="false">☰</button>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Hero -->
+    <header class="br-hero">
+      <div class="container">
+        <div class="br-hero__grid">
+          <div>
+            <div class="section-eyebrow">
+              <span class="section-eyebrow__idx">SYS</span>
+              <span>Brand &amp; Design System · Obsidian Signal</span>
+            </div>
+            <h1 class="br-hero__title">Machined obsidian.<br /><span>Semantic light.</span></h1>
+            <p class="br-hero__lede">
+              The visual language of <code class="mono">vix</code> — built directly from <code class="mono">crates/vix-tui/src/theme.rs</code> so the web identity and the terminal binary speak one exact optical grammar.
+            </p>
+          </div>
+          <div class="br-hero__meta" aria-label="Design system specifications">
+            <div class="br-hero__meta-row">
+              <span class="br-hero__meta-key">Identity Codename</span>
+              <span class="br-hero__meta-val">Obsidian Signal</span>
+            </div>
+            <div class="br-hero__meta-row">
+              <span class="br-hero__meta-key">Optical Grid</span>
+              <span class="br-hero__meta-val">32×32u · 19.29° Shear</span>
+            </div>
+            <div class="br-hero__meta-row">
+              <span class="br-hero__meta-key">Built-In Palettes</span>
+              <span class="br-hero__meta-val">5 Semantic Themes</span>
+            </div>
+            <div class="br-hero__meta-row">
+              <span class="br-hero__meta-key">Type Pairing</span>
+              <span class="br-hero__meta-val">Inter + JetBrains Mono</span>
+            </div>
+          </div>
+        </div>
+
+        <nav class="br-toc" aria-label="Design system chapters">
+          <a class="br-toc__link" href="#aura"><span class="br-toc__idx">01</span> Brand Aura</a>
+          <a class="br-toc__link" href="#mark"><span class="br-toc__idx">02</span> Convergent Vi-Cursor Mark</a>
+          <a class="br-toc__link" href="#tokens"><span class="br-toc__idx">03</span> 5-Theme Token Explorer</a>
+          <a class="br-toc__link" href="#typography"><span class="br-toc__idx">04</span> Typography &amp; TUI Chrome</a>
+          <a class="br-toc__link" href="#voice"><span class="br-toc__idx">05</span> Engineering Voice</a>
+        </nav>
+      </div>
+    </header>
+
+    <!-- 01 · Brand Aura & Persona -->
+    <section class="section" id="aura">
+      <div class="container">
+        <div class="section-eyebrow">
+          <span class="section-eyebrow__idx">01</span>
+          <span>Brand Aura &amp; Persona</span>
+        </div>
+        <h2 class="section-title">An optical precision instrument — never retro hacker cosplay.</h2>
+        <p class="section-lede">
+          Modern terminal software runs on 120Hz GPU surfaces like Ghostty and Kitty, not 1982 phosphor CRTs. <code class="mono">vix</code> treats the terminal as a machined obsidian chassis where darkness is quiet and every photon of color encodes an exact modal state.
+        </p>
+
+        <div class="br-aura-grid">
+          <article class="surface-card br-pillar reveal">
+            <span class="br-pillar__tag">Principle I · Silence</span>
+            <h3>Anodized Obsidian Chassis</h3>
+            <p>
+              Surfaces step from <code class="mono">#06080D</code> void to <code class="mono">#101622</code> slate with hairline <code class="mono">1px</code> borders and specular top rims. Zero decorative gradients compete with syntax tokens or diff hunks.
+            </p>
+          </article>
+          <article class="surface-card br-pillar reveal">
+            <span class="br-pillar__tag">Principle II · Semantics</span>
+            <h3>Color Equals Editor Mode</h3>
+            <p>
+              Hue is reserved strictly for state: Signal Cyan (<code class="mono">#64C8FF</code>) for Normal, Amber (<code class="mono">#FFC800</code>) for Command/Search, Coral (<code class="mono">#FF6464</code>) for Insert, Teal (<code class="mono">#2DD4BF</code>) for Terminal, and Violet (<code class="mono">#D977FF</code>) for Agents.
+            </p>
+          </article>
+          <article class="surface-card br-pillar reveal">
+            <span class="br-pillar__tag">Principle III · Parity</span>
+            <h3>Human &amp; Agent Symmetry</h3>
+            <p>
+              Every UI element serves two readers at once: crisp visual hierarchy for human peripheral vision, and deterministic <code class="mono">serde</code> / JSON / <code class="mono">OSC 7501</code> contracts for autonomous coding agents.
+            </p>
+          </article>
+        </div>
+
+        <div class="br-contrast-bar reveal">
+          <div class="br-contrast-card br-contrast-card--yes">
+            <div class="br-contrast-card__head">✓ Obsidian Signal (What vix Is)</div>
+            Sub-pixel vector geometry, high-contrast mode pills, tear-free synchronized <code class="mono">DECSET 2026</code> frames, steady hardware block cursors, and calm technical authority.
+          </div>
+          <div class="br-contrast-card br-contrast-card--no">
+            <div class="br-contrast-card__head">✕ Retro Terminal Cliché (What vix Rejects)</div>
+            Fake CRT scanline overlays, blurry neon-green matrix glow, chromatic aberration glitches, ASCII skulls, or breathless "AI magic" hype gradients.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 02 · The Convergent Vi-Cursor Mark -->
+    <section class="section" id="mark">
+      <div class="container">
+        <div class="section-eyebrow">
+          <span class="section-eyebrow__idx">02</span>
+          <span>The Convergent Vi-Cursor Mark</span>
+        </div>
+        <h2 class="section-title">One geometric figure reading simultaneously as <code class="mono">V</code> and <code class="mono">vi</code>.</h2>
+        <p class="section-lede">
+          Constructed on a <code class="mono">32×32</code> optical grid around a central convergence axis (<code class="mono">x = 16.0</code>), three sheared parallelograms interlock at the baseline vertex — uniting human modal keystrokes, the canonical Command Bus, and a live terminal block cursor.
+        </p>
+
+        <div class="br-blueprint reveal">
+          <!-- Interactive SVG Blueprint Stage -->
+          <div class="br-stage is-blueprint" id="blueprint-stage">
+            <div class="br-stage__bar">
+              <span class="br-stage__label">FIG 02.1 · 32×32 OPTICAL CAD STAGE</span>
+              <button type="button" class="br-toggle" id="blueprint-toggle" aria-pressed="true">
+                <span class="br-toggle__dot"></span>
+                <span>Toggle 32×32 Optical Grid &amp; Vectors</span>
+              </button>
+            </div>
+
+            <div class="br-stage__canvas">
+              <svg class="br-stage__svg" viewBox="-9 -6 50 44" fill="none" role="img" aria-label="vix Convergent Vi-Cursor Mark construction blueprint">
+                <!-- CAD Grid & Construction Vectors -->
+                <g class="br-cad-layer">
+                  <!-- 32x32 Outer Artboard Boundary -->
+                  <rect x="0" y="0" width="32" height="32" stroke="rgba(255,255,255,0.16)" stroke-width="0.16" />
+
+                  <!-- 4x4 Minor Grid -->
+                  <g stroke="rgba(255,255,255,0.055)" stroke-width="0.1">
+                    <line x1="4" y1="0" x2="4" y2="32" /><line x1="8" y1="0" x2="8" y2="32" />
+                    <line x1="12" y1="0" x2="12" y2="32" /><line x1="20" y1="0" x2="20" y2="32" />
+                    <line x1="24" y1="0" x2="24" y2="32" /><line x1="28" y1="0" x2="28" y2="32" />
+                    <line x1="0" y1="4" x2="32" y2="4" /><line x1="0" y1="8" x2="32" y2="8" />
+                    <line x1="0" y1="12" x2="32" y2="12" /><line x1="0" y1="16" x2="32" y2="16" />
+                    <line x1="0" y1="20" x2="32" y2="20" /><line x1="0" y1="24" x2="32" y2="24" />
+                    <line x1="0" y1="28" x2="32" y2="28" />
+                  </g>
+
+                  <!-- Primary Optical Bounds: x = 6.05 .. 25.95, y = 5.5 .. 26.5 -->
+                  <g stroke="rgba(100,200,255,0.34)" stroke-width="0.14" stroke-dasharray="0.6 0.5">
+                    <line x1="6.05" y1="-2.2" x2="6.05" y2="34" />
+                    <line x1="25.95" y1="-2.2" x2="25.95" y2="34" />
+                    <line x1="-2.5" y1="5.5" x2="34.5" y2="5.5" />
+                    <line x1="-2.5" y1="26.5" x2="34.5" y2="26.5" />
+                    <line x1="-1.5" y1="13.2" x2="34.5" y2="13.2" stroke="rgba(100,200,255,0.22)" />
+                    <line x1="17.5" y1="10.3" x2="34.5" y2="10.3" stroke="rgba(255,200,0,0.28)" />
+                  </g>
+
+                  <!-- Center Convergence Axis x = 16.0 -->
+                  <line x1="16" y1="-3" x2="16" y2="35" stroke="#FFC800" stroke-opacity="0.55" stroke-width="0.16" stroke-dasharray="1.1 0.6" />
+
+                  <!-- Shared Right-Hand Shear Continuation (Cursor -> Stem -> Vertex) -->
+                  <line x1="20.75" y1="5.5" x2="13.4" y2="26.5" stroke="#64C8FF" stroke-opacity="0.5" stroke-width="0.14" stroke-dasharray="0.5 0.4" />
+                  <line x1="25.95" y1="5.5" x2="18.6" y2="26.5" stroke="#FFC800" stroke-opacity="0.5" stroke-width="0.14" stroke-dasharray="0.5 0.4" />
+
+                  <!-- Key Vertex Anchor Nodes -->
+                  <g fill="#070a10" stroke="#64C8FF" stroke-width="0.22">
+                    <circle cx="6.05" cy="5.5" r="0.48" />
+                    <circle cx="11.25" cy="5.5" r="0.48" />
+                    <circle cx="13.4" cy="26.5" r="0.48" />
+                    <circle cx="18.6" cy="26.5" r="0.48" />
+                    <circle cx="16.0" cy="19.07" r="0.48" stroke="#FFC800" />
+                    <circle cx="20.75" cy="5.5" r="0.48" stroke="#FFC800" />
+                    <circle cx="25.95" cy="5.5" r="0.48" stroke="#FFC800" />
+                  </g>
+
+                  <!-- Coordinate Labels -->
+                  <g fill="#7e8da4" font-family="JetBrains Mono, ui-monospace, monospace" font-size="1.45">
+                    <text x="6.05" y="-3.1" text-anchor="middle">x=6.05</text>
+                    <text x="16.0" y="-3.8" text-anchor="middle" fill="#FFC800">axis x=16.0</text>
+                    <text x="25.95" y="-3.1" text-anchor="middle">x=25.95</text>
+                    <text x="-3.2" y="5.9" text-anchor="end">y=5.5</text>
+                    <text x="-3.2" y="13.6" text-anchor="end" fill="#64C8FF">y=13.2</text>
+                    <text x="-3.2" y="26.9" text-anchor="end">y=26.5</text>
+                    <text x="35.1" y="10.7" fill="#FFC800">y=10.3</text>
+                    <text x="16.0" y="36.6" text-anchor="middle" fill="#64C8FF">vertex 13.4 .. 18.6</text>
+                  </g>
+                </g>
+
+                <!-- Authentic Convergent Vi-Cursor Mark Paths -->
+                <path class="br-mark-path" data-part="blade" d="M6.05 5.5H11.25L18.6 26.5H13.4L6.05 5.5Z" fill="#F2F6FC" />
+                <path class="br-mark-path" data-part="stem" d="M18.06 13.2H23.26L18.6 26.5H13.4L18.06 13.2Z" fill="#64C8FF" />
+                <path class="br-mark-path" data-part="cursor" d="M20.75 5.5H25.95L24.27 10.3H19.07L20.75 5.5Z" fill="#FFC800" />
+              </svg>
+            </div>
+
+            <div class="br-stage__foot">
+              <span>viewBox="0 0 32 32" · Zero strokes or masks</span>
+              <span>Hover or click elements on the right to inspect &amp; copy hex</span>
+            </div>
+          </div>
+
+          <!-- 3 Geometric Elements -->
+          <div class="br-anatomy">
+            <button
+              type="button"
+              class="br-vector-card"
+              data-highlight-part="blade"
+              data-copy="#F2F6FC"
+              data-copy-label="Titanium Blade (#F2F6FC) copied"
+            >
+              <div class="br-vector-card__top">
+                <span class="br-vector-card__name">
+                  <span class="br-vector-swatch" style="background:#F2F6FC"></span>
+                  1. Titanium Blade
+                </span>
+                <span class="br-vector-card__hex">#F2F6FC · copy</span>
+              </div>
+              <p>
+                <strong>Human modal keystroke descending to vertex.</strong> Anchors the left arm of <code class="mono">V</code> with crisp <code class="mono">5.2u</code> stroke weight from cap plane (<code class="mono">y = 5.5</code>) to vertex (<code class="mono">y = 26.5</code>).
+              </p>
+              <div class="br-vector-card__coords">M6.05 5.5 → H11.25 → L18.6 26.5 → H13.4Z</div>
+            </button>
+
+            <button
+              type="button"
+              class="br-vector-card"
+              data-highlight-part="stem"
+              data-copy="#64C8FF"
+              data-copy-label="Signal Cyan Stem (#64C8FF) copied"
+            >
+              <div class="br-vector-card__top">
+                <span class="br-vector-card__name">
+                  <span class="br-vector-swatch" style="background:#64C8FF"></span>
+                  2. Signal Cyan Stem
+                </span>
+                <span class="br-vector-card__hex">#64C8FF · copy</span>
+              </div>
+              <p>
+                <strong>Canonical <code class="mono">serde</code> Command Bus interlocking at vertex.</strong> Forms both the right ascending arm of <code class="mono">V</code> and the lower stem of <code class="mono">i</code>, sharing the exact <code class="mono">13.4 .. 18.6</code> base.
+              </p>
+              <div class="br-vector-card__coords">M18.06 13.2 → H23.26 → L18.6 26.5 → H13.4Z</div>
+            </button>
+
+            <button
+              type="button"
+              class="br-vector-card"
+              data-highlight-part="cursor"
+              data-copy="#FFC800"
+              data-copy-label="Steady Amber Cursor (#FFC800) copied"
+            >
+              <div class="br-vector-card__top">
+                <span class="br-vector-card__name">
+                  <span class="br-vector-swatch" style="background:#FFC800"></span>
+                  3. Steady Amber Cursor
+                </span>
+                <span class="br-vector-card__hex">#FFC800 · copy</span>
+              </div>
+              <p>
+                <strong>Live terminal &amp; AI agent pulse — completing both <code class="mono">V</code> and <code class="mono">vi</code>.</strong> Sheared along the identical <code class="mono">19.29°</code> rail above a <code class="mono">2.9u</code> optical aperture as the tittle of <code class="mono">i</code> and a steady block cursor.
+              </p>
+              <div class="br-vector-card__coords">M20.75 5.5 → H25.95 → L24.27 10.3 → H19.07Z</div>
+            </button>
+          </div>
+        </div>
+
+        <!-- Lockup Showcase Cards -->
+        <div class="br-lockups reveal">
+          <div class="surface-card br-lockup-card">
+            <div class="br-lockup-card__preview">
+              <img src="assets/brand/vix-wordmark.svg" alt="vix primary dark lockup" width="220" height="61" />
+            </div>
+            <div class="br-lockup-card__body">
+              <div class="br-lockup-card__title">Primary Dark Wordmark Lockup</div>
+              <p class="br-lockup-card__desc">
+                Custom geometric <code class="mono">vix</code> logotype paired with the Convergent Vi-Cursor mark and trailing <code class="mono">#FFC800</code> terminal block accent.
+              </p>
+            </div>
+          </div>
+
+          <div class="surface-card br-lockup-card">
+            <div class="br-lockup-card__preview">
+              <div class="br-icon-scale">
+                <div class="br-icon-scale__item">
+                  <img src="assets/brand/favicon.svg" alt="vix icon 64px" width="64" height="64" />
+                  <span>64px</span>
+                </div>
+                <div class="br-icon-scale__item">
+                  <img src="assets/brand/favicon.svg" alt="vix icon 32px" width="32" height="32" />
+                  <span>32px</span>
+                </div>
+                <div class="br-icon-scale__item">
+                  <img src="assets/brand/favicon.svg" alt="vix icon 16px" width="16" height="16" />
+                  <span>16px</span>
+                </div>
+              </div>
+            </div>
+            <div class="br-lockup-card__body">
+              <div class="br-lockup-card__title">App Icon &amp; Favicon Optical Scale</div>
+              <p class="br-lockup-card__desc">
+                Housed in a <code class="mono">#080B11</code> squircle (<code class="mono">rx="7.5"</code>) with a subtle <code class="mono">24%</code> cyan specular rim; legible down to <code class="mono">16×16</code> browser tabs.
+              </p>
+            </div>
+          </div>
+
+          <div class="surface-card br-lockup-card">
+            <div class="br-lockup-card__preview br-lockup-card__preview--split">
+              <div class="br-mono-half br-mono-half--dark">
+                <svg width="44" height="44" viewBox="0 0 32 32" fill="none" aria-label="Monochrome mark on dark">
+                  <path d="M6.05 5.5H11.25L16 19.07L18.06 13.2H23.26L18.6 26.5H13.4L6.05 5.5Z" fill="currentColor"/>
+                  <path d="M20.75 5.5H25.95L24.27 10.3H19.07L20.75 5.5Z" fill="currentColor"/>
+                </svg>
+                <span>#F2F6FC on #080B11</span>
+              </div>
+              <div class="br-mono-half br-mono-half--light">
+                <svg width="44" height="44" viewBox="0 0 32 32" fill="none" aria-label="Monochrome mark on light">
+                  <path d="M6.05 5.5H11.25L16 19.07L18.06 13.2H23.26L18.6 26.5H13.4L6.05 5.5Z" fill="currentColor"/>
+                  <path d="M20.75 5.5H25.95L24.27 10.3H19.07L20.75 5.5Z" fill="currentColor"/>
+                </svg>
+                <span>#080B11 on #F2F6FC</span>
+              </div>
+            </div>
+            <div class="br-lockup-card__body">
+              <div class="br-lockup-card__title">Pure Single-Path Monochrome</div>
+              <p class="br-lockup-card__desc">
+                Boolean-unioned <code class="mono">currentColor</code> silhouette (<code class="mono">vix-mark-mono.svg</code>) for laser engraving, CLI badges, and single-ink print contexts.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Direct SVG Asset Downloads -->
+        <div class="br-downloads reveal">
+          <span class="br-downloads__label">Vector Press Kit (SVG · Zero Raster Dependencies)</span>
+          <div class="br-downloads__pills">
+            <a class="br-dl-pill" href="assets/brand/vix-mark.svg" download>↓ vix-mark.svg</a>
+            <a class="br-dl-pill" href="assets/brand/vix-wordmark.svg" download>↓ vix-wordmark.svg</a>
+            <a class="br-dl-pill" href="assets/brand/vix-mark-mono.svg" download>↓ vix-mark-mono.svg</a>
+            <a class="br-dl-pill" href="assets/brand/favicon.svg" download>↓ favicon.svg</a>
+            <a class="br-dl-pill" href="assets/brand/og-card.svg" download>↓ og-card.svg</a>
+          </div>
+        </div>
+
+        <!-- Clear-Space & Misuse Rules -->
+        <div class="br-rules-grid reveal">
+          <div class="br-rule br-rule--ok">
+            <span class="br-rule__badge">✓ Clear Space (0.25×)</span>
+            <p>Maintain at least <code class="mono">8u</code> (<code class="mono">25%</code> of mark height) of unobstructed quiet space around the mark on all four sides.</p>
+          </div>
+          <div class="br-rule">
+            <span class="br-rule__badge">✕ No Neon Glow or CRT Blur</span>
+            <p>Never apply drop-shadow bloom, scanline masks, or chromatic aberration to the mark; keep edges razor-sharp.</p>
+          </div>
+          <div class="br-rule">
+            <span class="br-rule__badge">✕ Do Not Alter Shear</span>
+            <p>Never stretch, italicize, or un-tilt the <code class="mono">19.29°</code> reciprocal shear connecting the cursor and stem.</p>
+          </div>
+          <div class="br-rule">
+            <span class="br-rule__badge">✕ Never Blink the Cursor</span>
+            <p>The upper-right <code class="mono">#FFC800</code> cursor block represents steady focus — never animate it with a blinking keyframe loop.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 · Semantic Mode & Theme Color System -->
+    <section class="section" id="tokens">
+      <div class="container">
+        <div class="section-eyebrow">
+          <span class="section-eyebrow__idx">03</span>
+          <span>Semantic Mode &amp; Theme Color System</span>
+        </div>
+        <h2 class="section-title">Interactive 5-Theme Token Explorer.</h2>
+        <p class="section-lede">
+          Select any built-in <code class="mono">vix-tui</code> theme (<code class="mono">:colo &lt;name&gt;</code>) to re-skin the live code + diff + agent workbench below and click any token swatch to copy its exact <code class="mono">#hex</code> value.
+        </p>
+
+        <div class="br-theme-bar reveal">
+          <div class="br-theme-tabs" role="tablist" aria-label="Built-in vix color themes">
+            <button type="button" class="br-theme-tab is-active" role="tab" aria-selected="true" data-theme-select="default">
+              <span class="br-theme-tab__dots">
+                <i style="background:#64c8ff"></i><i style="background:#ffc800"></i><i style="background:#d977ff"></i>
+              </span>
+              <span>default</span>
+            </button>
+            <button type="button" class="br-theme-tab" role="tab" aria-selected="false" data-theme-select="tokyo-night">
+              <span class="br-theme-tab__dots">
+                <i style="background:#7aa2f7"></i><i style="background:#e0af68"></i><i style="background:#ff9e64"></i>
+              </span>
+              <span>tokyo-night</span>
+            </button>
+            <button type="button" class="br-theme-tab" role="tab" aria-selected="false" data-theme-select="catppuccin-mocha">
+              <span class="br-theme-tab__dots">
+                <i style="background:#b4befe"></i><i style="background:#f9e2af"></i><i style="background:#cba6f7"></i>
+              </span>
+              <span>catppuccin-mocha</span>
+            </button>
+            <button type="button" class="br-theme-tab" role="tab" aria-selected="false" data-theme-select="catppuccin-latte">
+              <span class="br-theme-tab__dots">
+                <i style="background:#7287fd"></i><i style="background:#df8e1d"></i><i style="background:#8839ef"></i>
+              </span>
+              <span>catppuccin-latte</span>
+            </button>
+            <button type="button" class="br-theme-tab" role="tab" aria-selected="false" data-theme-select="gruvbox">
+              <span class="br-theme-tab__dots">
+                <i style="background:#a89984"></i><i style="background:#d79921"></i><i style="background:#d65d0e"></i>
+              </span>
+              <span>gruvbox</span>
+            </button>
+          </div>
+          <span class="mono" style="font-size:12px;color:var(--fg-2)">Click any swatch below to copy <code class="mono">#HEX</code></span>
+        </div>
+
+        <!-- Live Mini vix Code + Diff + Agent Preview -->
+        <div class="br-tui-preview reveal" id="brand-tui-preview" data-vix-theme="default" aria-label="Live themed vix workbench specimen">
+          <div class="br-tui-tabline">
+            <div class="br-tui-tabs-left">
+              <span class="br-tui-tab-active">1 · crates/vix-core/src/osc.rs</span>
+              <span style="color:var(--tui-agents)">2 · ● claude:review [blocked]</span>
+              <span style="color:var(--tui-terminal)">3 · $ cargo test [0]</span>
+            </div>
+            <span style="color:var(--tui-gutter)">[tabs: all]</span>
+          </div>
+
+          <div class="br-tui-body">
+            <div class="br-tui-sidebar">
+              <div style="color:var(--tui-agents);font-weight:700;margin-bottom:4px">╭─ Agents (2) ─────────╮</div>
+              <div><span style="color:var(--tui-insert)">●</span> <strong>claude:review</strong></div>
+              <div style="color:var(--tui-command);padding-left:14px">blocked · permission</div>
+              <div style="margin-top:4px"><span style="color:var(--tui-terminal)">◐</span> <strong>agy:m85-grep</strong></div>
+              <div style="color:var(--tui-gutter);padding-left:14px">working · 74% (OSC 9;4)</div>
+              <div style="color:var(--tui-agents);margin-top:auto;padding-top:6px">╰─ &lt;leader&gt;a · f:All ──╯</div>
+            </div>
+
+            <div class="br-tui-code">
+              <div class="br-tui-line">
+                <span class="br-tui-ln">41</span>
+                <span><span style="color:var(--tui-syn-cm)">/// Decode structured OSC 7501 agent telemetry frames</span></span>
+              </div>
+              <div class="br-tui-line">
+                <span class="br-tui-ln">42</span>
+                <span><span style="color:var(--tui-syn-kw)">pub fn</span> <span style="color:var(--tui-syn-fn)">parse_osc_7501</span><span style="background:var(--tui-match-bg);color:var(--tui-match-fg)">(</span><span style="color:var(--tui-syn-prop)">raw</span><span style="color:var(--tui-syn-punc)">:</span> <span style="color:var(--tui-syn-op)">&amp;</span><span style="color:var(--tui-syn-type)">str</span><span style="background:var(--tui-match-bg);color:var(--tui-match-fg)">)</span> <span style="color:var(--tui-syn-op)">-&gt;</span> <span style="color:var(--tui-syn-type)">Option</span><span style="color:var(--tui-syn-punc)">&lt;</span><span style="color:var(--tui-syn-type)">AgentSignal</span><span style="color:var(--tui-syn-punc)">&gt;</span> <span style="color:var(--tui-syn-punc)">{</span></span>
+              </div>
+              <div class="br-tui-line br-tui-line--del">
+                <span class="br-tui-ln">- </span>
+                <span>-   if raw.is_empty() { return None; }</span>
+              </div>
+              <div class="br-tui-line br-tui-line--add">
+                <span class="br-tui-ln">+ </span>
+                <span>+   let trimmed = raw.trim_matches(';');</span>
+              </div>
+              <div class="br-tui-line br-tui-line--add">
+                <span class="br-tui-ln">+ </span>
+                <span>+   if trimmed.len() &gt; <span style="color:var(--tui-syn-num)">4096</span> { return None; } <span style="color:var(--tui-syn-str)">// cap frame</span></span>
+              </div>
+              <div class="br-tui-bubble">
+                💬 <strong>human</strong> [open · #1] · Good bound — keeps malformed PTY bursts O(1). Press <strong>t</strong> to resolve.
+              </div>
+              <div class="br-tui-line">
+                <span class="br-tui-ln">46</span>
+                <span>    <span style="color:var(--tui-syn-type)">AgentSignal</span><span style="color:var(--tui-syn-punc)">::</span><span style="color:var(--tui-syn-fn)">from_kv</span><span style="color:var(--tui-syn-punc)">(</span>trimmed<span style="color:var(--tui-syn-punc)">,</span> <span style="color:var(--tui-syn-str)">"osc-7501"</span><span style="color:var(--tui-syn-punc)">)</span></span>
+              </div>
+              <div class="br-tui-line">
+                <span class="br-tui-ln">47</span>
+                <span><span style="color:var(--tui-syn-punc)">}</span></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="br-tui-statusbar">
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="br-tui-mode-badge">NORMAL</span>
+              <span>osc.rs</span>
+              <span style="color:var(--tui-diff-add-fg)">+2</span>
+              <span style="color:var(--tui-diff-del-fg)">-1</span>
+            </div>
+            <div style="color:var(--tui-command)" id="brand-tui-cmd">:colo default</div>
+            <div style="color:var(--tui-gutter)">rust · utf-8 · 42:22</div>
+          </div>
+        </div>
+
+        <!-- Dynamic Swatch Groups Rendered by Theme -->
+        <div class="br-swatch-groups reveal" id="brand-swatch-groups"></div>
+      </div>
+    </section>
+
+    <!-- 04 · Typography & UI Surface Language -->
+    <section class="section" id="typography">
+      <div class="container">
+        <div class="section-eyebrow">
+          <span class="section-eyebrow__idx">04</span>
+          <span>Typography &amp; UI Surface Language</span>
+        </div>
+        <h2 class="section-title">Editorial clarity outside. Strict cell geometry inside.</h2>
+        <p class="section-lede">
+          <code class="mono">Inter</code> carries headlines and architecture prose with tight optical tracking (<code class="mono">-0.035em</code>). <code class="mono">JetBrains Mono</code> renders every keycap, mode pill, and code cell with <code class="mono">font-variant-ligatures: none</code> so character columns match terminal cursor indices 1:1.
+        </p>
+
+        <div class="br-type-grid reveal">
+          <!-- Inter Specimen -->
+          <div class="surface-card br-type-card">
+            <div class="br-type-card__head">
+              <span class="br-type-card__family">Inter</span>
+              <span class="br-type-card__spec">Weights 400 · 500 · 600 · 700 | -0.035em</span>
+            </div>
+            <div class="br-scale-list">
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Display H1 · 48px / 1.06 / 700 / -0.04em</div>
+                <div style="font-size:clamp(28px,3.2vw,42px);font-weight:700;letter-spacing:-0.04em;line-height:1.08;color:var(--fg-0)">
+                  Modal speed for humans.
+                </div>
+              </div>
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Section H2 · 32px / 1.14 / 700 / -0.035em</div>
+                <div style="font-size:26px;font-weight:700;letter-spacing:-0.035em;line-height:1.15;color:var(--fg-0)">
+                  Zero plugin sprawl. Pure Rust dispatch.
+                </div>
+              </div>
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Editorial Body · 16px / 1.65 / 400</div>
+                <div style="font-size:15.5px;color:var(--fg-1);line-height:1.65">
+                  Every action flows through <code class="mono">AppState::dispatch(Command)</code>, guaranteeing identical semantics across keyboard input, tests, and agent telemetry.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- JetBrains Mono Specimen -->
+          <div class="surface-card br-type-card">
+            <div class="br-type-card__head">
+              <span class="br-type-card__family mono">JetBrains Mono</span>
+              <span class="br-type-card__spec">font-variant-ligatures: none</span>
+            </div>
+            <div class="br-scale-list mono">
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Code &amp; Operators · Strict 1-Cell ASCII (!= -&gt; =&gt; ::)</div>
+                <div style="font-size:14.5px;color:var(--fg-0)">
+                  if cursor.col != max_col &amp;&amp; state =&gt; Ok(())
+                </div>
+              </div>
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Vim Composable Grammar · 13.5px / 600</div>
+                <div style="font-size:13.5px;font-weight:600;color:var(--mode-normal)">
+                  [count][register][operator][motion | text-object]
+                </div>
+              </div>
+              <div class="br-scale-row">
+                <div class="br-scale-row__meta">Rounded ratatui Box-Drawing Primitives · U+256D..U+2570</div>
+                <div style="font-size:13px;color:var(--mode-command)">
+                  ╭──────┬──────╮  │  ├──────┼──────┤  │  ╰──────┴──────╯
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Specimen of Mode Pills, Tactile Keycaps & Pane Chrome -->
+        <div class="br-surfaces reveal">
+          <div class="surface-card br-surface-box">
+            <h3>Authentic <code class="mono">vix-tui</code> Mode Pills</h3>
+            <p style="font-size:13px;color:var(--fg-2)">
+              Rendered in bold uppercase <code class="mono">JetBrains Mono</code> with high-contrast <code class="mono">pill_fg</code> ink:
+            </p>
+            <div class="br-pill-matrix">
+              <span class="mode-pill">NORMAL</span>
+              <span class="mode-pill mode-pill--insert">INSERT</span>
+              <span class="mode-pill mode-pill--visual">VISUAL</span>
+              <span class="mode-pill mode-pill--command">COMMAND</span>
+              <span class="mode-pill mode-pill--terminal">TERMINAL</span>
+              <span class="mode-pill mode-pill--agents">AGENTS</span>
+              <span class="mode-pill mode-pill--git">GIT DIFF</span>
+            </div>
+          </div>
+
+          <div class="surface-card br-surface-box">
+            <h3>Tactile Machined Keycaps</h3>
+            <p style="font-size:13px;color:var(--fg-2)">
+              Anodized slate bevels representing Kitty <code class="mono">CSI u</code> chord &amp; sequence bindings:
+            </p>
+            <div class="br-keycap-row">
+              <kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd>
+              <kbd>Ctrl+Space</kbd>
+              <kbd>&lt;leader&gt;a</kbd>
+              <kbd>&lt;leader&gt;fg</kbd>
+              <kbd>]c</kbd>
+              <kbd>[c</kbd>
+              <kbd>]m</kbd>
+            </div>
+          </div>
+
+          <div class="surface-card br-surface-box">
+            <h3>Rounded <code class="mono">ratatui</code> Pane Chrome</h3>
+            <div class="br-pane-specimen" aria-label="Rounded ratatui modal chrome specimen">
+<span style="color:var(--mode-command)">╭─ Discard Hunk? ───────────╮</span>
+<span style="color:var(--mode-command)">│</span> Discard 4 lines in <span style="color:var(--fg-0)">osc.rs</span> <span style="color:var(--mode-command)">│</span>
+<span style="color:var(--mode-command)">│</span> <span style="color:var(--ok)">[Enter/y]</span> confirm <span style="color:var(--fg-3)">[Esc]</span>   <span style="color:var(--mode-command)">│</span>
+<span style="color:var(--mode-command)">╰───────────────────────────╯</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05 · Engineering Voice & Copy Principles -->
+    <section class="section" id="voice">
+      <div class="container">
+        <div class="section-eyebrow">
+          <span class="section-eyebrow__idx">05</span>
+          <span>Engineering Voice &amp; Copy Principles</span>
+        </div>
+        <h2 class="section-title">Dry, factual, verifiable.</h2>
+        <p class="section-lede">
+          Developers read <code class="mono">vix</code> copy with a skeptical systems mindset. Name the exact protocol, crate, keystroke, or complexity bound — never hide behind superlatives.
+        </p>
+
+        <div class="br-voice-table-wrap reveal" role="region" aria-label="Engineering voice guidelines">
+          <div class="br-voice-row br-voice-row--head">
+            <div class="br-voice-cell">Dimension</div>
+            <div class="br-voice-cell" style="color:var(--ok)">✓ Write Like This (vix Voice)</div>
+            <div class="br-voice-cell" style="color:var(--danger)">✕ Never Write Like This</div>
+          </div>
+
+          <div class="br-voice-row">
+            <div class="br-voice-cell br-voice-cell--principle">Latency &amp; Perf</div>
+            <div class="br-voice-cell br-voice-cell--do">
+              "Viewport-only Tree-sitter queries and <code class="mono">DECSET 2026</code> synchronized output; inspect live <code class="mono">p50/p99</code> frame times with <code class="mono">:perf</code>."
+            </div>
+            <div class="br-voice-cell br-voice-cell--dont">
+              "Blazingly fast, hyper-optimized next-gen speed that blows legacy editors out of the water!"
+            </div>
+          </div>
+
+          <div class="br-voice-row">
+            <div class="br-voice-cell br-voice-cell--principle">AI Agents</div>
+            <div class="br-voice-cell br-voice-cell--do">
+              "Pre-scans PTY bytes for <code class="mono">OSC 7501</code> state transitions so blocked <code class="mono">claude</code> or <code class="mono">agy</code> sessions sort to the top of <code class="mono">&lt;leader&gt;a</code>."
+            </div>
+            <div class="br-voice-cell br-voice-cell--dont">
+              "Supercharge your 10x AI workflow with magical autonomous agentic intelligence."
+            </div>
+          </div>
+
+          <div class="br-voice-row">
+            <div class="br-voice-cell br-voice-cell--principle">Vim Fidelity</div>
+            <div class="br-voice-cell br-voice-cell--do">
+              "Composable <code class="mono">[count][reg][op][motion|text-object]</code> grammar verified against a 36-test byte-exact undo/redo invariant suite."
+            </div>
+            <div class="br-voice-cell br-voice-cell--dont">
+              "All the Vim keybindings you know and love, reimagined from the ground up."
+            </div>
+          </div>
+
+          <div class="br-voice-row">
+            <div class="br-voice-cell br-voice-cell--principle">Privacy &amp; Logs</div>
+            <div class="br-voice-cell br-voice-cell--do">
+              "Zero network telemetry. Opt-in local JSONL <code class="mono">FlightRecorder</code> redacts <code class="mono">Command::TerminalInput</code> bytes before disk write."
+            </div>
+            <div class="br-voice-cell br-voice-cell--dont">
+              "We care deeply about your privacy and keep your terminal sessions safe."
+            </div>
+          </div>
+
+          <div class="br-voice-row">
+            <div class="br-voice-cell br-voice-cell--principle">Build &amp; Deps</div>
+            <div class="br-voice-cell br-voice-cell--do">
+              "Single static-friendly binary; compile with <code class="mono">--no-default-features</code> for a 100% pure-Rust build with zero C grammar dependencies."
+            </div>
+            <div class="br-voice-cell br-voice-cell--dont">
+              "Lightweight, minimal, and effortless to install anywhere."
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Shared Status-Bar Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="site-footer__grid">
+        <div>
+          <a class="site-brand" href="index.html">
+            <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+            <span>vix</span>
+            <span class="site-brand__ver">v0.3.0</span>
+          </a>
+          <p class="site-footer__tagline">
+            Vi eXpress — a scratch-built Rust Vim-native terminal workbench for humans and AI coding agents.
+          </p>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Workbench</h4>
+          <ul>
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="index.html#architecture">Command Bus</a></li>
+            <li><a href="index.html#agents">Agent &amp; PTY Buffers</a></li>
+            <li><a href="index.html#git-review">Git Review &amp; CLI</a></li>
+            <li><a href="index.html#craft">Grammar &amp; Craft</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="changelog.html">Changelog</a></li>
+            <li><a href="brand.html">Brand &amp; Design Tokens</a></li>
+            <li><a href="index.html#why-vix">Comparison Matrix</a></li>
+            <li><a href="index.html#roadmap">Roadmap (v0.4.0+)</a></li>
+            <li><a href="install.sh">install.sh</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Open Source</h4>
+          <ul>
+            <li><a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/releases" target="_blank" rel="noopener">Releases</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/issues" target="_blank" rel="noopener">Issues</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="site-footer__statusbar">
+        <span class="mode-pill">NORMAL</span>
+        <span>v0.3.0</span>
+        <span aria-hidden="true">·</span>
+        <span>MIT</span>
+        <span aria-hidden="true">·</span>
+        <span>Rust 2024</span>
+        <div class="site-footer__statusbar-right">
+          <a href="index.html">Overview</a>
+          <a href="changelog.html">Changelog</a>
+          <a href="brand.html">Brand</a>
+          <a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a>
+          <a href="install.sh">install.sh</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="assets/chrome.js"></script>
+  <script type="module">
+    // 1. Construction Blueprint Stage Toggle & Part Highlighting
+    const stage = document.getElementById("blueprint-stage");
+    const toggleBtn = document.getElementById("blueprint-toggle");
+
+    if (stage && toggleBtn) {
+      toggleBtn.addEventListener("click", () => {
+        const on = stage.classList.toggle("is-blueprint");
+        toggleBtn.setAttribute("aria-pressed", String(on));
+      });
+
+      document.querySelectorAll("[data-highlight-part]").forEach((card) => {
+        const part = card.getAttribute("data-highlight-part");
+        card.addEventListener("mouseenter", () => stage.setAttribute("data-focus-part", part));
+        card.addEventListener("mouseleave", () => stage.removeAttribute("data-focus-part"));
+        card.addEventListener("focus", () => stage.setAttribute("data-focus-part", part));
+        card.addEventListener("blur", () => stage.removeAttribute("data-focus-part"));
+      });
+    }
+
+    // 2. Interactive 5-Theme Token Explorer (Authentic crates/vix-tui/src/theme.rs values)
+    const THEMES = {
+      "default": {
+        normal_accent: "#64C8FF", command_accent: "#FFC800", insert_accent: "#FF6464",
+        visual_accent: "#6464FF", terminal_accent: "#2DD4BF", agents_accent: "#D977FF",
+        syntax_keyword: "#BB9AF7", syntax_type: "#E0AF68", syntax_function: "#7AA2F7",
+        syntax_string: "#9ECE6A", syntax_number: "#FF9E64", syntax_comment: "#6E7691",
+        syntax_operator: "#89DDFF", syntax_property: "#73DACA", syntax_punctuation: "#A9B1D6",
+        diff_add_fg: "#9ECE6A", diff_add_bg: "#193223", diff_del_fg: "#F7768E",
+        diff_del_bg: "#37191E", diff_hunk_fg: "#7AA2F7", comment_open_fg: "#96B4FF",
+        comment_open_bg: "#1E2846", comment_resolved_fg: "#8CC88C", comment_resolved_bg: "#142D1E"
+      },
+      "tokyo-night": {
+        normal_accent: "#7AA2F7", command_accent: "#E0AF68", insert_accent: "#F7768E",
+        visual_accent: "#BB9AF7", terminal_accent: "#2AC3DE", agents_accent: "#FF9E64",
+        syntax_keyword: "#BB9AF7", syntax_type: "#2ACBD5", syntax_function: "#7AA2F7",
+        syntax_string: "#9ECE6A", syntax_number: "#FF9E64", syntax_comment: "#565F89",
+        syntax_operator: "#89DDFF", syntax_property: "#73DACA", syntax_punctuation: "#A9B1D6",
+        diff_add_fg: "#9ECE6A", diff_add_bg: "#193223", diff_del_fg: "#DB4B4B",
+        diff_del_bg: "#37191E", diff_hunk_fg: "#7AA2F7", comment_open_fg: "#7AA2F7",
+        comment_open_bg: "#16161E", comment_resolved_fg: "#9ECE6A", comment_resolved_bg: "#16161E"
+      },
+      "catppuccin-mocha": {
+        normal_accent: "#B4BEFE", command_accent: "#F9E2AF", insert_accent: "#F38BA8",
+        visual_accent: "#89B4FA", terminal_accent: "#94E2D5", agents_accent: "#CBA6F7",
+        syntax_keyword: "#CBA6F7", syntax_type: "#F9E2AF", syntax_function: "#89B4FA",
+        syntax_string: "#A6E3A1", syntax_number: "#FAB387", syntax_comment: "#9399B2",
+        syntax_operator: "#89DCEB", syntax_property: "#94E2D5", syntax_punctuation: "#BAC2DE",
+        diff_add_fg: "#A6E3A1", diff_add_bg: "#193223", diff_del_fg: "#F38BA8",
+        diff_del_bg: "#37191E", diff_hunk_fg: "#89B4FA", comment_open_fg: "#89B4FA",
+        comment_open_bg: "#313244", comment_resolved_fg: "#A6E3A1", comment_resolved_bg: "#233329"
+      },
+      "catppuccin-latte": {
+        normal_accent: "#7287FD", command_accent: "#DF8E1D", insert_accent: "#D20F39",
+        visual_accent: "#1E66F5", terminal_accent: "#179299", agents_accent: "#8839EF",
+        syntax_keyword: "#8839EF", syntax_type: "#DF8E1D", syntax_function: "#1E66F5",
+        syntax_string: "#40A02B", syntax_number: "#FE640B", syntax_comment: "#7C7F93",
+        syntax_operator: "#04A5E5", syntax_property: "#179299", syntax_punctuation: "#5C5F77",
+        diff_add_fg: "#40A02B", diff_add_bg: "#DAF0E0", diff_del_fg: "#D20F39",
+        diff_del_bg: "#F8DCE0", diff_hunk_fg: "#1E66F5", comment_open_fg: "#1E66F5",
+        comment_open_bg: "#DDE4F5", comment_resolved_fg: "#40A02B", comment_resolved_bg: "#DAF0E0"
+      },
+      "gruvbox": {
+        normal_accent: "#A89984", command_accent: "#D79921", insert_accent: "#CC241D",
+        visual_accent: "#458588", terminal_accent: "#689D6A", agents_accent: "#D65D0E",
+        syntax_keyword: "#FB4934", syntax_type: "#FABD2F", syntax_function: "#B8BB26",
+        syntax_string: "#B8BB26", syntax_number: "#D3869B", syntax_comment: "#928374",
+        syntax_operator: "#8EC07C", syntax_property: "#83A598", syntax_punctuation: "#EBDBB2",
+        diff_add_fg: "#B8BB26", diff_add_bg: "#1F2E1F", diff_del_fg: "#FB4934",
+        diff_del_bg: "#3C1F1E", diff_hunk_fg: "#83A598", comment_open_fg: "#83A598",
+        comment_open_bg: "#3C3836", comment_resolved_fg: "#B8BB26", comment_resolved_bg: "#2D3321"
+      }
+    };
+
+    const GROUPS = [
+      {
+        title: "Editor Mode Accents (Theme::*_accent)",
+        tokens: [
+          ["normal_accent", "Normal mode & active border"],
+          ["command_accent", "Command / Search prompt"],
+          ["insert_accent", "Insert mode & blocked dot"],
+          ["visual_accent", "Visual / V-Line / V-Block"],
+          ["terminal_accent", "Live PTY Terminal mode"],
+          ["agents_accent", "Agents sidebar & session pill"]
+        ]
+      },
+      {
+        title: "Tree-sitter Syntax Tokens (Theme::syntax_*)",
+        tokens: [
+          ["syntax_keyword", "fn, pub, let, match"],
+          ["syntax_type", "Structs, traits, types"],
+          ["syntax_function", "Function & method calls"],
+          ["syntax_string", "Literals & doc code"],
+          ["syntax_number", "Numeric & const values"],
+          ["syntax_comment", "Comments & annotations"],
+          ["syntax_operator", "->, &, ::, operators"],
+          ["syntax_property", "Fields & parameters"],
+          ["syntax_punctuation", "Delimiters & braces"]
+        ]
+      },
+      {
+        title: "Git Diff & Review Bubbles (Theme::diff_* / comment_*)",
+        tokens: [
+          ["diff_add_fg", "Added line foreground"],
+          ["diff_add_bg", "Added line surface"],
+          ["diff_del_fg", "Deleted line foreground"],
+          ["diff_del_bg", "Deleted line surface"],
+          ["diff_hunk_fg", "@@ Hunk header accent"],
+          ["comment_open_fg", "Open review bubble ink"],
+          ["comment_open_bg", "Open review bubble bg"],
+          ["comment_resolved_fg", "Resolved review ink"],
+          ["comment_resolved_bg", "Resolved review bg"]
+        ]
+      }
+    ];
+
+    const previewEl = document.getElementById("brand-tui-preview");
+    const cmdEl = document.getElementById("brand-tui-cmd");
+    const groupsEl = document.getElementById("brand-swatch-groups");
+    const themeTabs = Array.from(document.querySelectorAll("[data-theme-select]"));
+
+    function renderTheme(themeName) {
+      const palette = THEMES[themeName] || THEMES["default"];
+      if (previewEl) previewEl.setAttribute("data-vix-theme", themeName);
+      if (cmdEl) cmdEl.textContent = `:colo ${themeName}`;
+
+      themeTabs.forEach((tab) => {
+        const active = tab.getAttribute("data-theme-select") === themeName;
+        tab.classList.toggle("is-active", active);
+        tab.setAttribute("aria-selected", String(active));
+      });
+
+      if (!groupsEl) return;
+      groupsEl.innerHTML = GROUPS.map((group) => `
+        <div>
+          <div class="br-swatch-group__title">${group.title}</div>
+          <div class="br-swatches">
+            ${group.tokens.map(([token, role]) => {
+              const hex = palette[token];
+              return `
+                <button
+                  type="button"
+                  class="br-swatch"
+                  data-copy="${hex}"
+                  data-copy-label="${token} (${hex}) copied"
+                  aria-label="Copy ${token} ${hex}"
+                >
+                  <span class="br-swatch__chip" style="background:${hex}"></span>
+                  <span class="br-swatch__info">
+                    <div class="br-swatch__token">${token}</div>
+                    <div class="br-swatch__meta">
+                      <span>${role}</span>
+                      <strong>${hex}</strong>
+                    </div>
+                  </span>
+                </button>`;
+            }).join("")}
+          </div>
+        </div>
+      `).join("");
+    }
+
+    themeTabs.forEach((tab) => {
+      tab.addEventListener("click", () => renderTheme(tab.getAttribute("data-theme-select")));
+    });
+
+    renderTheme("default");
+  </script>
+</body>
+</html>

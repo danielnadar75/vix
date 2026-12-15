@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Engineering Changelog — vix (v0.1.0 → v0.3.0)</title>
+  <meta name="description" content="Complete engineering changelog for vix: every release tag, commit SHA, and invariant from v0.1.0 through v0.3.0 M8a Agent Buffers and v0.4.0 M8.5 Unified Search." />
+  <meta name="theme-color" content="#06080d" />
+  <link rel="canonical" href="https://vix.run/changelog.html" />
+  <link rel="icon" type="image/svg+xml" href="assets/brand/favicon.svg" />
+
+  <!-- OpenGraph / Twitter -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="vix" />
+  <meta property="og:title" content="Engineering Changelog — vix (v0.1.0 → v0.3.0)" />
+  <meta property="og:description" content="Every tag, commit SHA, and architectural milestone in vix — scratch-built Rust TUI Vim-native workbench for humans and AI coding agents." />
+  <meta property="og:url" content="https://vix.run/changelog.html" />
+  <meta property="og:image" content="https://vix.run/assets/brand/og-card.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Engineering Changelog — vix (v0.1.0 → v0.3.0)" />
+  <meta name="twitter:description" content="Every tag, commit SHA, and architectural milestone in vix." />
+  <meta name="twitter:image" content="https://vix.run/assets/brand/og-card.svg" />
+
+  <!-- Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+  <!-- Shared & Page Styles -->
+  <link rel="stylesheet" href="assets/tokens.css" />
+  <link rel="stylesheet" href="assets/chrome.css" />
+  <link rel="stylesheet" href="assets/changelog.css" />
+</head>
+<body>
+  <div class="site-backdrop" aria-hidden="true"></div>
+  <div class="site-grid-lines" aria-hidden="true"></div>
+
+  <!-- Shared Top Navigation -->
+  <nav class="site-nav" aria-label="Primary">
+    <div class="site-nav__inner">
+      <a class="site-brand" href="index.html">
+        <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+        <span>vix</span>
+        <span class="site-brand__ver">v0.3.0</span>
+      </a>
+      <div class="site-nav__links">
+        <a class="site-nav__link" href="index.html">Overview</a>
+        <a class="site-nav__link" href="index.html#agents">Agents</a>
+        <a class="site-nav__link" href="index.html#git-review">Git Review</a>
+        <a class="site-nav__link" href="index.html#craft">Craft</a>
+        <a class="site-nav__link is-active" href="changelog.html" aria-current="page">Changelog</a>
+        <a class="site-nav__link" href="brand.html">Brand</a>
+      </div>
+      <div class="site-nav__actions">
+        <button type="button" class="cmdk-trigger" data-open-cmdk aria-label="Quick Jump">
+          <span>Quick jump</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <a class="gh-link" href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a class="nav-cta" href="index.html#install">Install</a>
+        <button type="button" class="nav-burger" aria-label="Toggle menu" aria-expanded="false">☰</button>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- Header & Stats Strip -->
+    <header class="cl-hero">
+      <div class="container">
+        <div class="cl-hero__top">
+          <div>
+            <div class="section-eyebrow">
+              <span class="section-eyebrow__idx">00</span>
+              <span>Engineering Changelog · Release Ledger</span>
+            </div>
+            <h1 class="cl-hero__title">Every tag, commit, and invariant.</h1>
+            <p class="cl-hero__lede">
+              A complete engineering record of <code class="mono">vix</code> — from the 3-crate Rust workspace and invertible Vim grammar in <code class="mono">v0.1.0</code> to first-class PTY Agent buffers, <code class="mono">OSC 7501</code> telemetry, and <code class="mono">v0.4.0</code> Unified Search.
+            </p>
+          </div>
+
+          <div class="cl-update-box">
+            <span class="cl-update-box__label">In-Place SHA-256 Self-Updater</span>
+            <button
+              type="button"
+              class="cl-update-cmd"
+              data-copy="vix --update"
+              data-copy-label="vix --update copied"
+              aria-label="Copy vix --update command"
+            >
+              <span><span class="cl-update-cmd__prompt">$</span>vix --update</span>
+              <span class="cl-update-cmd__copy">Copy</span>
+            </button>
+            <span class="cl-update-box__sub">Verifies <code class="mono">SHA256SUMS.txt</code> before atomic binary swap</span>
+          </div>
+        </div>
+
+        <!-- 4-Cell Stats Strip -->
+        <div class="cl-stats" role="region" aria-label="Release statistics">
+          <div class="cl-stat">
+            <div class="cl-stat__val">
+              <span class="cl-stat__dot"></span>
+              <span>9 Tagged Releases</span>
+            </div>
+            <span class="cl-stat__meta">Plus active <code class="mono">main</code> &amp; <code class="mono">v0.4.0</code> flight</span>
+          </div>
+          <div class="cl-stat">
+            <div class="cl-stat__val">
+              <span class="cl-stat__dot cl-stat__dot--agents"></span>
+              <span>v0.1.0 → v0.3.0</span>
+            </div>
+            <span class="cl-stat__meta">M1 Core through M8a Agent PTYs</span>
+          </div>
+          <div class="cl-stat">
+            <div class="cl-stat__val">
+              <span class="cl-stat__dot cl-stat__dot--ok"></span>
+              <span>MIT License</span>
+            </div>
+            <span class="cl-stat__meta">Open source · zero network telemetry</span>
+          </div>
+          <div class="cl-stat">
+            <div class="cl-stat__val">
+              <span class="cl-stat__dot cl-stat__dot--amber"></span>
+              <span>Single-Binary Rust</span>
+            </div>
+            <span class="cl-stat__meta">macOS &amp; Linux · opt-in zero-C build</span>
+          </div>
+        </div>
+
+        <!-- Category Filter Pills -->
+        <div class="cl-toolbar" role="toolbar" aria-label="Filter changelog entries by subsystem">
+          <div class="cl-filters">
+            <button type="button" class="cl-filter-btn is-active" data-filter="all" aria-pressed="true">
+              <span>All</span>
+              <span class="cl-filter-count" data-count-for="all"></span>
+            </button>
+            <button type="button" class="cl-filter-btn" data-filter="agents" aria-pressed="false">
+              <span>Agents &amp; PTY</span>
+              <span class="cl-filter-count" data-count-for="agents"></span>
+            </button>
+            <button type="button" class="cl-filter-btn" data-filter="git" aria-pressed="false">
+              <span>Git &amp; Review</span>
+              <span class="cl-filter-count" data-count-for="git"></span>
+            </button>
+            <button type="button" class="cl-filter-btn" data-filter="core" aria-pressed="false">
+              <span>Core &amp; Syntax</span>
+              <span class="cl-filter-count" data-count-for="core"></span>
+            </button>
+          </div>
+          <div class="cl-toolbar__status" id="cl-filter-status" aria-live="polite">
+            Showing all 11 milestones
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Two-Column Ledger -->
+    <div class="container">
+      <div class="cl-layout">
+        <!-- Sticky Left Scroll-Spy Version Rail -->
+        <aside class="cl-rail" aria-label="Release version navigation">
+          <div class="cl-rail__heading">Releases &amp; Horizons</div>
+          <a class="cl-rail__link is-active" href="#v0-4-0" data-rail-target="v0-4-0" data-rail-flight>
+            <span>v0.4.0</span>
+            <span class="cl-rail__tag cl-rail__tag--flight">In Flight</span>
+          </a>
+          <a class="cl-rail__link" href="#unreleased" data-rail-target="unreleased">
+            <span>main</span>
+            <span class="cl-rail__tag">225808e</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-3-0" data-rail-target="v0-3-0">
+            <span>v0.3.0</span>
+            <span class="cl-rail__tag cl-rail__tag--latest">Latest</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-5" data-rail-target="v0-2-5">
+            <span>v0.2.5</span>
+            <span class="cl-rail__tag">Round-3</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-4" data-rail-target="v0-2-4">
+            <span>v0.2.4</span>
+            <span class="cl-rail__tag">11 Langs</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-3" data-rail-target="v0-2-3">
+            <span>v0.2.3</span>
+            <span class="cl-rail__tag">M7.2b</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-2" data-rail-target="v0-2-2">
+            <span>v0.2.2</span>
+            <span class="cl-rail__tag">M7.2a</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-1" data-rail-target="v0-2-1">
+            <span>v0.2.1</span>
+            <span class="cl-rail__tag">Icons</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-2-0" data-rail-target="v0-2-0">
+            <span>v0.2.0</span>
+            <span class="cl-rail__tag">M7.1</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-1-1" data-rail-target="v0-1-1">
+            <span>v0.1.1</span>
+            <span class="cl-rail__tag">M6.1</span>
+          </a>
+          <a class="cl-rail__link" href="#v0-1-0" data-rail-target="v0-1-0">
+            <span>v0.1.0</span>
+            <span class="cl-rail__tag">M1–M6</span>
+          </a>
+        </aside>
+
+        <!-- Release Cards Stream -->
+        <div class="cl-stream">
+
+          <!-- 1. v0.4.0 In Active Flight -->
+          <article class="cl-release cl-release--flight reveal" id="v0-4-0">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-4-0">v0.4.0</a>
+                <span class="cl-pill cl-pill--flight">In Active Flight · M8.5</span>
+                <span class="cl-pill">Unified Search Engine</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>branch: <code class="mono">feat/m85-unified-search-core</code></span>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Workspace Files, Dirty Rope Buffers &amp; Live Agent PTY Scrollback in One Picker</h2>
+            <p class="cl-release__summary">
+              Milestone 8.5 unifies ripgrep-grade filesystem search with in-memory editor state — querying untracked/respecting-<code class="mono">.gitignore</code> disk files, unsaved <code class="mono">ropey::Rope</code> buffers, and live <code class="mono">alacritty_terminal</code> Agent/Terminal scrollback grids simultaneously.
+            </p>
+            <div class="cl-specimen" aria-label="Unified Search Picker specimen">
+              <div class="cl-specimen__head">
+                <span style="color:var(--mode-command)">╭─ Unified Grep · &lt;leader&gt;fg · [Literal · Smart-Case] (Ctrl+r: Regex)</span>
+                <span>Tab: All | Files | Buffers | Agents</span>
+              </div>
+              <div><span style="color:var(--mode-command)">&gt;</span> OSC 7501</div>
+              <div><span style="color:var(--mode-agents)">[AGENT]</span> claude:auth-refactor · row -42  <span style="color:var(--tui-syn-cm)">│</span> emitted <span style="background:var(--tui-match-bg);color:var(--tui-match-fg)">OSC 7501</span>;state=blocked;kind=permission</div>
+              <div><span style="color:var(--mode-normal)">[DIRTY]</span> crates/vix-core/src/osc.rs:18   <span style="color:var(--tui-syn-cm)">│</span> /// Parse structured <span style="background:var(--tui-match-bg);color:var(--tui-match-fg)">OSC 7501</span> key=value frames</div>
+              <div><span style="color:var(--tui-syn-str)">[DISK] </span> README.md:309                   <span style="color:var(--tui-syn-cm)">│</span> - **`<span style="background:var(--tui-match-bg);color:var(--tui-match-fg)">OSC 7501</span>`**: Structured agent status</div>
+            </div>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Unified <code class="mono">&lt;leader&gt;fg</code> / <code class="mono">:Rg</code> / <code class="mono">:Grep</code> Engine:</strong> Built directly on BurntSushi's <code class="mono">ignore</code>, <code class="mono">grep-searcher</code>, <code class="mono">grep-regex</code>, and <code class="mono">grep-matcher</code> crates with zero external <code class="mono">rg</code> binary dependency.
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Tri-Surface Search Fusion:</strong> Searches workspace disk files, dirty open <code class="mono">Rope</code> buffers (overriding stale on-disk lines in place), and live Agent/Terminal PTY scrollback grids in a single streaming query.
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Literal + Smart-Case Default &amp; <code class="mono">Ctrl+r</code> Regex Toggle:</strong> Safe zero-escaping literal search out of the box (type <code class="mono">fn main(</code> or <code class="mono">Vec&lt;T&gt;</code> directly), with instant <code class="mono">Ctrl+r</code> toggle into full Rust regex syntax and a live syntax-highlighted context preview pane.
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Post-Jump Match Handoff:</strong> Confirming a file hit seeds active <code class="mono">/</code> search highlights (<code class="mono">n</code>/<code class="mono">N</code> ready); confirming an Agent or Terminal hit jumps straight into colored <strong>Terminal Vi Copy Mode</strong> pinned to the exact historical scrollback row.
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 2. Unreleased main -->
+          <article class="cl-release reveal" id="unreleased">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#unreleased">main</a>
+                <span class="cl-pill cl-pill--agents">Post-v0.3.0 Hardening</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-15</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/225808e" target="_blank" rel="noopener">225808e ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Terminal Vi Copy Mode Precision, Soft-Wrap Logical Yanks &amp; Snapshot Bounds</h2>
+            <p class="cl-release__summary">
+              Hardening pass on <code class="mono">main</code> following <code class="mono">v0.3.0</code> — closing subtle motion/yank invariants inside Terminal Vi Copy Mode across soft-wrapped PTY rows and legacy non-CSI-u terminal emulators.
+            </p>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>Counted Till-Find Repeats &amp; Exclusive Backward Yanks:</strong> Fixed <code class="mono">[count];</code> and <code class="mono">[count],</code> repeats after <code class="mono">t</code>/<code class="mono">T</code>/<code class="mono">f</code>/<code class="mono">F</code> and enforced exact exclusive end-column semantics on backward motion yanks (<code class="mono">yb</code>, <code class="mono">yF</code>, <code class="mono">y0</code>) in Terminal Vi Copy Mode.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/225808e" target="_blank" rel="noopener">225808e</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>Logical-Line <code class="mono">yy</code> &amp; Wrapped Vi <code class="mono">/</code> / <code class="mono">?</code> Search Preview:</strong> <code class="mono">yy</code> in Terminal Vi Copy Mode now yanks the full logical line across <code class="mono">WRAPLINE</code> continuations rather than truncating at viewport width, and incremental <code class="mono">/</code>/<code class="mono">?</code> search previews matches across wrapped PTY rows.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/fa0dbfa" target="_blank" rel="noopener">fa0dbfa</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>Legacy <code class="mono">0x1c</code> (<code class="mono">Ctrl+\</code>) Normalization &amp; Modal Z-Order:</strong> Normalized raw ASCII <code class="mono">0x1c</code> bytes for <code class="mono">Ctrl+\ Ctrl+n</code> Terminal exit on non-CSI-u terminals and raised <code class="mono">Agents</code> rename/kill modal popups above top-right floating attention toasts.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/f6524a8" target="_blank" rel="noopener">f6524a8</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--perf">⚡ perf</span>
+                <div>
+                  <strong>Bounded Off-Screen <code class="mono">WRAPLINE</code> Snapshot Overhang:</strong> Capped off-screen <code class="mono">WRAPLINE</code> traversal during per-frame terminal snapshot extraction so pathological multi-megabyte single-line logs never stall frame rendering.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/327be5a" target="_blank" rel="noopener">327be5a</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 3. v0.3.0 Latest Release -->
+          <article class="cl-release cl-release--latest reveal" id="v0-3-0">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-3-0">v0.3.0</a>
+                <span class="cl-pill cl-pill--latest">Latest Release</span>
+                <span class="cl-pill cl-pill--agents">M8a · Terminal &amp; AI Agent Buffers</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-15</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.3.0" target="_blank" rel="noopener">tag: v0.3.0 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">First-Class PTY Terminal &amp; AI Agent Buffers, OSC 7501 Telemetry &amp; Colored Vi Copy Mode</h2>
+            <p class="cl-release__summary">
+              <code class="mono">vix</code> becomes a native cockpit for terminal-based AI coding agents (<code class="mono">claude</code>, <code class="mono">agy</code>, <code class="mono">codex</code>, <code class="mono">aider</code>, <code class="mono">opencode</code>). PTY sessions live inside <code class="mono">vix-core</code> as first-class buffers with structured <code class="mono">OSC</code> state interception, urgency-sorted session management, and instant grid-native Vim navigation.
+            </p>
+            <div class="cl-specimen" aria-label="v0.3.0 OSC 7501 & Vi Copy Mode quick reference">
+              <div class="cl-specimen__head">
+                <span style="color:var(--mode-agents)">╭─ Agents (3) · Blocked-first</span>
+                <span style="color:var(--mode-terminal)">Ctrl+Space ⇄ [COPY · i:live]</span>
+              </div>
+              <div><span style="color:#ff6464">●</span> <strong>claude:auth</strong> <span style="color:#ffc800">[blocked:permission]</span> · ~/dev/vix  <span style="color:var(--tui-syn-cm)">← OSC 7501;state=blocked;kind=permission</span></div>
+              <div><span style="color:var(--mode-agents)">◐</span> <strong>agy:tests</strong>   <span style="color:var(--mode-normal)">[working · 68%]</span>      · ~/dev/vix  <span style="color:var(--tui-syn-cm)">← OSC 9;4 progress + OSC 133 ]c/[c zones</span></div>
+              <div><span style="color:var(--ok)">✓</span> <strong>zsh:build</strong>   <span style="color:var(--ok)">[exit 0]</span>             · ~/dev/vix  <span style="color:var(--tui-syn-cm)">← SGR 1006 mouse &amp; alt-screen wheel</span></div>
+            </div>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Headless PTY + VT Engine (<code class="mono">alacritty_terminal</code> + <code class="mono">portable-pty</code>):</strong> Added <code class="mono">:term</code> (<code class="mono">&lt;leader&gt;t</code>), <code class="mono">:vterm</code>, <code class="mono">:sterm</code>, and <code class="mono">:agent</code> inside <code class="mono">vix-core</code> with zero TUI coupling, clean process-group reaping on <code class="mono">Drop</code>, and automatic Agent promotion for <code class="mono">claude</code>, <code class="mono">agy</code>, <code class="mono">codex</code>, <code class="mono">aider</code>, and <code class="mono">opencode</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Raw-Byte Streaming <code class="mono">OSC</code> Interceptor:</strong> Pre-scans PTY byte streams before VT parsing to extract <code class="mono">OSC 0/2</code> live titles, <code class="mono">OSC 7</code> CWD tracking, <code class="mono">OSC 9/99/777</code> background attention toasts (<code class="mono">⚠ &lt;title&gt;: &lt;msg&gt; · &lt;leader&gt;a</code>), <code class="mono">OSC 9;4</code> progress percentages, <code class="mono">OSC 133</code> semantic prompt zones (<code class="mono">]c</code>/<code class="mono">[c</code>), and <code class="mono">OSC 7501</code> structured agent status (<code class="mono">blocked|error|working|done|idle</code>).
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Two-Way <code class="mono">Ctrl+Space</code> Colored Terminal Vi Copy Mode:</strong> Instant toggle (<code class="mono">Ctrl+Space</code> or <code class="mono">Ctrl+\ Ctrl+n</code>) from live PTY input into grid-native Vim motion/selection/search/yank mode (<code class="mono">[COPY · i:live]</code>) preserving full 24-bit ANSI/RGB cell colors, <code class="mono">v</code>/<code class="mono">V</code>/<code class="mono">Ctrl+v</code> selections, <code class="mono">"+y</code> OSC 52 clipboard yanks, and <code class="mono">]c</code>/<code class="mono">[c</code> prompt jumps.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Unified <code class="mono">&lt;leader&gt;a</code> <code class="mono">Agents &amp; Terminals</code> Sidebar &amp; Tab Filters:</strong> Docked left session manager with <strong>Blocked-first</strong> urgency sorting (<code class="mono">Blocked</code> → <code class="mono">Error</code> → <code class="mono">Working</code> → <code class="mono">Idle</code> → <code class="mono">Exited</code>), <code class="mono">n</code>/<code class="mono">a</code>/<code class="mono">r</code>/<code class="mono">x</code>/<code class="mono">f</code> controls, <code class="mono">:tabs all|files|agents|terms</code> tabline pills, and <code class="mono">&lt;leader&gt;fb</code> <code class="mono">Tab</code> type cycling.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="agents core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>SGR 1006 Mouse Forwarding &amp; <code class="mono">TerminalInput</code> Telemetry Redaction:</strong> Full SGR 1006 mouse click/drag/wheel forwarding + Alternate Scroll (<code class="mono">?1007h</code>) translation for alt-screen TUIs, plus strict <code class="mono">FlightRecorder</code> redaction of <code class="mono">Command::TerminalInput</code> payloads so typed secrets never hit disk logs.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d845d3" target="_blank" rel="noopener">1d845d3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--changed">~ changed</span>
+                <div>
+                  <strong>MIT License, PR CI &amp; Tree-sitter 0.27 Dependency Upgrades:</strong> Added formal MIT <code class="mono">LICENSE</code>, GitHub Actions PR verification workflow, <code class="mono">AGENTS.md</code> architectural boundaries, and bumped <code class="mono">tree-sitter</code> to <code class="mono">0.27.2</code> and <code class="mono">toml</code> to <code class="mono">1.2.3</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/8a1d9b4" target="_blank" rel="noopener">8a1d9b4</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 4. v0.2.5 -->
+          <article class="cl-release reveal" id="v0-2-5">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-5">v0.2.5</a>
+                <span class="cl-pill cl-pill--git">Round-3 Polish · Git Commits View</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-15</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/475277e" target="_blank" rel="noopener">475277e ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.5" target="_blank" rel="noopener">tag: v0.2.5 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Git Commits Review View, Parallel Git Refresh, <code class="mono">:lang</code> Picker &amp; Bracket Matching</h2>
+            <p class="cl-release__summary">
+              Expands the Git Paired Workbench beyond working-tree changes into commit-by-commit history inspection, parallelizes <code class="mono">git</code> subprocess refreshes, and adds runtime language overrides and automatic bracket pair highlighting.
+            </p>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="git">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Git Commits View (<code class="mono">Tab</code> Toggle) &amp; Wrapped Review Bubbles:</strong> Press <code class="mono">Tab</code> in the Git Sidebar or Continuous Diff pane to toggle between <code class="mono">Changes</code> and <code class="mono">Commits</code> history with inline review comment support and multi-line soft-wrapped comment bubbles.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d516e4" target="_blank" rel="noopener">1d516e4</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="git">
+                <span class="cl-badge cl-badge--perf">⚡ perf</span>
+                <div>
+                  <strong>Parallelized Git Workbench Refresh:</strong> Concurrent execution of <code class="mono">git status</code>, staged/unstaged diff generation, and commit log queries cuts Git sidebar open and stage/unstage latency on large repositories.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1d516e4" target="_blank" rel="noopener">1d516e4</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Interactive <code class="mono">:lang</code> / <code class="mono">:ft</code> Syntax Picker &amp; <code class="mono">.vixrc</code> TOML Auto-Detection:</strong> Override any buffer's Tree-sitter grammar via <code class="mono">:lang [name|auto|none]</code> or interactive live picker, plus automatic TOML highlighting for <code class="mono">~/.vixrc</code> and <code class="mono">vixrc.example</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/b8a26a1" target="_blank" rel="noopener">b8a26a1</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Automatic Matching-Bracket Highlight &amp; Tabline Jumps:</strong> Highlights matching <code class="mono">()</code>, <code class="mono">[]</code>, <code class="mono">{}</code> pairs in Normal and Insert modes across all 5 themes, and adds <code class="mono">&lt;leader&gt;1</code>–<code class="mono">9</code>, <code class="mono">gt</code>, and <code class="mono">gT</code> buffer switching.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/6e80534" target="_blank" rel="noopener">6e80534</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>Directional Operators, <code class="mono">gp</code>/<code class="mono">gP</code> &amp; Smart 4-Space <code class="mono">Backspace</code>:</strong> Added linewise <code class="mono">dj</code>/<code class="mono">dk</code>/<code class="mono">cj</code>/<code class="mono">ck</code>, cursor-trailing <code class="mono">gp</code>/<code class="mono">gP</code> paste variants, and soft-tab <code class="mono">Backspace</code> in Insert mode.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/4a9f693" target="_blank" rel="noopener">4a9f693</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 5. v0.2.4 -->
+          <article class="cl-release reveal" id="v0-2-4">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-4">v0.2.4</a>
+                <span class="cl-pill">Languages &amp; Pre-Beta Invariants</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/fbcbd94" target="_blank" rel="noopener">fbcbd94 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.4" target="_blank" rel="noopener">tag: v0.2.4 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">11 Tree-sitter Grammars, Live <code class="mono">:theme</code> Picker, Buffer Tabline &amp; Deterministic Vim Fuzz Suite</h2>
+            <p class="cl-release__summary">
+              Completes the 11-language Tree-sitter syntax pack with shebang detection, introduces an interactive live-preview colorscheme picker with atomic <code class="mono">~/.vixrc</code> persistence, and locks in core editing invariants with a deterministic property/fuzz suite.
+            </p>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Bash/Shell, C &amp; Python Grammars + Shebang Detection (11 Languages):</strong> Added optional <code class="mono">tree-sitter-bash</code>, <code class="mono">tree-sitter-c</code>, and <code class="mono">tree-sitter-python</code> grammars with <code class="mono">#!/...</code> first-line shebang inspection for extensionless scripts.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1372c2e" target="_blank" rel="noopener">1372c2e</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Interactive <code class="mono">:theme</code> / <code class="mono">:colo</code> Picker &amp; Top Buffer Tabline:</strong> Live-preview all 5 built-in themes with instant revert on <code class="mono">Esc</code> and atomic <code class="mono">Ctrl+s</code> writeback to <code class="mono">~/.vixrc</code>, plus opt-in top tabline (<code class="mono">:set tabline</code> / <code class="mono">tabline = true</code>).
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/7d78236" target="_blank" rel="noopener">7d78236</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/1ce4d33" target="_blank" rel="noopener">1ce4d33</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>36-Test <code class="mono">vim_invariants</code> &amp; Fuzz Suite Fixing 8 Core Edge Cases:</strong> Verified exact byte-for-byte <code class="mono">u</code>/<code class="mono">Ctrl+r</code> undo round-trips, multibyte UTF-8 cursor bounds, and O(1)-clamped huge-count motions (<code class="mono">9999999w</code>/<code class="mono">j</code>).
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/13b111b" target="_blank" rel="noopener">13b111b</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--changed">~ changed</span>
+                <div>
+                  <strong>Hardened <code class="mono">vix --update</code> Verification:</strong> Added explicit <code class="mono">curl</code> connection/transfer timeouts and direct <code class="mono">SHA256SUMS.txt</code> digest verification before binary replacement.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/2f8b3f1" target="_blank" rel="noopener">2f8b3f1</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 6. v0.2.3 -->
+          <article class="cl-release reveal" id="v0-2-3">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-3">v0.2.3</a>
+                <span class="cl-pill cl-pill--git">M7.2b · Human–Agent Diff Review</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/9db2358" target="_blank" rel="noopener">9db2358 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.3" target="_blank" rel="noopener">tag: v0.2.3 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Inline Diff Review Comment Bubbles (<code class="mono">.git/vix-review.json</code>) &amp; <code class="mono">vix review</code> CLI</h2>
+            <p class="cl-release__summary">
+              Closes the human–AI review loop locally inside the terminal: humans annotate diff hunks inline in <code class="mono">vix</code>; coding agents read and resolve structured JSON comments via <code class="mono">vix review</code> without leaving the repo.
+            </p>
+            <div class="cl-specimen" aria-label="vix review CLI specimen">
+              <div class="cl-specimen__head">
+                <span style="color:var(--mode-git)">╭─ Human TUI ⇄ Agent CLI (.git/vix-review.json)</span>
+                <span>Zero GitHub PR round-trip required</span>
+              </div>
+              <div><span style="color:var(--mode-terminal)">$</span> vix review list --json</div>
+              <div style="color:var(--tui-syn-str)">[{"id":1,"file":"crates/vix-core/src/osc.rs","line":84,"side":"new","author":"human","status":"open","body":"Guard UTF-8 split across 4KB PTY read boundary"}]</div>
+            </div>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="git agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Inline Diff Review Comment Bubbles (<code class="mono">m</code>, <code class="mono">]m</code>/<code class="mono">[m</code>, <code class="mono">t</code>, <code class="mono">D</code>):</strong> Attach, edit, resolve/reopen, and navigate inline review threads directly inside Continuous Diff hunks, persisted atomically in <code class="mono">.git/vix-review.json</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/9279069" target="_blank" rel="noopener">9279069</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/c1086eb" target="_blank" rel="noopener">c1086eb</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="git agents">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Headless <code class="mono">vix review</code> CLI for AI Agents:</strong> Subcommands <code class="mono">list --json</code>, <code class="mono">add &lt;file&gt;:&lt;line&gt;</code>, <code class="mono">resolve</code>, <code class="mono">reopen</code>, <code class="mono">delete</code>, <code class="mono">clear</code>, and <code class="mono">path</code> give agents deterministic read/write access to human review feedback.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/c7a7cb3" target="_blank" rel="noopener">c7a7cb3</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 7. v0.2.2 -->
+          <article class="cl-release reveal" id="v0-2-2">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-2">v0.2.2</a>
+                <span class="cl-pill cl-pill--git">M7.2a · Git Paired Workbench</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/c888ff1" target="_blank" rel="noopener">c888ff1 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.2" target="_blank" rel="noopener">tag: v0.2.2 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Git Status Sidebar, Continuous Multi-File Diff &amp; Surgical Hunk Staging</h2>
+            <p class="cl-release__summary">
+              Introduces a built-in Git workbench (<code class="mono">&lt;leader&gt;g</code> / <code class="mono">:Git</code>) pairing a docked status tree with a continuous multi-file unified diff buffer and surgical hunk-level patch application.
+            </p>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="git">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Docked Git Sidebar &amp; Continuous Multi-File Diff:</strong> Browse staged, unstaged, and untracked files via <code class="mono">&lt;leader&gt;g</code> / <code class="mono">:Git</code> and inspect every repository hunk in one scrollable, syntax-tinted diff stream with <code class="mono">]h</code>/<code class="mono">[h</code> hunk jumps and <code class="mono">Enter</code> jump-to-source.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/128253e" target="_blank" rel="noopener">128253e</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/e4caee3" target="_blank" rel="noopener">e4caee3</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="git">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Hunk/File Stage (<code class="mono">s</code>), Unstage (<code class="mono">u</code>), Discard (<code class="mono">x</code>) &amp; Commit Popup (<code class="mono">c</code>):</strong> Stage or revert individual hunks via <code class="mono">git apply --cached</code> and author commits in a centered modal without leaving <code class="mono">vix</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/ce3a8e7" target="_blank" rel="noopener">ce3a8e7</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong><code class="mono">cw</code> / <code class="mono">dw</code> End-of-Line Clamping:</strong> Fixed single-character and end-of-line word-end clamping on <code class="mono">cw</code>, <code class="mono">cW</code>, <code class="mono">dw</code>, and <code class="mono">dW</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/56213cd" target="_blank" rel="noopener">56213cd</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 8. v0.2.1 -->
+          <article class="cl-release reveal" id="v0-2-1">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-1">v0.2.1</a>
+                <span class="cl-pill">Explorer Icons &amp; Split Rendering</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/4d30453" target="_blank" rel="noopener">4d30453 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.1" target="_blank" rel="noopener">tag: v0.2.1 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Colored Nerd Font Explorer Icons &amp; Inactive Split-Pane Buffer Fix</h2>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Colored Nerd Font File &amp; Directory Icons:</strong> Added filetype-colored Nerd Font glyphs across the File Explorer with graceful <code class="mono">icons = "nerd" | "ascii"</code> fallback in <code class="mono">~/.vixrc</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/9842741" target="_blank" rel="noopener">9842741</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--fixed">! fixed</span>
+                <div>
+                  <strong>Inactive Split-Pane Render Binding &amp; Node 24 CI:</strong> Fixed a bug where unfocused split panes rendered the active buffer instead of their bound <code class="mono">view.buffer</code>, and upgraded GitHub Actions workflows to Node 24.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/2ee55e2" target="_blank" rel="noopener">2ee55e2</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 9. v0.2.0 -->
+          <article class="cl-release reveal" id="v0-2-0">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-2-0">v0.2.0</a>
+                <span class="cl-pill">M7.1 · File Explorer &amp; Self-Updater</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/ba64d0c" target="_blank" rel="noopener">ba64d0c ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.2.0" target="_blank" rel="noopener">tag: v0.2.0 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Docked File Explorer Sidebar, Floating CRUD Modals &amp; Zero-Dep <code class="mono">vix --update</code></h2>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Docked File Explorer (<code class="mono">&lt;leader&gt;e</code> / <code class="mono">:Ex</code>) &amp; <code class="mono">vix &lt;dir&gt;</code> Startup:</strong> Hierarchical project tree with <code class="mono">j</code>/<code class="mono">k</code>/<code class="mono">h</code>/<code class="mono">l</code> navigation, <code class="mono">v</code>/<code class="mono">s</code> split opening, dotfile toggle (<code class="mono">.</code>), and centered floating CRUD modals (<code class="mono">a</code> create, <code class="mono">r</code> rename, <code class="mono">d</code> recursive delete).
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/45a6ff4" target="_blank" rel="noopener">45a6ff4</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/afd3591" target="_blank" rel="noopener">afd3591</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>In-Place <code class="mono">vix --update [version]</code> Self-Updater:</strong> Zero-Rust-HTTP-dependency self-updater resolving GitHub Releases and replacing the installed binary atomically.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/aba26fd" target="_blank" rel="noopener">aba26fd</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 10. v0.1.1 -->
+          <article class="cl-release reveal" id="v0-1-1">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-1-1">v0.1.1</a>
+                <span class="cl-pill">M6.1 · Soft Wrap &amp; Color Themes</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/ee1fd7f" target="_blank" rel="noopener">ee1fd7f ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.1.1" target="_blank" rel="noopener">tag: v0.1.1 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Unicode-Width Soft Wrapping, 5 Built-In Themes, YAML/TOML Syntax &amp; <code class="mono">install.sh</code></h2>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Unicode-Width Soft Line Wrapping (<code class="mono">:set wrap</code>, <code class="mono">gj</code>/<code class="mono">gk</code>):</strong> Display-column-accurate visual row wrapping supporting wide CJK/emoji codepoints and sticky-column <code class="mono">gj</code>/<code class="mono">gk</code> motions.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/f698212" target="_blank" rel="noopener">f698212</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>5 Built-In Semantic Themes, YAML/TOML Syntax &amp; Live <code class="mono">:reload</code>:</strong> Shipped <code class="mono">default</code>, <code class="mono">tokyo-night</code>, <code class="mono">catppuccin-mocha</code>, <code class="mono">catppuccin-latte</code>, and <code class="mono">gruvbox</code> palettes, <code class="mono">tree-sitter-yaml</code> + <code class="mono">tree-sitter-toml-ng</code>, Visual selection <code class="mono">p</code>/<code class="mono">P</code> replacement, live <code class="mono">:source</code>/<code class="mono">:reload</code>, and SHA-256-verified multi-arch <code class="mono">install.sh</code>.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/cfa7c38" target="_blank" rel="noopener">cfa7c38</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/b3ca55b" target="_blank" rel="noopener">b3ca55b</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/2d25ea6" target="_blank" rel="noopener">2d25ea6</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+          <!-- 11. v0.1.0 -->
+          <article class="cl-release reveal" id="v0-1-0">
+            <div class="cl-release__head">
+              <div class="cl-release__id">
+                <a class="cl-release__ver" href="#v0-1-0">v0.1.0</a>
+                <span class="cl-pill">M1–M6 · Initial Foundation</span>
+              </div>
+              <div class="cl-release__meta">
+                <span>2026-12-14</span>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/commit/7cd0a82" target="_blank" rel="noopener">7cd0a82 ↗</a>
+                <a class="cl-sha" href="https://github.com/danielnadar75/vix/releases/tag/v0.1.0" target="_blank" rel="noopener">tag: v0.1.0 ↗</a>
+              </div>
+            </div>
+            <h2 class="cl-release__title">Initial Release — 3-Crate Rust Architecture, Composable Vim Grammar &amp; Kitty <code class="mono">CSI u</code></h2>
+            <p class="cl-release__summary">
+              Foundational scratch-built architecture establishing strict <code class="mono">vix-core</code> / <code class="mono">vix-tui</code> / <code class="mono">vix</code> workspace separation, <code class="mono">serde</code>-serializable <code class="mono">Command</code> dispatch, and Ghostty/Kitty terminal protocol fidelity.
+            </p>
+            <ul class="cl-items">
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Decoupled 3-Crate Workspace &amp; <code class="mono">serde</code> Command Bus:</strong> Pure TUI-free <code class="mono">vix-core</code> engine (<code class="mono">ropey</code> Rope buffers + invertible transaction undo/redo + <code class="mono">AppState::dispatch</code>), stateless <code class="mono">ratatui</code> <code class="mono">vix-tui</code> renderer, and <code class="mono">vix</code> CLI binary.
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/7cd0a82" target="_blank" rel="noopener">7cd0a82</a>
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Kitty <code class="mono">CSI u</code> Keyboard Protocol, <code class="mono">DECSET 2026</code> &amp; RAII Terminal Guard:</strong> Unambiguous modifier decoding, tear-free synchronized frame output, <code class="mono">OSC 52</code> system clipboard integration (<code class="mono">"+</code>), and panic-safe terminal state restoration.
+                </div>
+              </li>
+              <li class="cl-item" data-cat="core">
+                <span class="cl-badge cl-badge--added">+ added</span>
+                <div>
+                  <strong>Composable <code class="mono">[count][reg][op][motion|text-object]</code> Grammar &amp; Multi-Pane Workspace:</strong> Operators (<code class="mono">d</code>, <code class="mono">c</code>, <code class="mono">y</code>, <code class="mono">&gt;</code>, <code class="mono">&lt;</code>, <code class="mono">.</code>), quote/bracket/word text objects, Visual/V-Line/V-Block modes, recursive binary splits, <code class="mono">&lt;leader&gt;ff</code>/<code class="mono">fb</code> nucleo-grade fuzzy picker, built-in <code class="mono">:help</code> + <code class="mono">man vix</code>, <code class="mono">:perf</code> + JSONL <code class="mono">FlightRecorder</code> + <code class="mono">HangWatchdog</code>, and viewport-lazy Tree-sitter syntax (<code class="mono">--no-default-features</code> zero-C build verified).
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/6683bff" target="_blank" rel="noopener">6683bff</a>
+                  <a class="cl-item__sha" href="https://github.com/danielnadar75/vix/commit/7384b01" target="_blank" rel="noopener">7384b01</a>
+                </div>
+              </li>
+            </ul>
+          </article>
+
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Shared Status-Bar Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="site-footer__grid">
+        <div>
+          <a class="site-brand" href="index.html">
+            <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+            <span>vix</span>
+            <span class="site-brand__ver">v0.3.0</span>
+          </a>
+          <p class="site-footer__tagline">
+            Vi eXpress — a scratch-built Rust Vim-native terminal workbench for humans and AI coding agents.
+          </p>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Workbench</h4>
+          <ul>
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="index.html#architecture">Command Bus</a></li>
+            <li><a href="index.html#agents">Agent &amp; PTY Buffers</a></li>
+            <li><a href="index.html#git-review">Git Review &amp; CLI</a></li>
+            <li><a href="index.html#craft">Grammar &amp; Craft</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="changelog.html">Changelog</a></li>
+            <li><a href="brand.html">Brand &amp; Design Tokens</a></li>
+            <li><a href="index.html#why-vix">Comparison Matrix</a></li>
+            <li><a href="index.html#roadmap">Roadmap (v0.4.0+)</a></li>
+            <li><a href="install.sh">install.sh</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Open Source</h4>
+          <ul>
+            <li><a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/releases" target="_blank" rel="noopener">Releases</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/issues" target="_blank" rel="noopener">Issues</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="site-footer__statusbar">
+        <span class="mode-pill">NORMAL</span>
+        <span>v0.3.0</span>
+        <span aria-hidden="true">·</span>
+        <span>MIT</span>
+        <span aria-hidden="true">·</span>
+        <span>Rust 2024</span>
+        <div class="site-footer__statusbar-right">
+          <a href="index.html">Overview</a>
+          <a href="changelog.html">Changelog</a>
+          <a href="brand.html">Brand</a>
+          <a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a>
+          <a href="install.sh">install.sh</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="assets/chrome.js"></script>
+  <script type="module">
+    // Category Filter Pills + Live Counts + Sticky Version Rail Scroll-Spy
+    const filterBtns = Array.from(document.querySelectorAll(".cl-filter-btn"));
+    const releases = Array.from(document.querySelectorAll(".cl-release"));
+    const allItems = Array.from(document.querySelectorAll(".cl-item"));
+    const railLinks = Array.from(document.querySelectorAll(".cl-rail__link"));
+    const statusEl = document.getElementById("cl-filter-status");
+
+    // Populate per-category entry counts
+    const categories = ["all", "agents", "git", "core"];
+    for (const cat of categories) {
+      const countEl = document.querySelector(`[data-count-for="${cat}"]`);
+      if (!countEl) continue;
+      const n = cat === "all"
+        ? allItems.length
+        : allItems.filter((li) => (li.dataset.cat || "").split(/\s+/).includes(cat)).length;
+      countEl.textContent = `(${n})`;
+    }
+
+    function applyFilter(cat) {
+      filterBtns.forEach((btn) => {
+        const active = btn.dataset.filter === cat;
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+
+      let visibleReleases = 0;
+      let visibleEntries = 0;
+
+      for (const card of releases) {
+        const items = Array.from(card.querySelectorAll(".cl-item"));
+        let cardMatches = 0;
+        for (const item of items) {
+          const cats = (item.dataset.cat || "").split(/\s+/);
+          const match = cat === "all" || cats.includes(cat);
+          item.hidden = !match;
+          if (match) {
+            cardMatches++;
+            visibleEntries++;
+          }
+        }
+        card.hidden = cardMatches === 0;
+        if (cardMatches > 0) {
+          visibleReleases++;
+          card.classList.add("is-in");
+        }
+        const railLink = document.querySelector(`[data-rail-target="${card.id}"]`);
+        if (railLink) {
+          railLink.classList.toggle("is-filtered-out", cardMatches === 0);
+        }
+      }
+
+      if (statusEl) {
+        const labelMap = {
+          all: "all subsystems",
+          agents: "Agents & PTY",
+          git: "Git & Review",
+          core: "Core & Syntax",
+        };
+        statusEl.textContent = `Showing ${visibleEntries} entries across ${visibleReleases} releases (${labelMap[cat] || cat})`;
+      }
+    }
+
+    filterBtns.forEach((btn) => {
+      btn.addEventListener("click", () => applyFilter(btn.dataset.filter));
+    });
+
+    // Scroll-spy for sticky version rail
+    function updateActiveRail() {
+      const offset = 130;
+      let currentId = releases.find((r) => !r.hidden)?.id || "v0-4-0";
+      for (const card of releases) {
+        if (card.hidden) continue;
+        const rect = card.getBoundingClientRect();
+        if (rect.top <= offset) {
+          currentId = card.id;
+        }
+      }
+      railLinks.forEach((link) => {
+        link.classList.toggle("is-active", link.dataset.railTarget === currentId);
+      });
+    }
+
+    window.addEventListener("scroll", updateActiveRail, { passive: true });
+    updateActiveRail();
+  </script>
+</body>
+</html>

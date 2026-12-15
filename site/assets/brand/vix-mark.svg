@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" role="img" aria-label="vix mark">
+  <!-- Convergent Vi-Cursor Mark (32x32 optical grid):
+       Left blade (#F2F6FC): Human modal keystroke descending to vertex (13.4..18.6, 26.5)
+       Right stem (#64C8FF): Canonical Command bus interlocking seamlessly at vertex
+       Upper-right steady block cursor (#FFC800): Live terminal & AI agent pulse (forming V + i) -->
+  <path d="M6.05 5.5H11.25L18.6 26.5H13.4L6.05 5.5Z" fill="#F2F6FC"/>
+  <path d="M18.06 13.2H23.26L18.6 26.5H13.4L18.06 13.2Z" fill="#64C8FF"/>
+  <path d="M20.75 5.5H25.95L24.27 10.3H19.07L20.75 5.5Z" fill="#FFC800"/>
+</svg>

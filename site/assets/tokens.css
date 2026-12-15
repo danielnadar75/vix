@@ -1,0 +1,259 @@
+/* ==========================================================================
+   vix.run Design System Tokens — "Obsidian Signal"
+   Built from crates/vix-tui/src/theme.rs semantic mode & syntax tokens.
+   ========================================================================== */
+
+:root {
+  /* Obsidian & Anodized Slate Elevation */
+  --bg-0: #06080d;
+  --bg-1: #0b0f17;
+  --bg-2: #101622;
+  --bg-3: #161e2e;
+  --bg-elevated: rgba(13, 18, 28, 0.82);
+  --bg-glass: rgba(8, 11, 18, 0.78);
+
+  /* Hairlines & Specular Rim */
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(100, 200, 255, 0.28);
+  --rim-light: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+
+  /* Editorial & Code Foreground Scale */
+  --fg-0: #f2f6fc;
+  --fg-1: #b8c4d8;
+  --fg-2: #7e8da4;
+  --fg-3: #4c5a70;
+
+  /* Authentic vix-tui Mode Semantics (default theme exact RGBs) */
+  --mode-normal: #64c8ff;
+  --mode-command: #ffc800;
+  --mode-insert: #ff6464;
+  --mode-visual: #6464ff;
+  --mode-terminal: #2dd4bf;
+  --mode-agents: #d977ff;
+  --mode-git: #bb9af7;
+  --mode-explorer: #73daca;
+
+  /* Diff & Review Semantics */
+  --ok: #9ece6a;
+  --emerald: #34d399;
+  --danger: #f7768e;
+
+  /* Typography */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, monospace;
+
+  /* Layout & Motion */
+  --max-w: 1200px;
+  --nav-h: 60px;
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-snappy: cubic-bezier(0.2, 0, 0, 1);
+  --shadow-card: 0 20px 50px -12px rgba(0, 0, 0, 0.65), var(--rim-light);
+  --shadow-terminal: 0 36px 90px -16px rgba(0, 0, 0, 0.82), 0 0 0 1px rgba(255, 255, 255, 0.1), 0 0 80px -20px rgba(100, 200, 255, 0.16);
+}
+
+/* ==========================================================================
+   Authentic 5 Built-In vix-tui Theme Scopes (crates/vix-tui/src/theme.rs)
+   Apply data-vix-theme="default|tokyo-night|catppuccin-mocha|catppuccin-latte|gruvbox"
+   ========================================================================== */
+
+[data-vix-theme="default"],
+:root {
+  --tui-bg: #090d14;
+  --tui-bg-alt: #0d131d;
+  --tui-bg-float: #0c121c;
+  --tui-fg: #dce6f2;
+  --tui-gutter: #5b667a;
+  --tui-border-dim: #263142;
+  --tui-pill-fg: #05070b;
+  --tui-normal: #64c8ff;
+  --tui-command: #ffc800;
+  --tui-insert: #ff6464;
+  --tui-visual: #6464ff;
+  --tui-terminal: #2dd4bf;
+  --tui-agents: #d977ff;
+  --tui-error: #ef4444;
+  --tui-sel-bg: #3c3c78;
+  --tui-match-bg: #2d4b69;
+  --tui-match-fg: #a0e6ff;
+  --tui-syn-kw: #bb9af7;
+  --tui-syn-type: #e0af68;
+  --tui-syn-fn: #7aa2f7;
+  --tui-syn-str: #9ece6a;
+  --tui-syn-num: #ff9e64;
+  --tui-syn-cm: #6e7691;
+  --tui-syn-op: #89ddff;
+  --tui-syn-prop: #73daca;
+  --tui-syn-punc: #a9b1d6;
+  --tui-diff-add-fg: #9ece6a;
+  --tui-diff-add-bg: #193223;
+  --tui-diff-del-fg: #f7768e;
+  --tui-diff-del-bg: #37191e;
+  --tui-diff-hunk-fg: #7aa2f7;
+  --tui-diff-hunk-bg: #1c2640;
+  --tui-comment-open-fg: #96b4ff;
+  --tui-comment-open-bg: #1e2846;
+  --tui-comment-ok-fg: #8cc88c;
+  --tui-comment-ok-bg: #142d1e;
+}
+
+[data-vix-theme="tokyo-night"] {
+  --tui-bg: #1a1b26;
+  --tui-bg-alt: #16161e;
+  --tui-bg-float: #1f2335;
+  --tui-fg: #c0caf5;
+  --tui-gutter: #565f89;
+  --tui-border-dim: #3b4252;
+  --tui-pill-fg: #1a1b26;
+  --tui-normal: #7aa2f7;
+  --tui-command: #e0af68;
+  --tui-insert: #f7768e;
+  --tui-visual: #bb9af7;
+  --tui-terminal: #2ac3de;
+  --tui-agents: #ff9e64;
+  --tui-error: #db4b4b;
+  --tui-sel-bg: #283457;
+  --tui-match-bg: #364162;
+  --tui-match-fg: #ff9e64;
+  --tui-syn-kw: #bb9af7;
+  --tui-syn-type: #2acbd5;
+  --tui-syn-fn: #7aa2f7;
+  --tui-syn-str: #9ece6a;
+  --tui-syn-num: #ff9e64;
+  --tui-syn-cm: #565f89;
+  --tui-syn-op: #89ddff;
+  --tui-syn-prop: #73daca;
+  --tui-syn-punc: #a9b1d6;
+  --tui-diff-add-fg: #9ece6a;
+  --tui-diff-add-bg: #193223;
+  --tui-diff-del-fg: #db4b4b;
+  --tui-diff-del-bg: #37191e;
+  --tui-diff-hunk-fg: #7aa2f7;
+  --tui-diff-hunk-bg: #283457;
+  --tui-comment-open-fg: #7aa2f7;
+  --tui-comment-open-bg: #16161e;
+  --tui-comment-ok-fg: #9ece6a;
+  --tui-comment-ok-bg: #16161e;
+}
+
+[data-vix-theme="catppuccin-mocha"] {
+  --tui-bg: #1e1e2e;
+  --tui-bg-alt: #181825;
+  --tui-bg-float: #24273a;
+  --tui-fg: #cdd6f4;
+  --tui-gutter: #6c7086;
+  --tui-border-dim: #45475a;
+  --tui-pill-fg: #11111b;
+  --tui-normal: #b4befe;
+  --tui-command: #f9e2af;
+  --tui-insert: #f38ba8;
+  --tui-visual: #89b4fa;
+  --tui-terminal: #94e2d5;
+  --tui-agents: #cba6f7;
+  --tui-error: #f38ba8;
+  --tui-sel-bg: #45475a;
+  --tui-match-bg: #464a66;
+  --tui-match-fg: #fab387;
+  --tui-syn-kw: #cba6f7;
+  --tui-syn-type: #f9e2af;
+  --tui-syn-fn: #89b4fa;
+  --tui-syn-str: #a6e3a1;
+  --tui-syn-num: #fab387;
+  --tui-syn-cm: #9399b2;
+  --tui-syn-op: #89dceb;
+  --tui-syn-prop: #94e2d5;
+  --tui-syn-punc: #bac2de;
+  --tui-diff-add-fg: #a6e3a1;
+  --tui-diff-add-bg: #193223;
+  --tui-diff-del-fg: #f38ba8;
+  --tui-diff-del-bg: #37191e;
+  --tui-diff-hunk-fg: #89b4fa;
+  --tui-diff-hunk-bg: #313244;
+  --tui-comment-open-fg: #89b4fa;
+  --tui-comment-open-bg: #313244;
+  --tui-comment-ok-fg: #a6e3a1;
+  --tui-comment-ok-bg: #233329;
+}
+
+[data-vix-theme="catppuccin-latte"] {
+  --tui-bg: #eff1f5;
+  --tui-bg-alt: #e6e9ef;
+  --tui-bg-float: #ffffff;
+  --tui-fg: #4c4f69;
+  --tui-gutter: #8c8fa1;
+  --tui-border-dim: #bcc0cc;
+  --tui-pill-fg: #ffffff;
+  --tui-normal: #7287fd;
+  --tui-command: #df8e1d;
+  --tui-insert: #d20f39;
+  --tui-visual: #1e66f5;
+  --tui-terminal: #179299;
+  --tui-agents: #8839ef;
+  --tui-error: #d20f39;
+  --tui-sel-bg: #ccd0da;
+  --tui-match-bg: #e8dacc;
+  --tui-match-fg: #cc480a;
+  --tui-syn-kw: #8839ef;
+  --tui-syn-type: #df8e1d;
+  --tui-syn-fn: #1e66f5;
+  --tui-syn-str: #40a02b;
+  --tui-syn-num: #fe640b;
+  --tui-syn-cm: #7c7f93;
+  --tui-syn-op: #04a5e5;
+  --tui-syn-prop: #179299;
+  --tui-syn-punc: #5c5f77;
+  --tui-diff-add-fg: #40a02b;
+  --tui-diff-add-bg: #daf0e0;
+  --tui-diff-del-fg: #d20f39;
+  --tui-diff-del-bg: #f8dce0;
+  --tui-diff-hunk-fg: #1e66f5;
+  --tui-diff-hunk-bg: #dce0e8;
+  --tui-comment-open-fg: #1e66f5;
+  --tui-comment-open-bg: #dde4f5;
+  --tui-comment-ok-fg: #40a02b;
+  --tui-comment-ok-bg: #daf0e0;
+}
+
+[data-vix-theme="gruvbox"] {
+  --tui-bg: #282828;
+  --tui-bg-alt: #1d2021;
+  --tui-bg-float: #32302f;
+  --tui-fg: #ebdbb2;
+  --tui-gutter: #928374;
+  --tui-border-dim: #504945;
+  --tui-pill-fg: #282828;
+  --tui-normal: #a89984;
+  --tui-command: #d79921;
+  --tui-insert: #cc241d;
+  --tui-visual: #458588;
+  --tui-terminal: #689d6a;
+  --tui-agents: #d65d0e;
+  --tui-error: #fb4934;
+  --tui-sel-bg: #504945;
+  --tui-match-bg: #5c534a;
+  --tui-match-fg: #fe8019;
+  --tui-syn-kw: #fb4934;
+  --tui-syn-type: #fabd2f;
+  --tui-syn-fn: #b8bb26;
+  --tui-syn-str: #b8bb26;
+  --tui-syn-num: #d3869b;
+  --tui-syn-cm: #928374;
+  --tui-syn-op: #8ec07c;
+  --tui-syn-prop: #83a598;
+  --tui-syn-punc: #ebdbb2;
+  --tui-diff-add-fg: #b8bb26;
+  --tui-diff-add-bg: #1f2e1f;
+  --tui-diff-del-fg: #fb4934;
+  --tui-diff-del-bg: #3c1f1e;
+  --tui-diff-hunk-fg: #83a598;
+  --tui-diff-hunk-bg: #3c3836;
+  --tui-comment-open-fg: #83a598;
+  --tui-comment-open-bg: #3c3836;
+  --tui-comment-ok-fg: #b8bb26;
+  --tui-comment-ok-bg: #2d3321;
+}

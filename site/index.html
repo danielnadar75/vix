@@ -1,0 +1,1386 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>vix — Vi eXpress · Modal speed for humans. Native telemetry for agents.</title>
+  <meta
+    name="description"
+    content="Vi eXpress (vix) is a scratch-built Rust Vim-native terminal workbench where humans and AI coding agents share live PTY buffers, OSC 7501 telemetry, colored Vi Copy Mode, paired Git diffs, 11 Tree-sitter languages, and 18µs dispatch."
+  />
+  <meta name="theme-color" content="#06080d" />
+  <link rel="canonical" href="https://vix.run/" />
+  <link rel="icon" type="image/svg+xml" href="assets/brand/favicon.svg" />
+
+  <!-- OpenGraph & Social -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="vix — Vi eXpress" />
+  <meta property="og:url" content="https://vix.run" />
+  <meta property="og:title" content="vix — Modal speed for humans. Native telemetry for agents." />
+  <meta
+    property="og:description"
+    content="Scratch-built Rust Vim-native terminal workbench with first-class AI agent PTY buffers, OSC 7501 telemetry, 24-bit colored Vi Copy Mode, Git Paired Workbench, and 18µs dispatch."
+  />
+  <meta property="og:image" content="https://vix.run/assets/brand/og-card.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="vix — Modal speed for humans. Native telemetry for agents." />
+  <meta
+    name="twitter:description"
+    content="Scratch-built Rust Vim-native TUI editor &amp; AI agent workbench. Zero Lua. Zero Vimscript. Zero plugin sprawl."
+  />
+  <meta name="twitter:image" content="https://vix.run/assets/brand/og-card.svg" />
+
+  <!-- Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+
+  <!-- Stylesheets -->
+  <link rel="stylesheet" href="assets/tokens.css" />
+  <link rel="stylesheet" href="assets/chrome.css" />
+  <link rel="stylesheet" href="assets/simulator.css" />
+  <link rel="stylesheet" href="assets/landing.css" />
+</head>
+<body>
+  <div class="site-backdrop" aria-hidden="true"></div>
+  <div class="site-grid-lines" aria-hidden="true"></div>
+
+  <!-- Shared Navigation -->
+  <nav class="site-nav" aria-label="Primary">
+    <div class="site-nav__inner">
+      <a class="site-brand" href="index.html">
+        <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+        <span>vix</span>
+        <span class="site-brand__ver">v0.3.0</span>
+      </a>
+      <div class="site-nav__links">
+        <a class="site-nav__link is-active" href="index.html">Overview</a>
+        <a class="site-nav__link" href="#agents">Agents</a>
+        <a class="site-nav__link" href="#git-review">Git Review</a>
+        <a class="site-nav__link" href="#craft">Craft</a>
+        <a class="site-nav__link" href="changelog.html">Changelog</a>
+        <a class="site-nav__link" href="brand.html">Brand</a>
+      </div>
+      <div class="site-nav__actions">
+        <button type="button" class="cmdk-trigger" data-open-cmdk aria-label="Quick Jump">
+          <span>Quick jump</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <a class="gh-link" href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
+          </svg>
+          <span>GitHub</span>
+        </a>
+        <a class="nav-cta" href="#install">Install</a>
+        <button type="button" class="nav-burger" aria-label="Toggle menu" aria-expanded="false">☰</button>
+      </div>
+    </div>
+  </nav>
+
+  <main id="top">
+    <!-- ====================================================================
+         HERO SECTION
+         ==================================================================== -->
+    <header class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <a class="hero-eyebrow" href="changelog.html#v0-3-0">
+            <span class="hero-eyebrow__tag">NEW · v0.3.0</span>
+            <span class="hero-eyebrow__copy">
+              First-class Agent &amp; Terminal PTY buffers, OSC 7501 telemetry &amp; colored Vi Copy Mode
+            </span>
+            <span class="hero-eyebrow__arrow" aria-hidden="true">→</span>
+          </a>
+
+          <h1 class="hero-headline">
+            <span class="hero-headline__primary">Modal speed for humans.</span>
+            <span class="hero-headline__accent">
+              Native telemetry for agents.<span class="hero-block-cursor" aria-hidden="true"></span>
+            </span>
+          </h1>
+
+          <p class="hero-subhead">
+            <strong>Vi eXpress (<code>vix</code>)</strong> is a scratch-built Rust Vim-native terminal workbench where you and your AI coding agents (<code>claude</code>, <code>agy</code>, <code>codex</code>, <code>aider</code>, <code>opencode</code>) inhabit the same workspace — live PTY buffers with colored Vi Copy Mode, paired Git diffs with <code>.git/vix-review.json</code>, 11 Tree-sitter grammars, and <code>18µs</code> dispatch. Zero Lua. Zero Vimscript. Zero plugin sprawl.
+          </p>
+
+          <!-- Tabbed Command Installer Widget -->
+          <div class="installer-widget surface-card" data-installer>
+            <div class="installer-tabs" role="tablist" aria-label="Installation method">
+              <button
+                type="button"
+                role="tab"
+                class="installer-tab is-active"
+                aria-selected="true"
+                aria-controls="installer-panel"
+                id="inst-tab-curl"
+                data-install-tab="curl"
+              >
+                Quick Install
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="installer-tab"
+                aria-selected="false"
+                aria-controls="installer-panel"
+                id="inst-tab-cargo"
+                data-install-tab="cargo"
+              >
+                Cargo
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="installer-tab"
+                aria-selected="false"
+                aria-controls="installer-panel"
+                id="inst-tab-pure"
+                data-install-tab="pure"
+              >
+                Pure Rust (Zero-C)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="installer-tab"
+                aria-selected="false"
+                aria-controls="installer-panel"
+                id="inst-tab-update"
+                data-install-tab="update"
+              >
+                Self-Update
+              </button>
+            </div>
+
+            <div class="installer-body" id="installer-panel" role="tabpanel" aria-labelledby="inst-tab-curl">
+              <div class="installer-cmd-row">
+                <span class="installer-prompt" aria-hidden="true">$</span>
+                <code class="installer-code" data-install-code>curl -fsSL https://vix.run/install.sh | sh</code>
+                <button
+                  type="button"
+                  class="installer-copy-btn"
+                  data-install-copy
+                  data-copy="curl -fsSL https://vix.run/install.sh | sh"
+                  data-copy-label="Quick install command copied"
+                  aria-label="Copy install command"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.5" />
+                    <path d="M10.5 5.5V3.5C10.5 2.67 9.83 2 9 2H3.5C2.67 2 2 2.67 2 3.5V9C2 9.83 2.67 10.5 3.5 10.5H5.5" />
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <div class="installer-meta">
+                <span class="installer-note" data-install-note>
+                  Prebuilt SHA-256 verified binary + <code>man vix</code> for macOS &amp; Linux (<code>arm64</code> / <code>x86_64</code>)
+                </span>
+                <div class="installer-links">
+                  <a href="install.sh">inspect <code>install.sh</code> ↗</a>
+                  <span aria-hidden="true">·</span>
+                  <a href="#vix-simulator-root">try live workbench ↓</a>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Metric / Proof Strip -->
+          <ul class="proof-strip" aria-label="vix engineering specifications">
+            <li class="proof-strip__item">
+              <span class="proof-strip__dot proof-strip__dot--cyan" aria-hidden="true"></span>
+              <strong>18µs</strong> p50 dispatch
+            </li>
+            <li class="proof-strip__item">
+              <span class="proof-strip__dot proof-strip__dot--emerald" aria-hidden="true"></span>
+              <strong>0 TUI deps</strong> in <code>vix-core</code>
+            </li>
+            <li class="proof-strip__item">
+              <span class="proof-strip__dot proof-strip__dot--violet" aria-hidden="true"></span>
+              <strong>11</strong> Tree-sitter languages
+            </li>
+            <li class="proof-strip__item">
+              <span class="proof-strip__dot proof-strip__dot--amber" aria-hidden="true"></span>
+              <strong>Ghostty &amp; Kitty</strong> CSI-u
+            </li>
+            <li class="proof-strip__item">
+              <span class="proof-strip__dot proof-strip__dot--muted" aria-hidden="true"></span>
+              <strong>MIT</strong> License
+            </li>
+          </ul>
+        </div>
+
+        <!-- Interactive Workbench Mount -->
+        <div id="vix-simulator-root" class="hero-simulator" aria-label="Interactive vix terminal workbench simulator">
+          <div class="sim-skeleton" role="region" aria-label="vix workbench preview">
+            <div class="sim-skeleton__chrome">
+              <div class="sim-skeleton__dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="sim-skeleton__title">vix v0.3.0 — Ghostty · ~/dev/vix (DECSET 2026 · CSI-u)</div>
+              <div class="sim-skeleton__badge">⚠ claude: Allow bash? · &lt;leader&gt;a</div>
+            </div>
+            <div class="sim-skeleton__grid">
+              <aside class="sim-skeleton__sidebar">
+                <div class="sim-skeleton__hdr">AGENTS &amp; TERMS [3]</div>
+                <div class="sim-skeleton__row is-blocked">⚠ claude · Blocked (permission)</div>
+                <div class="sim-skeleton__row is-working">◐ codex · Working 42%</div>
+                <div class="sim-skeleton__row is-done">✓ cargo test · Done (0)</div>
+              </aside>
+              <div class="sim-skeleton__editor">
+                <div class="sim-skeleton__code">
+                  <div><span class="ln">89</span> <span class="kw">pub enum</span> <span class="ty">OscEvent</span> {</div>
+                  <div><span class="ln">90</span>   <span class="ty">Progress</span> { <span class="pr">state</span>: <span class="ty">ProgressState</span>, <span class="pr">pct</span>: <span class="ty">Option</span>&lt;<span class="ty">u8</span>&gt; },</div>
+                  <div><span class="ln">91</span>   <span class="ty">PromptZone</span>(<span class="ty">PromptZone</span>),</div>
+                  <div><span class="ln">92</span>   <span class="ty">AgentStatus</span>(<span class="ty">Osc7501Status</span>),</div>
+                  <div><span class="ln">93</span> }</div>
+                </div>
+                <noscript>
+                  <p class="sim-skeleton__noscript">
+                    Enable JavaScript to drive the interactive <code>vix v0.3.0</code> workbench right in your browser, or install locally via <code>curl -fsSL https://vix.run/install.sh | sh</code>.
+                  </p>
+                </noscript>
+              </div>
+            </div>
+            <div class="sim-skeleton__status">
+              <span class="mode-pill">NORMAL</span>
+              <span>crates/vix-core/src/osc.rs</span>
+              <span class="sim-skeleton__status-right">rust · utf-8 · 92:15 · 18µs</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- ====================================================================
+         SECTION 01 — ARCHITECTURE OF PARITY (#architecture)
+         ==================================================================== -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">01 //</span>
+            <span>Architecture of Parity</span>
+          </div>
+          <h2 class="section-title">One canonical <code>serde</code> Command bus. Humans and agents are peers.</h2>
+          <p class="section-lede">
+            Bolting AI onto legacy single-threaded editors turns every agent turn into fragile RPC glue, dropped frames, and out-of-band shell scripts. <code>vix</code> enforces a hard compile-time boundary: <code>vix-core</code> owns every buffer, grammar transition, and PTY telemetry stream with zero TUI dependencies; <code>vix-tui</code> renders pure, tear-free frames.
+          </p>
+        </div>
+
+        <div class="arch-diagram surface-card reveal" data-arch-bus>
+          <div class="arch-diagram__header">
+            <span class="arch-diagram__label">SELECT AN INPUT LANE TO INSPECT ITS SERIALIZED DISPATCH PATH</span>
+            <span class="arch-diagram__invariant">CI Invariant: <code>0</code> <code>ratatui</code>/<code>crossterm</code> deps in <code>vix-core</code></span>
+          </div>
+
+          <div class="arch-diagram__grid">
+            <!-- 4 Converging Lanes -->
+            <div class="arch-lanes" role="tablist" aria-label="Command bus input lanes">
+              <button
+                type="button"
+                role="tab"
+                class="arch-lane is-active"
+                aria-selected="true"
+                data-bus-lane="human"
+              >
+                <div class="arch-lane__top">
+                  <span class="arch-lane__name">HUMAN · CSI-u / SGR 1006</span>
+                  <span class="arch-lane__status arch-lane__status--live">Live today</span>
+                </div>
+                <p class="arch-lane__desc">
+                  <code>hjkl</code>, <code>[count][op][motion]</code>, <code>&lt;leader&gt;ff</code>, and unambiguous <code>Ctrl+i</code> vs <code>Tab</code> via Ghostty/Kitty <code>CSI u</code>.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                class="arch-lane"
+                aria-selected="false"
+                data-bus-lane="agents"
+              >
+                <div class="arch-lane__top">
+                  <span class="arch-lane__name">AGENTS · PTY + OSC 7501 / 133 / 9;4</span>
+                  <span class="arch-lane__status arch-lane__status--agent">Live in v0.3.0</span>
+                </div>
+                <p class="arch-lane__desc">
+                  <code>claude</code>, <code>agy</code>, <code>codex</code>, <code>aider</code>, <code>opencode</code> inside <code>alacritty_terminal</code> + <code>portable-pty</code> with byte-chunk <code>OscInterceptor</code>.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                class="arch-lane"
+                aria-selected="false"
+                data-bus-lane="review"
+              >
+                <div class="arch-lane__top">
+                  <span class="arch-lane__name">REVIEW CLI · vix review --json</span>
+                  <span class="arch-lane__status arch-lane__status--git">Live in v0.2.3+</span>
+                </div>
+                <p class="arch-lane__desc">
+                  Bidirectional diff review comments persisted atomically in <code>.git/vix-review.json</code> across TUI and agent shells.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                class="arch-lane"
+                aria-selected="false"
+                data-bus-lane="daemon"
+              >
+                <div class="arch-lane__top">
+                  <span class="arch-lane__name">DAEMON · vix-server + MCP</span>
+                  <span class="arch-lane__status arch-lane__status--horizon">Horizon · M10</span>
+                </div>
+                <p class="arch-lane__desc">
+                  Unix domain socket (<code>vix ctl</code> &amp; MCP server) driving splits, buffers, and navigation over the exact same <code>Command</code> enum.
+                </p>
+              </button>
+            </div>
+
+            <!-- SVG Conduit -->
+            <div class="arch-conduit" aria-hidden="true">
+              <svg class="arch-svg" viewBox="0 0 180 340" fill="none" preserveAspectRatio="none">
+                <path class="arch-wire" data-wire="human" d="M 0 46 C 78 46, 82 170, 180 170" />
+                <path class="arch-wire" data-wire="agents" d="M 0 128 C 78 128, 82 170, 180 170" />
+                <path class="arch-wire" data-wire="review" d="M 0 212 C 78 212, 82 170, 180 170" />
+                <path class="arch-wire arch-wire--dashed" data-wire="daemon" d="M 0 294 C 78 294, 82 170, 180 170" />
+
+                <path class="arch-wire-active" data-wire-active d="M 0 46 C 78 46, 82 170, 180 170" />
+                <circle class="arch-pulse" r="4" cx="90" cy="108" data-wire-dot>
+                  <animateMotion
+                    data-wire-motion
+                    dur="1.8s"
+                    repeatCount="indefinite"
+                    path="M 0 46 C 78 46, 82 170, 180 170"
+                  />
+                </circle>
+              </svg>
+            </div>
+
+            <!-- Core Hub & TUI Output -->
+            <div class="arch-engine">
+              <div class="arch-crate arch-crate--core">
+                <div class="arch-crate__head">
+                  <span class="arch-crate__badge">crates/vix-core</span>
+                  <span class="arch-crate__metric">p50 · 18µs</span>
+                </div>
+                <h3 class="arch-crate__title"><code>AppState::dispatch(Command)</code></h3>
+                <ul class="arch-crate__list">
+                  <li><code>ropey::Rope</code> UTF-8 buffers with O(log N) slicing</li>
+                  <li>Invertible <code>Transaction</code> tree for byte-exact undo/redo</li>
+                  <li><code>serde</code>-serializable <code>Command</code> variants &amp; <code>OscEvent</code> state</li>
+                  <li><code>deny(print_stdout, print_stderr, dbg_macro)</code></li>
+                </ul>
+
+                <div class="arch-packet">
+                  <div class="arch-packet__bar">
+                    <span data-bus-packet-tag>DISPATCH PAYLOAD · HUMAN</span>
+                    <span class="arch-packet__serde">#[derive(Serialize, Deserialize)]</span>
+                  </div>
+                  <pre class="arch-packet__code"><code data-bus-packet-code>{
+  "lane": "csi_u::KeyEvent",
+  "chord": "2\"adib",
+  "command": {
+    "OperatorMotion": {
+      "count": 2,
+      "register": "a",
+      "op": "Delete",
+      "target": { "TextObject": "InnerParen" }
+    }
+  }
+}</code></pre>
+                </div>
+              </div>
+
+              <div class="arch-bridge" aria-hidden="true">
+                <span class="arch-bridge__line"></span>
+                <span class="arch-bridge__pill">&amp;AppState → pure render</span>
+                <span class="arch-bridge__line"></span>
+              </div>
+
+              <div class="arch-crate arch-crate--tui">
+                <div class="arch-crate__head">
+                  <span class="arch-crate__badge arch-crate__badge--tui">crates/vix-tui</span>
+                  <span class="arch-crate__metric">DECSET 2026</span>
+                </div>
+                <h3 class="arch-crate__title">Stateless <code>ratatui</code> Frame + <code>TerminalGuard</code></h3>
+                <p class="arch-crate__copy">
+                  Synchronized frame batching eliminates PTY redraw tearing. Panic-safe RAII <code>TerminalGuard</code> guarantees raw mode, mouse capture, and Kitty keyboard protocol flags unwind cleanly on exit.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 02 — FIRST-CLASS AGENT & TERMINAL BUFFERS (#agents)
+         ==================================================================== -->
+    <section class="section" id="agents">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">02 //</span>
+            <span>Agent &amp; Terminal Buffers · v0.3.0</span>
+          </div>
+          <h2 class="section-title">Why running agents inside <code>vix</code> beats <code>tmux</code> + Neovim <code>:term</code>.</h2>
+          <p class="section-lede">
+            <code>tmux</code> splits panes without knowing which agent is blocked on a tool prompt. Traditional editor terminals flatten alt-screen TUIs or trap your cursor. <code>vix</code> embeds headless <code>alacritty_terminal</code> + <code>portable-pty</code> buffers right inside your Vim splits.
+          </p>
+        </div>
+
+        <div class="agents-bento">
+          <!-- Card A (Wide): Colored Grid-Native Terminal Vi Copy Mode -->
+          <article class="bento-card bento-card--wide surface-card reveal" data-copy-mode-demo>
+            <div class="bento-wide__copy">
+              <div class="bento-kicker">
+                <span class="mode-pill mode-pill--terminal">VI COPY MODE</span>
+                <span class="bento-kicker__keys"><kbd>Ctrl+Space</kbd> or <kbd>Ctrl+\</kbd> <kbd>Ctrl+n</kbd></span>
+              </div>
+              <h3 class="bento-title">24-bit colored Vi Copy Mode — even on alt-screen TUI agents.</h3>
+              <p class="bento-desc">
+                Freeze any live shell or full-screen agent TUI (<code>claude</code>, <code>agy</code>, <code>codex</code>, <code>htop</code>) in a single keystroke without losing ANSI/24-bit RGB colors, box-drawing borders, or dim/bold cell attributes.
+              </p>
+
+              <dl class="copy-mode-specs">
+                <div>
+                  <dt><kbd>h</kbd><kbd>j</kbd><kbd>k</kbd><kbd>l</kbd> · <kbd>{</kbd><kbd>}</kbd> · <kbd>/</kbd></dt>
+                  <dd>Full Vim motions, paragraph jumps, and literal scrollback search (<code>n</code> / <code>N</code>, <code>:noh</code>).</dd>
+                </div>
+                <div>
+                  <dt><kbd>]c</kbd> / <kbd>[c</kbd></dt>
+                  <dd>Jump directly between semantic shell command prompts emitted via <code>OSC 133;A</code>.</dd>
+                </div>
+                <div>
+                  <dt><kbd>v</kbd> · <kbd>V</kbd> · <kbd>Ctrl+v</kbd> → <kbd>"+y</kbd></dt>
+                  <dd>Select characterwise, linewise, or rectangular blocks and yank straight to host clipboard over <code>OSC 52</code>.</dd>
+                </div>
+                <div>
+                  <dt><kbd>i</kbd> · <kbd>Enter</kbd> · <kbd>Ctrl+Space</kbd></dt>
+                  <dd>Unfreeze and snap back to live bottom <code>Mode::Terminal</code> input immediately.</dd>
+                </div>
+              </dl>
+
+              <div class="copy-mode-toggle" role="group" aria-label="Preview Terminal State">
+                <button
+                  type="button"
+                  class="cm-toggle-btn is-active"
+                  data-cm-state="copy"
+                  aria-pressed="true"
+                >
+                  Frozen · [COPY · ALT SCREEN · i:live]
+                </button>
+                <button
+                  type="button"
+                  class="cm-toggle-btn"
+                  data-cm-state="live"
+                  aria-pressed="false"
+                >
+                  Live · Mode::Terminal
+                </button>
+              </div>
+            </div>
+
+            <div class="bento-wide__visual">
+              <div class="tui-frame" data-cm-frame="copy">
+                <div class="tui-frame__top">
+                  <span class="tui-tab tui-tab--active">● agent:claude [ALT]</span>
+                  <span class="tui-tab">src/osc.rs</span>
+                  <span class="tui-tab">term:cargo-test</span>
+                </div>
+
+                <!-- Copy Mode View -->
+                <div class="tui-screen" data-cm-view="copy">
+                  <div class="tui-line"><span class="osc-mark" title="OSC 133;A PromptStart">▸</span> <span class="c-cyan">~/dev/vix</span> <span class="c-muted">$</span> claude "Wire chunk-safe OSC 7501 parser"</div>
+                  <div class="tui-line c-AgentBox">╭─ Claude Code · vix-core/src/osc.rs ───────────────────────╮</div>
+                  <div class="tui-line">│ <span class="c-ok">✓</span> Read <span class="c-fn">crates/vix-core/src/osc.rs</span> (676 lines)             │</div>
+                  <div class="tui-line tui-line--sel">│ <span class="c-kw">+</span> <span class="c-fn">parse_osc7501</span>(&amp;payload) <span class="c-cm">// base64 or raw UTF-8</span>          │</div>
+                  <div class="tui-line tui-line--sel">│ <span class="c-kw">+</span> <span class="c-ty">AgentState</span>::<span class="c-num">Blocked</span> =&gt; sort_rank <span class="c-num">0</span> (highest urgency)   │</div>
+                  <div class="tui-line tui-line--sel">│ <span class="c-kw">+</span> <span class="c-match">OscInterceptor</span>::feed(&amp;<span class="c-kw">mut</span> <span class="c-pr">self</span>, bytes)<span class="tui-block-cur"> </span>              │</div>
+                  <div class="tui-line">╰───────────────────────────────────────────────────────────╯</div>
+                  <div class="tui-line"><span class="osc-mark" title="OSC 133;A PromptStart">▸</span> <span class="c-amber">⚠ Tool permission:</span> Run <code>cargo test -p vix-core --locked</code>? (y/n)</div>
+                </div>
+
+                <!-- Live PTY View -->
+                <div class="tui-screen" data-cm-view="live" hidden>
+                  <div class="tui-line"><span class="osc-mark">▸</span> <span class="c-cyan">~/dev/vix</span> <span class="c-muted">$</span> claude "Wire chunk-safe OSC 7501 parser"</div>
+                  <div class="tui-line c-AgentBox">╭─ Claude Code · Running verification suite ────────────────╮</div>
+                  <div class="tui-line">│ <span class="c-cyan">◐</span> Executing <code>cargo test -p vix-core --locked</code> … <span class="c-amber">68%</span>         │</div>
+                  <div class="tui-line">│   running 48 tests in <code>osc::tests</code>                          │</div>
+                  <div class="tui-line">│   <span class="c-ok">test osc::tests::chunked_osc7501_status ... ok</span>          │</div>
+                  <div class="tui-line">│   <span class="c-ok">test osc::tests::osc9_4_progress_bounds ... ok</span>          │</div>
+                  <div class="tui-line">╰───────────────────────────────────────────────────────────╯</div>
+                  <div class="tui-line"><span class="c-teal">▶</span> Streaming PTY · SGR 1006 mouse active <span class="tui-live-cur">█</span></div>
+                </div>
+
+                <div class="tui-statusline" data-cm-status>
+                  <span class="tui-status-pill tui-status-pill--copy" data-cm-pill>COPY · ALT SCREEN · i:live</span>
+                  <span data-cm-msg>3 lines selected (V-LINE) · "+y → OSC 52</span>
+                  <span class="tui-statusline__right" data-cm-pos>/OscInterceptor [1/1] · 6:43</span>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card B: Interactive OSC Telemetry Inspector -->
+          <article class="bento-card bento-card--osc surface-card reveal" data-osc-inspector>
+            <div class="bento-kicker">
+              <span class="mode-pill mode-pill--agents">OSC INTERCEPTOR</span>
+              <span class="bento-kicker__keys"><code>vte::Parser</code> raw-byte tee</span>
+            </div>
+            <h3 class="bento-title">Interactive OSC Telemetry Inspector</h3>
+            <p class="bento-desc">
+              Terminal emulators swallow escape sequences your editor never sees. <code>vix-core</code> intercepts raw PTY bytes across arbitrary read boundaries and turns them into structured workspace state.
+            </p>
+
+            <div class="osc-pills" role="tablist" aria-label="OSC protocol sequences">
+              <button type="button" role="tab" class="osc-pill is-active" aria-selected="true" data-osc-tab="7501">OSC 7501</button>
+              <button type="button" role="tab" class="osc-pill" aria-selected="false" data-osc-tab="9-4">OSC 9;4</button>
+              <button type="button" role="tab" class="osc-pill" aria-selected="false" data-osc-tab="133">OSC 133</button>
+              <button type="button" role="tab" class="osc-pill" aria-selected="false" data-osc-tab="notify">OSC 9 / 99 / 777</button>
+              <button type="button" role="tab" class="osc-pill" aria-selected="false" data-osc-tab="7">OSC 7</button>
+            </div>
+
+            <div class="osc-stage" role="tabpanel">
+              <div class="osc-raw-box">
+                <div class="osc-box-label">
+                  <span>RAW PTY ESCAPE SEQUENCE</span>
+                  <span class="osc-box-tag" data-osc-spec>Structured Agent Status</span>
+                </div>
+                <code class="osc-raw-code" data-osc-raw>\x1b]7501;state=blocked:kind=permission:app=claude:title=claude:msg=QWxsb3cgYmFzaD8=\x07</code>
+              </div>
+
+              <div class="osc-ui-preview">
+                <div class="osc-box-label">
+                  <span>WHAT <code>vix-tui</code> RENDERS</span>
+                  <span class="osc-box-tag" data-osc-event>OscEvent::AgentStatus</span>
+                </div>
+
+                <div class="osc-render-canvas">
+                  <div class="osc-toast" data-osc-toast>
+                    <span class="osc-toast__warn">⚠</span>
+                    <span data-osc-toast-text>claude: Allow bash?</span>
+                    <kbd>&lt;leader&gt;a</kbd>
+                  </div>
+
+                  <div class="osc-sidebar-mock">
+                    <div class="osc-sidebar-mock__hdr">
+                      <span>AGENTS &amp; TERMINALS (urgency sort)</span>
+                      <span>&lt;leader&gt;a</span>
+                    </div>
+                    <div class="osc-agent-row is-highlighted" data-osc-row="blocked">
+                      <span class="osc-badge osc-badge--blocked">BLOCKED</span>
+                      <span class="osc-agent-name">claude</span>
+                      <span class="osc-agent-meta" data-osc-row-meta>permission · "Allow bash?"</span>
+                    </div>
+                    <div class="osc-agent-row" data-osc-row="working">
+                      <span class="osc-badge osc-badge--working">WORKING</span>
+                      <span class="osc-agent-name">codex</span>
+                      <span class="osc-agent-meta">
+                        <span class="osc-prog"><span style="width:42%"></span></span>
+                        42%
+                      </span>
+                    </div>
+                    <div class="osc-agent-row" data-osc-row="done">
+                      <span class="osc-badge osc-badge--done">DONE</span>
+                      <span class="osc-agent-name">zsh (~/dev/vix)</span>
+                      <span class="osc-agent-meta">exit 0 · ]c/[c</span>
+                    </div>
+                  </div>
+                </div>
+                <p class="osc-explain" data-osc-explain>
+                  Urgency-sorted <code>&lt;leader&gt;a</code> sidebar ranks <code>Blocked → Error → Working → Done → Idle</code>; background transitions trigger a non-blocking top-right toast.
+                </p>
+              </div>
+            </div>
+          </article>
+
+          <!-- Card C: Zero-Config Agent Auto-Promotion & SGR 1006 Mouse -->
+          <article class="bento-card bento-card--promo surface-card reveal">
+            <div class="bento-kicker">
+              <span class="mode-pill">AUTO-PROMOTE</span>
+              <span class="bento-kicker__keys">SGR <code>1006</code> + <code>?1007h</code></span>
+            </div>
+            <h3 class="bento-title">Zero-config agent promotion &amp; native mouse routing.</h3>
+            <p class="bento-desc">
+              Launch PTY splits from Command mode or home-row bindings. Known AI CLIs promote automatically to <code>BufferKind::Agent</code> — no wrapper scripts or custom shell shims required.
+            </p>
+
+            <div class="promo-commands">
+              <div class="promo-cmd-line">
+                <code>:agent claude</code>
+                <span>Dedicated AI Agent buffer</span>
+              </div>
+              <div class="promo-cmd-line">
+                <code>:vterm codex</code>
+                <span>Vertical PTY split (auto-promoted)</span>
+              </div>
+              <div class="promo-cmd-line">
+                <code>:sterm cargo test</code>
+                <span>Horizontal split shell</span>
+              </div>
+              <div class="promo-cmd-line">
+                <code>:tabs agents</code>
+                <span>Filter tabline to Agent sessions</span>
+              </div>
+            </div>
+
+            <div class="agent-cli-strip" aria-label="Auto-promoted agent CLIs">
+              <span class="agent-cli-chip">claude</span>
+              <span class="agent-cli-chip">agy</span>
+              <span class="agent-cli-chip">codex</span>
+              <span class="agent-cli-chip">aider</span>
+              <span class="agent-cli-chip">opencode</span>
+            </div>
+
+            <ul class="promo-checklist">
+              <li>
+                <strong><code>&lt;leader&gt;fb</code> + <kbd>Tab</kbd></strong> cycles buffer picker across <code>All → Files → Agents → Terms</code>.
+              </li>
+              <li>
+                <strong>SGR 1006 Mouse Forwarding:</strong> Clicks focus splits; wheel events (<code>\x1b[&lt;64;col;rowM</code>) route straight into alt-screen TUIs or translate via Alternate Scroll (<code>?1007h</code>).
+              </li>
+              <li>
+                <strong>Clean Reaping on <code>Drop</code>:</strong> Closing a buffer kills and reaps the child process group cleanly — zero orphan shells left behind.
+              </li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 03 — GIT PAIRED WORKBENCH & VIX REVIEW CLI (#git-review)
+         ==================================================================== -->
+    <section class="section" id="git-review">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">03 //</span>
+            <span>Git Paired Workbench &amp; vix review CLI</span>
+          </div>
+          <h2 class="section-title">Human ↔ AI code review without opening a browser PR.</h2>
+          <p class="section-lede">
+            Inspect multi-file agent edits inside <code>&lt;leader&gt;g</code> (<code>:Git</code>), stage or discard individual hunks, drop inline review bubbles with <kbd>m</kbd>, and let your agent read, reply, and resolve comments headlessly against <code>.git/vix-review.json</code>.
+          </p>
+        </div>
+
+        <div class="review-loop reveal" data-review-demo>
+          <!-- Left Visual: TUI <leader>g Continuous Multi-File Diff -->
+          <div class="review-pane surface-card">
+            <div class="review-pane__chrome">
+              <div class="review-pane__left">
+                <span class="mode-pill mode-pill--git">GIT DIFF</span>
+                <span class="review-pane__file">crates/vix-core/src/osc.rs</span>
+              </div>
+              <div class="review-pane__tabs">
+                <span class="review-view-pill is-active">Changes</span>
+                <span class="review-view-pill">Commits (<kbd>Tab</kbd>)</span>
+              </div>
+            </div>
+
+            <div class="review-keybar">
+              <span><kbd>s</kbd>/<kbd>u</kbd>/<kbd>x</kbd> stage/unstage/discard</span>
+              <span><kbd>m</kbd> comment</span>
+              <span><kbd>]m</kbd>/<kbd>[m</kbd> jump</span>
+              <span><kbd>t</kbd> toggle resolved</span>
+            </div>
+
+            <div class="diff-viewport">
+              <div class="diff-row diff-row--hunk">@@ -89,7 +89,11 @@ pub fn decode_base64(input: &amp;str) -&gt; Option&lt;String&gt;</div>
+              <div class="diff-row">
+                <span class="diff-ln">89</span>
+                <span class="diff-sign"> </span>
+                <span class="diff-code">    <span class="kw">let</span> data = &amp;bytes[..bytes.len() - pad_count];</span>
+              </div>
+              <div class="diff-row diff-row--del">
+                <span class="diff-ln">90</span>
+                <span class="diff-sign">-</span>
+                <span class="diff-code">    <span class="kw">if</span> !data.len().is_multiple_of(<span class="num">4</span>) { <span class="kw">return</span> <span class="ty">None</span>; }</span>
+              </div>
+              <div class="diff-row diff-row--add">
+                <span class="diff-ln">91</span>
+                <span class="diff-sign">+</span>
+                <span class="diff-code">    <span class="kw">if</span> data.len() % <span class="num">4</span> == <span class="num">1</span> {</span>
+              </div>
+              <div class="diff-row diff-row--add is-target-line">
+                <span class="diff-ln">92</span>
+                <span class="diff-sign">+</span>
+                <span class="diff-code">        <span class="kw">return</span> <span class="ty">None</span>; <span class="cm">// unpadded 2/3-byte tail valid</span></span>
+              </div>
+
+              <!-- Comment Bubble #1 (Human) -->
+              <div class="diff-comment" data-review-bubble-1>
+                <span class="diff-comment__bar" aria-hidden="true">▎</span>
+                <div class="diff-comment__content">
+                  <div class="diff-comment__meta">
+                    <span class="diff-comment__icon" data-review-b1-icon>💬</span>
+                    <strong>#1</strong>
+                    <span class="diff-comment__state" data-review-b1-state>[open]</span>
+                    <span class="diff-comment__author">[human]</span>
+                    <span class="diff-comment__loc">new:92</span>
+                  </div>
+                  <p class="diff-comment__body">
+                    Verify 2-byte and 3-byte unpadded URL-safe base64 tails reject non-zero trailing pad bits, and add a regression test.
+                  </p>
+                </div>
+              </div>
+
+              <!-- Comment Bubble #2 (Agent reply, visible in steps 2 & 3) -->
+              <div class="diff-comment diff-comment--agent" data-review-bubble-2 hidden>
+                <span class="diff-comment__bar" aria-hidden="true">▎</span>
+                <div class="diff-comment__content">
+                  <div class="diff-comment__meta">
+                    <span class="diff-comment__icon">💬</span>
+                    <strong>#2</strong>
+                    <span class="diff-comment__state">[open]</span>
+                    <span class="diff-comment__author diff-comment__author--agent">[agent]</span>
+                    <span class="diff-comment__loc">new:92</span>
+                  </div>
+                  <p class="diff-comment__body">
+                    Added strict trailing-bit check on 2/3-byte remainders + <code>decode_base64_standard_url_safe_and_unpadded</code> test.
+                  </p>
+                </div>
+              </div>
+
+              <div class="diff-row">
+                <span class="diff-ln">93</span>
+                <span class="diff-sign"> </span>
+                <span class="diff-code">    }</span>
+              </div>
+              <div class="diff-row">
+                <span class="diff-ln">94</span>
+                <span class="diff-sign"> </span>
+                <span class="diff-code">    <span class="kw">let mut</span> out = <span class="ty">Vec</span>::with_capacity((data.len() * <span class="num">3</span>) / <span class="num">4</span>);</span>
+              </div>
+            </div>
+
+            <div class="review-pane__footer">
+              <span>Store: <code>.git/vix-review.json</code> (atomic rename)</span>
+              <span data-review-summary>1 open · 0 resolved</span>
+            </div>
+          </div>
+
+          <!-- Right Visual: Interactive 3-Step CLI Walkthrough -->
+          <div class="review-cli surface-card">
+            <div class="review-steps" role="tablist" aria-label="vix review agent workflow">
+              <button
+                type="button"
+                role="tab"
+                class="review-step is-active"
+                aria-selected="true"
+                data-review-step="inspect"
+              >
+                <span class="review-step__num">1</span>
+                <span>Inspect</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="review-step"
+                aria-selected="false"
+                data-review-step="reply"
+              >
+                <span class="review-step__num">2</span>
+                <span>Fix &amp; Reply</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="review-step"
+                aria-selected="false"
+                data-review-step="resolve"
+              >
+                <span class="review-step__num">3</span>
+                <span>Resolve</span>
+              </button>
+            </div>
+
+            <div class="review-cli__body" role="tabpanel">
+              <div class="review-cli__bar">
+                <span class="review-cli__title" data-review-cli-title>Agent queries open review comments as structured JSON</span>
+                <button
+                  type="button"
+                  class="mini-copy-btn"
+                  data-review-copy
+                  data-copy="vix review list --json"
+                  data-copy-label="vix review command copied"
+                >
+                  Copy cmd
+                </button>
+              </div>
+
+              <pre class="review-cli__term"><code data-review-cli-output>$ vix review list --json
+[
+  {
+    "id": 1,
+    "file": "crates/vix-core/src/osc.rs",
+    "line": 92,
+    "side": "new",
+    "line_text": "        return None; // unpadded 2/3-byte tail valid",
+    "author": "human",
+    "body": "Verify 2-byte and 3-byte unpadded URL-safe base64 tails reject non-zero trailing pad bits, and add a regression test.",
+    "resolved": false,
+    "created_at": 1739642108
+  }
+]</code></pre>
+
+              <div class="review-subcommands">
+                <div class="review-subcommands__hdr">FULL <code>vix review</code> CLI SURFACE</div>
+                <div class="review-subcommands__grid">
+                  <code>vix review list [--json] [--all] [--file &lt;p&gt;]</code>
+                  <code>vix review add &lt;file&gt;:&lt;line&gt; &lt;msg&gt; [--side new|old] [--author &lt;name&gt;]</code>
+                  <code>vix review resolve &lt;id&gt; · reopen &lt;id&gt; · delete &lt;id&gt;</code>
+                  <code>vix review clear [--resolved] · vix review path</code>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 04 — SYSTEMS CRAFT, 11 GRAMMARS & ZERO SPRAWL (#craft)
+         ==================================================================== -->
+    <section class="section" id="craft">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">04 //</span>
+            <span>Uncompromising Vim &amp; Zero Sprawl</span>
+          </div>
+          <h2 class="section-title">Composable grammar, 11 Tree-sitter languages, and an 8-line config.</h2>
+          <p class="section-lede">
+            <code>vix</code> ships batteries-included without turning into an operating system. Every motion, text object, syntax query, and telemetry counter is compiled directly into one native Rust binary.
+          </p>
+        </div>
+
+        <div class="craft-stack">
+          <!-- Craft Row 1: Composable Grammar + 11 Languages -->
+          <div class="craft-top-grid">
+            <!-- Showcase 4A: Composable Grammar & Modern Terminal Protocol -->
+            <article class="craft-card surface-card reveal" data-chord-lab>
+              <div class="bento-kicker">
+                <span class="mode-pill">VIM GRAMMAR</span>
+                <span class="bento-kicker__keys"><code>[count][reg][op][motion|obj]</code></span>
+              </div>
+              <h3 class="bento-title">True modal composition + Kitty <code>CSI u</code> disambiguation.</h3>
+              <p class="bento-desc">
+                Click any chord below to inspect how <code>vix-core</code> parses operators, registers, text objects, and modern Ghostty/Kitty key encodings.
+              </p>
+
+              <div class="chord-pills" role="tablist" aria-label="Vim chord examples">
+                <button type="button" role="tab" class="chord-pill is-active" aria-selected="true" data-chord="0">
+                  <code>2"adib</code>
+                </button>
+                <button type="button" role="tab" class="chord-pill" aria-selected="false" data-chord="1">
+                  <code>&lt;C-v&gt;3jI// &lt;Esc&gt;</code>
+                </button>
+                <button type="button" role="tab" class="chord-pill" aria-selected="false" data-chord="2">
+                  <code>"+yi{</code>
+                </button>
+                <button type="button" role="tab" class="chord-pill" aria-selected="false" data-chord="3">
+                  <code>&lt;C-i&gt; ≠ Tab</code>
+                </button>
+              </div>
+
+              <div class="chord-readout" role="tabpanel">
+                <div class="chord-slots" data-chord-slots>
+                  <div class="chord-slot">
+                    <span class="chord-slot__k">COUNT</span>
+                    <code class="chord-slot__v">2</code>
+                  </div>
+                  <div class="chord-slot">
+                    <span class="chord-slot__k">REGISTER</span>
+                    <code class="chord-slot__v">"a</code>
+                  </div>
+                  <div class="chord-slot">
+                    <span class="chord-slot__k">OPERATOR</span>
+                    <code class="chord-slot__v">d (Delete)</code>
+                  </div>
+                  <div class="chord-slot">
+                    <span class="chord-slot__k">TEXT OBJECT</span>
+                    <code class="chord-slot__v">ib (Inner ())</code>
+                  </div>
+                </div>
+                <p class="chord-summary" data-chord-summary>
+                  Deletes across two nested parenthesized blocks into named register <code>"a</code>; repeatable anywhere with <code>.</code> and byte-exact across <code>u</code> / <code>Ctrl+r</code>.
+                </p>
+              </div>
+
+              <ul class="craft-feature-pills">
+                <li><code>v</code> / <code>V</code> / <code>Ctrl+v</code> blockwise <code>I</code> &amp; <code>A</code></li>
+                <li>Marks <code>m&lt;a-z&gt;</code> · <code>'&lt;a-z&gt;</code> · <code>`&lt;a-z&gt;</code></li>
+                <li>Jump list <code>Ctrl+o</code> / <code>Ctrl+i</code></li>
+                <li>Soft-wrap <code>gj</code> / <code>gk</code></li>
+                <li>Auto matching-bracket highlight <code>()[]{}</code></li>
+                <li>Native <code>OSC 52</code> clipboard (<code>"+</code>)</li>
+              </ul>
+            </article>
+
+            <!-- Showcase 4B: Viewport-Scoped Tree-sitter (or Pure-Rust Zero-C) -->
+            <article class="craft-card surface-card reveal" data-lang-lab>
+              <div class="bento-kicker">
+                <span class="mode-pill mode-pill--command">11 GRAMMARS</span>
+                <span class="bento-kicker__keys"><code>QueryCursor::set_byte_range</code></span>
+              </div>
+              <h3 class="bento-title">Viewport-scoped Tree-sitter — or pure-Rust zero-C.</h3>
+              <p class="bento-desc">
+                Grammars initialize lazily via <code>OnceLock</code> and query strictly the visible viewport byte range. Need zero C toolchains? Build with <code>--no-default-features</code>.
+              </p>
+
+              <div class="lang-grid" role="tablist" aria-label="11 built-in Tree-sitter languages">
+                <button type="button" role="tab" class="lang-chip is-active" aria-selected="true" data-lang="rust">Rust</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="ts">TypeScript/TSX</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="js">JavaScript/JSX</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="go">Go</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="python">Python</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="c">C</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="bash">Bash/Shell</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="toml">TOML</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="json">JSON</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="yaml">YAML</button>
+                <button type="button" role="tab" class="lang-chip" aria-selected="false" data-lang="md">Markdown</button>
+              </div>
+
+              <div class="lang-preview" role="tabpanel">
+                <div class="lang-preview__top">
+                  <span data-lang-detect>Detected via <code>.rs</code> · Override anytime with <code>:lang</code> / <code>:ft</code></span>
+                  <code>:syntax toggle</code>
+                </div>
+                <pre class="lang-preview__code"><code data-lang-snippet><span class="kw">pub fn</span> <span class="fn">sync_viewport</span>(cursor: &amp;<span class="kw">mut</span> <span class="ty">QueryCursor</span>, range: <span class="ty">Range</span>&lt;<span class="ty">usize</span>&gt;) {
+    cursor.<span class="fn">set_byte_range</span>(range); <span class="cm">// O(viewport), never whole-file</span>
+}</code></pre>
+              </div>
+
+              <div class="zero-c-callout">
+                <span class="zero-c-callout__badge">CI ENFORCED</span>
+                <span>
+                  <code>cargo tree -p vix --no-default-features</code> compiles cleanly with <strong>zero <code>tree-sitter</code> or C dependencies</strong>.
+                </span>
+              </div>
+            </article>
+          </div>
+
+          <!-- Craft Row 2: 8-Line ~/.vixrc + Live Theme Switcher + :perf / :help -->
+          <article class="craft-config surface-card reveal" data-vixrc-demo data-vix-theme="default">
+            <div class="craft-config__copy">
+              <div class="bento-kicker">
+                <span class="mode-pill mode-pill--explorer">~/.vixrc</span>
+                <span class="bento-kicker__keys">8 TOML keys · 5 built-in themes</span>
+              </div>
+              <h3 class="bento-title">Your entire config fits in 8 lines of TOML.</h3>
+              <p class="bento-desc">
+                No plugin manager lockfiles or 900-line Lua trees. Preview all 5 built-in color palettes live via <code>:theme</code> (press <kbd>Ctrl+s</kbd> to write atomically to <code>~/.vixrc</code>), hot-reload with <code>:source</code>, browse built-in docs via <code>:help [topic]</code> or <code>man vix</code>, and inspect live latency percentiles in <code>:perf</code>.
+              </p>
+
+              <div class="theme-picker-bar">
+                <span class="theme-picker-bar__label">Live-preview <code>:theme</code> palette:</span>
+                <div class="theme-swatches" role="radiogroup" aria-label="Built-in vix themes">
+                  <button type="button" role="radio" aria-checked="true" class="theme-swatch is-active" data-theme-pick="default">
+                    <span class="swatch-dot" style="background:#64c8ff"></span>default
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="theme-swatch" data-theme-pick="tokyo-night">
+                    <span class="swatch-dot" style="background:#7aa2f7"></span>tokyo-night
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="theme-swatch" data-theme-pick="catppuccin-mocha">
+                    <span class="swatch-dot" style="background:#cba6f7"></span>catppuccin-mocha
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="theme-swatch" data-theme-pick="catppuccin-latte">
+                    <span class="swatch-dot" style="background:#7287fd"></span>catppuccin-latte
+                  </button>
+                  <button type="button" role="radio" aria-checked="false" class="theme-swatch" data-theme-pick="gruvbox">
+                    <span class="swatch-dot" style="background:#fabd2f"></span>gruvbox
+                  </button>
+                </div>
+              </div>
+
+              <div class="observability-strip">
+                <div class="obs-item">
+                  <strong><code>:perf</code> Split</strong>
+                  <span>Live <code>p50</code>/<code>p95</code>/<code>p99</code>/<code>max</code> dispatch &amp; render histograms + <code>&gt;16ms</code> frame counter.</span>
+                </div>
+                <div class="obs-item">
+                  <strong><code>--log</code> &amp; <code>HangWatchdog</code></strong>
+                  <span>Opt-in JSONL <code>FlightRecorder</code> plus automatic <code>&gt;2s</code> stall detection thread.</span>
+                </div>
+                <div class="obs-item">
+                  <strong><code>:help [topic]</code> &amp; <code>man vix</code></strong>
+                  <span>Searchable offline manual with <kbd>Tab</kbd> topic completion right inside a split.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="craft-config__editor">
+              <div class="vixrc-window">
+                <div class="vixrc-window__bar">
+                  <span>~/.vixrc · 8/8 keys</span>
+                  <span>:source · Ctrl+s atomic save</span>
+                </div>
+                <div class="vixrc-lines">
+                  <div class="vixrc-line"><span class="vixrc-ln">1</span><span class="vixrc-k">leader</span> <span class="vixrc-op">=</span> <span class="vixrc-s">" "</span> <span class="vixrc-c"># " ", "&lt;space&gt;", or single char</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">2</span><span class="vixrc-k">relative_number</span> <span class="vixrc-op">=</span> <span class="vixrc-n">true</span> <span class="vixrc-c"># :set rnu | nornu | rnu!</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">3</span><span class="vixrc-k">wrap</span> <span class="vixrc-op">=</span> <span class="vixrc-n">true</span> <span class="vixrc-c"># :set wrap! (gj/gk visual rows)</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">4</span><span class="vixrc-k">tabline</span> <span class="vixrc-op">=</span> <span class="vixrc-n">true</span> <span class="vixrc-c"># :tabs all|files|agents|terms</span></div>
+                  <div class="vixrc-line is-active-line"><span class="vixrc-ln">5</span><span class="vixrc-k">theme</span> <span class="vixrc-op">=</span> <span class="vixrc-s" data-vixrc-theme-val>"default"</span> <span class="vixrc-c"># :theme live picker (Ctrl+s)</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">6</span><span class="vixrc-k">icons</span> <span class="vixrc-op">=</span> <span class="vixrc-s">"nerd"</span> <span class="vixrc-c"># "nerd" or "ascii"</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">7</span><span class="vixrc-k">syntax</span> <span class="vixrc-op">=</span> <span class="vixrc-n">true</span> <span class="vixrc-c"># 11 Tree-sitter grammars</span></div>
+                  <div class="vixrc-line"><span class="vixrc-ln">8</span><span class="vixrc-k">log_path</span> <span class="vixrc-op">=</span> <span class="vixrc-s">"/tmp/vix_telemetry.jsonl"</span> <span class="vixrc-c"># FlightRecorder</span></div>
+                </div>
+
+                <div class="vixrc-perf-split">
+                  <div class="vixrc-perf-split__hdr">[Perf] Telemetry · FlightRecorder + HangWatchdog (&gt;2s armed)</div>
+                  <div class="vixrc-perf-metrics">
+                    <div><span>dispatch p50</span><strong>18µs</strong></div>
+                    <div><span>dispatch p99</span><strong>64µs</strong></div>
+                    <div><span>render p50</span><strong>410µs</strong></div>
+                    <div><span>&gt;16ms frames</span><strong>0</strong></div>
+                  </div>
+                </div>
+
+                <div class="vixrc-status">
+                  <span class="vixrc-mode">NORMAL</span>
+                  <span>~/.vixrc</span>
+                  <span class="vixrc-status__right" data-vixrc-theme-status>theme: default · toml</span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 05 — WHY ENGINEERS SWITCH TO VIX (#why-vix)
+         ==================================================================== -->
+    <section class="section" id="why-vix">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">05 //</span>
+            <span>Comparison Matrix</span>
+          </div>
+          <h2 class="section-title">Why engineers switch to <code>vix</code>.</h2>
+          <p class="section-lede">
+            Terminal-native speed and real modal editing without maintaining a fragile personal distribution or surrendering gigabytes of RAM to Electron.
+          </p>
+        </div>
+
+        <div class="matrix-wrap surface-card reveal" role="region" aria-label="Editor comparison table" tabindex="0">
+          <table class="matrix-table">
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col" class="is-vix-col">
+                  <div class="matrix-vix-hdr">
+                    <img src="assets/brand/vix-mark.svg" alt="" width="18" height="18" />
+                    <span><code>vix</code> (Vi eXpress)</span>
+                  </div>
+                </th>
+                <th scope="col">Custom Neovim + 30 Plugins</th>
+                <th scope="col">Electron AI IDEs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Startup &amp; Dispatch Latency</th>
+                <td class="is-vix-col">
+                  <strong>~2ms cold start · <code>18µs</code> p50 dispatch.</strong> Synchronized <code>DECSET 2026</code> frames + built-in <code>:perf</code> &amp; <code>&gt;2s</code> <code>HangWatchdog</code>.
+                </td>
+                <td>
+                  40–180ms startup across Lua plugin init; autocmd &amp; RPC stalls under heavy terminal output.
+                </td>
+                <td>
+                  800ms–3s window boot; Chromium compositor lag and extension-host IPC bottlenecks.
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Configuration Surface</th>
+                <td class="is-vix-col">
+                  <strong>8 optional TOML keys in <code>~/.vixrc</code>.</strong> Zero Lua, zero Vimscript, zero breaking plugin updates.
+                </td>
+                <td>
+                  500–3,000+ lines of Lua across plugin managers, keymap shims, pickers, and git wrappers.
+                </td>
+                <td>
+                  Sprawling JSON settings plus incomplete Vim-emulation extensions that fight native UI modals.
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Embedded AI Agent Awareness</th>
+                <td class="is-vix-col">
+                  <strong>Native <code>OSC 7501</code> / <code>9;4</code> / <code>133</code> interceptor.</strong> Urgency-sorted <code>&lt;leader&gt;a</code> sidebar (<code>Blocked</code> first) + floating attention toast.
+                </td>
+                <td>
+                  Raw PTY bytes only; no native awareness when a background <code>claude</code> or <code>codex</code> pane blocks on permission.
+                </td>
+                <td>
+                  Vendor-locked chat sidebars; awkward second-class terminal panes for external CLI agents.
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Terminal Copy Mode</th>
+                <td class="is-vix-col">
+                  <strong>24-bit colored grid-native Vi Copy Mode</strong> (<kbd>Ctrl+Space</kbd> on alt-screen TUIs), <code>]c</code>/<code>[c</code> prompt jump &amp; <code>OSC 52</code> yank.
+                </td>
+                <td>
+                  Loses alt-screen TUI fidelity or requires brittle <code>&lt;C-\&gt;&lt;C-n&gt;</code> mappings that clash with TUI apps.
+                </td>
+                <td>
+                  Mouse-driven xterm.js scrollback; modal keyboard selection and blockwise yank unavailable.
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Local Human–Agent Diff Review</th>
+                <td class="is-vix-col">
+                  <strong>Built-in <code>&lt;leader&gt;g</code> Paired Workbench + <code>.git/vix-review.json</code></strong> queried headlessly via <code>vix review --json</code>.
+                </td>
+                <td>
+                  Plugin diff views lack a shared local JSON review store that CLI agents can read and resolve.
+                </td>
+                <td>
+                  Proprietary UI review threads inaccessible to external shell agents (<code>claude</code>, <code>agy</code>, <code>aider</code>).
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Memory &amp; Dependency Footprint</th>
+                <td class="is-vix-col">
+                  <strong>Single Rust binary (~10 MB RSS).</strong> <code>0</code> TUI deps in <code>vix-core</code>; optional <code>--no-default-features</code> zero-C build.
+                </td>
+                <td>
+                  45–130 MB RSS plus external C compiler, LuaJIT, Node, Python, and CLI plugin dependencies.
+                </td>
+                <td>
+                  1.2–4+ GB RAM across renderer processes, GPU helpers, and bundled Node runtimes.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 06 — MOMENTUM & HORIZON (#roadmap)
+         ==================================================================== -->
+    <section class="section" id="roadmap">
+      <div class="container">
+        <div class="reveal">
+          <div class="section-eyebrow">
+            <span class="section-eyebrow__idx">06 //</span>
+            <span>Momentum &amp; Horizon</span>
+          </div>
+          <h2 class="section-title">Relentless shipping cadence. Clear architectural horizon.</h2>
+          <p class="section-lede">
+            Every milestone lands directly on <code>vix-core</code>'s <code>serde</code> <code>Command</code> bus — compounding capability without bloating startup or config.
+          </p>
+        </div>
+
+        <div class="roadmap-grid">
+          <article class="roadmap-card surface-card reveal">
+            <div class="roadmap-card__top">
+              <span class="roadmap-badge roadmap-badge--shipped">Shipped · v0.1 – v0.2.5</span>
+            </div>
+            <h3 class="roadmap-card__title">Core Vim Engine &amp; Git Review</h3>
+            <ul class="roadmap-list">
+              <li><code>ropey::Rope</code> UTF-8 buffers &amp; invertible <code>Transaction</code> undo/redo</li>
+              <li>Composable <code>[count][reg][op][motion]</code> grammar, binary splits &amp; <code>&lt;leader&gt;ff</code> picker</li>
+              <li>11 viewport-scoped Tree-sitter languages &amp; File Explorer (<code>&lt;leader&gt;e</code>)</li>
+              <li>Git Paired Workbench (<code>&lt;leader&gt;g</code>), inline diff bubbles &amp; <code>vix review</code> CLI</li>
+            </ul>
+          </article>
+
+          <article class="roadmap-card roadmap-card--latest surface-card reveal">
+            <div class="roadmap-card__top">
+              <span class="roadmap-badge roadmap-badge--latest">Shipped · v0.3.0 (Latest)</span>
+              <a class="roadmap-link" href="changelog.html#v0-3-0">Notes →</a>
+            </div>
+            <h3 class="roadmap-card__title">Agent &amp; Terminal PTY Buffers</h3>
+            <ul class="roadmap-list">
+              <li>First-class <code>alacritty_terminal</code> + <code>portable-pty</code> buffers in <code>vix-core</code></li>
+              <li><code>OSC 7501</code>, <code>OSC 9;4</code>, <code>OSC 133</code>, <code>OSC 9/99/777</code> &amp; <code>OSC 7</code> interceptor</li>
+              <li>Urgency-sorted <code>&lt;leader&gt;a</code> sidebar &amp; non-blocking top-right attention toast</li>
+              <li>24-bit colored Vi Copy Mode (<kbd>Ctrl+Space</kbd>) &amp; SGR 1006 mouse routing</li>
+            </ul>
+          </article>
+
+          <article class="roadmap-card surface-card reveal">
+            <div class="roadmap-card__top">
+              <span class="roadmap-badge roadmap-badge--inflight">In Flight · v0.4.0 (M8.5)</span>
+            </div>
+            <h3 class="roadmap-card__title">Unified Workspace &amp; PTY Search</h3>
+            <ul class="roadmap-list">
+              <li><code>&lt;leader&gt;fg</code> / <code>:Rg</code> powered by BurntSushi's <code>ignore</code> + <code>grep-*</code> crates</li>
+              <li>Simultaneous search across workspace files, dirty open <code>Rope</code> buffers, <em>and</em> live Agent/Terminal PTY scrollback</li>
+              <li>Jump straight into <code>/</code> match highlight or colored Vi Copy Mode</li>
+              <li>Followed by <code>M8b</code>: inline review bubbles directly on agent scrollback</li>
+            </ul>
+          </article>
+
+          <article class="roadmap-card surface-card reveal">
+            <div class="roadmap-card__top">
+              <span class="roadmap-badge roadmap-badge--horizon">Horizon · M9 &amp; M10</span>
+            </div>
+            <h3 class="roadmap-card__title">Built-In LSP &amp; MCP Daemon</h3>
+            <ul class="roadmap-list">
+              <li><strong>M9:</strong> Lightweight opt-in built-in LSP client in <code>vix-core</code> (<code>gd</code>, hover, workspace diagnostics)</li>
+              <li><strong>M10:</strong> <code>vix-server</code> + <code>vix ctl</code> &amp; MCP server over Unix domain sockets</li>
+              <li>Live external agents driving splits, buffers, and diff reviews over the canonical <code>Command</code> bus</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 07 — SIXTY SECONDS TO VIX (#install)
+         ==================================================================== -->
+    <section class="section section--cta" id="install">
+      <div class="container">
+        <div class="cta-card surface-card reveal">
+          <div class="cta-card__main">
+            <div class="section-eyebrow">
+              <span class="section-eyebrow__idx">07 //</span>
+              <span>Sixty Seconds to vix</span>
+            </div>
+            <h2 class="cta-card__title">Install once. Spawn an agent. Stay on home row.</h2>
+            <p class="cta-card__lede">
+              Single SHA-256 verified Rust binary + <code>man vix</code> manual page for macOS &amp; Linux (<code>arm64</code> / <code>x86_64</code>). MIT licensed.
+            </p>
+
+            <div class="cta-cmd-box">
+              <span class="installer-prompt" aria-hidden="true">$</span>
+              <code>curl -fsSL https://vix.run/install.sh | sh</code>
+              <button
+                type="button"
+                class="btn btn--primary cta-copy-btn"
+                data-copy="curl -fsSL https://vix.run/install.sh | sh"
+                data-copy-label="Install command copied"
+              >
+                Copy Install Command
+              </button>
+            </div>
+
+            <div class="cta-actions">
+              <a class="btn" href="changelog.html">Read v0.3.0 Changelog</a>
+              <a class="btn" href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">
+                View GitHub Repository ↗
+              </a>
+            </div>
+          </div>
+
+          <div class="cta-cli-ref" aria-label="Exact vix CLI reference">
+            <div class="cta-cli-ref__hdr">EXACT CLI INVOCATIONS (v0.3.0)</div>
+            <dl class="cta-cli-list">
+              <div>
+                <dt><code>vix</code> · <code>vix &lt;file...&gt;</code></dt>
+                <dd>Open empty buffer or target files</dd>
+              </div>
+              <div>
+                <dt><code>vix .</code></dt>
+                <dd>Open workspace rooted in File Explorer</dd>
+              </div>
+              <div>
+                <dt><code>vix --update [version]</code></dt>
+                <dd>SHA-256 verified in-place self-update</dd>
+              </div>
+              <div>
+                <dt><code>vix --log &lt;path&gt;</code></dt>
+                <dd>JSONL <code>FlightRecorder</code> + <code>HangWatchdog</code></dd>
+              </div>
+              <div>
+                <dt><code>vix review list --json</code></dt>
+                <dd>Query <code>.git/vix-review.json</code> for agents</dd>
+              </div>
+              <div>
+                <dt><code>vix --help</code> · <code>vix --version</code></dt>
+                <dd>CLI summary &amp; release build info</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Shared Status-Bar Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="site-footer__grid">
+        <div>
+          <a class="site-brand" href="index.html">
+            <img src="assets/brand/vix-mark.svg" alt="" width="24" height="24" />
+            <span>vix</span>
+            <span class="site-brand__ver">v0.3.0</span>
+          </a>
+          <p class="site-footer__tagline">
+            Vi eXpress — a scratch-built Rust Vim-native terminal workbench for humans and AI coding agents.
+          </p>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Workbench</h4>
+          <ul>
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="#architecture">Command Bus</a></li>
+            <li><a href="#agents">Agent &amp; PTY Buffers</a></li>
+            <li><a href="#git-review">Git Review &amp; CLI</a></li>
+            <li><a href="#craft">Grammar &amp; Craft</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="changelog.html">Changelog</a></li>
+            <li><a href="brand.html">Brand &amp; Design Tokens</a></li>
+            <li><a href="#why-vix">Comparison Matrix</a></li>
+            <li><a href="#roadmap">Roadmap (v0.4.0+)</a></li>
+            <li><a href="install.sh">install.sh</a></li>
+          </ul>
+        </div>
+
+        <div class="site-footer__col">
+          <h4>Open Source</h4>
+          <ul>
+            <li><a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/releases" target="_blank" rel="noopener">Releases</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/issues" target="_blank" rel="noopener">Issues</a></li>
+            <li><a href="https://github.com/danielnadar75/vix/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="site-footer__statusbar">
+        <span class="mode-pill">NORMAL</span>
+        <span>v0.3.0</span>
+        <span aria-hidden="true">·</span>
+        <span>MIT</span>
+        <span aria-hidden="true">·</span>
+        <span>Rust 2024</span>
+        <div class="site-footer__statusbar-right">
+          <a href="index.html">Overview</a>
+          <a href="changelog.html">Changelog</a>
+          <a href="brand.html">Brand</a>
+          <a href="https://github.com/danielnadar75/vix" target="_blank" rel="noopener">GitHub</a>
+          <a href="install.sh">install.sh</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="assets/chrome.js"></script>
+  <script type="module" src="assets/simulator.js"></script>
+  <script type="module" src="assets/landing.js"></script>
+</body>
+</html>

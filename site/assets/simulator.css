@@ -1,0 +1,1340 @@
+/* ==========================================================================
+   vix.run — Interactive v0.3.0 TUI Workbench Simulator & Telemetry Engine
+   100% driven by --tui-* semantic tokens across all 5 built-in themes.
+   ========================================================================== */
+
+#vix-simulator-root {
+  width: 100%;
+  min-width: 0;
+}
+
+.vix-sim {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ── 1. Top Control Bar (Scenario Tabs + :theme Switcher) ──────────────── */
+.vix-sim__controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 10px);
+  background: rgba(12, 17, 27, 0.86);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  box-shadow: var(--rim-light, inset 0 1px 0 rgba(255, 255, 255, 0.08));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.vix-sim__scenarios {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vix-sim__scenario-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--fg-2, #7e8da4);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.vix-sim__scenario-btn:hover {
+  color: var(--fg-0, #f2f6fc);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.vix-sim__scenario-btn.is-active {
+  color: var(--fg-0, #f2f6fc);
+  background: rgba(100, 200, 255, 0.13);
+  border-color: rgba(100, 200, 255, 0.45);
+  box-shadow: 0 0 18px rgba(100, 200, 255, 0.14);
+}
+
+.vix-sim__scenario-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--fg-1, #b8c4d8);
+}
+
+.vix-sim__scenario-btn.is-active .vix-sim__scenario-key {
+  background: var(--mode-normal, #64c8ff);
+  color: #05080d;
+}
+
+.vix-sim__themes {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vix-sim__themes-label {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-3, #4c5a70);
+  margin-right: 3px;
+  white-space: nowrap;
+}
+
+.vix-sim__theme-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--fg-2, #7e8da4);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.vix-sim__theme-pill:hover {
+  color: var(--fg-0, #f2f6fc);
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.vix-sim__theme-pill.is-active {
+  color: var(--fg-0, #f2f6fc);
+  border-color: var(--mode-command, #ffc800);
+  background: rgba(255, 200, 0, 0.1);
+}
+
+.vix-sim__swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.24);
+}
+
+/* ── 2. Authentic vix-tui Terminal Frame ───────────────────────────────── */
+.vix-sim__frame {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--radius-lg, 14px);
+  background: var(--tui-bg);
+  color: var(--tui-fg);
+  border: 1px solid var(--tui-border-dim);
+  box-shadow: var(--shadow-terminal, 0 36px 90px -16px rgba(0, 0, 0, 0.82));
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow: hidden;
+  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.vix-sim__frame:focus-visible {
+  outline: 2px solid var(--tui-normal);
+  outline-offset: 2px;
+}
+
+/* Ghostty / Kitty Minimal Window Chrome + :set tabline */
+.vix-sim__windowbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  background: var(--tui-bg-alt);
+  border-bottom: 1px solid var(--tui-border-dim);
+  min-width: 0;
+}
+
+.vix-sim__dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vix-sim__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  opacity: 0.85;
+}
+.vix-sim__dot--close { background: #ff5f56; }
+.vix-sim__dot--min   { background: #ffbd2e; }
+.vix-sim__dot--max   { background: #27c93f; }
+
+.vix-sim__tabline {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.vix-sim__tabline::-webkit-scrollbar {
+  display: none;
+}
+
+.vix-sim__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tui-gutter);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.vix-sim__tab:hover {
+  color: var(--tui-fg);
+  background: var(--tui-bg);
+}
+
+.vix-sim__tab.is-active {
+  color: var(--tui-fg);
+  font-weight: 700;
+  background: var(--tui-bg);
+  border-color: var(--tui-border-dim);
+}
+
+.vix-sim__tab-sep {
+  color: var(--tui-border-dim);
+  font-size: 11px;
+  padding: 0 1px;
+  pointer-events: none;
+}
+
+.vix-sim__tab-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg);
+  color: var(--tui-gutter);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: all 0.14s ease;
+}
+
+.vix-sim__tab-filter:hover {
+  color: var(--tui-fg);
+  border-color: var(--tui-agents);
+}
+
+.vix-sim__tab-filter.is-filtered {
+  color: var(--tui-pill-fg);
+  background: var(--tui-agents);
+  border-color: var(--tui-agents);
+  font-weight: 700;
+}
+
+/* Mobile Dock Toggle Strip (only visible < 860px when scenario has sidebar) */
+.vix-sim__mobile-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 0;
+}
+
+.vix-sim__mobile-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg-alt);
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+/* ── Workspace Grid & Authentic ratatui Rounded Panes ──────────────────── */
+.vix-sim__workspace {
+  position: relative;
+  display: grid;
+  gap: 12px;
+  padding: 13px 10px 14px;
+  min-height: 430px;
+  min-width: 0;
+  background: var(--tui-bg);
+}
+
+.vix-sim__workspace--s1 {
+  grid-template-columns: 230px minmax(0, 1.04fr) minmax(0, 1.16fr);
+}
+.vix-sim__workspace--s2 {
+  grid-template-columns: 242px minmax(0, 1fr);
+}
+.vix-sim__workspace--s3 {
+  grid-template-columns: 206px minmax(0, 1fr) minmax(0, 1fr);
+}
+.vix-sim__workspace--s4 {
+  grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.14fr);
+}
+.vix-sim__workspace--s5 {
+  grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.82fr);
+}
+
+.tui-pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 6px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg);
+  transition: border-color 0.15s ease;
+}
+
+.tui-pane--active-normal   { border-color: var(--tui-normal); }
+.tui-pane--active-agents   { border-color: var(--tui-agents); }
+.tui-pane--active-terminal { border-color: var(--tui-terminal); }
+.tui-pane--active-visual   { border-color: var(--tui-visual); }
+.tui-pane--active-command  { border-color: var(--tui-command); }
+.tui-pane--active-prop     { border-color: var(--tui-syn-prop); }
+.tui-pane--active-kw       { border-color: var(--tui-syn-kw); }
+
+.tui-pane__title-top,
+.tui-pane__title-bottom {
+  position: absolute;
+  left: 10px;
+  max-width: calc(100% - 20px);
+  padding: 0 5px;
+  background: var(--tui-bg);
+  font-size: 11.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.tui-pane__title-top {
+  top: 0;
+  transform: translateY(-54%);
+  font-weight: 700;
+  color: var(--tui-gutter);
+}
+
+.tui-pane--active-normal .tui-pane__title-top   { color: var(--tui-normal); }
+.tui-pane--active-agents .tui-pane__title-top   { color: var(--tui-agents); }
+.tui-pane--active-terminal .tui-pane__title-top { color: var(--tui-terminal); }
+.tui-pane--active-visual .tui-pane__title-top   { color: var(--tui-visual); }
+.tui-pane--active-command .tui-pane__title-top  { color: var(--tui-command); }
+.tui-pane--active-prop .tui-pane__title-top     { color: var(--tui-syn-prop); }
+.tui-pane--active-kw .tui-pane__title-top       { color: var(--tui-syn-kw); }
+
+.tui-pane__title-bottom {
+  bottom: 0;
+  transform: translateY(54%);
+  font-size: 10.5px;
+  color: var(--tui-gutter);
+}
+
+.tui-pane__body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding: 10px 8px 11px;
+  overflow: auto;
+  border-radius: 5px;
+  display: flex;
+  flex-direction: column;
+}
+
+.tui-pane__body--flush {
+  padding: 9px 0 10px;
+}
+
+/* ── In-Pane Interactive Micro-Toolbars & Action Buttons ───────────────── */
+.tui-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg-alt);
+}
+
+.tui-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg);
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.tui-btn:hover {
+  border-color: var(--tui-normal);
+  color: var(--tui-normal);
+}
+
+.tui-btn--accent {
+  border-color: var(--tui-terminal);
+  color: var(--tui-terminal);
+}
+
+.tui-btn--accent:hover,
+.tui-btn--accent.is-active {
+  background: var(--tui-terminal);
+  color: var(--tui-pill-fg);
+  border-color: var(--tui-terminal);
+  font-weight: 700;
+}
+
+.tui-btn--visual.is-active {
+  background: var(--tui-visual);
+  color: var(--tui-pill-fg);
+  border-color: var(--tui-visual);
+  font-weight: 700;
+}
+
+.tui-btn--command {
+  border-color: var(--tui-command);
+  color: var(--tui-command);
+}
+
+.tui-btn--command:hover,
+.tui-btn--command.is-active {
+  background: var(--tui-command);
+  color: var(--tui-pill-fg);
+  border-color: var(--tui-command);
+  font-weight: 700;
+}
+
+.tui-btn--ok {
+  border-color: var(--tui-diff-add-fg);
+  color: var(--tui-diff-add-fg);
+}
+
+.tui-btn--ok:hover {
+  background: var(--tui-diff-add-bg);
+}
+
+/* ── Scenario 1: Agents & Terminals Left Dock ──────────────────────────── */
+.tui-section-hdr {
+  padding: 4px 8px 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.tui-section-hdr--agents   { color: var(--tui-agents); }
+.tui-section-hdr--terminal { color: var(--tui-terminal); margin-top: 6px; }
+.tui-section-hdr--git      { color: var(--tui-syn-kw); }
+.tui-section-hdr--staged   { color: var(--tui-diff-add-fg); }
+
+.tui-session-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tui-session-item:hover {
+  background: var(--tui-bg-alt);
+}
+
+.tui-session-item.is-selected {
+  background: var(--tui-sel-bg);
+  border-left-color: var(--tui-agents);
+}
+
+.tui-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  width: 100%;
+}
+
+.tui-session-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.tui-session-sub {
+  padding-left: 16px;
+  font-size: 10.5px;
+  color: var(--tui-gutter);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tui-session-item.is-selected .tui-session-sub {
+  color: var(--tui-fg);
+  opacity: 0.85;
+}
+
+.tui-progress-track {
+  margin: 2px 0 1px 16px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--tui-border-dim);
+  overflow: hidden;
+}
+
+.tui-progress-fill {
+  height: 100%;
+  background: var(--tui-terminal);
+  transition: width 0.25s ease;
+}
+
+/* ── Code Buffer Rows, Gutter, Syntax Tokens & Bracket Match ───────────── */
+.tui-code {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: max-content;
+  font-size: 12px;
+  line-height: 1.52;
+}
+
+.tui-code-line {
+  display: flex;
+  align-items: baseline;
+  padding: 0 8px 0 0;
+  cursor: pointer;
+  white-space: pre;
+  border-left: 2px solid transparent;
+}
+
+.tui-code-line:hover {
+  background: var(--tui-bg-alt);
+}
+
+.tui-code-line.is-cursor {
+  background: var(--tui-bg-alt);
+  border-left-color: var(--tui-normal);
+}
+
+.tui-code-line.is-visual-sel {
+  background: var(--tui-sel-bg);
+}
+
+.tui-gutter {
+  display: inline-block;
+  width: 44px;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--tui-gutter);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.tui-code-line.is-cursor .tui-gutter {
+  color: var(--tui-command);
+  font-weight: 700;
+}
+
+.tui-code-text {
+  flex: 1;
+  white-space: pre;
+}
+
+.tui-cursor-cell {
+  background: var(--tui-fg);
+  color: var(--tui-bg);
+  border-radius: 1px;
+}
+
+.tui-bracket-match {
+  background: var(--tui-match-bg);
+  color: var(--tui-match-fg);
+  font-weight: 700;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+/* Syntax Token Palette (--tui-syn-*) */
+.tok-kw   { color: var(--tui-syn-kw); font-weight: 600; }
+.tok-type { color: var(--tui-syn-type); }
+.tok-fn   { color: var(--tui-syn-fn); }
+.tok-str  { color: var(--tui-syn-str); }
+.tok-num  { color: var(--tui-syn-num); }
+.tok-cm   { color: var(--tui-syn-cm); font-style: italic; }
+.tok-op   { color: var(--tui-syn-op); }
+.tok-prop { color: var(--tui-syn-prop); }
+.tok-punc { color: var(--tui-syn-punc); }
+.tok-err  { color: var(--tui-error); font-weight: 700; }
+.tok-cmd  { color: var(--tui-command); font-weight: 700; }
+.tok-term { color: var(--tui-terminal); }
+.tok-ag   { color: var(--tui-agents); font-weight: 700; }
+.tok-ok   { color: var(--tui-diff-add-fg); }
+
+/* ── Scenario 1 Right Pane: PTY Output, Floating Toast & Vi Copy Mode ──── */
+.tui-pty-wrap {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.tui-toast {
+  align-self: flex-end;
+  margin: 6px 8px 0 8px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 16px);
+  padding: 5px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--tui-command);
+  background: var(--tui-bg-float);
+  color: var(--tui-fg);
+  font-size: 11px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+}
+
+.tui-toast__title {
+  color: var(--tui-command);
+  font-weight: 700;
+}
+
+.tui-toast__btn {
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg);
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.tui-toast__btn--allow {
+  border-color: var(--tui-diff-add-fg);
+  color: var(--tui-diff-add-fg);
+  font-weight: 700;
+}
+.tui-toast__btn--allow:hover {
+  background: var(--tui-diff-add-bg);
+}
+.tui-toast__btn:hover {
+  border-color: var(--tui-command);
+}
+
+.tui-pty-lines {
+  flex: 1;
+  overflow: auto;
+  padding: 8px 10px 10px;
+  font-size: 12px;
+  line-height: 1.52;
+}
+
+.tui-pty-line {
+  white-space: pre;
+  padding: 0 4px;
+  border-radius: 2px;
+  border-left: 2px solid transparent;
+}
+
+.tui-pty-line.is-prompt-zone {
+  border-left-color: var(--tui-border-dim);
+}
+
+.tui-pty-line.is-prompt-active {
+  border-left-color: var(--tui-command);
+  background: var(--tui-bg-alt);
+}
+
+.tui-pty-sel {
+  background: var(--tui-sel-bg);
+  border-radius: 2px;
+}
+
+/* ── Scenario 2: Git Paired Workbench & Inline vix review Bubbles ──────── */
+.tui-git-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tui-git-item:hover {
+  background: var(--tui-bg-alt);
+}
+
+.tui-git-item.is-selected {
+  background: var(--tui-sel-bg);
+  border-left-color: var(--tui-syn-kw);
+}
+
+.tui-diff-banner {
+  padding: 5px 10px;
+  color: var(--tui-normal);
+  font-weight: 700;
+  font-size: 11.5px;
+  background: var(--tui-bg-alt);
+  border-top: 1px solid var(--tui-border-dim);
+  border-bottom: 1px solid var(--tui-border-dim);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.tui-diff-hunk {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 10px;
+  background: var(--tui-diff-hunk-bg);
+  color: var(--tui-diff-hunk-fg);
+  font-size: 11.5px;
+}
+
+.tui-diff-row {
+  display: flex;
+  white-space: pre;
+  font-size: 12px;
+  line-height: 1.5;
+  min-width: max-content;
+}
+
+.tui-diff-row--add {
+  background: var(--tui-diff-add-bg);
+  color: var(--tui-diff-add-fg);
+}
+
+.tui-diff-row--del {
+  background: var(--tui-diff-del-bg);
+  color: var(--tui-diff-del-fg);
+}
+
+.tui-diff-nums {
+  display: inline-block;
+  width: 66px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--tui-gutter);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.tui-review-bubble {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 3px 10px 3px 66px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border-left: 3px solid var(--tui-comment-open-fg);
+  background: var(--tui-comment-open-bg);
+  color: var(--tui-comment-open-fg);
+  font-size: 11.5px;
+}
+
+.tui-review-bubble.is-resolved {
+  border-left-color: var(--tui-comment-ok-fg);
+  background: var(--tui-comment-ok-bg);
+  color: var(--tui-comment-ok-fg);
+}
+
+.tui-review-drawer {
+  margin-top: auto;
+  border-top: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg-alt);
+  padding: 7px 10px;
+  font-size: 11px;
+}
+
+.tui-review-drawer__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--tui-gutter);
+}
+
+.tui-review-drawer__json {
+  max-height: 92px;
+  overflow: auto;
+  white-space: pre;
+  color: var(--tui-fg);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* ── Scenario 3: File Explorer & Floating <leader>ff Fuzzy Modal ───────── */
+.tui-tree-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tui-tree-item:hover {
+  background: var(--tui-bg-alt);
+}
+
+.tui-tree-item.is-active {
+  background: var(--tui-sel-bg);
+  color: var(--tui-syn-prop);
+  font-weight: 700;
+}
+
+.tui-picker-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 26px 14px 14px;
+  background: rgba(5, 8, 14, 0.46);
+  backdrop-filter: blur(2px);
+}
+
+.tui-picker-modal {
+  position: relative;
+  width: 100%;
+  max-width: 490px;
+  border-radius: 6px;
+  border: 1px solid var(--tui-command);
+  background: var(--tui-bg-float);
+  color: var(--tui-fg);
+  box-shadow: 0 22px 55px rgba(0, 0, 0, 0.52);
+  padding: 12px 10px 8px;
+}
+
+.tui-picker-title {
+  position: absolute;
+  top: 0;
+  left: 12px;
+  transform: translateY(-54%);
+  padding: 0 6px;
+  background: var(--tui-bg-float);
+  color: var(--tui-command);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.tui-picker-close {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg);
+  color: var(--tui-gutter);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.tui-picker-close:hover {
+  color: var(--tui-fg);
+  border-color: var(--tui-command);
+}
+
+.tui-picker-input-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px 7px;
+  border-bottom: 1px solid var(--tui-border-dim);
+}
+
+.tui-picker-prompt {
+  color: var(--tui-command);
+  font-weight: 700;
+}
+
+.tui-picker-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.tui-picker-list {
+  max-height: 215px;
+  overflow-y: auto;
+  padding-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tui-picker-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tui-fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tui-picker-row:hover,
+.tui-picker-row.is-selected {
+  background: var(--tui-sel-bg);
+}
+
+.tui-picker-match {
+  color: var(--tui-command);
+  font-weight: 700;
+}
+
+.tui-picker-lang {
+  font-size: 10.5px;
+  color: var(--tui-gutter);
+}
+
+/* ── Scenario 4: :perf Telemetry Buffer ────────────────────────────────── */
+.tui-perf-report {
+  font-size: 12px;
+  line-height: 1.48;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.tui-perf-heading {
+  color: var(--tui-normal);
+  font-weight: 700;
+}
+
+.tui-perf-sec {
+  color: var(--tui-command);
+  font-weight: 700;
+  margin-top: 6px;
+}
+
+.tui-perf-cmd-row {
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.tui-perf-cmd-row:first-child {
+  background: var(--tui-bg-alt);
+  color: var(--tui-terminal);
+  font-weight: 600;
+}
+
+/* ── Scenario 5: Startup Welcome Overlay & Grammar Inspector ───────────── */
+.tui-welcome {
+  margin: auto;
+  padding: 20px 16px;
+  max-width: 370px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.tui-welcome__title {
+  text-align: center;
+  color: var(--tui-normal);
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.tui-welcome__sub {
+  text-align: center;
+  color: var(--tui-gutter);
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.tui-welcome__row {
+  display: flex;
+  gap: 12px;
+  white-space: pre;
+}
+
+.tui-welcome__key {
+  color: var(--tui-normal);
+  font-weight: 600;
+}
+
+.tui-ast-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.tui-ast-card {
+  padding: 7px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--tui-border-dim);
+  background: var(--tui-bg-alt);
+}
+
+.tui-ast-label {
+  font-size: 10.5px;
+  color: var(--tui-gutter);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 3px;
+}
+
+.tui-undo-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--tui-gutter);
+}
+
+.tui-undo-item.is-current {
+  background: var(--tui-sel-bg);
+  color: var(--tui-fg);
+  font-weight: 700;
+}
+
+/* ── 3. Authentic Bottom Status Bar + Command Line ─────────────────────── */
+.vix-sim__statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--tui-bg-alt);
+  border-top: 1px solid var(--tui-border-dim);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.vix-sim__status-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.vix-sim__mode-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--tui-pill-fg);
+  background: var(--tui-normal);
+  flex-shrink: 0;
+}
+.vix-sim__mode-pill--normal   { background: var(--tui-normal); }
+.vix-sim__mode-pill--insert   { background: var(--tui-insert); }
+.vix-sim__mode-pill--visual   { background: var(--tui-visual); }
+.vix-sim__mode-pill--command  { background: var(--tui-command); }
+.vix-sim__mode-pill--terminal { background: var(--tui-terminal); }
+.vix-sim__mode-pill--agents   { background: var(--tui-agents); }
+
+.vix-sim__status-file {
+  font-weight: 600;
+  color: var(--tui-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vix-sim__status-meta {
+  color: var(--tui-gutter);
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+
+.vix-sim__status-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--tui-gutter);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.vix-sim__status-pos {
+  color: var(--tui-fg);
+  font-weight: 600;
+}
+
+.vix-sim__cmdbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--tui-bg);
+  border-top: 1px solid var(--tui-border-dim);
+  color: var(--tui-fg);
+  font-size: 11.5px;
+  min-height: 25px;
+  min-width: 0;
+}
+
+.vix-sim__cmd-msg {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.vix-sim__cmd-hint {
+  color: var(--tui-gutter);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── 4. Live serde Command Bus Wire (Below Terminal Frame) ─────────────── */
+.vix-sim__bus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-radius: var(--radius-md, 10px);
+  background: rgba(11, 16, 26, 0.88);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  font-family: var(--font-mono);
+  font-size: 12px;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
+}
+
+.vix-sim__bus.is-flashing {
+  border-color: rgba(100, 200, 255, 0.55);
+  box-shadow: 0 0 26px rgba(100, 200, 255, 0.18);
+  background: rgba(16, 25, 40, 0.94);
+}
+
+.vix-sim__bus-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.vix-sim__bus-actor {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(100, 200, 255, 0.13);
+  color: var(--mode-normal, #64c8ff);
+  border: 1px solid rgba(100, 200, 255, 0.28);
+}
+
+.vix-sim__bus-actor--agent {
+  background: rgba(217, 119, 255, 0.14);
+  color: var(--mode-agents, #d977ff);
+  border-color: rgba(217, 119, 255, 0.32);
+}
+
+.vix-sim__bus-arrow {
+  color: var(--fg-3, #4c5a70);
+}
+
+.vix-sim__bus-cmd {
+  color: var(--fg-0, #f2f6fc);
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.vix-sim__bus-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--mode-terminal, #2dd4bf);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.vix-sim__bus-seq {
+  color: var(--fg-3, #4c5a70);
+}
+
+/* Light-mode frame polish for catppuccin-latte */
+.vix-sim[data-vix-theme="catppuccin-latte"] .vix-sim__frame {
+  box-shadow: 0 32px 80px -16px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+/* ── Responsive Stacking (< 860px down to 375px) ───────────────────────── */
+@media (max-width: 860px) {
+  .vix-sim__controls {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .vix-sim__scenario-btn {
+    height: 29px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .vix-sim__mobile-bar {
+    display: flex;
+  }
+
+  .vix-sim__workspace--s1,
+  .vix-sim__workspace--s2,
+  .vix-sim__workspace--s3,
+  .vix-sim__workspace--s4,
+  .vix-sim__workspace--s5 {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .tui-pane--dock.is-mobile-collapsed {
+    display: none;
+  }
+
+  .tui-pane__body {
+    max-height: 310px;
+  }
+
+  .tui-review-bubble {
+    margin-left: 10px;
+  }
+
+  .vix-sim__cmd-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .vix-sim__themes-label {
+    display: none;
+  }
+
+  .vix-sim__theme-pill {
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+
+  .vix-sim__status-meta {
+    display: none;
+  }
+
+  .tui-toast {
+    position: static;
+    margin: 6px 8px 0;
+    max-width: none;
+  }
+}

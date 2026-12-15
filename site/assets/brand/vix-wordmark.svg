@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 116 32" fill="none" role="img" aria-label="vix wordmark">
+  <!-- Convergent Vi-Cursor Mark -->
+  <path d="M6.05 5.5H11.25L18.6 26.5H13.4L6.05 5.5Z" fill="#F2F6FC"/>
+  <path d="M18.06 13.2H23.26L18.6 26.5H13.4L18.06 13.2Z" fill="#64C8FF"/>
+  <path d="M20.75 5.5H25.95L24.27 10.3H19.07L20.75 5.5Z" fill="#FFC800"/>
+  <!-- Custom geometric 'vix' logotype -->
+  <path d="M38.5 11.2H42.9L47.2 22.1L51.5 11.2H55.9L49.4 26.5H45.0L38.5 11.2Z" fill="#F2F6FC"/>
+  <rect x="60.4" y="5.5" width="4.3" height="3.8" rx="0.7" fill="#64C8FF"/>
+  <rect x="60.4" y="11.2" width="4.3" height="15.3" fill="#F2F6FC"/>
+  <path d="M69.8 11.2H74.6L79.2 17.0L83.8 11.2H88.6L81.8 18.75L89.0 26.5H84.1L79.2 20.55L74.3 26.5H69.4L76.6 18.75L69.8 11.2Z" fill="#F2F6FC"/>
+  <!-- Steady terminal cursor accent -->
+  <rect x="93.5" y="22.4" width="6.5" height="4.1" rx="0.7" fill="#FFC800"/>
+</svg>
