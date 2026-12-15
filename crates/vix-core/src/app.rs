@@ -2627,6 +2627,10 @@ impl AppState {
                     }
                 }
                 self.mode = Mode::Normal;
+                self.cursor.line = self
+                    .cursor
+                    .line
+                    .min(self.buffer.line_count().saturating_sub(1));
                 let max_col = self.max_col_for_mode(self.cursor.line);
                 self.cursor.col = self.cursor.col.saturating_sub(1).min(max_col);
                 self.update_desired_display_col();
@@ -2703,23 +2707,54 @@ impl AppState {
                 self.ensure_cursor_visible();
             }
             Command::Backspace => {
-                if let Some(bi) = &mut self.block_insert
-                    && bi.typed.pop().is_none()
-                {
-                    self.block_insert = None;
+                use unicode_segmentation::UnicodeSegmentation;
+                let col = self.cursor.col;
+                let del_graphemes = if col > 0 {
+                    let line_str = self.buffer.line_str(self.cursor.line);
+                    let prefix_graphemes: Vec<&str> = line_str.graphemes(true).take(col).collect();
+                    if prefix_graphemes.len() == col && prefix_graphemes.iter().all(|&g| g == " ") {
+                        let step = if col.is_multiple_of(4) { 4 } else { col % 4 };
+                        step.min(col)
+                    } else if col >= 4
+                        && col.is_multiple_of(4)
+                        && prefix_graphemes.len() == col
+                        && prefix_graphemes[col - 4..col].iter().all(|&g| g == " ")
+                    {
+                        4
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                if let Some(bi) = &mut self.block_insert {
+                    for _ in 0..del_graphemes {
+                        if bi.typed.pop().is_none() {
+                            self.block_insert = None;
+                            break;
+                        }
+                    }
                 }
                 let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
                 if char_idx > 0 {
                     let before = self.cursor.clone();
 
                     let (prev_char_idx, end_char_idx) = if self.cursor.col > 0 {
-                        self.buffer
-                            .grapheme_char_range(self.cursor.line, self.cursor.col - 1)
-                            .unwrap_or((
+                        if del_graphemes > 1 {
+                            (
                                 self.buffer
-                                    .char_idx_at(self.cursor.line, self.cursor.col - 1),
+                                    .char_idx_at(self.cursor.line, self.cursor.col - del_graphemes),
                                 char_idx,
-                            ))
+                            )
+                        } else {
+                            self.buffer
+                                .grapheme_char_range(self.cursor.line, self.cursor.col - 1)
+                                .unwrap_or((
+                                    self.buffer
+                                        .char_idx_at(self.cursor.line, self.cursor.col - 1),
+                                    char_idx,
+                                ))
+                        }
                     } else {
                         let p = self.buffer.char_idx_at(
                             self.cursor.line - 1,
@@ -2734,7 +2769,7 @@ impl AppState {
                         .to_string();
 
                     let new_col = if self.cursor.col > 0 {
-                        self.cursor.col - 1
+                        self.cursor.col - del_graphemes
                     } else {
                         self.buffer.line_grapheme_count(self.cursor.line - 1)
                     };
@@ -2810,8 +2845,9 @@ impl AppState {
                 before,
                 count,
                 register,
+                move_cursor_after,
             } => {
-                self.apply_paste(before, count, register);
+                self.apply_paste(before, count, register, move_cursor_after);
             }
             Command::PasteText(ref text) => {
                 use unicode_segmentation::UnicodeSegmentation;
@@ -4247,11 +4283,15 @@ impl AppState {
                                     register,
                                 },
                                 Command::Paste {
-                                    before, register, ..
+                                    before,
+                                    register,
+                                    move_cursor_after,
+                                    ..
                                 } => Command::Paste {
                                     before,
                                     count: c,
                                     register,
+                                    move_cursor_after,
                                 },
                                 Command::ToggleCase { .. } => Command::ToggleCase { count: c },
                                 Command::ReplaceChar { ch, .. } => {
@@ -5548,7 +5588,14 @@ impl AppState {
         self.ensure_cursor_visible();
     }
 
-    pub fn apply_paste(&mut self, before: bool, count: usize, register: Option<char>) {
+    pub fn apply_paste(
+        &mut self,
+        before: bool,
+        count: usize,
+        register: Option<char>,
+        move_cursor_after: bool,
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
         if self.mode == Mode::VisualBlock {
             return;
         }
@@ -5631,9 +5678,22 @@ impl AppState {
                         .record_op(op, before_cursor.clone(), before_cursor.clone());
                 }
 
-                self.cursor.col = base_col.min(self.max_col_for_mode(self.cursor.line));
+                if move_cursor_after {
+                    let last_line = (self.cursor.line + multiplied_rows.len().saturating_sub(1))
+                        .min(self.buffer.line_count().saturating_sub(1));
+                    let last_row_width = multiplied_rows
+                        .last()
+                        .map(|r| r.graphemes(true).count())
+                        .unwrap_or(0);
+                    self.cursor.line = last_line;
+                    self.cursor.col =
+                        (base_col + last_row_width).min(self.max_col_for_mode(last_line));
+                } else {
+                    self.cursor.col = base_col.min(self.max_col_for_mode(self.cursor.line));
+                }
                 self.update_desired_display_col();
                 self.history.commit_group(self.cursor.clone());
+                self.ensure_cursor_visible();
                 return;
             }
 
@@ -5651,6 +5711,7 @@ impl AppState {
 
             let before_cursor = self.cursor.clone();
             if reg.linewise {
+                let pasted_lines = text.chars().filter(|&ch| ch == '\n').count() + 1;
                 if before {
                     let start_char = self.buffer.char_idx_at(self.cursor.line, 0);
                     let insert_text = format!("{}\n", text);
@@ -5659,9 +5720,15 @@ impl AppState {
                         text: insert_text,
                     };
                     self.buffer.apply_edit(&op);
+                    if move_cursor_after {
+                        self.cursor.line = (self.cursor.line + pasted_lines)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        self.cursor.col = 0;
+                    } else {
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    }
                     self.history
                         .record_op(op, before_cursor, self.cursor.clone());
-                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
                 } else {
                     let is_last_line = self.cursor.line + 1 == self.buffer.line_count();
                     let start_char = if is_last_line {
@@ -5679,40 +5746,84 @@ impl AppState {
                         text: insert_text,
                     };
                     self.buffer.apply_edit(&op);
-                    self.history
-                        .record_op(op, before_cursor, self.cursor.clone());
-                    self.cursor.line += 1;
-                    self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
-                }
-            } else {
-                if before {
-                    let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
-                    let op = EditOp::Insert {
-                        char_idx,
-                        text: text.clone(),
-                    };
-                    self.buffer.apply_edit(&op);
-                    self.history
-                        .record_op(op, before_cursor, self.cursor.clone());
-                } else {
-                    let max_col = self.buffer.line_grapheme_count(self.cursor.line);
-                    let next_col = if max_col > 0 {
-                        (self.cursor.col + 1).min(max_col)
+                    if move_cursor_after {
+                        self.cursor.line = (self.cursor.line + 1 + pasted_lines)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        self.cursor.col = 0;
                     } else {
-                        0
-                    };
-                    let char_idx = self.buffer.char_idx_at(self.cursor.line, next_col);
-                    let op = EditOp::Insert {
-                        char_idx,
-                        text: text.clone(),
-                    };
-                    self.buffer.apply_edit(&op);
-                    let mut after_cursor = self.cursor.clone();
-                    after_cursor.col = next_col + c * reg.text.chars().count() - 1; // Approx
+                        self.cursor.line += 1;
+                        self.cursor.col = self.buffer.line_first_non_blank_col(self.cursor.line);
+                    }
                     self.history
-                        .record_op(op, before_cursor, after_cursor.clone());
-                    self.cursor = after_cursor;
+                        .record_op(op, before_cursor, self.cursor.clone());
                 }
+            } else if before {
+                let insert_line = self.cursor.line;
+                let insert_col = self.cursor.col;
+                let char_idx = self.buffer.char_idx_at(insert_line, insert_col);
+                let op = EditOp::Insert {
+                    char_idx,
+                    text: text.clone(),
+                };
+                self.buffer.apply_edit(&op);
+                if move_cursor_after {
+                    if text.contains('\n') {
+                        let newline_count = text.chars().filter(|&ch| ch == '\n').count();
+                        let last_segment = text.split('\n').next_back().unwrap_or("");
+                        let target_line = (insert_line + newline_count)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        let target_col = last_segment
+                            .graphemes(true)
+                            .count()
+                            .min(self.max_col_for_mode(target_line));
+                        self.cursor.line = target_line;
+                        self.cursor.col = target_col;
+                    } else {
+                        let pasted_graphemes = text.graphemes(true).count();
+                        self.cursor.col =
+                            (insert_col + pasted_graphemes).min(self.max_col_for_mode(insert_line));
+                    }
+                }
+                self.history
+                    .record_op(op, before_cursor, self.cursor.clone());
+            } else {
+                let insert_line = self.cursor.line;
+                let max_col = self.buffer.line_grapheme_count(insert_line);
+                let next_col = if max_col > 0 {
+                    (self.cursor.col + 1).min(max_col)
+                } else {
+                    0
+                };
+                let char_idx = self.buffer.char_idx_at(insert_line, next_col);
+                let op = EditOp::Insert {
+                    char_idx,
+                    text: text.clone(),
+                };
+                self.buffer.apply_edit(&op);
+                let mut after_cursor = self.cursor.clone();
+                if move_cursor_after {
+                    if text.contains('\n') {
+                        let newline_count = text.chars().filter(|&ch| ch == '\n').count();
+                        let last_segment = text.split('\n').next_back().unwrap_or("");
+                        let target_line = (insert_line + newline_count)
+                            .min(self.buffer.line_count().saturating_sub(1));
+                        let target_col = last_segment
+                            .graphemes(true)
+                            .count()
+                            .min(self.max_col_for_mode(target_line));
+                        after_cursor.line = target_line;
+                        after_cursor.col = target_col;
+                    } else {
+                        let pasted_graphemes = text.graphemes(true).count();
+                        after_cursor.col =
+                            (next_col + pasted_graphemes).min(self.max_col_for_mode(insert_line));
+                    }
+                } else {
+                    after_cursor.col = next_col + c * reg.text.chars().count() - 1; // Approx
+                }
+                self.history
+                    .record_op(op, before_cursor, after_cursor.clone());
+                self.cursor = after_cursor;
             }
             self.history.commit_group(self.cursor.clone());
             self.update_desired_display_col();
@@ -5805,52 +5916,63 @@ impl AppState {
             }
             OperatorTarget::Direction(dir) => {
                 let start_line = self.cursor.line;
-                let start_col = self.cursor.col;
-                let start_char = self.buffer.char_idx_at(start_line, start_col);
-
-                let orig_cursor = self.cursor.clone();
-                for _ in 0..count {
-                    match dir {
-                        Direction::Up => self.cursor.line = self.cursor.line.saturating_sub(1),
-                        Direction::Down => {
-                            if self.cursor.line + 1 < self.buffer.line_count() {
-                                self.cursor.line += 1;
-                            }
+                match dir {
+                    Direction::Up | Direction::Down => {
+                        let line_count = self.buffer.line_count();
+                        let end_line = match dir {
+                            Direction::Up => start_line.saturating_sub(count),
+                            Direction::Down => start_line
+                                .saturating_add(count)
+                                .min(line_count.saturating_sub(1)),
+                            _ => unreachable!(),
+                        };
+                        if end_line == start_line {
+                            return None;
                         }
-                        Direction::Left => self.cursor.col = self.cursor.col.saturating_sub(1),
-                        Direction::Right => {
-                            let max_col = self.buffer.line_grapheme_count(self.cursor.line);
-                            if self.cursor.col < max_col {
-                                self.cursor.col += 1;
+                        let (sl, el) = (start_line.min(end_line), start_line.max(end_line));
+                        let start_char = self.buffer.char_idx_at(sl, 0);
+                        let end_char = if el + 1 < line_count {
+                            self.buffer.char_idx_at(el + 1, 0)
+                        } else {
+                            self.buffer.len_chars()
+                        };
+                        Some(SelectionRange {
+                            start_char,
+                            end_char,
+                            linewise: true,
+                            start_line: sl,
+                            end_line: el,
+                        })
+                    }
+                    Direction::Left | Direction::Right => {
+                        let start_col = self.cursor.col;
+                        let end_col = match dir {
+                            Direction::Left => start_col.saturating_sub(count),
+                            Direction::Right => {
+                                let max_col = self.buffer.line_grapheme_count(start_line);
+                                start_col.saturating_add(count).min(max_col)
                             }
+                            _ => unreachable!(),
+                        };
+                        let start_char = self.buffer.char_idx_at(start_line, start_col);
+                        let end_char = self.buffer.char_idx_at(start_line, end_col);
+                        let (sc, ec) = if start_char < end_char {
+                            (start_char, end_char)
+                        } else {
+                            (end_char, start_char)
+                        };
+                        if sc >= ec {
+                            return None;
                         }
+                        Some(SelectionRange {
+                            start_char: sc,
+                            end_char: ec,
+                            linewise: false,
+                            start_line,
+                            end_line: start_line,
+                        })
                     }
                 }
-
-                let end_line = self.cursor.line;
-                let end_col = self.cursor.col;
-                let end_char = self.buffer.char_idx_at(end_line, end_col);
-
-                self.cursor = orig_cursor;
-
-                let (sc, ec) = if start_char < end_char {
-                    (start_char, end_char)
-                } else {
-                    (end_char, start_char)
-                };
-                let (sl, el) = if start_line < end_line {
-                    (start_line, end_line)
-                } else {
-                    (end_line, start_line)
-                };
-
-                Some(SelectionRange {
-                    start_char: sc,
-                    end_char: ec,
-                    linewise: matches!(dir, Direction::Up | Direction::Down),
-                    start_line: sl,
-                    end_line: el,
-                })
             }
             OperatorTarget::Motion(motion) => {
                 let start_line = self.cursor.line;
@@ -6711,6 +6833,7 @@ mod tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(app.buffer.slice_chars(0, app.buffer.len_chars()), "abcd");
         assert_eq!(app.cursor.col, 2);
@@ -6721,6 +6844,7 @@ mod tests {
             before: true,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(app2.buffer.slice_chars(0, app2.buffer.len_chars()), "bccd");
 
@@ -6729,6 +6853,7 @@ mod tests {
             before: true,
             count: 2,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app2.buffer.slice_chars(0, app2.buffer.len_chars()),
@@ -6751,6 +6876,7 @@ mod tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -6766,6 +6892,7 @@ mod tests {
             before: true,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         assert_eq!(
             app3.buffer.slice_chars(0, app3.buffer.len_chars()),
@@ -7789,6 +7916,7 @@ mod tests {
             register: Some('a'),
             before: false,
             count: 1,
+            move_cursor_after: false,
         });
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -7811,6 +7939,7 @@ mod tests {
             register: Some('+'),
             before: false,
             count: 1,
+            move_cursor_after: false,
         });
         assert_eq!(
             app.buffer.slice_chars(0, app.buffer.len_chars()),
@@ -8188,6 +8317,7 @@ mod task4_tests {
             before: false,
             count: 1,
             register: Some('a'),
+            move_cursor_after: false,
         });
         app.dispatch(Command::RepeatLastEdit { count: Some(1) });
         assert_eq!(app.buffer.line_str(0), "foofoo");
@@ -8883,6 +9013,7 @@ mod task3_more_tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
         // base_col = 2
         assert_eq!(
@@ -9339,6 +9470,7 @@ mod task4_prompt_tests {
             before: false,
             count: 1,
             register: None,
+            move_cursor_after: false,
         });
 
         let content = app.buffer.slice_chars(0, app.buffer.len_chars());
@@ -9355,7 +9487,7 @@ mod task4_prompt_tests {
         app2.registers.write_blockwise(None, "abc\n");
         app2.cursor.line = 2; // empty line
         app2.cursor.col = 0;
-        app2.apply_paste(false, 1, None);
+        app2.apply_paste(false, 1, None, false);
 
         let content2 = app2.buffer.slice_chars(0, app2.buffer.len_chars());
         let lines: Vec<&str> = content2.split('\n').collect();
@@ -11114,5 +11246,112 @@ mod theme_picker_and_write_tests {
         };
         app_on.apply_config(&cfg_off);
         assert!(!app_on.tabline);
+    }
+
+    #[test]
+    fn operator_direction_unit_bounds_and_noops() {
+        // dj on last line and dk on line 0 are clean no-ops
+        let mut app = AppState::new(Buffer::from_text("l0\nl1\n", None), &Config::default());
+        app.cursor.line = 0;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Up),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+        app.cursor.line = 1;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Down),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+
+        // dh at col 0 and dl on empty line are clean no-ops
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        assert!(
+            app.resolve_operator_range(
+                OperatorTarget::Direction(Direction::Left),
+                Operator::Delete,
+                1
+            )
+            .is_none()
+        );
+        let mut empty_app = AppState::new(Buffer::from_text("\n", None), &Config::default());
+        assert!(
+            empty_app
+                .resolve_operator_range(
+                    OperatorTarget::Direction(Direction::Right),
+                    Operator::Delete,
+                    1
+                )
+                .is_none()
+        );
+
+        // dl at col 0 of "abc" deletes 'a'
+        let mut app_abc = AppState::new(Buffer::from_text("abc\n", None), &Config::default());
+        app_abc.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Direction(Direction::Right),
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app_abc.buffer.rope().to_string(), "bc\n");
+        assert_eq!(app_abc.registers.unnamed().unwrap().text, "a");
+        assert!(!app_abc.registers.unnamed().unwrap().linewise);
+    }
+
+    #[test]
+    fn smart_backspace_block_insert_and_undo() {
+        // Visual block insert with 4 spaces + smart backspace pops all 4 spaces from block_insert
+        let mut app = AppState::new(
+            Buffer::from_text("foo\nbar\nbaz\n", None),
+            &Config::default(),
+        );
+        app.dispatch(Command::EnterVisual(VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 2,
+        });
+        app.dispatch(Command::VisualBlockInsert { append: false });
+        for _ in 0..4 {
+            app.dispatch(Command::InsertChar(' '));
+        }
+        assert_eq!(app.buffer.line_str(0), "    foo");
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::Backspace);
+        assert_eq!(app.buffer.line_str(0), "foo");
+        assert!(app.block_insert.is_some());
+        app.dispatch(Command::InsertChar('!'));
+        app.dispatch(Command::ExitInsertMode);
+        assert_eq!(app.buffer.rope().to_string(), "!foo\n!bar\n!baz\n");
+
+        // Block insert where smart backspace deletes more spaces than typed cancels block_insert cleanly
+        let mut app2 = AppState::new(
+            Buffer::from_text("    foo\n    bar\n", None),
+            &Config::default(),
+        );
+        app2.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 4,
+        });
+        app2.dispatch(Command::EnterVisual(VisualKind::Block));
+        app2.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 1,
+        });
+        app2.dispatch(Command::VisualBlockInsert { append: false });
+        app2.dispatch(Command::Backspace);
+        assert!(app2.block_insert.is_none());
+        assert_eq!(app2.buffer.line_str(0), "foo");
+        app2.dispatch(Command::ExitInsertMode);
+        assert_eq!(app2.buffer.rope().to_string(), "foo\n    bar\n");
+        app2.dispatch(Command::Undo);
+        assert_eq!(app2.buffer.rope().to_string(), "    foo\n    bar\n");
     }
 }

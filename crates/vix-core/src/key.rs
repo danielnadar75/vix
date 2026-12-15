@@ -380,6 +380,24 @@ impl KeyMapper {
         None
     }
 
+    fn handle_direction(&mut self, dir: Direction) -> Option<Command> {
+        let cnt = self.take_count();
+        let reg = self.pending_register;
+        let pending_op = self.pending_op;
+        self.clear_pending();
+
+        if let Some(op) = pending_op {
+            Some(Command::ApplyOperator {
+                op,
+                target: OperatorTarget::Direction(dir),
+                count: cnt,
+                register: reg,
+            })
+        } else {
+            Some(Command::Move { dir, count: cnt })
+        }
+    }
+
     pub fn map(&mut self, mode: Mode, event: KeyEvent) -> Option<crate::command::Command> {
         use crate::command::{
             CharFindKind, Command, Direction, InsertPosition, Motion, Operator, OperatorTarget,
@@ -1099,6 +1117,16 @@ impl KeyMapper {
                     }
                 }
 
+                if self.pending_state == PendingState::None {
+                    match event.code {
+                        KeyCode::Left => return self.handle_direction(Direction::Left),
+                        KeyCode::Down => return self.handle_direction(Direction::Down),
+                        KeyCode::Up => return self.handle_direction(Direction::Up),
+                        KeyCode::Right => return self.handle_direction(Direction::Right),
+                        _ => {}
+                    }
+                }
+
                 let c = match event.code {
                     KeyCode::Char(c) => {
                         if event.modifiers.shift && c.is_ascii_lowercase() {
@@ -1281,6 +1309,28 @@ impl KeyMapper {
                                 None,
                                 None,
                             );
+                        }
+                        'p' => {
+                            let cnt = self.take_count();
+                            let reg = self.pending_register;
+                            self.clear_pending();
+                            return Some(Command::Paste {
+                                before: false,
+                                count: cnt,
+                                register: reg,
+                                move_cursor_after: true,
+                            });
+                        }
+                        'P' => {
+                            let cnt = self.take_count();
+                            let reg = self.pending_register;
+                            self.clear_pending();
+                            return Some(Command::Paste {
+                                before: true,
+                                count: cnt,
+                                register: reg,
+                                move_cursor_after: true,
+                            });
                         }
                         '_' => {
                             return self.handle_action(
@@ -1491,54 +1541,10 @@ impl KeyMapper {
                     'd' => self.handle_action(mode, None, Some(Operator::Delete), None),
                     'c' => self.handle_action(mode, None, Some(Operator::Change), None),
                     'y' => self.handle_action(mode, None, Some(Operator::Yank), None),
-                    'h' => {
-                        let cnt = self.take_count();
-                        self.handle_action(
-                            mode,
-                            None,
-                            None,
-                            Some(Command::Move {
-                                dir: Direction::Left,
-                                count: cnt,
-                            }),
-                        )
-                    }
-                    'j' => {
-                        let cnt = self.take_count();
-                        self.handle_action(
-                            mode,
-                            None,
-                            None,
-                            Some(Command::Move {
-                                dir: Direction::Down,
-                                count: cnt,
-                            }),
-                        )
-                    }
-                    'k' => {
-                        let cnt = self.take_count();
-                        self.handle_action(
-                            mode,
-                            None,
-                            None,
-                            Some(Command::Move {
-                                dir: Direction::Up,
-                                count: cnt,
-                            }),
-                        )
-                    }
-                    'l' => {
-                        let cnt = self.take_count();
-                        self.handle_action(
-                            mode,
-                            None,
-                            None,
-                            Some(Command::Move {
-                                dir: Direction::Right,
-                                count: cnt,
-                            }),
-                        )
-                    }
+                    'h' => self.handle_direction(Direction::Left),
+                    'j' => self.handle_direction(Direction::Down),
+                    'k' => self.handle_direction(Direction::Up),
+                    'l' => self.handle_direction(Direction::Right),
                     'x' => {
                         let cnt = self.take_count();
                         let reg = self.pending_register;
@@ -1635,6 +1641,7 @@ impl KeyMapper {
                             before: false,
                             count: cnt,
                             register: reg,
+                            move_cursor_after: false,
                         })
                     }
                     'P' => {
@@ -1645,6 +1652,7 @@ impl KeyMapper {
                             before: true,
                             count: cnt,
                             register: reg,
+                            move_cursor_after: false,
                         })
                     }
                     'u' => {
@@ -2343,7 +2351,8 @@ mod tests {
             Some(Command::Paste {
                 before: false,
                 count: 1,
-                register: Some('a')
+                register: Some('a'),
+                move_cursor_after: false,
             })
         );
 
@@ -2934,6 +2943,13 @@ mod tests {
         );
         assert_eq!(
             mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Left)),
+            Some(Command::Move {
+                dir: Direction::Left,
+                count: 1,
+            })
+        );
+        assert_eq!(
+            mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::F(1))),
             None
         );
         assert_eq!(
@@ -3174,7 +3190,8 @@ mod new_tests {
             Some(Command::Paste {
                 before: false,
                 count: 1,
-                register: None
+                register: None,
+                move_cursor_after: false,
             })
         );
         mapper.map(Mode::Normal, KeyEvent::plain(KeyCode::Char('2')));
@@ -3183,7 +3200,8 @@ mod new_tests {
             Some(Command::Paste {
                 before: false,
                 count: 2,
-                register: None
+                register: None,
+                move_cursor_after: false,
             })
         );
         assert_eq!(
@@ -3194,7 +3212,8 @@ mod new_tests {
             Some(Command::Paste {
                 before: true,
                 count: 1,
-                register: None
+                register: None,
+                move_cursor_after: false,
             })
         );
         assert_eq!(
@@ -4076,6 +4095,179 @@ mod new_tests {
                 KeyEvent::new(KeyCode::Char('D'), Modifiers::NONE)
             ),
             Some(Command::GitStartDeleteComment)
+        );
+    }
+
+    #[test]
+    fn maps_operator_with_directions_arrows_and_gp() {
+        let mut km = KeyMapper::default();
+        let ch = |c| KeyEvent::plain(KeyCode::Char(c));
+
+        // dj, dk, dh, dl
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('j')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Down),
+                count: 1,
+                register: None,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('k')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Up),
+                count: 1,
+                register: None,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('h')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Left),
+                count: 1,
+                register: None,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('l')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Right),
+                count: 1,
+                register: None,
+            })
+        );
+
+        // Counts: d2j -> 2, 2dj -> 2, 2d3j -> 6, "a2d3j -> 6 with reg 'a'
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('j')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Down),
+                count: 2,
+                register: None,
+            })
+        );
+
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('j')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Down),
+                count: 2,
+                register: None,
+            })
+        );
+
+        assert_eq!(km.map(Mode::Normal, ch('"')), None);
+        assert_eq!(km.map(Mode::Normal, ch('a')), None);
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(km.map(Mode::Normal, ch('3')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('j')),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Down),
+                count: 6,
+                register: Some('a'),
+            })
+        );
+
+        // cj, ck, yj, yk
+        assert_eq!(km.map(Mode::Normal, ch('c')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('j')),
+            Some(Command::ApplyOperator {
+                op: Operator::Change,
+                target: OperatorTarget::Direction(Direction::Down),
+                count: 1,
+                register: None,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('y')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('k')),
+            Some(Command::ApplyOperator {
+                op: Operator::Yank,
+                target: OperatorTarget::Direction(Direction::Up),
+                count: 1,
+                register: None,
+            })
+        );
+
+        // Arrow keys in Normal, Visual, and with operators
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::Move {
+                dir: Direction::Down,
+                count: 1,
+            })
+        );
+        assert_eq!(km.map(Mode::Visual, ch('3')), None);
+        assert_eq!(
+            km.map(Mode::Visual, KeyEvent::plain(KeyCode::Right)),
+            Some(Command::Move {
+                dir: Direction::Right,
+                count: 3,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('d')), None);
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(
+            km.map(Mode::Normal, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::ApplyOperator {
+                op: Operator::Delete,
+                target: OperatorTarget::Direction(Direction::Up),
+                count: 2,
+                register: None,
+            })
+        );
+
+        // gp, gP, 2gp, "a2gp
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('p')),
+            Some(Command::Paste {
+                before: false,
+                count: 1,
+                register: None,
+                move_cursor_after: true,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('P')),
+            Some(Command::Paste {
+                before: true,
+                count: 1,
+                register: None,
+                move_cursor_after: true,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('"')), None);
+        assert_eq!(km.map(Mode::Normal, ch('a')), None);
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('p')),
+            Some(Command::Paste {
+                before: false,
+                count: 2,
+                register: Some('a'),
+                move_cursor_after: true,
+            })
         );
     }
 }

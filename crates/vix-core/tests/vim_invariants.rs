@@ -1765,3 +1765,273 @@ fn bug_repro_visual_indent_corrupts_gv_last_visual() {
     type_keys(&mut app, "gv<");
     assert_eq!(buffer_text(&app), "abc\n\ndef\n");
 }
+
+#[test]
+fn operator_directions_dj_dk_cj_ck_yj_yk_dh_dl_and_arrows() {
+    // dj, dk, d2j, 2dj, 2d2j, and undo/redo round-trips
+    let mut app = make_app("l0\nl1\nl2\nl3\nl4\nl5\n");
+    type_keys(&mut app, "dj");
+    assert_eq!(buffer_text(&app), "l2\nl3\nl4\nl5\n");
+    assert_eq!(app.registers.unnamed().unwrap().text, "l0\nl1");
+    assert!(app.registers.unnamed().unwrap().linewise);
+    assert_core_invariants(&app, "dj");
+    type_keys(&mut app, "u");
+    assert_eq!(buffer_text(&app), "l0\nl1\nl2\nl3\nl4\nl5\n");
+    press_ctrl(&mut app, 'r');
+    assert_eq!(buffer_text(&app), "l2\nl3\nl4\nl5\n");
+    type_keys(&mut app, "u");
+
+    // dk on line 2 deletes lines 1..=2
+    type_keys(&mut app, "gg2jdk");
+    assert_eq!(buffer_text(&app), "l0\nl3\nl4\nl5\n");
+    assert_eq!(app.registers.unnamed().unwrap().text, "l1\nl2");
+    assert!(app.registers.unnamed().unwrap().linewise);
+    assert_core_invariants(&app, "dk");
+    type_keys(&mut app, "u");
+    assert_eq!(buffer_text(&app), "l0\nl1\nl2\nl3\nl4\nl5\n");
+
+    // d2j deletes 3 lines (0..=2)
+    type_keys(&mut app, "ggd2j");
+    assert_eq!(buffer_text(&app), "l3\nl4\nl5\n");
+    assert_eq!(app.registers.unnamed().unwrap().text, "l0\nl1\nl2");
+    assert_core_invariants(&app, "d2j");
+    type_keys(&mut app, "u");
+
+    // 2dj deletes 3 lines (0..=2)
+    type_keys(&mut app, "gg2dj");
+    assert_eq!(buffer_text(&app), "l3\nl4\nl5\n");
+    assert_core_invariants(&app, "2dj");
+    type_keys(&mut app, "u");
+
+    // 2d2j multiplies counts -> 4 lines down (0..=4)
+    type_keys(&mut app, "gg2d2j");
+    assert_eq!(buffer_text(&app), "l5\n");
+    assert_eq!(app.registers.unnamed().unwrap().text, "l0\nl1\nl2\nl3\nl4");
+    assert_core_invariants(&app, "2d2j");
+    type_keys(&mut app, "u");
+    assert_eq!(buffer_text(&app), "l0\nl1\nl2\nl3\nl4\nl5\n");
+
+    // dk at line 0 and dj at last line are clean no-ops (do not edit buffer or clobber register)
+    type_keys(&mut app, "gg\"ayy");
+    let before_reg = app.registers.unnamed().cloned();
+    type_keys(&mut app, "dk");
+    assert_eq!(buffer_text(&app), "l0\nl1\nl2\nl3\nl4\nl5\n");
+    assert_eq!(app.registers.unnamed().cloned(), before_reg);
+    type_keys(&mut app, "Gdj");
+    assert_eq!(buffer_text(&app), "l0\nl1\nl2\nl3\nl4\nl5\n");
+    assert_eq!(app.registers.unnamed().cloned(), before_reg);
+    assert_core_invariants(&app, "dk at line 0 / dj at EOF no-op");
+
+    // dj at second-to-last line (EOF without trailing newline) leaves no stray trailing newline
+    let mut app_eof = make_app("a\nb\nc");
+    type_keys(&mut app_eof, "jdj");
+    assert_eq!(buffer_text(&app_eof), "a");
+    assert_core_invariants(&app_eof, "dj at EOF no trailing newline");
+    type_keys(&mut app_eof, "u");
+    assert_eq!(buffer_text(&app_eof), "a\nb\nc");
+
+    // cj and ck: delete lines linewise, leave empty line in Insert mode, single undo/redo
+    let mut app_c = make_app("l0\nl1\nl2\nl3\n");
+    type_keys(&mut app_c, "cjNEW");
+    press_esc(&mut app_c);
+    assert_eq!(buffer_text(&app_c), "NEW\nl2\nl3\n");
+    assert_eq!(app_c.registers.unnamed().unwrap().text, "l0\nl1");
+    assert!(app_c.registers.unnamed().unwrap().linewise);
+    assert_core_invariants(&app_c, "cj");
+    type_keys(&mut app_c, "u");
+    assert_eq!(buffer_text(&app_c), "l0\nl1\nl2\nl3\n");
+    press_ctrl(&mut app_c, 'r');
+    assert_eq!(buffer_text(&app_c), "NEW\nl2\nl3\n");
+
+    type_keys(&mut app_c, "GckEND");
+    press_esc(&mut app_c);
+    assert_eq!(buffer_text(&app_c), "NEW\nEND\n");
+    assert_eq!(app_c.registers.unnamed().unwrap().text, "l2\nl3");
+    assert!(app_c.registers.unnamed().unwrap().linewise);
+    assert_core_invariants(&app_c, "ck at EOF");
+    type_keys(&mut app_c, "u");
+    assert_eq!(buffer_text(&app_c), "NEW\nl2\nl3\n");
+
+    // yj and yk yank linewise
+    let mut app_y = make_app("alpha\nbeta\ngamma\n");
+    type_keys(&mut app_y, "yj");
+    assert_eq!(app_y.registers.unnamed().unwrap().text, "alpha\nbeta");
+    assert!(app_y.registers.unnamed().unwrap().linewise);
+    assert_eq!(buffer_text(&app_y), "alpha\nbeta\ngamma\n");
+    type_keys(&mut app_y, "Gyk");
+    assert_eq!(app_y.registers.unnamed().unwrap().text, "beta\ngamma");
+    assert!(app_y.registers.unnamed().unwrap().linewise);
+
+    // dh and dl (charwise)
+    let mut app_hl = make_app("abcd\n");
+    type_keys(&mut app_hl, "dl");
+    assert_eq!(buffer_text(&app_hl), "bcd\n");
+    assert_eq!(app_hl.registers.unnamed().unwrap().text, "a");
+    assert!(!app_hl.registers.unnamed().unwrap().linewise);
+    assert_eq!(app_hl.cursor.col, 0);
+    type_keys(&mut app_hl, "2ldh");
+    assert_eq!(buffer_text(&app_hl), "bd\n");
+    assert_eq!(app_hl.registers.unnamed().unwrap().text, "c");
+    assert!(!app_hl.registers.unnamed().unwrap().linewise);
+    assert_eq!(app_hl.cursor.col, 1);
+    assert_core_invariants(&app_hl, "dh and dl");
+    type_keys(&mut app_hl, "uu");
+    assert_eq!(buffer_text(&app_hl), "abcd\n");
+
+    // Arrow keys with operators (d<Down>, d<Right>)
+    let mut app_arr = make_app("x0\nx1\nx2\n");
+    app_arr.handle_key(key_char('d'));
+    app_arr.handle_key(KeyEvent::plain(KeyCode::Down));
+    assert_eq!(buffer_text(&app_arr), "x2\n");
+    app_arr.handle_key(key_char('d'));
+    app_arr.handle_key(KeyEvent::plain(KeyCode::Right));
+    assert_eq!(buffer_text(&app_arr), "2\n");
+    assert_core_invariants(&app_arr, "arrow keys with operators");
+}
+
+#[test]
+fn gp_and_big_gp_charwise_linewise_blockwise_eof_and_dot_repeat() {
+    // Charwise single-line gp: cursor lands on char immediately AFTER pasted text
+    let mut app = make_app("ad\n");
+    app.registers.write(None, "bc", false);
+    type_keys(&mut app, "gp");
+    assert_eq!(buffer_text(&app), "abcd\n");
+    assert_eq!((app.cursor.line, app.cursor.col), (0, 3)); // on 'd'
+    assert_core_invariants(&app, "charwise gp");
+
+    // Charwise single-line gP: cursor lands on char immediately AFTER pasted text
+    let mut app2 = make_app("cd\n");
+    app2.registers.write(None, "ab", false);
+    type_keys(&mut app2, "gP");
+    assert_eq!(buffer_text(&app2), "abcd\n");
+    assert_eq!((app2.cursor.line, app2.cursor.col), (0, 2)); // on 'c'
+    assert_core_invariants(&app2, "charwise gP");
+
+    // 2gp and "agp
+    let mut app3 = make_app("ad\n");
+    app3.registers.write(Some('a'), "xy", false);
+    type_keys(&mut app3, "\"a2gp");
+    assert_eq!(buffer_text(&app3), "axyxyd\n");
+    assert_eq!((app3.cursor.line, app3.cursor.col), (0, 5)); // on 'd'
+    assert_core_invariants(&app3, "\"a2gp");
+
+    // Dot-repeat `.` repeats gp (including register and move_cursor_after!)
+    type_keys(&mut app3, "0.");
+    // At col 0 ('a'), repeating "a2gp inserts "xyxy" after 'a' -> "axyxyxyxyd\n", cursor at col 5 ('x')
+    assert_eq!(buffer_text(&app3), "axyxyxyxyd\n");
+    assert_eq!((app3.cursor.line, app3.cursor.col), (0, 5));
+    assert_core_invariants(&app3, "dot-repeat gp");
+
+    // Charwise multi-line gp & EOL clamping
+    let mut app_ml = make_app("ad\n");
+    app_ml.registers.write(None, "X\nYZ", false);
+    type_keys(&mut app_ml, "gp");
+    assert_eq!(buffer_text(&app_ml), "aX\nYZd\n");
+    assert_eq!((app_ml.cursor.line, app_ml.cursor.col), (1, 2)); // on 'd'
+    assert_core_invariants(&app_ml, "multi-line charwise gp");
+
+    let mut app_eol = make_app("ab\n");
+    app_eol.registers.write(None, "cd", false);
+    type_keys(&mut app_eol, "$gp");
+    assert_eq!(buffer_text(&app_eol), "abcd\n");
+    assert_eq!((app_eol.cursor.line, app_eol.cursor.col), (0, 3)); // clamped to 'd'
+    assert_core_invariants(&app_eol, "charwise gp EOL clamp");
+
+    // Linewise gp: cursor at col 0 of line immediately AFTER last pasted line
+    let mut app_lw = make_app("L0\nL1\nL2\n");
+    app_lw.registers.write(None, "X\nY", true);
+    type_keys(&mut app_lw, "gp");
+    assert_eq!(buffer_text(&app_lw), "L0\nX\nY\nL1\nL2\n");
+    assert_eq!((app_lw.cursor.line, app_lw.cursor.col), (3, 0)); // on "L1"
+    assert_core_invariants(&app_lw, "linewise gp");
+
+    // Linewise gP: cursor at col 0 of line immediately AFTER last pasted line
+    type_keys(&mut app_lw, "gP");
+    assert_eq!(buffer_text(&app_lw), "L0\nX\nY\nX\nY\nL1\nL2\n");
+    assert_eq!((app_lw.cursor.line, app_lw.cursor.col), (5, 0)); // still on "L1"
+    assert_core_invariants(&app_lw, "linewise gP");
+
+    // Linewise gp at EOF clamps to last line, col 0
+    let mut app_lw_eof = make_app("L0\nL1\n");
+    app_lw_eof.registers.write(None, "Z", true);
+    type_keys(&mut app_lw_eof, "G2gp");
+    assert_eq!(buffer_text(&app_lw_eof), "L0\nL1\nZ\nZ\n");
+    assert_eq!((app_lw_eof.cursor.line, app_lw_eof.cursor.col), (3, 0));
+    assert_core_invariants(&app_lw_eof, "linewise 2gp EOF clamp");
+
+    // Blockwise gp places cursor safely after pasted block
+    let mut app_bw = make_app("1234\n5678\n");
+    app_bw.registers.write_blockwise(None, "ab\ncd");
+    type_keys(&mut app_bw, "gp");
+    assert_eq!(buffer_text(&app_bw), "1ab234\n5cd678\n");
+    assert_eq!((app_bw.cursor.line, app_bw.cursor.col), (1, 3)); // on '6' after "cd"
+    assert_core_invariants(&app_bw, "blockwise gp");
+}
+
+#[test]
+fn smart_backspace_soft_tab_4_spaces_and_undo_redo() {
+    // Insert <Tab> + <Backspace> deletes 4 spaces in 1 step
+    let mut app = make_app("\n");
+    type_keys(&mut app, "i");
+    app.handle_key(KeyEvent::plain(KeyCode::Tab));
+    assert_eq!(buffer_text(&app), "    \n");
+    assert_eq!(app.cursor.col, 4);
+    press_backspace(&mut app);
+    assert_eq!(buffer_text(&app), "\n");
+    assert_eq!(app.cursor.col, 0);
+    press_esc(&mut app);
+    assert_core_invariants(&app, "Tab + Backspace");
+
+    // 6 leading spaces + <Backspace> -> col 4 (deletes 2), then <Backspace> -> col 0 (deletes 4)
+    let mut app2 = make_app("      foo\n");
+    app2.cursor.col = 6;
+    type_keys(&mut app2, "i");
+    press_backspace(&mut app2);
+    assert_eq!(buffer_text(&app2), "    foo\n");
+    assert_eq!(app2.cursor.col, 4);
+    press_backspace(&mut app2);
+    assert_eq!(buffer_text(&app2), "foo\n");
+    assert_eq!(app2.cursor.col, 0);
+    press_esc(&mut app2);
+    assert_core_invariants(&app2, "6 leading spaces smart backspace");
+
+    // Single undo restores all 6 spaces (grouped per insert session), redo re-deletes
+    type_keys(&mut app2, "u");
+    assert_eq!(buffer_text(&app2), "      foo\n");
+    press_ctrl(&mut app2, 'r');
+    assert_eq!(buffer_text(&app2), "foo\n");
+
+    // Mid-line 4-space soft tab at multiple of 4 deletes all 4 spaces in one Backspace
+    let mut app_mid = make_app("fooo    bar\n");
+    app_mid.cursor.col = 8;
+    type_keys(&mut app_mid, "i");
+    press_backspace(&mut app_mid);
+    assert_eq!(buffer_text(&app_mid), "fooobar\n");
+    assert_eq!(app_mid.cursor.col, 4);
+    press_esc(&mut app_mid);
+    type_keys(&mut app_mid, "u");
+    assert_eq!(buffer_text(&app_mid), "fooo    bar\n");
+    assert_core_invariants(&app_mid, "mid-line 4-space soft tab backspace");
+
+    // "foo " + <Backspace> deletes only 1 space
+    let mut app_word = make_app("foo \n");
+    type_keys(&mut app_word, "A");
+    assert_eq!(app_word.cursor.col, 4);
+    press_backspace(&mut app_word);
+    assert_eq!(buffer_text(&app_word), "foo\n");
+    assert_eq!(app_word.cursor.col, 3);
+    press_esc(&mut app_word);
+    assert_core_invariants(&app_word, "single space after word backspace");
+
+    // Literal '\t' deletes in 1 step
+    let mut app_tab = make_app("\tfoo\n");
+    app_tab.cursor.col = 1;
+    type_keys(&mut app_tab, "i");
+    press_backspace(&mut app_tab);
+    assert_eq!(buffer_text(&app_tab), "foo\n");
+    assert_eq!(app_tab.cursor.col, 0);
+    press_esc(&mut app_tab);
+    type_keys(&mut app_tab, "u");
+    assert_eq!(buffer_text(&app_tab), "\tfoo\n");
+    assert_core_invariants(&app_tab, "literal tab backspace");
+}

@@ -212,6 +212,8 @@ pub enum Command {
         before: bool,
         count: usize,
         register: Option<char>,
+        #[serde(default)]
+        move_cursor_after: bool,
     },
     PasteText(String),
     SelectTextObject {
@@ -1079,11 +1081,13 @@ mod tests {
                 before: true,
                 count: 4,
                 register: None,
+                move_cursor_after: false,
             },
             Command::Paste {
                 before: false,
                 count: 1,
                 register: Some('"'),
+                move_cursor_after: true,
             },
             Command::PasteText("leader = \" \"\nrelative_number = true\n".to_string()),
             Command::SelectTextObject {
@@ -1290,6 +1294,20 @@ mod tests {
             let json = serde_json::to_string(&sd).unwrap();
             assert_eq!(sd, serde_json::from_str(&json).unwrap());
         }
+
+        // Legacy Command::Paste JSON without `move_cursor_after` defaults to `false`.
+        let legacy_paste_json = r#"{"Paste":{"before":false,"count":2,"register":"a"}}"#;
+        let legacy_paste: Command =
+            serde_json::from_str(legacy_paste_json).expect("deserialize legacy Paste");
+        assert_eq!(
+            legacy_paste,
+            Command::Paste {
+                before: false,
+                count: 2,
+                register: Some('a'),
+                move_cursor_after: false,
+            }
+        );
     }
 }
 
