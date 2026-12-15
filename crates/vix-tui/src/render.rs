@@ -186,6 +186,10 @@ fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<
 
 /// Push `text` onto `out` truncated to `max_w` display columns, highlighting any cluster whose
 /// byte range overlaps `match_range` without ever slicing on arbitrary byte indices.
+///
+/// When `text` exceeds `max_w` and the highlighted match would be clipped off the right edge,
+/// this shifts the display-cluster window right (prepending `…` and keeping prefix context before
+/// the match) so the highlighted match remains visible in both hit-list rows and preview lines.
 fn push_highlighted_truncated_spans(
     out: &mut Vec<Span<'static>>,
     text: &str,
@@ -197,24 +201,109 @@ fn push_highlighted_truncated_spans(
     if max_w == 0 || text.is_empty() {
         return;
     }
-    let clusters = iter_display_clusters(text);
-    let total_w: usize = clusters.iter().map(|&(_, _, w, _)| w).sum();
-    let needs_ellipsis = total_w > max_w;
-    let limit = if needs_ellipsis {
-        max_w.saturating_sub(1)
+    let visible: Vec<(usize, usize, usize, &str)> = iter_display_clusters(text)
+        .into_iter()
+        .filter(|&(_, _, w, cluster)| !(w == 0 && cluster.chars().all(char::is_control)))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+
+    let total_w: usize = visible.iter().map(|&(_, _, w, _)| w).sum();
+    if total_w > max_w && max_w == 1 {
+        out.push(Span::styled("…".to_string(), normal_style));
+        return;
+    }
+
+    // Locate the first and last visible clusters overlapping `match_range`.
+    let mut match_first_idx: Option<usize> = None;
+    let mut match_last_idx: Option<usize> = None;
+    let mut col_before_first = 0usize;
+    let mut col_after_last = 0usize;
+    if let Some((ms, me)) = match_range
+        && ms < me
+    {
+        let mut acc_col = 0usize;
+        for (idx, &(start, end, w, _)) in visible.iter().enumerate() {
+            if start < me && end > ms {
+                if match_first_idx.is_none() {
+                    match_first_idx = Some(idx);
+                    col_before_first = acc_col;
+                }
+                match_last_idx = Some(idx);
+                col_after_last = acc_col + w;
+            }
+            acc_col += w;
+        }
+    }
+
+    // Determine starting cluster index: anchor from 0 unless the match would be clipped off.
+    let start_idx = if total_w <= max_w {
+        0
+    } else if let (Some(first_idx), Some(_)) = (match_first_idx, match_last_idx)
+        && col_after_last > max_w.saturating_sub(1)
+    {
+        let inner_budget = max_w.saturating_sub(1); // reserve 1 col for leading `…`
+        let match_w = col_after_last.saturating_sub(col_before_first);
+        let suffix_w = total_w.saturating_sub(col_before_first);
+        // Reserve 1 column for trailing `…` when trailing text after the match will still clip.
+        let match_budget = if suffix_w > inner_budget {
+            inner_budget.saturating_sub(1)
+        } else {
+            inner_budget
+        };
+        let desired_prefix =
+            (max_w / 3).min(match_budget.saturating_sub(match_w.min(match_budget)));
+        let max_prefix = desired_prefix.max(inner_budget.saturating_sub(suffix_w));
+
+        let mut idx = first_idx;
+        let mut prefix_w = 0usize;
+        while idx > 0 {
+            let prev_w = visible[idx - 1].2;
+            if prefix_w + prev_w > max_prefix {
+                break;
+            }
+            prefix_w += prev_w;
+            idx -= 1;
+        }
+        idx
     } else {
-        max_w
+        0
     };
+
+    let leading_ellipsis = start_idx > 0;
+    let avail_after_lead = max_w.saturating_sub(usize::from(leading_ellipsis));
+    let rem_w: usize = visible[start_idx..].iter().map(|&(_, _, w, _)| w).sum();
+    let mut trailing_ellipsis = rem_w > avail_after_lead;
+    let mut content_limit = if trailing_ellipsis {
+        avail_after_lead.saturating_sub(1)
+    } else {
+        avail_after_lead
+    };
+
+    // On tiny widths (e.g. max_w == 2 or 3 with a wide char at start_idx), if reserving both
+    // leading and trailing `…` leaves no room for the first cluster, prefer showing the cluster
+    // after leading `…` over emitting an empty `……`.
+    if leading_ellipsis
+        && trailing_ellipsis
+        && let Some(&(_, _, first_w, _)) = visible.get(start_idx)
+        && first_w > content_limit
+        && first_w <= avail_after_lead
+    {
+        trailing_ellipsis = false;
+        content_limit = avail_after_lead;
+    }
+
+    if leading_ellipsis {
+        out.push(Span::styled("…".to_string(), normal_style));
+    }
 
     let mut used_w = 0usize;
     let mut cur_buf = String::new();
     let mut cur_hl: Option<bool> = None;
 
-    for (start, end, w, cluster) in clusters {
-        if w == 0 && cluster.chars().all(char::is_control) {
-            continue;
-        }
-        if used_w + w > limit {
+    for &(start, end, w, cluster) in &visible[start_idx..] {
+        if used_w + w > content_limit {
             break;
         }
         used_w += w;
@@ -245,7 +334,7 @@ fn push_highlighted_truncated_spans(
         };
         out.push(Span::styled(cur_buf, st));
     }
-    if needs_ellipsis {
+    if trailing_ellipsis {
         out.push(Span::styled("…".to_string(), normal_style));
     }
 }
@@ -6656,5 +6745,159 @@ mod tests {
 
         // truncate_to_width also sanitizes tabs and control chars on non-truncated strings
         assert_eq!(truncate_to_width("foo\t\x1bbar", 20), "foo bar");
+    }
+
+    #[test]
+    fn push_highlighted_truncated_spans_windows_long_lines_around_match() {
+        let normal = Style::default();
+        let hl = Style::default()
+            .bg(ratatui::style::Color::Yellow)
+            .fg(ratatui::style::Color::Black);
+
+        // 1. 80 leading ASCII chars before "NEEDLE" + trailing text, rendered into max_w = 36
+        let prefix = "x".repeat(80);
+        let suffix = "_trailing_context_0123456789";
+        let line = format!("{prefix}NEEDLE{suffix}");
+        let m_start = 80;
+        let m_end = m_start + "NEEDLE".len();
+
+        let mut spans = Vec::new();
+        push_highlighted_truncated_spans(&mut spans, &line, Some((m_start, m_end)), 36, normal, hl);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        let display_w = unicode_width::UnicodeWidthStr::width(joined.as_str());
+        assert!(
+            display_w <= 36,
+            "emitted width {display_w} exceeded max_w=36: {joined:?}"
+        );
+        assert!(
+            joined.starts_with('…'),
+            "expected leading ellipsis when skipping 80-char prefix: {joined:?}"
+        );
+        assert!(
+            joined.ends_with('…'),
+            "expected trailing ellipsis when suffix exceeds viewport: {joined:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.style == hl && s.content.as_ref() == "NEEDLE"),
+            "expected highlighted NEEDLE span in {spans:?}"
+        );
+
+        // 2. Match at very end of a long line -> leading `…`, highlighted NEEDLE, no trailing `…`
+        let end_line = format!("{}NEEDLE", "a".repeat(80));
+        let mut end_spans = Vec::new();
+        push_highlighted_truncated_spans(&mut end_spans, &end_line, Some((80, 86)), 36, normal, hl);
+        let end_joined: String = end_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(end_joined.starts_with('…') && end_joined.ends_with("NEEDLE"));
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(end_joined.as_str()),
+            36
+        );
+        assert!(
+            end_spans
+                .iter()
+                .any(|s| s.style == hl && s.content.as_ref() == "NEEDLE")
+        );
+
+        // 3. Match already fits near start -> no leading `…`, trailing `…` present
+        let early_line = format!("abc NEEDLE {}", "z".repeat(60));
+        let mut early_spans = Vec::new();
+        push_highlighted_truncated_spans(
+            &mut early_spans,
+            &early_line,
+            Some((4, 10)),
+            24,
+            normal,
+            hl,
+        );
+        let early_joined: String = early_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(early_joined.starts_with("abc NEEDLE"));
+        assert!(early_joined.ends_with('…'));
+
+        // 4. Wide CJK + ZWJ + combining prefix across tiny and medium widths (0..=40)
+        let uni_prefix = "日本語_e\u{0301}_👨‍👩‍👧‍👦_".repeat(6);
+        let uni_line = format!("{uni_prefix}MATCH_中文字_tail_end");
+        let uni_ms = uni_prefix.len();
+        let uni_me = uni_ms + "MATCH".len();
+        for max_w in 0..=40 {
+            let mut u_spans = Vec::new();
+            push_highlighted_truncated_spans(
+                &mut u_spans,
+                &uni_line,
+                Some((uni_ms, uni_me)),
+                max_w,
+                normal,
+                hl,
+            );
+            let u_joined: String = u_spans.iter().map(|s| s.content.as_ref()).collect();
+            let uw = unicode_width::UnicodeWidthStr::width(u_joined.as_str());
+            assert!(
+                uw <= max_w,
+                "max_w={max_w}: width {uw} exceeded budget in {u_joined:?}"
+            );
+            assert!(
+                !u_joined.ends_with("\u{200d}…") && !u_joined.ends_with('\u{200d}'),
+                "max_w={max_w}: dangling ZWJ in {u_joined:?}"
+            );
+            if max_w >= 8 {
+                assert!(
+                    u_spans
+                        .iter()
+                        .any(|s| s.style == hl && s.content.as_ref() == "MATCH"),
+                    "max_w={max_w}: expected highlighted MATCH in {u_spans:?}"
+                );
+            }
+        }
+
+        // 5. End-to-end modal render: 80-char prefix before "NEEDLE" visible & highlighted in both
+        //    hit-list snippet AND preview pane
+        use vix_core::{GlobalSearchHit, PreviewLine, SearchPreview, SearchTarget};
+        let long_hit_text = format!("{}NEEDLE_tail_value", "p".repeat(80));
+        let hit = GlobalSearchHit {
+            target: SearchTarget::DiskFile {
+                path: PathBuf::from("src/long.rs"),
+                rel_path: "src/long.rs".to_string(),
+                line_byte_offset: 0,
+            },
+            line: 0,
+            match_byte_range: (80, 86),
+            line_text: long_hit_text.clone(),
+            snippet_byte_offset: 0,
+            matched_text: "NEEDLE".to_string(),
+        };
+        let preview = SearchPreview {
+            title: "src/long.rs".to_string(),
+            lines: vec![PreviewLine {
+                line_num: 1,
+                text: long_hit_text,
+                is_match: true,
+                match_byte_range: Some((80, 86)),
+            }],
+        };
+        let mut state = make_test_global_search_state(vec![hit], Some(preview));
+        let theme = Theme::default();
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 120, 35);
+        let modal_h = (35usize * 4 / 5).clamp(10, 34).min(35) as u16;
+        let modal_y = (35 - modal_h) / 2;
+        let hit_row = get_line(&buf, modal_y + 3);
+        assert!(
+            hit_row.contains("…") && hit_row.contains("NEEDLE"),
+            "expected windowed hit snippet with leading … and NEEDLE, got: {hit_row:?}"
+        );
+        let preview_row = get_line(&buf, modal_y + 5);
+        assert!(
+            preview_row.contains("▸ 1")
+                && preview_row.contains("…")
+                && preview_row.contains("NEEDLE"),
+            "expected windowed preview line with leading … and NEEDLE, got: {preview_row:?}"
+        );
+        let p_needle_col = unicode_width::UnicodeWidthStr::width(
+            &preview_row[..preview_row.find("NEEDLE").unwrap()],
+        ) as u16;
+        assert_eq!(
+            buf.cell((p_needle_col, modal_y + 5)).unwrap().bg,
+            theme.search_current_bg
+        );
     }
 }
