@@ -16,7 +16,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 ropey = "1"
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 tree-sitter = "0.25"
