@@ -1652,12 +1652,22 @@ impl TerminalSession {
         {
             let vis_top = (-(display_offset as i32)).clamp(topmost, bottommost);
             let vis_bottom = (rows as i32 - 1 - display_offset as i32).clamp(topmost, bottommost);
+            // Bound off-screen WRAPLINE overhang scanning to the maximum number of rows
+            // the query can actually span, preventing O(history_size) redraw stalls on
+            // unbroken multi-thousand-row wrapped output.
+            let needle_chars = needle.chars().count();
+            let min_chars_per_row = (cols / 2).max(1);
+            let max_overhang = (needle_chars / min_chars_per_row)
+                .saturating_add(1)
+                .min(256) as i32;
+            let min_scan = (vis_top - max_overhang).max(topmost);
+            let max_scan = (vis_bottom + max_overhang).min(bottommost);
             let mut scan_start = vis_top;
-            while scan_start > topmost && row_wraps(grid, Line(scan_start - 1), cols) {
+            while scan_start > min_scan && row_wraps(grid, Line(scan_start - 1), cols) {
                 scan_start -= 1;
             }
             let mut scan_end = vis_bottom;
-            while scan_end < bottommost && row_wraps(grid, Line(scan_end), cols) {
+            while scan_end < max_scan && row_wraps(grid, Line(scan_end), cols) {
                 scan_end += 1;
             }
             let mut line_idx = scan_start;
