@@ -45,11 +45,21 @@ impl PromptState {
     }
 
     pub fn push_char(&mut self, c: char) {
-        let mut graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        let c_str = c.to_string();
-        graphemes.insert(self.cursor, &c_str);
-        self.input = graphemes.join("");
-        self.cursor += 1;
+        let grapheme_count = self.input.graphemes(true).count();
+        let clamped_cursor = self.cursor.min(grapheme_count);
+        let insert_byte = self
+            .input
+            .grapheme_indices(true)
+            .nth(clamped_cursor)
+            .map(|(byte_idx, _)| byte_idx)
+            .unwrap_or(self.input.len());
+        self.input.insert(insert_byte, c);
+        let after_byte = insert_byte + c.len_utf8();
+        let total_graphemes = self.input.graphemes(true).count();
+        self.cursor = self.input[..after_byte]
+            .graphemes(true)
+            .count()
+            .min(total_graphemes);
     }
 
     pub fn backspace(&mut self) -> bool {
@@ -60,9 +70,14 @@ impl PromptState {
             return true;
         }
         let mut graphemes: Vec<&str> = self.input.graphemes(true).collect();
-        graphemes.remove(self.cursor - 1);
+        let idx = self.cursor.min(graphemes.len());
+        if idx == 0 {
+            self.cursor = 0;
+            return true;
+        }
+        graphemes.remove(idx - 1);
         self.input = graphemes.join("");
-        self.cursor -= 1;
+        self.cursor = idx - 1;
         true
     }
 
@@ -350,6 +365,39 @@ mod tests {
         assert!(state.backspace());
         assert_eq!(state.input(), "a👍");
         assert_eq!(state.cursor(), 1);
+    }
+
+    #[test]
+    fn test_prompt_state_combining_diacritics_no_panic() {
+        let mut state = PromptState::new();
+        state.push_char('e');
+        assert_eq!(state.cursor(), 1);
+        // Combining acute accent merges into existing grapheme "e\u{0301}" -> cursor stays 1!
+        state.push_char('\u{0301}');
+        assert_eq!(state.input(), "e\u{0301}");
+        assert_eq!(state.cursor(), 1);
+        // Pushing another char after combining mark must NOT panic
+        state.push_char('x');
+        assert_eq!(state.input(), "e\u{0301}x");
+        assert_eq!(state.cursor(), 2);
+
+        // Backspace removes 'x', then removes whole combining cluster "e\u{0301}"
+        assert!(state.backspace());
+        assert_eq!(state.input(), "e\u{0301}");
+        assert_eq!(state.cursor(), 1);
+        assert!(state.backspace());
+        assert_eq!(state.input(), "");
+        assert_eq!(state.cursor(), 0);
+
+        // Mid-string combining diacritic insertion
+        state.open("ab");
+        state.move_left(); // cursor between 'a' and 'b' (index 1)
+        state.push_char('\u{0301}');
+        assert_eq!(state.input(), "a\u{0301}b");
+        assert_eq!(state.cursor(), 1);
+        state.push_char('z');
+        assert_eq!(state.input(), "a\u{0301}zb");
+        assert_eq!(state.cursor(), 2);
     }
 
     #[test]

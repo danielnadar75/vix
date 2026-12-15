@@ -111,6 +111,14 @@ fn short_write_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn command_perf_label(command: &Command) -> String {
+    match command {
+        Command::SendTerminalKey(_) => "SendTerminalKey".to_string(),
+        Command::PasteText(s) => format!("PasteText({}B)", s.len()),
+        other => format!("{other:?}"),
+    }
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -1003,12 +1011,13 @@ impl AppState {
     }
 
     fn sync_terminal_scrollback_buffer(&mut self, jump_to_bottom: bool) {
-        let Some(session) = self.terminal.as_ref() else {
+        let Some(session) = self.terminal.as_mut() else {
             return;
         };
         let title = session.meta.display_title();
-        let text = session.scrollback_text();
-        let cursor_col = session.snapshot().cursor.1;
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
+        let cursor_col = session.cursor_pos().1;
         self.buffer = Buffer::from_read_only_virtual(&text, title);
         self.syntax = None;
         self.language_override = None;
@@ -1032,6 +1041,40 @@ impl AppState {
         }
     }
 
+    fn export_terminal_scrollback(
+        &mut self,
+        dest: &Path,
+    ) -> Result<(PathBuf, usize, usize), String> {
+        if self.mode == Mode::Terminal {
+            self.sync_terminal_scrollback_buffer(true);
+        }
+        let target_path = crate::buffer::expand_tilde(dest);
+        let text = self.buffer.rope().to_string();
+        let lines = self.buffer.line_count();
+        let bytes = text.len();
+
+        let target_dir = target_path.parent().unwrap_or(Path::new(""));
+        let target_dir = if target_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            target_dir
+        };
+
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static EXPORT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = EXPORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp_path = target_dir.join(format!(".vix-export-{}-{}", std::process::id(), id));
+
+        let atomic =
+            std::fs::write(&tmp_path, &text).and_then(|_| std::fs::rename(&tmp_path, &target_path));
+        if atomic.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            std::fs::write(&target_path, &text)
+                .map_err(|e| format!("Failed to export to '{}': {e}", target_path.display()))?;
+        }
+        Ok((target_path, lines, bytes))
+    }
+
     /// Attach a pre-constructed `TerminalSession` (spawned or headless) as a new workspace buffer.
     pub fn attach_terminal_session(
         &mut self,
@@ -1041,7 +1084,8 @@ impl AppState {
         session.meta.needs_attention = false;
         let is_live = session.meta.exited.is_none();
         let title = session.meta.display_title();
-        let text = session.scrollback_text();
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
         let buf = Buffer::from_read_only_virtual(&text, title);
 
         let new_doc_id = DocId(self.next_doc_id);
@@ -1139,7 +1183,8 @@ impl AppState {
                 }
                 if is_exited && (outcome.dirty || outcome.exited.is_some()) {
                     let title = session.meta.display_title();
-                    let text = session.scrollback_text();
+                    let (text, prompt_lines) = session.scrollback_text_with_prompts();
+                    session.meta.prompt_lines = prompt_lines;
                     doc.buffer = Buffer::from_read_only_virtual(&text, title);
                     doc.syntax = None;
                     doc.language_override = None;
@@ -1253,12 +1298,9 @@ impl AppState {
         self.last_visual = new_pane.last_visual;
         self.last_visual_lines = new_pane.last_visual_lines;
 
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|t| t.meta.exited.is_some())
-        {
-            self.sync_terminal_scrollback_buffer(false);
+        if self.terminal.is_some() && self.mode != Mode::Terminal {
+            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+            self.sync_terminal_scrollback_buffer(was_at_bottom);
         }
 
         let line_count = self.buffer.line_count();
@@ -1314,12 +1356,9 @@ impl AppState {
         self.last_visual_lines = None;
         self.jump_list = JumpList::default();
 
-        if self
-            .terminal
-            .as_ref()
-            .is_some_and(|t| t.meta.exited.is_some())
-        {
-            self.sync_terminal_scrollback_buffer(false);
+        if self.terminal.is_some() && self.mode != Mode::Terminal {
+            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+            self.sync_terminal_scrollback_buffer(was_at_bottom);
         }
 
         let line_count = self.buffer.line_count();
@@ -1346,7 +1385,7 @@ impl AppState {
     pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
         let is_top_level = self.dispatch_depth == 0;
         let summary = if is_top_level {
-            Some(format!("{command:?}"))
+            Some(command_perf_label(&command))
         } else {
             None
         };
@@ -3019,6 +3058,35 @@ impl AppState {
                 }
             }
             Command::SaveFile { path } => {
+                if self.terminal.is_some() {
+                    let Some(dest) = path.as_deref() else {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E32: Use :w <path> to export terminal scrollback",
+                        );
+                        return DispatchOutcome::Continue;
+                    };
+                    match self.export_terminal_scrollback(dest) {
+                        Ok((target_path, lines, bytes)) => {
+                            if self.explorer.visible {
+                                self.explorer.refresh();
+                            }
+                            self.set_message(
+                                MessageKind::Info,
+                                format!(
+                                    "\"{}\" {}L, {}B exported",
+                                    short_write_name(&target_path),
+                                    lines,
+                                    bytes
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            self.set_message(MessageKind::Error, e);
+                        }
+                    }
+                    return DispatchOutcome::Continue;
+                }
                 let save_path = path.as_deref();
                 if save_path.is_none() && self.buffer.path().is_none() {
                     self.set_message(MessageKind::Error, "E32: No file name");
@@ -3049,6 +3117,45 @@ impl AppState {
                 }
             }
             Command::SaveAndQuit { path } => {
+                if self.terminal.is_some() {
+                    let Some(dest) = path.as_deref() else {
+                        self.set_message(
+                            MessageKind::Error,
+                            "E32: Use :w <path> to export terminal scrollback",
+                        );
+                        return DispatchOutcome::Continue;
+                    };
+                    match self.export_terminal_scrollback(dest) {
+                        Ok((target_path, lines, bytes)) => {
+                            if self.explorer.visible {
+                                self.explorer.refresh();
+                            }
+                            self.set_message(
+                                MessageKind::Info,
+                                format!(
+                                    "\"{}\" {}L, {}B exported",
+                                    short_write_name(&target_path),
+                                    lines,
+                                    bytes
+                                ),
+                            );
+                            if self.pane_count() > 1 {
+                                let _ = self.dispatch(Command::ClosePane { force: false });
+                                return DispatchOutcome::Continue;
+                            } else {
+                                if self.other_docs.values().any(|d| d.is_dirty()) {
+                                    self.set_message(MessageKind::Error, "E37: No write since last change in another buffer (use :wa or :qa!)");
+                                    return DispatchOutcome::Continue;
+                                }
+                                return DispatchOutcome::Quit;
+                            }
+                        }
+                        Err(e) => {
+                            self.set_message(MessageKind::Error, e);
+                            return DispatchOutcome::Continue;
+                        }
+                    }
+                }
                 let save_path = path.as_deref();
                 if save_path.is_none() && self.buffer.path().is_none() {
                     self.set_message(MessageKind::Error, "E32: No file name");
@@ -3408,7 +3515,11 @@ impl AppState {
                     if !text.is_empty()
                         && let Some(session) = self.terminal.as_mut()
                     {
-                        let _ = session.write_bytes(text.as_bytes());
+                        let payload = crate::terminal_buf::encode_paste_for_pty(
+                            text,
+                            session.bracketed_paste_mode(),
+                        );
+                        let _ = session.write_bytes(&payload);
                         self.clear_attention_for_active_doc();
                     }
                     return DispatchOutcome::Continue;
@@ -4057,12 +4168,9 @@ impl AppState {
                         self.last_visual = next_pane.last_visual;
                         self.last_visual_lines = next_pane.last_visual_lines;
 
-                        if self
-                            .terminal
-                            .as_ref()
-                            .is_some_and(|t| t.meta.exited.is_some())
-                        {
-                            self.sync_terminal_scrollback_buffer(false);
+                        if self.terminal.is_some() && self.mode != Mode::Terminal {
+                            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
+                            self.sync_terminal_scrollback_buffer(was_at_bottom);
                         }
 
                         let line_count = self.buffer.line_count();
@@ -4223,11 +4331,7 @@ impl AppState {
                 self.visual_anchor = None;
                 self.last_visual = None;
                 self.last_visual_lines = None;
-                if self
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|t| t.meta.exited.is_some())
-                {
+                if self.terminal.is_some() && self.mode != Mode::Terminal {
                     self.sync_terminal_scrollback_buffer(false);
                 }
                 self.clear_attention_for_active_doc();
@@ -5688,7 +5792,9 @@ impl AppState {
                         );
                         return DispatchOutcome::Continue;
                     }
-                    if let Some(bytes) = crate::terminal_buf::encode_key_for_pty(event)
+                    let app_cursor = session.app_cursor_mode();
+                    if let Some(bytes) =
+                        crate::terminal_buf::encode_key_for_pty_with_mode(event, app_cursor)
                         && session.write_bytes(&bytes).is_err()
                     {
                         let outcome = session.poll();
@@ -13998,5 +14104,244 @@ mod theme_picker_and_write_tests {
             .unwrap();
         assert!(entry_after.is_active);
         assert!(!entry_after.needs_attention);
+    }
+
+    #[test]
+    fn send_terminal_key_honors_decckm_and_paste_honors_bracketed_paste() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        let rx = session.attach_test_writer(16);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Normal cursor mode -> CSI A; normal paste -> raw bytes
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Up)));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[A".to_vec());
+        app.dispatch(Command::PasteText("plain".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), b"plain".to_vec());
+
+        // Enable DECCKM (?1h) and bracketed paste (?2004h)
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b[?1h\x1b[?2004h");
+
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Up)));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1bOA".to_vec());
+
+        app.dispatch(Command::PasteText("hi\x1b[201~evil".to_string()));
+        assert_eq!(rx.try_recv().unwrap(), b"\x1b[200~hievil\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn jump_prompt_zone_lands_on_exact_logical_line_after_wrapped_output() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        // 10-col terminal: "0123456789abcdefghijklmno" wraps across 3 physical rows!
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\n0123456789abcdefghijklmno\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ second",
+        );
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Put cursor on line 0 ("$ first") and jump forward with ]c
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::JumpPromptZone { next: true });
+        assert_eq!(app.cursor.line, 2);
+        assert_eq!(app.buffer.line_str(app.cursor.line).as_ref(), "$ second");
+
+        // Jump backward with [c
+        app.dispatch(Command::JumpPromptZone { next: false });
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.buffer.line_str(app.cursor.line).as_ref(), "$ first");
+    }
+
+    #[test]
+    fn perf_recorder_redacts_terminal_keys_and_paste_payloads() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        app.attach_terminal_session(session, None);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        app.dispatch(Command::SendTerminalKey(KeyEvent::plain(KeyCode::Char(
+            'Z',
+        ))));
+        app.dispatch(Command::PasteText("TOP_SECRET_TOKEN_999".to_string()));
+
+        let labels: Vec<&str> = app
+            .perf
+            .recent_commands()
+            .iter()
+            .map(|r| r.command.as_str())
+            .collect();
+        assert!(
+            labels.contains(&"SendTerminalKey"),
+            "expected redacted SendTerminalKey label, got {labels:?}"
+        );
+        assert!(
+            labels.contains(&"PasteText(20B)"),
+            "expected redacted PasteText(20B) label, got {labels:?}"
+        );
+        for label in &labels {
+            assert!(
+                !label.contains("Char('Z')") && !label.contains("TOP_SECRET_TOKEN_999"),
+                "secret payload leaked into perf log: {label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_write_exports_transcript_without_mutating_buffer_identity() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root");
+        let mut session = TerminalSession::new_headless(40, 6, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"line one\r\nline two");
+        let term_doc = app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // `:w` with no path must return an export guidance error
+        app.dispatch(Command::SaveFile { path: None });
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((
+                MessageKind::Error,
+                "E32: Use :w <path> to export terminal scrollback"
+            ))
+        );
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_term_export_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let export_path = dir.join("transcript.txt");
+
+        app.dispatch(Command::SaveFile {
+            path: Some(export_path.clone()),
+        });
+        assert_eq!(
+            app.message.as_ref().map(|m| m.kind.clone()),
+            Some(MessageKind::Info)
+        );
+        assert!(
+            app.message.as_ref().unwrap().text.contains("exported"),
+            "msg={:?}",
+            app.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&export_path).unwrap(),
+            "line one\nline two"
+        );
+        // Terminal buffer remains virtual, read-only, and path-less
+        assert!(app.buffer.path().is_none());
+        assert!(app.buffer.is_read_only());
+        assert_eq!(app.active_doc, term_doc);
+
+        // Opening transcript.txt later opens a separate normal file buffer, NOT the terminal buffer
+        app.dispatch(Command::OpenFile {
+            path: export_path.clone(),
+            force: false,
+        });
+        assert_ne!(app.active_doc, term_doc);
+        assert!(app.terminal.is_none());
+        assert!(!app.buffer.is_read_only());
+        assert_eq!(app.buffer.rope().to_string(), "line one\nline two");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_and_switch_refresh_live_terminal_scrollback_in_normal_mode() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("root file");
+        let file_pane = app.active_pane;
+        let file_doc = app.active_doc;
+
+        // Open a live terminal in a split
+        let mut session = TerminalSession::new_headless(60, 10, "zsh", BufferKind::Terminal);
+        session.feed_bytes(b"initial line\r\n");
+        let term_doc = app.attach_terminal_session(session, Some(SplitAxis::Vertical));
+        let term_pane = app.active_pane;
+
+        // Move focus back to file_pane (exiting Mode::Terminal on term_pane)
+        app.focus_pane(file_pane);
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Live terminal produces new output while unfocused in another split
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"fresh_split_output\r\n");
+
+        // Focusing the live terminal pane in Normal mode must immediately sync latest output!
+        app.focus_pane(term_pane);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.buffer.rope().to_string().contains("fresh_split_output"),
+            "expected refreshed scrollback on focus_pane, got: {:?}",
+            app.buffer.rope().to_string()
+        );
+
+        // Now switch back to file_doc in the same pane, feed more live output, and switch_to_doc
+        app.switch_to_doc(file_doc);
+        app.other_docs
+            .get_mut(&term_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"fresh_switch_output\r\n");
+        app.switch_to_doc(term_doc);
+        assert!(
+            app.buffer
+                .rope()
+                .to_string()
+                .contains("fresh_switch_output"),
+            "expected refreshed scrollback on switch_to_doc, got: {:?}",
+            app.buffer.rope().to_string()
+        );
+    }
+
+    #[test]
+    fn agents_prompt_combining_diacritics_no_panic() {
+        let mut app = make_agents_test_app("root");
+        app.dispatch(Command::ToggleAgentsPanel);
+        app.dispatch(Command::AgentsPromptNewAgent);
+
+        app.dispatch(Command::AgentsPromptPushChar('e'));
+        app.dispatch(Command::AgentsPromptPushChar('\u{0301}'));
+        app.dispatch(Command::AgentsPromptPushChar('x'));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().prompt.input(),
+            "e\u{0301}x"
+        );
+        app.dispatch(Command::AgentsPromptBackspace);
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().prompt.input(),
+            "e\u{0301}"
+        );
+        app.dispatch(Command::AgentsPromptBackspace);
+        assert_eq!(app.agents_panel.prompt.as_ref().unwrap().prompt.input(), "");
     }
 }
