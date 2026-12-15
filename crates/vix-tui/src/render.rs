@@ -8,6 +8,267 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use vix_core::{AppState, MessageKind, Mode};
 
+fn truncate_to_width(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if unicode_width::UnicodeWidthStr::width(s) <= max_w {
+        return s.to_string();
+    }
+    let trimmed = s.trim_end();
+    if unicode_width::UnicodeWidthStr::width(trimmed) <= max_w {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    let mut cur_w = 0usize;
+    let limit = max_w.saturating_sub(1);
+    for c in s.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if cur_w + w > limit {
+            break;
+        }
+        cur_w += w;
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
+fn wrap_input_with_cursor(
+    input: &str,
+    cursor_display_w: usize,
+    max_width: usize,
+) -> (Vec<String>, usize, usize) {
+    if max_width == 0 {
+        return (vec![String::new()], 0, 0);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur_line = String::new();
+    let mut cur_w = 0usize;
+    let mut seen_w = 0usize;
+    let mut cursor_pos: Option<(usize, usize)> = None;
+
+    let mut chars = input.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch == '\n' {
+            chars.next();
+            if cursor_pos.is_none() && seen_w >= cursor_display_w {
+                cursor_pos = Some((cur_w, lines.len()));
+            }
+            lines.push(std::mem::take(&mut cur_line));
+            cur_w = 0;
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            chars.next();
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > max_width && !cur_line.is_empty() {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            if cursor_pos.is_none() && seen_w >= cursor_display_w {
+                cursor_pos = Some((cur_w, lines.len()));
+            }
+            cur_line.push(ch);
+            cur_w += cw;
+            seen_w += cw;
+            continue;
+        }
+
+        let mut word = String::new();
+        let mut word_w = 0usize;
+        while let Some(&wc) = chars.peek() {
+            if wc.is_whitespace() {
+                break;
+            }
+            chars.next();
+            word.push(wc);
+            word_w += unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+        }
+
+        if cur_w + word_w <= max_width {
+            for wc in word.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+                if cursor_pos.is_none() && seen_w >= cursor_display_w {
+                    cursor_pos = Some((cur_w, lines.len()));
+                }
+                cur_line.push(wc);
+                cur_w += cw;
+                seen_w += cw;
+            }
+        } else if word_w <= max_width {
+            if !cur_line.is_empty() {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            for wc in word.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+                if cursor_pos.is_none() && seen_w >= cursor_display_w {
+                    cursor_pos = Some((cur_w, lines.len()));
+                }
+                cur_line.push(wc);
+                cur_w += cw;
+                seen_w += cw;
+            }
+        } else {
+            if !cur_line.is_empty() {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            for wc in word.chars() {
+                let cw = unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+                if cur_w + cw > max_width && !cur_line.is_empty() {
+                    lines.push(std::mem::take(&mut cur_line));
+                    cur_w = 0;
+                }
+                if cursor_pos.is_none() && seen_w >= cursor_display_w {
+                    cursor_pos = Some((cur_w, lines.len()));
+                }
+                cur_line.push(wc);
+                cur_w += cw;
+                seen_w += cw;
+            }
+        }
+    }
+
+    if cursor_pos.is_none() {
+        if cur_w >= max_width {
+            lines.push(std::mem::take(&mut cur_line));
+            cursor_pos = Some((0, lines.len()));
+        } else {
+            cursor_pos = Some((cur_w, lines.len()));
+        }
+    }
+
+    lines.push(cur_line);
+    let (cx, cy) = cursor_pos.unwrap_or((0, 0));
+    (lines, cx, cy)
+}
+
+fn wrap_text_variable_widths(text: &str, first_w: usize, cont_w: usize) -> Vec<String> {
+    if first_w == 0 || cont_w == 0 {
+        return vec![String::new()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut cur = String::new();
+        let mut cur_w = 0usize;
+        let mut chars = paragraph.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            let budget = if out.is_empty() { first_w } else { cont_w };
+            if ch.is_whitespace() {
+                chars.next();
+                if cur.is_empty() && !out.is_empty() {
+                    continue;
+                }
+                let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                if cur_w + cw <= budget {
+                    cur.push(ch);
+                    cur_w += cw;
+                } else if !cur.is_empty() {
+                    out.push(cur.trim_end().to_string());
+                    cur.clear();
+                    cur_w = 0;
+                }
+            } else {
+                let mut word = String::new();
+                let mut word_w = 0usize;
+                while let Some(&wc) = chars.peek() {
+                    if wc.is_whitespace() {
+                        break;
+                    }
+                    chars.next();
+                    word.push(wc);
+                    word_w += unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+                }
+
+                if cur_w + word_w <= budget {
+                    cur.push_str(&word);
+                    cur_w += word_w;
+                } else if word_w <= cont_w {
+                    out.push(cur.trim_end().to_string());
+                    cur.clear();
+                    cur.push_str(&word);
+                    cur_w = word_w;
+                } else {
+                    if !cur.is_empty() {
+                        out.push(cur.trim_end().to_string());
+                        cur.clear();
+                        cur_w = 0;
+                    }
+                    for wc in word.chars() {
+                        let w_budget = if out.is_empty() { first_w } else { cont_w };
+                        let cw = unicode_width::UnicodeWidthChar::width(wc).unwrap_or(0);
+                        if cur_w + cw > w_budget && !cur.is_empty() {
+                            out.push(std::mem::take(&mut cur));
+                            cur_w = 0;
+                        }
+                        cur.push(wc);
+                        cur_w += cw;
+                    }
+                }
+            }
+        }
+        out.push(cur.trim_end().to_string());
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn wrap_comment_visual_lines(
+    first_prefix: &str,
+    cont_prefix: &str,
+    body: &str,
+    max_w: usize,
+) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let first_pw = unicode_width::UnicodeWidthStr::width(first_prefix);
+    let cont_pw = unicode_width::UnicodeWidthStr::width(cont_prefix);
+
+    if first_pw >= max_w || cont_pw >= max_w {
+        let combined = format!("{}{}", first_prefix, body);
+        return wrap_text_variable_widths(&combined, max_w, max_w)
+            .into_iter()
+            .map(|mut s| {
+                let w = unicode_width::UnicodeWidthStr::width(s.as_str());
+                if w < max_w {
+                    s.push_str(&" ".repeat(max_w - w));
+                }
+                s
+            })
+            .collect();
+    }
+
+    let first_avail = max_w - first_pw;
+    let cont_avail = max_w - cont_pw;
+    let body_lines = wrap_text_variable_widths(body, first_avail, cont_avail);
+    let mut out = Vec::with_capacity(body_lines.len().max(1));
+    for (idx, chunk) in body_lines.into_iter().enumerate() {
+        let prefix = if idx == 0 { first_prefix } else { cont_prefix };
+        let mut line = format!("{}{}", prefix, chunk);
+        let w = unicode_width::UnicodeWidthStr::width(line.as_str());
+        if w < max_w {
+            line.push_str(&" ".repeat(max_w - w));
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        let mut line = first_prefix.to_string();
+        let w = unicode_width::UnicodeWidthStr::width(line.as_str());
+        if w < max_w {
+            line.push_str(&" ".repeat(max_w - w));
+        }
+        out.push(line);
+    }
+    out
+}
+
 fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
     if tab_rect.width == 0 || tab_rect.height == 0 {
         return;
@@ -136,37 +397,135 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         } else {
             String::new()
         };
-        let block = block.title(format!(
-            " Continuous Diff ({} files, +{} -{}){} ",
-            state.git.diff_files.len(),
-            state.git.total_additions,
-            state.git.total_deletions,
-            comment_str
-        ));
+        let diff_title = match state.git.view_mode {
+            vix_core::GitViewMode::WorkingTree => format!(
+                " Continuous Diff ({} files, +{} -{}){} ",
+                state.git.diff_files.len(),
+                state.git.total_additions,
+                state.git.total_deletions,
+                comment_str
+            ),
+            vix_core::GitViewMode::Commits => {
+                if let Some(commit) = state.git.selected_commit() {
+                    let prefix = format!(" Commit {}: ", commit.short_sha);
+                    let suffix = format!(
+                        " (+{} -{}){} ",
+                        state.git.total_additions, state.git.total_deletions, comment_str
+                    );
+                    let max_title_w = diff_rect.width.saturating_sub(2) as usize;
+                    let fixed_w = unicode_width::UnicodeWidthStr::width(prefix.as_str())
+                        + unicode_width::UnicodeWidthStr::width(suffix.as_str());
+                    if fixed_w + unicode_width::UnicodeWidthStr::width(commit.subject.as_str())
+                        <= max_title_w
+                    {
+                        format!("{}{}{}", prefix, commit.subject, suffix)
+                    } else if max_title_w > fixed_w + 2 {
+                        let subj_budget = max_title_w - fixed_w;
+                        let trunc_subj = truncate_to_width(&commit.subject, subj_budget);
+                        format!("{}{}{}", prefix, trunc_subj, suffix)
+                    } else {
+                        truncate_to_width(
+                            &format!("{}{}{}", prefix, commit.subject, suffix),
+                            max_title_w,
+                        )
+                    }
+                } else {
+                    " Commits (empty) ".to_string()
+                }
+            }
+        };
+        let block = block.title(diff_title);
 
         frame.render_widget(block.clone(), diff_rect);
 
         let inner = block.inner(diff_rect);
         if state.git.diff_rows.is_empty() {
-            let msg = "Working tree clean — nothing to diff";
-            if inner.width >= msg.len() as u16 && inner.height >= 1 {
+            let msg = match state.git.view_mode {
+                vix_core::GitViewMode::WorkingTree => "Working tree clean — nothing to diff",
+                vix_core::GitViewMode::Commits => {
+                    if state.git.commits.is_empty() {
+                        "No commits yet"
+                    } else {
+                        "Empty commit — no file changes"
+                    }
+                }
+            };
+            let msg_w = unicode_width::UnicodeWidthStr::width(msg) as u16;
+            if inner.width >= msg_w && inner.height >= 1 {
                 let r = ratatui::layout::Rect::new(
-                    inner.x + (inner.width - msg.len() as u16) / 2,
+                    inner.x + (inner.width - msg_w) / 2,
                     inner.y + inner.height / 2,
-                    msg.len() as u16,
+                    msg_w,
                     1,
                 );
                 frame.render_widget(Paragraph::new(msg), r);
             }
-        } else {
-            let start = state.git.diff_scroll;
-            let end = (start + inner.height as usize).min(state.git.diff_rows.len());
-            for i in 0..(end - start) {
-                let actual_idx = start + i;
+        } else if inner.width > 0 && inner.height > 0 {
+            let comment_lines_for = |comment_id: u64, max_w: usize| -> Vec<String> {
+                if let Some(comment) = state.git.comment_by_id(comment_id) {
+                    let is_nerd = state.icon_style == "nerd";
+                    let (first_prefix, cont_prefix) = if is_nerd {
+                        if comment.resolved {
+                            (
+                                format!("       │  ▎ ✓ #{} [resolved] ", comment.id),
+                                "       │  ▎   ",
+                            )
+                        } else {
+                            (
+                                format!("       │  ▎ 💬 #{} [{}] ", comment.id, comment.author),
+                                "       │  ▎   ",
+                            )
+                        }
+                    } else if comment.resolved {
+                        (
+                            format!("       │  | #{} [resolved] ", comment.id),
+                            "       │  |   ",
+                        )
+                    } else {
+                        (
+                            format!("       │  | #{} [{}] ", comment.id, comment.author),
+                            "       │  |   ",
+                        )
+                    };
+                    wrap_comment_visual_lines(&first_prefix, cont_prefix, &comment.body, max_w)
+                } else {
+                    Vec::new()
+                }
+            };
+
+            let viewport_h = inner.height as usize;
+            let max_w = inner.width as usize;
+            let row_visual_height = |idx: usize| -> usize {
+                match state.git.diff_rows[idx].kind {
+                    vix_core::DiffDisplayRowKind::Comment { comment_id } => {
+                        comment_lines_for(comment_id, max_w).len().max(1)
+                    }
+                    _ => 1,
+                }
+            };
+
+            let cursor = state
+                .git
+                .diff_cursor
+                .min(state.git.diff_rows.len().saturating_sub(1));
+            let mut start = state
+                .git
+                .diff_scroll
+                .min(state.git.diff_rows.len().saturating_sub(1));
+            if cursor < start {
+                start = cursor;
+            }
+            let mut needed: usize = (start..=cursor).map(&row_visual_height).sum();
+            while needed > viewport_h && start < cursor {
+                needed = needed.saturating_sub(row_visual_height(start));
+                start += 1;
+            }
+
+            let mut y_offset = 0usize;
+            let mut actual_idx = start;
+            while actual_idx < state.git.diff_rows.len() && y_offset < viewport_h {
                 let row = &state.git.diff_rows[actual_idx];
-                let is_cursor = actual_idx == state.git.diff_cursor;
-                let y = inner.y + i as u16;
-                let row_rect = ratatui::layout::Rect::new(inner.x, y, inner.width, 1);
+                let is_cursor = actual_idx == cursor;
 
                 let mut style = Style::default();
                 if is_cursor {
@@ -176,13 +535,26 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 use vix_core::{DiffDisplayRowKind, DiffLineKind, GitSection};
                 match &row.kind {
                     DiffDisplayRowKind::FileHeader { file_idx } => {
+                        let row_rect = ratatui::layout::Rect::new(
+                            inner.x,
+                            inner.y + y_offset as u16,
+                            inner.width,
+                            1,
+                        );
                         let f_info = &state.git.diff_files[*file_idx];
                         let adds = f_info.additions;
                         let dels = f_info.deletions;
                         let st = match f_info.section {
-                            GitSection::Staged => "Staged",
-                            GitSection::Unstaged => "Unstaged",
-                            GitSection::Untracked => "Untracked",
+                            GitSection::Staged => "Staged".to_string(),
+                            GitSection::Unstaged => "Unstaged".to_string(),
+                            GitSection::Untracked => "Untracked".to_string(),
+                            GitSection::Committed => {
+                                if let Some(c) = state.git.selected_commit() {
+                                    format!("Commit {}", c.short_sha)
+                                } else {
+                                    "Commit".to_string()
+                                }
+                            }
                         };
                         let title = format!(" ━━ {} (+{} -{}) [{}] ", row.path, adds, dels, st);
                         let fill =
@@ -191,7 +563,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     as usize);
                         let full = format!("{}{}", title, fill);
 
-                        let max_w = inner.width as usize;
                         let display_full = if full.chars().count() > max_w {
                             full.chars().take(max_w).collect::<String>()
                         } else {
@@ -202,12 +573,18 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 .style(style.fg(theme.normal_accent).add_modifier(Modifier::BOLD)),
                             row_rect,
                         );
+                        y_offset += 1;
                     }
                     DiffDisplayRowKind::HunkHeader { file_idx, hunk_idx } => {
+                        let row_rect = ratatui::layout::Rect::new(
+                            inner.x,
+                            inner.y + y_offset as u16,
+                            inner.width,
+                            1,
+                        );
                         let txt = state.git.diff_files[*file_idx].hunks[*hunk_idx]
                             .header
                             .trim_end();
-                        let max_w = inner.width as usize;
                         let display_txt = if txt.chars().count() > max_w {
                             txt.chars().take(max_w).collect::<String>()
                         } else {
@@ -217,12 +594,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             Paragraph::new(display_txt).style(style.fg(theme.diff_hunk_fg)),
                             row_rect,
                         );
+                        y_offset += 1;
                     }
                     DiffDisplayRowKind::Line {
                         file_idx,
                         hunk_idx,
                         line_idx,
                     } => {
+                        let row_rect = ratatui::layout::Rect::new(
+                            inner.x,
+                            inner.y + y_offset as u16,
+                            inner.width,
+                            1,
+                        );
                         let old_s = row.old_line.map(|n| n.to_string()).unwrap_or_default();
                         let new_s = row.new_line.map(|n| n.to_string()).unwrap_or_default();
 
@@ -275,10 +659,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             Span::styled(display_txt, line_style),
                         ];
                         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+                        y_offset += 1;
                     }
                     DiffDisplayRowKind::Comment { comment_id } => {
                         if let Some(comment) = state.git.comment_by_id(*comment_id) {
-                            let is_nerd = state.icon_style == "nerd";
                             let (bg, fg) = if comment.resolved {
                                 (theme.comment_resolved_bg, theme.comment_resolved_fg)
                             } else {
@@ -292,50 +676,37 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     .bg(theme.selection_bg);
                             }
 
-                            let prefix = if is_nerd {
-                                if comment.resolved {
-                                    format!("       │  ▎ ✓ #{} [resolved] ", comment.id)
-                                } else {
-                                    format!("       │  ▎ 💬 #{} [{}] ", comment.id, comment.author)
+                            let wrapped_lines = comment_lines_for(*comment_id, max_w);
+                            for line_text in wrapped_lines {
+                                if y_offset >= viewport_h {
+                                    break;
                                 }
-                            } else {
-                                if comment.resolved {
-                                    format!("       │  | #{} [resolved] ", comment.id)
-                                } else {
-                                    format!("       │  | #{} [{}] ", comment.id, comment.author)
-                                }
-                            };
-
-                            let mut text = format!("{}{}", prefix, comment.body);
-                            let max_w = row_rect.width as usize;
-                            if unicode_width::UnicodeWidthStr::width(text.as_str()) > max_w {
-                                let mut truncated = String::new();
-                                let mut cur_w = 0;
-                                for c in text.chars() {
-                                    let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                                    if cur_w + w > max_w.saturating_sub(1) {
-                                        break;
-                                    }
-                                    cur_w += w;
-                                    truncated.push(c);
-                                }
-                                truncated.push('…');
-                                text = truncated;
-                            } else {
-                                let w = unicode_width::UnicodeWidthStr::width(text.as_str());
-                                text.push_str(&" ".repeat(max_w.saturating_sub(w)));
+                                let row_rect = ratatui::layout::Rect::new(
+                                    inner.x,
+                                    inner.y + y_offset as u16,
+                                    inner.width,
+                                    1,
+                                );
+                                frame.render_widget(
+                                    Paragraph::new(Span::styled(line_text, row_style)),
+                                    row_rect,
+                                );
+                                y_offset += 1;
                             }
-
-                            frame.render_widget(
-                                Paragraph::new(Span::styled(text, row_style)),
-                                row_rect,
-                            );
                         }
                     }
                     DiffDisplayRowKind::Blank => {
+                        let row_rect = ratatui::layout::Rect::new(
+                            inner.x,
+                            inner.y + y_offset as u16,
+                            inner.width,
+                            1,
+                        );
                         frame.render_widget(Paragraph::new("").style(style), row_rect);
+                        y_offset += 1;
                     }
                 }
+                actual_idx += 1;
             }
         }
     } else {
@@ -553,11 +924,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 } else {
                     Style::default().fg(theme.gutter_fg)
                 };
+                let raw_sidebar_title = match state.git.view_mode {
+                    vix_core::GitViewMode::WorkingTree => " Git · Changes [Tab:Commits] ",
+                    vix_core::GitViewMode::Commits => " Git · Commits [Tab:Changes] ",
+                };
+                let sidebar_title =
+                    truncate_to_width(raw_sidebar_title, exp_rect.width.saturating_sub(2) as usize);
                 let block = Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(border_style)
-                    .title(format!(" Git ({}) ", state.git.branch));
+                    .title(sidebar_title);
                 frame.render_widget(block, exp_rect);
 
                 let inner_rect = ratatui::layout::Rect::new(
@@ -567,130 +944,174 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     exp_rect.height.saturating_sub(2),
                 );
 
-                let start = state.git.sidebar_scroll;
-                let end = (start + inner_rect.height as usize).min(state.git.sidebar_items.len());
                 let mut lines = Vec::new();
-
-                for i in 0..(end - start) {
-                    let actual_idx = start + i;
-                    let item = &state.git.sidebar_items[actual_idx];
-                    let is_selected = actual_idx == state.git.sidebar_selected;
-
-                    let mut style = Style::default();
-                    if is_selected {
-                        style = style.bg(theme.selection_bg);
-                        if state.mode == Mode::GitSidebar {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
-                    }
-
-                    use vix_core::GitSidebarItem;
-                    match item {
-                        GitSidebarItem::Header {
-                            title,
-                            count,
-                            section: _,
-                        } => {
-                            let text = format!(" {} ({})", title, count);
-                            let max_w = inner_rect.width as usize;
-                            let disp = if text.chars().count() > max_w {
-                                text.chars().take(max_w).collect::<String>()
-                            } else {
-                                text
-                            };
-                            lines.push(Line::from(vec![Span::styled(
-                                disp,
-                                style.fg(theme.normal_accent).add_modifier(Modifier::BOLD),
-                            )]));
-                        }
-                        GitSidebarItem::File(f) => {
-                            let st_char = f.status_char.to_string();
-                            let st_color = match f.status_char {
-                                'M' => theme.command_accent, // yellow
-                                'A' => theme.diff_add_fg,    // green
-                                'D' => theme.diff_del_fg,    // red
-                                '?' => theme.syntax_type,    // cyan/teal
-                                'R' => theme.normal_accent,  // blue
-                                _ => theme.gutter_fg,
-                            };
-
-                            let name = std::path::Path::new(&f.path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            let icon = crate::icons::entry_icon(
-                                false,
-                                false,
-                                &name,
-                                &state.icon_style,
-                                theme,
-                            );
-
-                            let mut spans = vec![
-                                Span::styled("  ", style),
-                                Span::styled(
-                                    st_char.to_string(),
-                                    style.patch(Style::default().fg(st_color)),
-                                ),
-                                Span::styled(" ", style),
-                                Span::styled(
-                                    icon.glyph.to_string(),
-                                    style.patch(Style::default().fg(icon.color)),
-                                ),
-                                Span::styled(" ", style),
-                            ];
-
-                            let count = state.git.review.open_count_for_file(&f.path);
-                            let count_badge = if count > 0 {
-                                if state.icon_style == "nerd" {
-                                    format!(" 💬{}", count)
-                                } else {
-                                    format!(" [{}]", count)
-                                }
-                            } else {
-                                String::new()
-                            };
-                            let count_width =
-                                unicode_width::UnicodeWidthStr::width(count_badge.as_str());
-
-                            let prefix_len = 2
-                                + 1
-                                + 1
-                                + unicode_width::UnicodeWidthStr::width(icon.glyph)
-                                + 1
-                                + count_width;
-                            let max_len = inner_rect.width as usize;
-                            if max_len > prefix_len {
-                                let max_name_width = max_len - prefix_len;
-                                let name_width =
-                                    unicode_width::UnicodeWidthStr::width(name.as_str());
-                                let display_name = if name_width > max_name_width {
-                                    let mut truncated = String::new();
-                                    let mut cur_w = 0;
-                                    for c in name.chars() {
-                                        let w =
-                                            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                                        if cur_w + w > max_name_width.saturating_sub(1) {
-                                            break;
-                                        }
-                                        cur_w += w;
-                                        truncated.push(c);
-                                    }
-                                    truncated.push('…');
-                                    truncated
-                                } else {
-                                    let padding = " ".repeat(max_name_width - name_width);
-                                    format!("{}{}", name, padding)
-                                };
-                                spans.push(Span::styled(display_name, style));
-                                if !count_badge.is_empty() {
-                                    spans.push(Span::styled(
-                                        count_badge,
-                                        style.fg(theme.command_accent),
-                                    ));
+                if state.git.view_mode == vix_core::GitViewMode::Commits {
+                    if state.git.commits.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            " No commits yet",
+                            Style::default().fg(theme.gutter_fg),
+                        )));
+                    } else {
+                        let start = state.git.commit_scroll;
+                        let end = (start + inner_rect.height as usize).min(state.git.commits.len());
+                        let max_w = inner_rect.width as usize;
+                        for actual_idx in start..end {
+                            let commit = &state.git.commits[actual_idx];
+                            let is_selected = actual_idx == state.git.commit_selected;
+                            let mut style = Style::default();
+                            if is_selected {
+                                style = style.bg(theme.selection_bg);
+                                if state.mode == Mode::GitSidebar {
+                                    style = style.add_modifier(Modifier::BOLD);
                                 }
                             }
+                            let sha_part = format!(" {} ", commit.short_sha);
+                            let sha_w = unicode_width::UnicodeWidthStr::width(sha_part.as_str());
+                            let mut spans = vec![Span::styled(
+                                sha_part,
+                                style.patch(Style::default().fg(theme.command_accent)),
+                            )];
+                            if max_w > sha_w {
+                                let subj_budget = max_w - sha_w;
+                                let trunc_subj = truncate_to_width(&commit.subject, subj_budget);
+                                let subj_w =
+                                    unicode_width::UnicodeWidthStr::width(trunc_subj.as_str());
+                                let padded = format!(
+                                    "{}{}",
+                                    trunc_subj,
+                                    " ".repeat(subj_budget.saturating_sub(subj_w))
+                                );
+                                spans.push(Span::styled(padded, style));
+                            }
                             lines.push(Line::from(spans));
+                        }
+                    }
+                } else {
+                    let start = state.git.sidebar_scroll;
+                    let end =
+                        (start + inner_rect.height as usize).min(state.git.sidebar_items.len());
+
+                    for i in 0..(end - start) {
+                        let actual_idx = start + i;
+                        let item = &state.git.sidebar_items[actual_idx];
+                        let is_selected = actual_idx == state.git.sidebar_selected;
+
+                        let mut style = Style::default();
+                        if is_selected {
+                            style = style.bg(theme.selection_bg);
+                            if state.mode == Mode::GitSidebar {
+                                style = style.add_modifier(Modifier::BOLD);
+                            }
+                        }
+
+                        use vix_core::GitSidebarItem;
+                        match item {
+                            GitSidebarItem::Header {
+                                title,
+                                count,
+                                section: _,
+                            } => {
+                                let text = format!(" {} ({})", title, count);
+                                let max_w = inner_rect.width as usize;
+                                let disp = if text.chars().count() > max_w {
+                                    text.chars().take(max_w).collect::<String>()
+                                } else {
+                                    text
+                                };
+                                lines.push(Line::from(vec![Span::styled(
+                                    disp,
+                                    style.fg(theme.normal_accent).add_modifier(Modifier::BOLD),
+                                )]));
+                            }
+                            GitSidebarItem::File(f) => {
+                                let st_char = f.status_char.to_string();
+                                let st_color = match f.status_char {
+                                    'M' => theme.command_accent, // yellow
+                                    'A' => theme.diff_add_fg,    // green
+                                    'D' => theme.diff_del_fg,    // red
+                                    '?' => theme.syntax_type,    // cyan/teal
+                                    'R' => theme.normal_accent,  // blue
+                                    _ => theme.gutter_fg,
+                                };
+
+                                let name = std::path::Path::new(&f.path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let icon = crate::icons::entry_icon(
+                                    false,
+                                    false,
+                                    &name,
+                                    &state.icon_style,
+                                    theme,
+                                );
+
+                                let mut spans = vec![
+                                    Span::styled("  ", style),
+                                    Span::styled(
+                                        st_char.to_string(),
+                                        style.patch(Style::default().fg(st_color)),
+                                    ),
+                                    Span::styled(" ", style),
+                                    Span::styled(
+                                        icon.glyph.to_string(),
+                                        style.patch(Style::default().fg(icon.color)),
+                                    ),
+                                    Span::styled(" ", style),
+                                ];
+
+                                let count = state.git.review.open_count_for_file(&f.path);
+                                let count_badge = if count > 0 {
+                                    if state.icon_style == "nerd" {
+                                        format!(" 💬{}", count)
+                                    } else {
+                                        format!(" [{}]", count)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let count_width =
+                                    unicode_width::UnicodeWidthStr::width(count_badge.as_str());
+
+                                let prefix_len = 2
+                                    + 1
+                                    + 1
+                                    + unicode_width::UnicodeWidthStr::width(icon.glyph)
+                                    + 1
+                                    + count_width;
+                                let max_len = inner_rect.width as usize;
+                                if max_len > prefix_len {
+                                    let max_name_width = max_len - prefix_len;
+                                    let name_width =
+                                        unicode_width::UnicodeWidthStr::width(name.as_str());
+                                    let display_name = if name_width > max_name_width {
+                                        let mut truncated = String::new();
+                                        let mut cur_w = 0;
+                                        for c in name.chars() {
+                                            let w = unicode_width::UnicodeWidthChar::width(c)
+                                                .unwrap_or(0);
+                                            if cur_w + w > max_name_width.saturating_sub(1) {
+                                                break;
+                                            }
+                                            cur_w += w;
+                                            truncated.push(c);
+                                        }
+                                        truncated.push('…');
+                                        truncated
+                                    } else {
+                                        let padding = " ".repeat(max_name_width - name_width);
+                                        format!("{}{}", name, padding)
+                                    };
+                                    spans.push(Span::styled(display_name, style));
+                                    if !count_badge.is_empty() {
+                                        spans.push(Span::styled(
+                                            count_badge,
+                                            style.fg(theme.command_accent),
+                                        ));
+                                    }
+                                }
+                                lines.push(Line::from(spans));
+                            }
                         }
                     }
                 }
@@ -862,8 +1283,20 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             && area.height >= 5
         {
             use vix_core::GitPromptKind;
-            let popup_width = 60u16.min(area.width.saturating_sub(4));
-            let popup_height = 5u16;
+            let is_comment_prompt = matches!(
+                prompt.kind,
+                GitPromptKind::AddComment { .. } | GitPromptKind::EditComment { .. }
+            );
+            let popup_width = if is_comment_prompt {
+                72u16.min(area.width.saturating_sub(4))
+            } else {
+                60u16.min(area.width.saturating_sub(4))
+            };
+            let popup_height = if is_comment_prompt {
+                8u16.min(area.height.saturating_sub(2))
+            } else {
+                5u16.min(area.height.saturating_sub(2))
+            };
             let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
             let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
             let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
@@ -899,11 +1332,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         Paragraph::new(display_input),
                         Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
                     );
-                    frame.render_widget(
-                        Paragraph::new("Enter: commit  Esc: cancel")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                    );
+                    if inner_rect.height >= 3 {
+                        frame.render_widget(
+                            Paragraph::new("Enter: commit  Esc: cancel")
+                                .style(Style::default().fg(theme.gutter_fg)),
+                            Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
+                        );
+                    }
                     frame.set_cursor_position(ratatui::layout::Position {
                         x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
                         y: inner_rect.y,
@@ -915,44 +1350,90 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     side: _,
                     line_text: _,
                 } => {
+                    let title = truncate_to_width(
+                        &format!(" Add Review Comment ({}:{}) ", file, line),
+                        popup_rect.width.saturating_sub(2) as usize,
+                    );
                     let block = Block::default()
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(theme.border_style(state.mode))
-                        .title(format!(" Add Review Comment ({}:{}) ", file, line));
+                        .title(title)
+                        .title_bottom(
+                            Line::from(" Enter: save · Esc: cancel ")
+                                .style(Style::default().fg(theme.gutter_fg)),
+                        );
                     frame.render_widget(block, popup_rect);
 
-                    let input = prompt.prompt.input();
-                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
-                    frame.render_widget(
-                        Paragraph::new(Span::raw(input))
-                            .style(Style::default().fg(theme.command_accent)),
-                        inner_rect,
-                    );
-                    frame.set_cursor_position(ratatui::layout::Position {
-                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                        y: inner_rect.y,
-                    });
+                    if inner_rect.width > 0 && inner_rect.height > 0 {
+                        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
+                            prompt.prompt.input(),
+                            prompt.prompt.cursor_display_width(),
+                            inner_rect.width as usize,
+                        );
+                        let vis_rows = inner_rect.height as usize;
+                        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
+                        let display_lines: Vec<Line> = wrapped_lines
+                            .iter()
+                            .skip(scroll_y)
+                            .take(vis_rows)
+                            .map(|s| {
+                                Line::from(Span::styled(
+                                    s.as_str(),
+                                    Style::default().fg(theme.command_accent),
+                                ))
+                            })
+                            .collect();
+                        frame.render_widget(Paragraph::new(display_lines), inner_rect);
+                        frame.set_cursor_position(ratatui::layout::Position {
+                            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
+                            y: inner_rect.y
+                                + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
+                        });
+                    }
                 }
                 GitPromptKind::EditComment { comment_id } => {
+                    let title = truncate_to_width(
+                        &format!(" Edit Review Comment #{} ", comment_id),
+                        popup_rect.width.saturating_sub(2) as usize,
+                    );
                     let block = Block::default()
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(theme.border_style(state.mode))
-                        .title(format!(" Edit Review Comment #{} ", comment_id));
+                        .title(title)
+                        .title_bottom(
+                            Line::from(" Enter: save · Esc: cancel ")
+                                .style(Style::default().fg(theme.gutter_fg)),
+                        );
                     frame.render_widget(block, popup_rect);
 
-                    let input = prompt.prompt.input();
-                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
-                    frame.render_widget(
-                        Paragraph::new(Span::raw(input))
-                            .style(Style::default().fg(theme.command_accent)),
-                        inner_rect,
-                    );
-                    frame.set_cursor_position(ratatui::layout::Position {
-                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                        y: inner_rect.y,
-                    });
+                    if inner_rect.width > 0 && inner_rect.height > 0 {
+                        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
+                            prompt.prompt.input(),
+                            prompt.prompt.cursor_display_width(),
+                            inner_rect.width as usize,
+                        );
+                        let vis_rows = inner_rect.height as usize;
+                        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
+                        let display_lines: Vec<Line> = wrapped_lines
+                            .iter()
+                            .skip(scroll_y)
+                            .take(vis_rows)
+                            .map(|s| {
+                                Line::from(Span::styled(
+                                    s.as_str(),
+                                    Style::default().fg(theme.command_accent),
+                                ))
+                            })
+                            .collect();
+                        frame.render_widget(Paragraph::new(display_lines), inner_rect);
+                        frame.set_cursor_position(ratatui::layout::Position {
+                            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
+                            y: inner_rect.y
+                                + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
+                        });
+                    }
                 }
                 GitPromptKind::DeleteComment { comment_id } => {
                     let block = Block::default()
@@ -1190,19 +1671,29 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         areas.command,
                     );
                 } else if state.mode == Mode::GitDiff {
+                    let hint = match state.git.view_mode {
+                        vix_core::GitViewMode::WorkingTree => {
+                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit m:comment ]m/[m:notes t:resolve Tab:commits Enter:edit q:close)"
+                        }
+                        vix_core::GitViewMode::Commits => {
+                            "(]h/[h:hunk ]f/[f:file m:comment ]m/[m:notes t:resolve y:yank Tab:changes Enter:edit q:close)"
+                        }
+                    };
                     frame.render_widget(
-                        Paragraph::new(
-                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit m:comment ]m/[m:notes t:resolve Enter:edit q:close)",
-                        )
-                        .style(Style::default().fg(theme.gutter_fg)),
+                        Paragraph::new(hint).style(Style::default().fg(theme.gutter_fg)),
                         areas.command,
                     );
                 } else {
+                    let hint = match state.git.view_mode {
+                        vix_core::GitViewMode::WorkingTree => {
+                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit Tab:commits Enter:open q:close)"
+                        }
+                        vix_core::GitViewMode::Commits => {
+                            "(j/k:select commit Enter:focus diff Tab:changes q:close)"
+                        }
+                    };
                     frame.render_widget(
-                        Paragraph::new(
-                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit Enter:edit q:close)",
-                        )
-                        .style(Style::default().fg(theme.gutter_fg)),
+                        Paragraph::new(hint).style(Style::default().fg(theme.gutter_fg)),
                         areas.command,
                     );
                 }
@@ -2706,7 +3197,7 @@ mod tests {
             let row = (0..80)
                 .map(|x| buffer.cell((x, y)).unwrap().symbol())
                 .collect::<String>();
-            if row.contains(" Git (main) ") {
+            if row.contains(" Git · Changes [Tab:Commits]") {
                 found_sidebar_title = true;
             }
             if row.contains(" Staged (1)") {
@@ -3060,5 +3551,322 @@ mod tests {
         let _ = render_to_buffer_and_cursor(&mut state, 1, 4);
         let _ = render_to_buffer_and_cursor(&mut state, 2, 4);
         let _ = render_to_buffer_and_cursor(&mut state, 10, 3);
+    }
+
+    #[test]
+    fn test_git_comment_input_popup_soft_wraps_and_tracks_cursor() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.mode = Mode::GitDiff;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+
+        use vix_core::prompt::PromptState;
+        use vix_core::{GitPrompt, GitPromptKind, ReviewSide};
+
+        let long_comment = "This is a deliberately long review comment written to verify that soft wrapping splits the text neatly across multiple visual rows inside the popup without any truncation or cursor drift.";
+        let mut prompt = PromptState::default();
+        prompt.open(long_comment);
+
+        state.git.prompt = Some(GitPrompt {
+            kind: GitPromptKind::AddComment {
+                file: "src/lib.rs".to_string(),
+                line: 42,
+                side: ReviewSide::New,
+                line_text: "+let x = 1;".to_string(),
+            },
+            prompt,
+        });
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 24));
+        let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+
+        // Bottom hint is rendered
+        assert!(
+            rows.iter().any(|r| r.contains("Enter: save · Esc: cancel")),
+            "expected comment popup bottom hint in rows: {rows:?}"
+        );
+        // First part and final word both appear on distinct wrapped rows
+        let first_row = rows
+            .iter()
+            .position(|r| r.contains("deliberately long"))
+            .expect("first line of wrapped comment should be rendered");
+        let last_row = rows
+            .iter()
+            .position(|r| r.contains("cursor drift."))
+            .expect("final words of wrapped comment should be rendered without truncation");
+        assert!(
+            last_row > first_row,
+            "expected comment input to wrap across multiple rows (first={first_row}, last={last_row})"
+        );
+
+        // Terminal cursor is on the last wrapped row!
+        let pos = cursor.expect("comment popup must place terminal cursor");
+        assert_eq!(
+            pos.1 as usize, last_row,
+            "expected cursor on wrapped row {last_row}, got {}",
+            pos.1
+        );
+
+        // Moving cursor to Home puts terminal cursor back on first_row
+        state.git.prompt.as_mut().unwrap().prompt.move_home();
+        let (_, home_cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        assert_eq!(home_cursor.unwrap().1 as usize, first_row);
+
+        // Very long text exceeding popup height scrolls vertically without panic
+        let huge = "word ".repeat(200);
+        state.git.prompt.as_mut().unwrap().prompt.open(&huge);
+        let (_, huge_cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        assert!(huge_cursor.is_some());
+
+        // Multibyte CJK + tiny terminal safety (zero panic)
+        state
+            .git
+            .prompt
+            .as_mut()
+            .unwrap()
+            .prompt
+            .open("这是一个非常长的中文评论测试自动换行与光标定位");
+        let (_, cjk_cursor) = render_to_buffer_and_cursor(&mut state, 14, 6);
+        assert!(cjk_cursor.is_some());
+    }
+
+    #[test]
+    fn test_git_diff_comment_soft_wraps_and_keeps_bottom_cursor_visible() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.icon_style = "ascii".to_string();
+        state.mode = Mode::GitDiff;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+
+        use vix_core::{
+            DiffDisplayRow, DiffDisplayRowKind, DiffLineKind, GitDiffFile, GitDiffLine, GitHunk,
+            GitSection, ReviewSide,
+        };
+
+        let long_body = "Please refactor this parser loop so every edge case with multibyte characters and trailing separators is handled cleanly without truncation marker anywhere.";
+        state.git.review.add(
+            "src/parser.rs".to_string(),
+            1,
+            ReviewSide::New,
+            "+fn parse() {}".to_string(),
+            "reviewer".to_string(),
+            long_body.to_string(),
+        );
+
+        let mut hunk_lines = Vec::new();
+        for i in 1..=10 {
+            hunk_lines.push(GitDiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(i),
+                text: format!("+line_marker_{}", i),
+            });
+        }
+        state.git.diff_files.push(GitDiffFile {
+            path: "src/parser.rs".to_string(),
+            old_path: None,
+            section: GitSection::Unstaged,
+            raw_header_lines: vec![],
+            additions: 10,
+            deletions: 0,
+            hunks: vec![GitHunk {
+                header: "@@ -0,0 +1,10 @@".to_string(),
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: 10,
+                lines: hunk_lines,
+            }],
+            is_binary: false,
+        });
+
+        let mut rows = vec![
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::FileHeader { file_idx: 0 },
+                path: "src/parser.rs".to_string(),
+                section: GitSection::Unstaged,
+                old_line: None,
+                new_line: None,
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::HunkHeader {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                },
+                path: "src/parser.rs".to_string(),
+                section: GitSection::Unstaged,
+                old_line: None,
+                new_line: None,
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::Line {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                    line_idx: 0,
+                },
+                path: "src/parser.rs".to_string(),
+                section: GitSection::Unstaged,
+                old_line: None,
+                new_line: Some(1),
+            },
+            DiffDisplayRow {
+                kind: DiffDisplayRowKind::Comment { comment_id: 1 },
+                path: "src/parser.rs".to_string(),
+                section: GitSection::Unstaged,
+                old_line: None,
+                new_line: None,
+            },
+        ];
+        for i in 1..10 {
+            rows.push(DiffDisplayRow {
+                kind: DiffDisplayRowKind::Line {
+                    file_idx: 0,
+                    hunk_idx: 0,
+                    line_idx: i,
+                },
+                path: "src/parser.rs".to_string(),
+                section: GitSection::Unstaged,
+                old_line: None,
+                new_line: Some(i + 1),
+            });
+        }
+        state.git.diff_rows = rows;
+        state.git.diff_scroll = 0;
+        state.git.diff_cursor = 3; // cursor on comment
+
+        // Render at 80x20: sidebar is 30 cols, diff pane is 50 cols (inner width 48, inner height 16)
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 20));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 20);
+        let screen: Vec<String> = (0..20)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+
+        // Comment wraps across multiple visual rows with continuation gutter and ZERO ellipsis truncation
+        let joined_diff: String = screen
+            .iter()
+            .map(|r| r.chars().skip(30).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_diff.contains("#1 [reviewer]"),
+            "missing comment header"
+        );
+        assert!(
+            joined_diff.contains("without truncation marker"),
+            "missing tail of wrapped comment: {joined_diff}"
+        );
+        assert!(
+            joined_diff.contains("anywhere."),
+            "missing final word of wrapped comment: {joined_diff}"
+        );
+        assert!(
+            !joined_diff.contains('…'),
+            "comment must not be truncated with ellipsis: {joined_diff}"
+        );
+        assert!(
+            joined_diff.contains("│  |   "),
+            "continuation rows must align after gutter bar: {joined_diff}"
+        );
+
+        // Now place cursor on the very last logical row (row 12 = line_marker_10) while diff_scroll stays 0!
+        // Because the preceding comment wraps to ~5 visual rows, total visual rows for 0..=12 is ~17 > inner height (10 on 80x14).
+        // render() MUST advance the effective viewport start so line_marker_10 stays visible!
+        state.git.diff_scroll = 0;
+        state.git.diff_cursor = state.git.diff_rows.len() - 1;
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 14));
+        let (buf2, _) = render_to_buffer_and_cursor(&mut state, 80, 14);
+        let found_last_cursor_row = (0..14).any(|y| {
+            let row: String = (30..80)
+                .map(|x| buf2.cell((x, y)).unwrap().symbol())
+                .collect();
+            row.contains("line_marker_10")
+        });
+        assert!(
+            found_last_cursor_row,
+            "cursor row near bottom must stay visible when preceding comments wrap onto extra rows"
+        );
+    }
+
+    #[test]
+    fn test_git_commits_view_rendering() {
+        let buf = VixBuffer::from_text("", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+        state.mode = Mode::GitSidebar;
+        state.git.active = true;
+        state.sidebar = vix_core::SidebarKind::Git;
+        state.git.view_mode = vix_core::GitViewMode::Commits;
+        state.git.commits = vec![vix_core::GitCommitEntry {
+            sha: "abc1234567890".to_string(),
+            short_sha: "abc1234".to_string(),
+            subject: "feat: add parser".to_string(),
+            author: "Alice".to_string(),
+            date: "1 hour ago".to_string(),
+        }];
+        state.git.commit_selected = 0;
+        state.git.total_additions = 2;
+        state.git.total_deletions = 1;
+        state.git.diff_files = vec![vix_core::GitDiffFile {
+            path: "src/parser.rs".to_string(),
+            old_path: None,
+            section: vix_core::GitSection::Committed,
+            raw_header_lines: vec![],
+            additions: 2,
+            deletions: 1,
+            hunks: vec![],
+            is_binary: false,
+        }];
+        state.git.diff_rows = vec![vix_core::DiffDisplayRow {
+            kind: vix_core::DiffDisplayRowKind::FileHeader { file_idx: 0 },
+            path: "src/parser.rs".to_string(),
+            section: vix_core::GitSection::Committed,
+            old_line: None,
+            new_line: None,
+        }];
+
+        crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 100, 24));
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let rows: Vec<String> = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .collect();
+
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(" Git · Commits [Tab:Changes]")),
+            "expected Commits sidebar title: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("abc1234")),
+            "expected commit short sha in sidebar: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(" Commit abc1234: feat: add parser (+2 -1) ")),
+            "expected commit diff pane title: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("[Commit abc1234]")),
+            "expected [Commit <short_sha>] header badge: {rows:?}"
+        );
     }
 }

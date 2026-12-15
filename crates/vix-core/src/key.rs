@@ -577,6 +577,10 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::GitRefresh)
                     }
+                    KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitToggleView)
+                    }
                     KeyCode::Enter | KeyCode::Char('o') => {
                         self.clear_pending();
                         Some(Command::GitOpenSelected)
@@ -808,6 +812,10 @@ impl KeyMapper {
                     KeyCode::Char('R') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::GitRefresh)
+                    }
+                    KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::GitToggleView)
                     }
                     KeyCode::Enter => {
                         self.clear_pending();
@@ -4095,6 +4103,17 @@ mod new_tests {
                 KeyEvent::new(KeyCode::Char('D'), Modifiers::NONE)
             ),
             Some(Command::GitStartDeleteComment)
+        );
+        assert_eq!(
+            k.map(
+                Mode::GitSidebar,
+                KeyEvent::new(KeyCode::Tab, Modifiers::NONE)
+            ),
+            Some(Command::GitToggleView)
+        );
+        assert_eq!(
+            k.map(Mode::GitDiff, KeyEvent::new(KeyCode::Tab, Modifiers::NONE)),
+            Some(Command::GitToggleView)
         );
     }
 

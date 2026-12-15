@@ -1251,7 +1251,12 @@ impl AppState {
                 }
             }
             Command::GitStage => {
-                if self.mode == Mode::GitSidebar {
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else if self.mode == Mode::GitSidebar {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.stage_file(&path) {
@@ -1268,7 +1273,6 @@ impl AppState {
                                 })
                             }
                         }
-                        let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.stage_current_hunk() {
@@ -1285,11 +1289,15 @@ impl AppState {
                             })
                         }
                     }
-                    let _ = self.git.refresh();
                 }
             }
             Command::GitUnstage => {
-                if self.mode == Mode::GitSidebar {
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else if self.mode == Mode::GitSidebar {
                     if let Some(file) = self.git.selected_sidebar_file() {
                         let path = file.path.clone();
                         match self.git.unstage_file(&path) {
@@ -1306,7 +1314,6 @@ impl AppState {
                                 })
                             }
                         }
-                        let _ = self.git.refresh();
                     }
                 } else if self.mode == Mode::GitDiff {
                     match self.git.unstage_current_hunk() {
@@ -1323,46 +1330,62 @@ impl AppState {
                             })
                         }
                     }
-                    let _ = self.git.refresh();
                 }
             }
             Command::GitStageAll => {
-                match self.git.stage_all() {
-                    Ok(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Info,
-                            text: msg,
-                        })
-                    }
-                    Err(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Error,
-                            text: msg,
-                        })
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    match self.git.stage_all() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                 }
-                let _ = self.git.refresh();
             }
             Command::GitUnstageAll => {
-                match self.git.unstage_all() {
-                    Ok(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Info,
-                            text: msg,
-                        })
-                    }
-                    Err(msg) => {
-                        self.message = Some(StatusMessage {
-                            kind: MessageKind::Error,
-                            text: msg,
-                        })
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    match self.git.unstage_all() {
+                        Ok(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Info,
+                                text: msg,
+                            })
+                        }
+                        Err(msg) => {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            })
+                        }
                     }
                 }
-                let _ = self.git.refresh();
             }
             Command::GitStartDiscard => {
                 if self.mode == Mode::GitSidebar {
-                    if self.git.prepare_discard_sidebar() {
+                    if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                        });
+                    } else if self.git.prepare_discard_sidebar() {
                         self.mode = Mode::GitSidebar;
                     }
                 } else if self.mode == Mode::GitDiff {
@@ -1375,6 +1398,11 @@ impl AppState {
                             });
                     if is_comment {
                         self.git.prepare_delete_current_comment();
+                    } else if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        self.message = Some(StatusMessage {
+                            kind: MessageKind::Error,
+                            text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                        });
                     } else if self.git.prepare_discard_hunk() {
                         self.mode = Mode::GitDiff;
                     }
@@ -1410,7 +1438,14 @@ impl AppState {
                 }
             }
             Command::GitStartCommit => {
-                self.git.open_commit_prompt();
+                if self.git.view_mode == crate::git::GitViewMode::Commits {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: crate::git::READ_ONLY_COMMIT_MSG.to_string(),
+                    });
+                } else {
+                    self.git.open_commit_prompt();
+                }
             }
             Command::GitRefresh => match self.git.refresh() {
                 Ok(_) => {
@@ -1426,15 +1461,51 @@ impl AppState {
                     })
                 }
             },
+            Command::GitToggleView => {
+                if matches!(self.mode, Mode::GitSidebar | Mode::GitDiff)
+                    && self.git.active
+                    && let Err(msg) = self.git.toggle_view_mode()
+                {
+                    self.message = Some(StatusMessage {
+                        kind: MessageKind::Error,
+                        text: msg,
+                    });
+                }
+            }
             Command::GitOpenSelected => {
                 let mut target_loc = None;
                 if self.mode == Mode::GitSidebar {
-                    if let Some(file) = self.git.selected_sidebar_file() {
+                    if self.git.view_mode == crate::git::GitViewMode::Commits {
+                        if let Err(msg) = self.git.load_selected_commit_diff() {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: msg,
+                            });
+                        } else if !self.git.commits.is_empty() {
+                            self.mode = Mode::GitDiff;
+                        }
+                    } else if let Some(file) = self.git.selected_sidebar_file() {
                         target_loc =
                             Some((self.git.repo_root.as_ref().unwrap().join(&file.path), 1));
                     }
                 } else if self.mode == Mode::GitDiff {
-                    target_loc = self.git.current_diff_location();
+                    let is_comment =
+                        self.git
+                            .diff_rows
+                            .get(self.git.diff_cursor)
+                            .is_some_and(|r| {
+                                matches!(r.kind, crate::git::DiffDisplayRowKind::Comment { .. })
+                            });
+                    if is_comment {
+                        if let Err(e) = self.git.open_comment_prompt() {
+                            self.message = Some(StatusMessage {
+                                kind: MessageKind::Error,
+                                text: e,
+                            });
+                        }
+                    } else {
+                        target_loc = self.git.current_diff_location();
+                    }
                 }
                 if let Some((path, line)) = target_loc {
                     self.git.active = false;
@@ -1497,40 +1568,34 @@ impl AppState {
             Command::GitPromptConfirm => {
                 if let Some(p) = self.git.prompt.as_mut() {
                     match p.kind {
-                        crate::git::GitPromptKind::Commit => {
-                            match self.git.confirm_commit() {
-                                Ok(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Info,
-                                        text: msg,
-                                    })
-                                }
-                                Err(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Error,
-                                        text: msg,
-                                    })
-                                }
+                        crate::git::GitPromptKind::Commit => match self.git.confirm_commit() {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
                             }
-                            let _ = self.git.refresh();
-                        }
-                        crate::git::GitPromptKind::Discard(_) => {
-                            match self.git.confirm_discard() {
-                                Ok(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Info,
-                                        text: msg,
-                                    })
-                                }
-                                Err(msg) => {
-                                    self.message = Some(StatusMessage {
-                                        kind: MessageKind::Error,
-                                        text: msg,
-                                    })
-                                }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
                             }
-                            let _ = self.git.refresh();
-                        }
+                        },
+                        crate::git::GitPromptKind::Discard(_) => match self.git.confirm_discard() {
+                            Ok(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Info,
+                                    text: msg,
+                                })
+                            }
+                            Err(msg) => {
+                                self.message = Some(StatusMessage {
+                                    kind: MessageKind::Error,
+                                    text: msg,
+                                })
+                            }
+                        },
                         crate::git::GitPromptKind::AddComment { .. }
                         | crate::git::GitPromptKind::EditComment { .. } => {
                             if let Err(e) = self.git.confirm_comment_prompt() {
@@ -10940,6 +11005,206 @@ mod task2_git_tests {
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('y')));
         assert!(app.git.prompt.is_none());
         assert_eq!(app.git.review.open_count_total(), 0);
+    }
+
+    #[test]
+    fn test_git_enter_on_comment_edits_and_commits_view_tab() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vix_app_git_commits_comment_{}_{}",
+            std::process::id(),
+            timestamp
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@test.com"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "commit.gpgsign", "false"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        let file_a = temp_dir.join("alpha.txt");
+        std::fs::write(&file_a, "alpha_v1\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "alpha.txt"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "commit one"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        let file_b = temp_dir.join("beta.txt");
+        std::fs::write(&file_b, "beta_v1\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "beta.txt"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "commit two"])
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+
+        // Create a working tree change
+        std::fs::write(&file_b, "beta_v1\nbeta_v2\n").unwrap();
+
+        let mut app = AppState::new(Buffer::from_file(&file_b).unwrap(), &Config::default());
+        app.dispatch(Command::ToggleGit);
+        assert!(app.git.active);
+        assert_eq!(app.mode, Mode::GitDiff);
+
+        // Add a comment on a diff line
+        let line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::AddComment { .. })
+        ));
+        for ch in "Initial note".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(ch)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+
+        // Cursor is now on the Comment row — pressing Enter MUST edit it, NOT close Git Mode!
+        assert!(matches!(
+            app.git.diff_rows[app.git.diff_cursor].kind,
+            crate::git::DiffDisplayRowKind::Comment { .. }
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(
+            app.git.active,
+            "Enter on comment row must not close Git mode"
+        );
+        assert_eq!(app.mode, Mode::GitDiff);
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::EditComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('!')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(app.git.review.comments[0].body, "Initial note!");
+
+        // Tab toggles WorkingTree -> Commits
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Tab));
+        assert_eq!(app.git.view_mode, crate::git::GitViewMode::Commits);
+        assert_eq!(app.git.commits.len(), 2);
+        assert_eq!(app.git.diff_files[0].path, "beta.txt");
+
+        // Stage / unstage / discard on non-comment row in Commits view shows read-only notice
+        let commit_line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = commit_line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('s')));
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some(crate::git::READ_ONLY_COMMIT_MSG)
+        );
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(app.git.prompt.is_none());
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some(crate::git::READ_ONLY_COMMIT_MSG)
+        );
+
+        // Ctrl+h focuses GitSidebar, j selects older commit, Enter loads it and focuses GitDiff
+        app.handle_key(crate::key::KeyEvent::new(
+            crate::key::KeyCode::Char('h'),
+            crate::key::Modifiers::CTRL,
+        ));
+        assert_eq!(app.mode, Mode::GitSidebar);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('j')));
+        assert_eq!(app.git.commit_selected, 1);
+        assert_eq!(app.git.diff_files[0].path, "alpha.txt");
+
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert_eq!(app.mode, Mode::GitDiff);
+        assert!(app.git.active);
+        assert_eq!(app.git.diff_files[0].path, "alpha.txt");
+
+        // Add, edit (via Enter), and delete (via x+y) a review comment in Commits view
+        let alpha_line_idx = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = alpha_line_idx;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('m')));
+        for ch in "Review on commit one".chars() {
+            app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(ch)));
+        }
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(matches!(
+            app.git.diff_rows[app.git.diff_cursor].kind,
+            crate::git::DiffDisplayRowKind::Comment { .. }
+        ));
+        // Edit via Enter
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::EditComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Esc));
+        // Delete via x + y on comment row works even in Commits view
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')));
+        assert!(matches!(
+            app.git.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::git::GitPromptKind::DeleteComment { .. })
+        ));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('y')));
+        assert_eq!(app.git.review.comments.len(), 1);
+
+        // Tab back to WorkingTree
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Tab));
+        assert_eq!(app.git.view_mode, crate::git::GitViewMode::WorkingTree);
+
+        // Enter on non-comment diff line still jumps to source and closes Git mode
+        let wt_line = app
+            .git
+            .diff_rows
+            .iter()
+            .position(|r| matches!(r.kind, crate::git::DiffDisplayRowKind::Line { .. }))
+            .unwrap();
+        app.git.diff_cursor = wt_line;
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Enter));
+        assert!(!app.git.active);
+        assert_eq!(app.mode, Mode::Normal);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 
