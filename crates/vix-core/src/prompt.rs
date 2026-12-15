@@ -128,6 +128,62 @@ impl PromptState {
             .sum()
     }
 
+    /// Return a horizontally scrolled slice of `self.input` and the cursor's display-column
+    /// offset within `0..max_width` so the cursor stays visible in single-line input popups.
+    ///
+    /// Respects Unicode grapheme cluster widths (CJK wide chars, ZWJ emoji, combining marks)
+    /// and never panics for any `max_width` (including `0`, `1`, `2`).
+    pub fn horizontal_window(&self, max_width: usize) -> (&str, usize) {
+        if max_width == 0 {
+            return ("", 0);
+        }
+
+        let items: Vec<(usize, usize, usize)> = self
+            .input
+            .grapheme_indices(true)
+            .map(|(start, g)| (start, start + g.len(), g.width()))
+            .collect();
+        let cursor_idx = self.cursor.min(items.len());
+        let cursor_col: usize = items[..cursor_idx].iter().map(|&(_, _, w)| w).sum();
+        let total_w: usize = items.iter().map(|&(_, _, w)| w).sum();
+
+        if total_w < max_width {
+            return (&self.input, cursor_col);
+        }
+
+        let cursor_need = items
+            .get(cursor_idx)
+            .map_or(1, |&(_, _, w)| w.max(1))
+            .min(max_width);
+        let min_start_col = cursor_col.saturating_sub(max_width.saturating_sub(cursor_need));
+
+        let mut start_idx = 0usize;
+        let mut start_col = 0usize;
+        while start_idx < cursor_idx && start_col < min_start_col {
+            start_col += items[start_idx].2;
+            start_idx += 1;
+        }
+
+        let mut end_idx = start_idx;
+        let mut acc_w = 0usize;
+        while end_idx < items.len() {
+            let w = items[end_idx].2;
+            if acc_w + w > max_width {
+                break;
+            }
+            acc_w += w;
+            end_idx += 1;
+        }
+
+        let slice = if start_idx < end_idx {
+            &self.input[items[start_idx].0..items[end_idx - 1].1]
+        } else {
+            ""
+        };
+        let cursor_x = cursor_col.saturating_sub(start_col).min(max_width - 1);
+        (slice, cursor_x)
+    }
+
     pub fn history_prev(&mut self) {
         if self.history.is_empty() {
             return;
@@ -514,6 +570,60 @@ mod tests {
         );
         assert_eq!(complete_ex_command("lang n").unwrap(), vec!["lang none"]);
         assert_eq!(complete_ex_command("ft a").unwrap(), vec!["ft auto"]);
+    }
+
+    #[test]
+    fn test_complete_ex_command_tabs_case_insensitive() {
+        assert_eq!(
+            complete_ex_command("tabs ").unwrap(),
+            vec!["tabs all", "tabs files", "tabs agents", "tabs terms"]
+        );
+        assert_eq!(
+            complete_ex_command("TABS ").unwrap(),
+            vec!["TABS all", "TABS files", "TABS agents", "TABS terms"]
+        );
+        assert_eq!(
+            complete_ex_command("Tabs a").unwrap(),
+            vec!["Tabs all", "Tabs agents"]
+        );
+        assert_eq!(complete_ex_command("TABS  F").unwrap(), vec!["TABS  files"]);
+    }
+
+    #[test]
+    fn test_prompt_state_horizontal_window_ascii_and_unicode() {
+        let mut state = PromptState::new();
+        state.open("claude --resume 1234567890abcdef --model sonnet");
+        // Fits completely when viewport is wide enough
+        let (vis, cx) = state.horizontal_window(80);
+        assert_eq!(vis, state.input());
+        assert_eq!(cx, state.input().len());
+
+        // Narrow viewport (10 cols) with cursor at end keeps tail + cursor inside 0..10
+        let (vis_end, cx_end) = state.horizontal_window(10);
+        assert_eq!(vis_end, "el sonnet");
+        assert_eq!(cx_end, 9);
+
+        // Moving cursor to Home scrolls viewport back to start
+        state.move_home();
+        let (vis_home, cx_home) = state.horizontal_window(10);
+        assert_eq!(vis_home, "claude --r");
+        assert_eq!(cx_home, 0);
+
+        // Wide CJK + combining diacritic + ZWJ emoji never splits clusters or overflows
+        state.open("a界e\u{0301}👨‍👩‍👧‍👦z");
+        let (vis_u, cx_u) = state.horizontal_window(5);
+        assert!(vis_u.width() <= 5, "vis_u={vis_u:?}");
+        assert!(cx_u < 5, "cx_u={cx_u}");
+        assert!(vis_u.ends_with('z'), "expected tail 'z' visible: {vis_u:?}");
+
+        // Tiny / zero widths must never panic
+        assert_eq!(state.horizontal_window(0), ("", 0));
+        let (vis_1, cx_1) = state.horizontal_window(1);
+        assert!(vis_1.width() <= 1);
+        assert_eq!(cx_1, 0);
+        let (vis_2, cx_2) = state.horizontal_window(2);
+        assert!(vis_2.width() <= 2);
+        assert!(cx_2 < 2);
     }
 
     #[test]

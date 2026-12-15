@@ -11,6 +11,15 @@ use crate::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+fn reverse_char_find_kind(kind: crate::command::CharFindKind) -> crate::command::CharFindKind {
+    match kind {
+        crate::command::CharFindKind::FindForward => crate::command::CharFindKind::FindBackward,
+        crate::command::CharFindKind::FindBackward => crate::command::CharFindKind::FindForward,
+        crate::command::CharFindKind::TillForward => crate::command::CharFindKind::TillBackward,
+        crate::command::CharFindKind::TillBackward => crate::command::CharFindKind::TillForward,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub line: usize,
@@ -346,6 +355,10 @@ impl AppState {
     pub fn refresh_search_preview(&mut self) {
         self.search.input = self.search_prompt.input().to_string();
         let q = self.search.input.clone();
+        if let Some(session) = self.terminal.as_mut() {
+            session.vi_set_search_highlight(Some(&q));
+            return;
+        }
         if q.is_empty() {
             self.search.matches.clear();
             self.search.current_match = None;
@@ -1104,10 +1117,33 @@ impl AppState {
             self.visual_anchor = None;
             text.map(|t| (t, was_linewise, was_blockwise))
         } else {
-            self.terminal
-                .as_mut()
-                .and_then(|s| s.vi_yank_target(target, count))
-                .map(|(t, linewise)| (t, linewise, false))
+            match target {
+                OperatorTarget::Motion(Motion::CharFind { kind, target: ch }) => {
+                    self.last_char_find = Some((kind, ch));
+                    self.terminal
+                        .as_mut()
+                        .and_then(|s| s.vi_yank_char_find(kind, ch, count, false))
+                        .map(|(t, linewise)| (t, linewise, false))
+                }
+                OperatorTarget::Motion(Motion::RepeatCharFind { reverse }) => {
+                    self.last_char_find.and_then(|(kind, ch)| {
+                        let eff = if reverse {
+                            reverse_char_find_kind(kind)
+                        } else {
+                            kind
+                        };
+                        self.terminal
+                            .as_mut()
+                            .and_then(|s| s.vi_yank_char_find(eff, ch, count, true))
+                            .map(|(t, linewise)| (t, linewise, false))
+                    })
+                }
+                other => self
+                    .terminal
+                    .as_mut()
+                    .and_then(|s| s.vi_yank_target(other, count))
+                    .map(|(t, linewise)| (t, linewise, false)),
+            }
         };
 
         if let Some((mut text, linewise, blockwise)) = yanked {
@@ -4332,70 +4368,21 @@ impl AppState {
                 self.search.whole_word = false;
                 self.search.direction = dir;
                 self.search.active_direction = dir;
+                self.search_prompt.open("");
                 self.search.input.clear();
                 self.search.pre_search_cursor = self.cursor.clone();
                 self.mode = Mode::Search;
             }
             Command::SearchPushChar(c) => {
                 self.search_prompt.push_char(c);
-                self.search.input = self.search_prompt.input().to_string();
-                let q = self.search.input.clone();
-                if let Some(session) = self.terminal.as_mut() {
-                    session.vi_set_search_highlight(Some(&q));
-                    return DispatchOutcome::Continue;
-                }
-                self.search.update_matches(&self.buffer, &q);
-                if !self.search.matches.is_empty() {
-                    if let Some(jump) = self.search.find_from(
-                        self.search.pre_search_cursor.line,
-                        self.search.pre_search_cursor.col,
-                        self.search.direction,
-                        true,
-                    ) {
-                        self.search.current_match = Some(jump.match_idx);
-                        self.cursor.line = jump.line;
-                        self.cursor.col = jump.col;
-                        self.update_desired_display_col();
-                        self.ensure_cursor_visible();
-                    }
-                } else {
-                    self.cursor = self.search.pre_search_cursor.clone();
-                    self.update_desired_display_col();
-                    self.ensure_cursor_visible();
-                }
+                self.refresh_search_preview();
             }
             Command::SearchBackspace => {
                 if !self.search_prompt.backspace() {
                     // Route through exact same cancellation logic
                     return self.dispatch(Command::CancelSearch);
-                } else {
-                    self.search.input = self.search_prompt.input().to_string();
-                    let q = self.search.input.clone();
-                    if let Some(session) = self.terminal.as_mut() {
-                        session.vi_set_search_highlight(Some(&q));
-                        return DispatchOutcome::Continue;
-                    }
-                    self.search.update_matches(&self.buffer, &q);
-                    if !self.search.matches.is_empty() {
-                        if let Some(jump) = self.search.find_from(
-                            self.search.pre_search_cursor.line,
-                            self.search.pre_search_cursor.col,
-                            self.search.direction,
-                            true,
-                        ) {
-                            self.search.current_match = Some(jump.match_idx);
-                            self.record_jump();
-                            self.cursor.line = jump.line;
-                            self.cursor.col = jump.col;
-                            self.update_desired_display_col();
-                            self.ensure_cursor_visible();
-                        }
-                    } else {
-                        self.cursor = self.search.pre_search_cursor.clone();
-                        self.update_desired_display_col();
-                        self.ensure_cursor_visible();
-                    }
                 }
+                self.refresh_search_preview();
             }
             Command::CancelSearch => {
                 self.search_prompt.clear_input();
@@ -4500,6 +4487,7 @@ impl AppState {
                     if self.search.query.is_empty() {
                         self.set_message(MessageKind::Error, "E35: No previous search pattern");
                     } else {
+                        self.search.highlighted = true;
                         let forward = match (self.search.active_direction, reverse) {
                             (crate::search::SearchDirection::Forward, false)
                             | (crate::search::SearchDirection::Backward, true) => true,
@@ -6177,12 +6165,35 @@ impl AppState {
             }
             Command::Motion { motion, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
-                    let write_res = self
-                        .terminal
-                        .as_mut()
-                        .map(|session| session.vi_apply_motion(motion, count.unwrap_or(1)));
-                    if let Some(Err(err)) = write_res {
-                        self.handle_terminal_write_error(err);
+                    let rep = count.unwrap_or(1);
+                    match motion {
+                        Motion::CharFind { kind, target } => {
+                            self.last_char_find = Some((kind, target));
+                            if let Some(session) = self.terminal.as_mut() {
+                                session.vi_char_find(kind, target, rep, false);
+                            }
+                        }
+                        Motion::RepeatCharFind { reverse } => {
+                            if let Some((kind, target)) = self.last_char_find {
+                                let eff = if reverse {
+                                    reverse_char_find_kind(kind)
+                                } else {
+                                    kind
+                                };
+                                if let Some(session) = self.terminal.as_mut() {
+                                    session.vi_char_find(eff, target, rep, true);
+                                }
+                            }
+                        }
+                        other => {
+                            let write_res = self
+                                .terminal
+                                .as_mut()
+                                .map(|session| session.vi_apply_motion(other, rep));
+                            if let Some(Err(err)) = write_res {
+                                self.handle_terminal_write_error(err);
+                            }
+                        }
                     }
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
@@ -15399,5 +15410,212 @@ mod theme_picker_and_write_tests {
         let mut file_app = AppState::new(Buffer::from_text("hello", None), &Config::default());
         file_app.handle_key(KeyEvent::new(KeyCode::Char(' '), Modifiers::CTRL));
         assert_eq!(file_app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn terminal_vi_char_find_repeat_and_reverse_in_normal_and_visual_modes() {
+        use crate::{BufferKind, KeyCode, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        // Cols: 0:a 1:a 2:_ 3:b 4:b 5:_ 6:c 7:c 8:_ 9:d 10:d
+        session.feed_bytes(b"aa_bb_cc_dd\r\n");
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 0));
+
+        // `f_` -> col 2, `;` -> col 5, `;` -> col 8, `,` -> col 5, `2,` -> no-op (only 1 '_' left), `,` -> col 2
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 2));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 5));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 8));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 5));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 2));
+
+        // `[count];` from col 2: `2;` -> col 8
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 8));
+
+        // `[count],` from col 8: `2,` -> col 2
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 2));
+
+        // `F_` from col 8 -> col 5, `;` -> col 2, `,` -> col 5
+        app.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';'))); // back to col 8
+        app.handle_key(KeyEvent::plain(KeyCode::Char('F')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 5));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 2));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 5));
+
+        // `t_` from col 0 -> col 1, `;` MUST skip adjacent '_' at col 2 and land at col 4!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('t')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 1));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 4));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 7));
+        // `,` reverses to TillBackward: from col 7 -> col 6 (just after '_' at col 5)
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 6));
+        // `,` again MUST skip adjacent '_' at col 5 and land at col 3!
+        app.handle_key(KeyEvent::plain(KeyCode::Char(',')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 3));
+
+        // `T_` from col 10 -> col 9, `;` -> col 6
+        app.handle_key(KeyEvent::plain(KeyCode::Char('$')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('T')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 9));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos(), (0, 6));
+
+        // Visual mode: `0` + `v` + `f_` + `;` + `y` yanks "aa_bb_"
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Visual);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.registers.unnamed().unwrap().text, "aa_bb_");
+
+        // Operator-pending yank: from col 0, `yf_` yanks "aa_" and records last_char_find,
+        // then from col 3, `y;` yanks "bb_"
+        app.handle_key(KeyEvent::plain(KeyCode::Char('0')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('_')));
+        assert_eq!(app.registers.unnamed().unwrap().text, "aa_");
+        app.handle_key(KeyEvent::plain(KeyCode::Char('3')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char(';')));
+        assert_eq!(app.registers.unnamed().unwrap().text, "bb_");
+    }
+
+    #[test]
+    fn terminal_vi_search_preview_syncs_paste_delete_history_and_preserves_noh() {
+        use crate::{BufferKind, KeyCode, SearchDirection, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        session.feed_bytes(b"ALPHA_ONE\r\nBRAVO_TWO\r\nALPHA_THREE\r\n");
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+
+        let highlighted_text = |app: &AppState| -> String {
+            let snap = app.terminal.as_ref().unwrap().snapshot();
+            snap.cells
+                .iter()
+                .flatten()
+                .filter(|c| c.search_match)
+                .map(|c| c.ch)
+                .collect()
+        };
+
+        // Submit initial search "ALPHA" so it enters search history and turns highlight ON
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        for c in "ALPHA".chars() {
+            app.dispatch(Command::SearchPushChar(c));
+        }
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+        app.dispatch(Command::SubmitSearch);
+        assert!(app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+
+        // Open search -> PasteText("BRAVO") MUST live-update terminal highlight to BRAVO!
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        app.dispatch(Command::PasteText("BRAVO".to_string()));
+        assert_eq!(highlighted_text(&app), "BRAVO");
+
+        // Move left + PromptDelete("O") -> "BRAV" MUST live-update terminal highlight!
+        app.dispatch(Command::PromptMoveLeft);
+        app.dispatch(Command::PromptDelete);
+        assert_eq!(app.search.input, "BRAV");
+        assert_eq!(highlighted_text(&app), "BRAV");
+
+        // PromptHistoryPrev -> recalls "ALPHA" and live-updates terminal highlight to ALPHAALPHA!
+        app.dispatch(Command::PromptHistoryPrev);
+        assert_eq!(app.search.input, "ALPHA");
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+
+        // PromptHistoryNext -> restores draft "BRAV" and live-updates terminal highlight to BRAV!
+        app.dispatch(Command::PromptHistoryNext);
+        assert_eq!(app.search.input, "BRAV");
+        assert_eq!(highlighted_text(&app), "BRAV");
+
+        // CancelSearch while pre-search highlight was ON -> restores "ALPHA" highlights!
+        app.dispatch(Command::CancelSearch);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+
+        // `:noh` clears terminal grid highlights
+        app.dispatch(Command::ExecuteExCommand("noh".to_string()));
+        assert!(!app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "");
+
+        // After `:noh`, opening `/` + typing/pasting + pressing `Esc` MUST keep highlights OFF!
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        app.dispatch(Command::PasteText("BRAVO".to_string()));
+        assert_eq!(highlighted_text(&app), "BRAVO");
+        app.dispatch(Command::CancelSearch);
+        assert!(!app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "");
+
+        // After `:noh`, `n` jumps cleanly to next match AND keeps `search.highlighted` synced ON,
+        // so a subsequent `/BRAVO<Esc>` restores "ALPHA" highlights cleanly.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')));
+        assert!(app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+        app.dispatch(Command::EnterSearch(SearchDirection::Forward));
+        app.dispatch(Command::PasteText("BRAVO".to_string()));
+        assert_eq!(highlighted_text(&app), "BRAVO");
+        app.dispatch(Command::CancelSearch);
+        assert!(app.search.highlighted);
+        assert_eq!(highlighted_text(&app), "ALPHAALPHA");
+    }
+
+    #[test]
+    fn ex_command_tabs_completion_and_execution_are_case_consistent() {
+        use crate::TablineFilter;
+
+        let mut app = AppState::new(Buffer::from_text("file", None), &Config::default());
+        app.dispatch(Command::EnterCommandMode);
+        for c in "TABS a".chars() {
+            app.dispatch(Command::CommandPushChar(c));
+        }
+        // First Tab -> "TABS all", second Tab -> "TABS agents"
+        app.dispatch(Command::PromptComplete { reverse: false });
+        assert_eq!(app.command_prompt.input(), "TABS all");
+        app.dispatch(Command::PromptComplete { reverse: false });
+        assert_eq!(app.command_prompt.input(), "TABS agents");
+
+        // Submitting the completed `:TABS agents` MUST succeed without E492!
+        app.dispatch(Command::SubmitCommandLine);
+        assert_eq!(app.tabline_filter, TablineFilter::Agents);
+        assert!(
+            app.message
+                .as_ref()
+                .is_none_or(|m| m.kind != MessageKind::Error),
+            "unexpected error: {:?}",
+            app.message
+        );
     }
 }
