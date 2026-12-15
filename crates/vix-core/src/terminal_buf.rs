@@ -5,7 +5,7 @@
 //! UI rendering and polling never contend on a mutex.
 
 use crate::command::{CharFindKind, Direction, Motion, OperatorTarget, VisualKind};
-use crate::key::{KeyCode, KeyEvent};
+use crate::key::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseKind};
 use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
@@ -494,6 +494,89 @@ impl TerminalSession {
     /// Returns `true` when the terminal is currently displaying its alternate screen buffer.
     pub fn is_alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    /// Returns `true` when any VT mouse tracking mode (`?1000` / `?1002` / `?1003`) is active.
+    pub fn mouse_tracking_active(&self) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Returns `true` when SGR 1006 extended mouse coordinates (`CSI ? 1006 h`) are active.
+    pub fn sgr_mouse_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::SGR_MOUSE)
+    }
+
+    /// Returns `true` when Alternate Scroll mode (`CSI ? 1007 h`) is active.
+    pub fn alternate_scroll_mode(&self) -> bool {
+        self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
+    }
+
+    /// Route a mouse event to the PTY (SGR 1006 / X10 / Alternate Scroll) or local colored scrollback.
+    ///
+    /// Returns `Ok(true)` when the UI should redraw.
+    pub fn handle_mouse_event(
+        &mut self,
+        kind: MouseKind,
+        col_1based: u16,
+        row_1based: u16,
+        modifiers: Modifiers,
+        in_terminal_mode: bool,
+    ) -> Result<bool, String> {
+        let mode = *self.term.mode();
+        let can_write_pty = in_terminal_mode && self.meta.exited.is_none();
+
+        // Case 1: Live terminal with mouse tracking active (CSI ?1000h / ?1002h / ?1003h)
+        if can_write_pty && mode.intersects(TermMode::MOUSE_MODE) {
+            if matches!(kind, MouseKind::Drag(_))
+                && !mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+            {
+                return Ok(false);
+            }
+            if let Some(bytes) = encode_mouse_for_pty(
+                kind,
+                col_1based,
+                row_1based,
+                modifiers,
+                self.sgr_mouse_mode(),
+            ) {
+                self.write_bytes(&bytes)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Case 2: Live alt-screen terminal with Alternate Scroll mode (CSI ?1007h)
+        if can_write_pty
+            && mode.contains(TermMode::ALT_SCREEN)
+            && mode.contains(TermMode::ALTERNATE_SCROLL)
+            && matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown)
+        {
+            let key = if kind == MouseKind::ScrollUp {
+                KeyEvent::plain(KeyCode::Up)
+            } else {
+                KeyEvent::plain(KeyCode::Down)
+            };
+            if let Some(seq) = encode_key_for_pty_with_mode(key, self.app_cursor_mode()) {
+                let mut bytes = Vec::with_capacity(seq.len() * 3);
+                for _ in 0..3 {
+                    bytes.extend_from_slice(&seq);
+                }
+                self.write_bytes(&bytes)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Case 3: Wheel scrolling on primary screen OR in Normal/Vi Copy mode
+        if matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown)
+            && (!mode.contains(TermMode::ALT_SCREEN) || !in_terminal_mode)
+        {
+            let delta = if kind == MouseKind::ScrollUp { 3 } else { -3 };
+            self.scroll_display(delta);
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     /// Returns `true` when grid-native Vi scrollback/copy mode is active.
@@ -1195,16 +1278,31 @@ impl TerminalSession {
 
     /// Enqueue raw bytes to the PTY input stream without blocking the UI thread.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Some(writer_tx) = self.writer_tx.as_ref() else {
-            return Err("terminal session has no active PTY writer".to_string());
-        };
-        match writer_tx.try_send(bytes.to_vec()) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err("Terminal input buffer full".to_string()),
-            Err(TrySendError::Disconnected(_)) => {
-                Err("terminal session PTY writer closed".to_string())
-            }
+        if let Some(writer_tx) = self.writer_tx.as_ref() {
+            return match writer_tx.try_send(bytes.to_vec()) {
+                Ok(()) => {
+                    if let Some(captured) = self.captured_pty_writes.as_ref()
+                        && let Ok(mut guard) = captured.lock()
+                    {
+                        guard.push(bytes.to_vec());
+                    }
+                    Ok(())
+                }
+                Err(TrySendError::Full(_)) => Err("Terminal input buffer full".to_string()),
+                Err(TrySendError::Disconnected(_)) => {
+                    Err("terminal session PTY writer closed".to_string())
+                }
+            };
         }
+        if self.meta.exited.is_none()
+            && let Some(captured) = self.captured_pty_writes.as_ref()
+        {
+            if let Ok(mut guard) = captured.lock() {
+                guard.push(bytes.to_vec());
+            }
+            return Ok(());
+        }
+        Err("terminal session has no active PTY writer".to_string())
     }
 
     /// Resize both the terminal grid (with full scrollback reflow) and the PTY master.
@@ -1641,6 +1739,63 @@ pub fn encode_paste_for_pty(text: &str, bracketed: bool) -> Vec<u8> {
     }
     out.extend_from_slice(END_MARKER);
     out
+}
+
+/// Encode a mouse event into SGR 1006 (`\x1b[<{cb};{col};{row}M|m`) or X10 (`\x1b[M...`) PTY bytes.
+pub fn encode_mouse_for_pty(
+    kind: MouseKind,
+    col_1based: u16,
+    row_1based: u16,
+    modifiers: Modifiers,
+    sgr: bool,
+) -> Option<Vec<u8>> {
+    let base_cb: u8 = match kind {
+        MouseKind::Down(MouseButton::Left) => 0,
+        MouseKind::Down(MouseButton::Middle) => 1,
+        MouseKind::Down(MouseButton::Right) => 2,
+        MouseKind::Up(btn) => {
+            if sgr {
+                match btn {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                }
+            } else {
+                3
+            }
+        }
+        MouseKind::Drag(MouseButton::Left) => 32,
+        MouseKind::Drag(MouseButton::Middle) => 33,
+        MouseKind::Drag(MouseButton::Right) => 34,
+        MouseKind::ScrollUp => 64,
+        MouseKind::ScrollDown => 65,
+    };
+
+    let mut cb = base_cb;
+    if modifiers.shift {
+        cb |= 4;
+    }
+    if modifiers.alt {
+        cb |= 8;
+    }
+    if modifiers.ctrl {
+        cb |= 16;
+    }
+
+    if sgr {
+        let col = col_1based.max(1);
+        let row = row_1based.max(1);
+        let suffix = if matches!(kind, MouseKind::Up(_)) {
+            'm'
+        } else {
+            'M'
+        };
+        Some(format!("\x1b[<{cb};{col};{row}{suffix}").into_bytes())
+    } else {
+        let col = col_1based.clamp(1, 223) as u8;
+        let row = row_1based.clamp(1, 223) as u8;
+        Some(vec![0x1b, b'[', b'M', cb + 32, col + 32, row + 32])
+    }
 }
 
 fn encode_cursor_key(final_byte: u8, mod_bits: u8, xterm_mod: u8, app_cursor: bool) -> Vec<u8> {
@@ -2595,5 +2750,289 @@ mod tests {
         let exited = session.snapshot();
         assert_eq!(exited.display_offset, 0);
         assert_eq!(exited.vi_cursor, None);
+    }
+
+    #[test]
+    fn encode_mouse_for_pty_sgr_1006_and_x10_fallback() {
+        // SGR 1006 press / release / drag / wheel
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;12;5M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Middle),
+                1,
+                1,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<1;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Right),
+                300,
+                250,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<2;300;250M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Left),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<0;12;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Right),
+                12,
+                5,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<2;12;5m".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Left),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<32;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Middle),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<33;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Drag(MouseButton::Right),
+                15,
+                8,
+                Modifiers::NONE,
+                true
+            ),
+            Some(b"\x1b[<34;15;8M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollUp, 40, 10, Modifiers::NONE, true),
+            Some(b"\x1b[<64;40;10M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollDown, 40, 10, Modifiers::NONE, true),
+            Some(b"\x1b[<65;40;10M".to_vec())
+        );
+
+        // SGR 1006 modifiers (Shift=+4, Alt=+8, Ctrl=+16) and 0-coordinate clamping to 1
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                0,
+                0,
+                Modifiers {
+                    shift: true,
+                    alt: true,
+                    ctrl: true,
+                    super_key: false,
+                },
+                true
+            ),
+            Some(b"\x1b[<28;1;1M".to_vec())
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollUp, 10, 20, Modifiers::CTRL, true),
+            Some(b"\x1b[<80;10;20M".to_vec())
+        );
+
+        // X10 fallback: button+32, col+32, row+32; release uses button 3; coords clamped to 1..=223
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Down(MouseButton::Left),
+                1,
+                2,
+                Modifiers::NONE,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 32, 33, 34])
+        );
+        assert_eq!(
+            encode_mouse_for_pty(
+                MouseKind::Up(MouseButton::Right),
+                1,
+                2,
+                Modifiers::SHIFT,
+                false
+            ),
+            Some(vec![0x1b, b'[', b'M', 3 + 4 + 32, 33, 34])
+        );
+        assert_eq!(
+            encode_mouse_for_pty(MouseKind::ScrollDown, 500, 0, Modifiers::ALT, false),
+            Some(vec![0x1b, b'[', b'M', 65 + 8 + 32, 223 + 32, 1 + 32])
+        );
+    }
+
+    #[test]
+    fn handle_mouse_event_routes_sgr_alt_scroll_and_primary_scrollback() {
+        // 1. SGR 1006 mouse tracking (CSI ?1000h + CSI ?1006h) forwards wheel/click and drops drag
+        let mut session = TerminalSession::new_headless(80, 24, "pi", BufferKind::Agent);
+        assert!(!session.mouse_tracking_active());
+        assert!(!session.sgr_mouse_mode());
+        session.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        assert!(session.is_alt_screen());
+        assert!(session.mouse_tracking_active());
+        assert!(session.sgr_mouse_mode());
+
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 10, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 10, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Down(MouseButton::Left),
+                12,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(true)
+        );
+        // Drag is dropped when only ?1000h click-tracking is active
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Drag(MouseButton::Left),
+                13,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1b[<64;10;5M".to_vec(),
+                b"\x1b[<65;10;5M".to_vec(),
+                b"\x1b[<0;12;3M".to_vec(),
+            ]
+        );
+
+        // Enabling ?1002h button-event drag tracking forwards Drag events
+        session.feed_bytes(b"\x1b[?1002h");
+        assert_eq!(
+            session.handle_mouse_event(
+                MouseKind::Drag(MouseButton::Left),
+                13,
+                3,
+                Modifiers::NONE,
+                true
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![b"\x1b[<32;13;3M".to_vec()]
+        );
+
+        // 2. ALT_SCREEN + ALTERNATE_SCROLL (mouse tracking off) translates wheel to 3x Up/Down
+        session.feed_bytes(b"\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1007h");
+        assert!(!session.mouse_tracking_active());
+        assert!(session.alternate_scroll_mode());
+
+        // Normal cursor mode (DECCKM off): \x1b[A / \x1b[B
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1b[A\x1b[A\x1b[A".to_vec(),
+                b"\x1b[B\x1b[B\x1b[B".to_vec()
+            ]
+        );
+
+        // Application cursor mode (DECCKM on): \x1bOA / \x1bOB
+        session.feed_bytes(b"\x1b[?1h");
+        assert!(session.app_cursor_mode());
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollUp, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.handle_mouse_event(MouseKind::ScrollDown, 5, 5, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(
+            session.drain_captured_pty_writes(),
+            vec![
+                b"\x1bOA\x1bOA\x1bOA".to_vec(),
+                b"\x1bOB\x1bOB\x1bOB".to_vec()
+            ]
+        );
+
+        // 3. Primary screen OR Vi Copy mode scrolls colored scrollback by +/-3 lines
+        let mut primary = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        for i in 0..30 {
+            primary.feed_bytes(format!("\x1b[38;2;0;200;100mline_{i:02}\x1b[0m\r\n").as_bytes());
+        }
+        assert_eq!(primary.display_offset(), 0);
+
+        // Live primary screen without mouse tracking scrolls local grid
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollUp, 5, 3, Modifiers::NONE, true),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 3);
+        assert!(primary.drain_captured_pty_writes().is_empty());
+
+        // Even with mouse tracking enabled, Vi Copy Mode (in_terminal_mode = false) scrolls locally!
+        primary.feed_bytes(b"\x1b[?1000h\x1b[?1006h");
+        primary.enter_vi_mode();
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollUp, 5, 3, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 6);
+        assert!(primary.drain_captured_pty_writes().is_empty());
+
+        assert_eq!(
+            primary.handle_mouse_event(MouseKind::ScrollDown, 5, 3, Modifiers::NONE, false),
+            Ok(true)
+        );
+        assert_eq!(primary.display_offset(), 3);
+        // Preserves RGB color on scrolled snapshot
+        assert_eq!(
+            primary.snapshot().cells[0][0].fg,
+            TermColor::Rgb(0, 200, 100)
+        );
     }
 }

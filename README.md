@@ -283,16 +283,18 @@ Format: `[count][register][operator][motion|text-object]`
 
 ### Terminal & Agent Buffers (`<leader>t`, `<leader>a`)
 
-`vix` embeds first-class PTY-backed Terminal and AI Agent buffers powered by `alacritty_terminal` and `portable-pty`, with seamless Vim Normal-mode scrollback inspection and rich OSC agent telemetry:
+`vix` embeds first-class PTY-backed Terminal and AI Agent buffers powered by `alacritty_terminal` and `portable-pty`, with colored grid-native Vim Vi Copy Mode, SGR 1006 mouse forwarding, and rich OSC agent telemetry:
 
 | Command / Key | Action |
 |---|---|
 | `<leader>t` / `:term [cmd]` | Open a live terminal buffer in the active pane (`:terminal` alias) |
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a live terminal buffer in a vertical / horizontal split |
 | `:agent [cmd]` | Launch an AI agent buffer (`claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
-| `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Switch from live `Mode::Terminal` into `Mode::Normal` scrollback (`[SCROLLBACK · i:live]`) |
-| `i` / `Enter` (in scrollback) | Return from Normal scrollback to live `Mode::Terminal` |
-| `]c` / `[c` (in scrollback) | Jump to next / previous shell prompt zone (`OSC 133;A`) |
+| `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Enter colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
+| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
+| `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
+| `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
+| Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
 | `<leader>a` / `:Agents` | Toggle the unified **Agents & Terminals** sidebar (Blocked-first urgency sorting) |
 | Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
 | `:tabs all\|files\|agents\|terms` | Filter the top tabline by buffer kind with live Agent/Terminal status badges |
@@ -362,5 +364,5 @@ Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear center
 
 The following standard Vim features are **not** supported yet:
 - Regex search & substitute (currently literal strings)
-- Macros (`q` / `@`), folding, mouse support
+- Macros (`q` / `@`), folding
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**

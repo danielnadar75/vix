@@ -109,6 +109,33 @@ impl KeyEvent {
     }
 }
 
+/// Terminal-agnostic mouse button identifier.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Terminal-agnostic mouse action kind.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum MouseKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+    ScrollUp,
+    ScrollDown,
+}
+
+/// A terminal-agnostic mouse event with 0-based screen coordinates and modifiers.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    pub col: u16,
+    pub row: u16,
+    pub modifiers: Modifiers,
+}
+
 /// Translates modal key events into canonical commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingState {

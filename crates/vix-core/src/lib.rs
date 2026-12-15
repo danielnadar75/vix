@@ -42,7 +42,7 @@ pub use command::{
 pub use config::{Config, ConfigError, VALID_ICON_STYLES, is_valid_icon_style};
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
-pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
+pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers, MouseButton, MouseEvent, MouseKind};
 pub use motion::{
     find_matching_bracket_bounded, line_last_non_blank_col, paragraph_backward, paragraph_forward,
     word_under_cursor,
@@ -76,5 +76,6 @@ pub use osc::{
 pub mod terminal_buf;
 pub use terminal_buf::{
     BufferKind, PollOutcome, TermCell, TermColor, TermSnapshot, TerminalDimensions, TerminalMeta,
-    TerminalSession, encode_key_for_pty, encode_key_for_pty_with_mode, encode_paste_for_pty,
+    TerminalSession, encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty,
+    encode_paste_for_pty,
 };

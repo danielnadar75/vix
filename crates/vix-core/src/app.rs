@@ -5,7 +5,8 @@ use crate::prompt::{PromptState, complete_ex_command};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
-    KeyMapper, Mode, Motion, Registers, SearchState, parse_ex_command,
+    KeyMapper, Mode, Modifiers, Motion, MouseButton, MouseKind, Registers, SearchState,
+    parse_ex_command,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1453,6 +1454,237 @@ impl AppState {
         self.ensure_cursor_visible();
         if self.sidebar == SidebarKind::Agents {
             self.refresh_agents_panel();
+        }
+    }
+
+    /// Handle a mouse event inside `pane_id` at 1-based inner pane coordinates.
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_pane_mouse(
+        &mut self,
+        pane_id: PaneId,
+        kind: MouseKind,
+        rel_col_1based: u16,
+        rel_row_1based: u16,
+        modifiers: Modifiers,
+    ) -> bool {
+        if pane_id != self.active_pane && !self.other_panes.contains_key(&pane_id) {
+            return false;
+        }
+
+        let mut dirty = false;
+        let is_left_down = matches!(kind, MouseKind::Down(MouseButton::Left));
+        let in_sidebar_mode = matches!(
+            self.mode,
+            Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+        );
+
+        if is_left_down && (pane_id != self.active_pane || in_sidebar_mode) {
+            if pane_id != self.active_pane {
+                self.focus_pane(pane_id);
+            }
+            if self
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.meta.exited.is_none())
+            {
+                let _ = self.dispatch(Command::EnterTerminalMode);
+            } else if matches!(
+                self.mode,
+                Mode::Terminal | Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+            ) {
+                self.mode = Mode::Normal;
+                self.key_mapper.clear_pending();
+            }
+            dirty = true;
+        }
+
+        let is_active = pane_id == self.active_pane;
+        let doc_id = if is_active {
+            self.active_doc
+        } else if let Some(pane) = self.other_panes.get(&pane_id) {
+            pane.doc_id
+        } else {
+            return dirty;
+        };
+
+        let is_terminal_doc = if doc_id == self.active_doc {
+            self.terminal.is_some()
+        } else {
+            self.other_docs
+                .get(&doc_id)
+                .is_some_and(|d| d.terminal.is_some())
+        };
+
+        if is_terminal_doc {
+            let in_terminal_mode = is_active && self.mode == Mode::Terminal;
+            let res = if doc_id == self.active_doc {
+                if let Some(session) = self.terminal.as_mut() {
+                    session.handle_mouse_event(
+                        kind,
+                        rel_col_1based,
+                        rel_row_1based,
+                        modifiers,
+                        in_terminal_mode,
+                    )
+                } else {
+                    Ok(false)
+                }
+            } else if let Some(session) = self
+                .other_docs
+                .get_mut(&doc_id)
+                .and_then(|d| d.terminal.as_mut())
+            {
+                session.handle_mouse_event(kind, rel_col_1based, rel_row_1based, modifiers, false)
+            } else {
+                Ok(false)
+            };
+
+            match res {
+                Ok(term_dirty) => {
+                    if term_dirty && in_terminal_mode {
+                        self.clear_attention_for_active_doc();
+                    }
+                    dirty |= term_dirty;
+                }
+                Err(err) => {
+                    if doc_id == self.active_doc {
+                        self.handle_terminal_write_error(err);
+                    } else {
+                        self.set_message(MessageKind::Error, err);
+                    }
+                    dirty = true;
+                }
+            }
+            return dirty;
+        }
+
+        // Regular file pane
+        if matches!(kind, MouseKind::ScrollUp | MouseKind::ScrollDown) {
+            let dir = if kind == MouseKind::ScrollUp {
+                Direction::Up
+            } else {
+                Direction::Down
+            };
+            if is_active {
+                let _ = self.dispatch(Command::Move { dir, count: 3 });
+                return true;
+            } else if let Some(pane) = self.other_panes.get_mut(&pane_id) {
+                let buf = if pane.doc_id == self.active_doc {
+                    Some(&self.buffer)
+                } else {
+                    self.other_docs.get(&pane.doc_id).map(|d| &d.buffer)
+                };
+                if let Some(buf) = buf {
+                    let line_count = buf.line_count();
+                    if line_count > 0 {
+                        match dir {
+                            Direction::Up => {
+                                pane.cursor.line = pane.cursor.line.saturating_sub(3);
+                            }
+                            Direction::Down => {
+                                pane.cursor.line = pane
+                                    .cursor
+                                    .line
+                                    .saturating_add(3)
+                                    .min(line_count.saturating_sub(1));
+                            }
+                            Direction::Left | Direction::Right => {}
+                        }
+                        let line_len = buf.line_grapheme_count(pane.cursor.line);
+                        let max_col = line_len.saturating_sub(1);
+                        if pane.cursor.col > max_col {
+                            pane.cursor.col = max_col;
+                        }
+                        pane.cursor.desired_display_col =
+                            buf.display_col_for_grapheme(pane.cursor.line, pane.cursor.col);
+                        if pane.cursor.line < pane.viewport.top_line {
+                            pane.viewport.top_line = pane.cursor.line;
+                            pane.viewport.top_row_offset = 0;
+                        } else if pane.viewport.height > 0
+                            && pane.cursor.line >= pane.viewport.top_line + pane.viewport.height
+                        {
+                            pane.viewport.top_line = pane
+                                .cursor
+                                .line
+                                .saturating_sub(pane.viewport.height.saturating_sub(1));
+                            pane.viewport.top_row_offset = 0;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+
+        dirty
+    }
+
+    /// Handle a mouse event inside the active left-dock sidebar (`Explorer`, `GitSidebar`, `AgentsSidebar`).
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_sidebar_mouse(&mut self, kind: MouseKind) -> bool {
+        let down = match kind {
+            MouseKind::ScrollUp => false,
+            MouseKind::ScrollDown => true,
+            _ => return false,
+        };
+
+        match self.sidebar {
+            SidebarKind::Files => {
+                if down {
+                    self.explorer.move_down(3);
+                } else {
+                    self.explorer.move_up(3);
+                }
+                true
+            }
+            SidebarKind::Git => {
+                self.git.sidebar_move(down, 3);
+                self.git.sync_diff_to_selected_file();
+                true
+            }
+            SidebarKind::Agents => {
+                for _ in 0..3 {
+                    if down {
+                        self.agents_panel.move_down();
+                    } else {
+                        self.agents_panel.move_up();
+                    }
+                }
+                true
+            }
+            SidebarKind::None => {
+                if self.explorer.visible {
+                    if down {
+                        self.explorer.move_down(3);
+                    } else {
+                        self.explorer.move_up(3);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Handle a mouse event inside the Git Continuous Diff workspace area.
+    ///
+    /// Returns `true` if the UI needs a redraw.
+    pub fn handle_git_diff_mouse(&mut self, kind: MouseKind) -> bool {
+        if !self.git.active {
+            return false;
+        }
+        match kind {
+            MouseKind::ScrollUp => {
+                self.git.diff_move(false, 3);
+                true
+            }
+            MouseKind::ScrollDown => {
+                self.git.diff_move(true, 3);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -14959,5 +15191,86 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Terminal);
         assert!(!app.terminal.as_ref().unwrap().is_vi_mode());
         assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+    }
+
+    #[test]
+    fn mouse_routing_focuses_panes_forwards_sgr_and_scrolls_files_and_sidebars() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let content: String = (0..20)
+            .map(|i| format!("file line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = AppState::new(Buffer::from_text(&content, None), &Config::default());
+        app.viewport.width = 40;
+        app.viewport.height = 10;
+        let file_pane = app.active_pane;
+
+        // Open an alt-screen agent terminal with SGR 1006 mouse tracking in a vertical split
+        let mut agent = TerminalSession::new_headless(40, 10, "claude", BufferKind::Agent);
+        agent.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        app.attach_terminal_session(agent, Some(SplitAxis::Vertical));
+        let agent_pane = app.active_pane;
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Wheel over live agent pane forwards SGR 1006 wheel up/down
+        assert!(app.handle_pane_mouse(agent_pane, MouseKind::ScrollUp, 8, 4, Modifiers::NONE));
+        assert_eq!(
+            app.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<64;8;4M".to_vec()]
+        );
+
+        // Wheel over inactive file pane scrolls it without stealing Mode::Terminal focus
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollDown, 2, 2, Modifiers::NONE));
+        assert_eq!(app.active_pane, agent_pane);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(app.other_panes.get(&file_pane).unwrap().cursor.line, 3);
+
+        // Left-clicking file pane focuses it and switches to Mode::Normal
+        assert!(app.handle_pane_mouse(
+            file_pane,
+            MouseKind::Down(MouseButton::Left),
+            2,
+            2,
+            Modifiers::NONE
+        ));
+        assert_eq!(app.active_pane, file_pane);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Wheel on active file pane scrolls by 3 lines
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollDown, 2, 2, Modifiers::NONE));
+        assert_eq!(app.cursor.line, 6);
+        assert!(app.handle_pane_mouse(file_pane, MouseKind::ScrollUp, 2, 2, Modifiers::NONE));
+        assert_eq!(app.cursor.line, 3);
+
+        // Left-clicking live agent pane focuses it, enters Mode::Terminal, and forwards the click
+        assert!(app.handle_pane_mouse(
+            agent_pane,
+            MouseKind::Down(MouseButton::Left),
+            5,
+            3,
+            Modifiers::NONE
+        ));
+        assert_eq!(app.active_pane, agent_pane);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;5;3M".to_vec()]
+        );
+
+        // Agents sidebar scroll moves selection by 3
+        for idx in 0..5 {
+            let s =
+                TerminalSession::new_headless(40, 10, &format!("term_{idx}"), BufferKind::Terminal);
+            app.attach_terminal_session(s, None);
+        }
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!(app.agents_panel.selected, 0);
+        assert!(app.handle_sidebar_mouse(MouseKind::ScrollDown));
+        assert_eq!(app.agents_panel.selected, 3);
+        assert!(app.handle_sidebar_mouse(MouseKind::ScrollUp));
+        assert_eq!(app.agents_panel.selected, 0);
     }
 }
