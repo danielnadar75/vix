@@ -9,7 +9,6 @@ permissions:
   issues: write
   pull-requests: write
   checks: read
-  statuses: read
 
 jobs:
   merge-on-command:
@@ -22,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Validate and merge PR
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const body = (context.payload.comment.body || '').trim();
@@ -178,9 +177,17 @@ jobs:
                     merge_method: 'rebase',
                   };
 
-            await github.rest.pulls.merge(mergeParams);
+            try {
+              await github.rest.pulls.merge(mergeParams);
+            } catch (err) {
+              const detail = err && err.message ? err.message : String(err);
+              return await fail(
+                `GitHub rejected \`${mergeParams.merge_method}\` merge on \`${pr.head.sha.slice(0, 7)}\`: ${detail}`
+              );
+            }
 
             // Auto-delete head branch when it lives in this repository (never delete base/main)
+            // and still points to the merged SHA so newly pushed commits are never lost.
             let branchDeleted = false;
             if (
               pr.head.repo &&
@@ -190,12 +197,23 @@ jobs:
               pr.head.ref !== 'main'
             ) {
               try {
-                await github.rest.git.deleteRef({
+                const { data: refData } = await github.rest.git.getRef({
                   owner,
                   repo,
                   ref: `heads/${pr.head.ref}`,
                 });
-                branchDeleted = true;
+                if (refData.object && refData.object.sha === pr.head.sha) {
+                  await github.rest.git.deleteRef({
+                    owner,
+                    repo,
+                    ref: `heads/${pr.head.ref}`,
+                  });
+                  branchDeleted = true;
+                } else {
+                  core.info(
+                    `Branch cleanup skipped: ${pr.head.ref} now points to ${refData.object ? refData.object.sha : 'unknown'} (merged ${pr.head.sha}).`
+                  );
+                }
               } catch (err) {
                 core.info(`Branch cleanup skipped (may already be deleted): ${err.message}`);
               }
