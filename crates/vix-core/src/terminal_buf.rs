@@ -284,7 +284,10 @@ enum VtScanState {
 enum VtBoundaryAction {
     None,
     FlushBefore,
-    FlushAfter { is_clear_viewport: bool },
+    FlushAfter {
+        is_clear_viewport: bool,
+        is_private_mode: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -385,7 +388,10 @@ impl VtSliceScanner {
                     let is_private_mode = matches!(b, b'h' | b'l') && params.first() == Some(&b'?');
                     self.state = VtScanState::Ground;
                     if is_ed || is_private_mode {
-                        VtBoundaryAction::FlushAfter { is_clear_viewport }
+                        VtBoundaryAction::FlushAfter {
+                            is_clear_viewport,
+                            is_private_mode,
+                        }
                     } else {
                         VtBoundaryAction::None
                     }
@@ -397,6 +403,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_private_mode: false,
                     }
                 }
                 0x1b => {
@@ -410,6 +417,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_private_mode: false,
                     }
                 }
                 b'[' => {
@@ -1592,29 +1600,49 @@ impl TerminalSession {
                 VtBoundaryAction::None => {}
                 VtBoundaryAction::FlushBefore => {
                     if start < idx {
-                        self.feed_slice(&bytes[start..idx], false, &mut outcome);
+                        self.feed_slice(&bytes[start..idx], false, false, &mut outcome);
                         start = idx;
                     }
                 }
-                VtBoundaryAction::FlushAfter { is_clear_viewport } => {
-                    self.feed_slice(&bytes[start..=idx], is_clear_viewport, &mut outcome);
+                VtBoundaryAction::FlushAfter {
+                    is_clear_viewport,
+                    is_private_mode,
+                } => {
+                    self.feed_slice(
+                        &bytes[start..=idx],
+                        is_clear_viewport,
+                        is_private_mode,
+                        &mut outcome,
+                    );
                     start = idx + 1;
                 }
             }
         }
         if start < bytes.len() {
-            self.feed_slice(&bytes[start..], false, &mut outcome);
+            self.feed_slice(&bytes[start..], false, false, &mut outcome);
         }
 
         outcome
     }
 
-    fn feed_slice(&mut self, slice: &[u8], is_clear_viewport: bool, outcome: &mut PollOutcome) {
+    fn feed_slice(
+        &mut self,
+        slice: &[u8],
+        is_clear_viewport: bool,
+        is_private_mode: bool,
+        outcome: &mut PollOutcome,
+    ) {
         let events = self.osc.feed(slice);
         let hist_before = self.term.grid().history_size();
         let in_alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
         let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
         let screen_lines = self.term.grid().screen_lines();
+
+        if !in_alt_before && is_private_mode && !self.prompt_phys_rows.is_empty() {
+            // Refresh primary logical prompt indices before a private-mode toggle that may
+            // swap into alt-screen, in case earlier text wrapped above an existing prompt row.
+            self.sync_primary_prompt_lines();
+        }
 
         let clear_viewport_scroll = if !in_alt_before
             && self.scrollback_limit > 0
@@ -4264,5 +4292,39 @@ mod tests {
         assert_eq!(comp.history_size(), 0);
         assert_eq!(comp.prompt_phys_rows, vec![0]);
         assert_eq!(comp.meta.prompt_lines, vec![0]);
+    }
+
+    #[test]
+    fn osc133_prompt_refreshes_logical_index_when_text_wraps_above_before_alt_screen() {
+        // 10-col terminal: mark prompt on row 2 (initially logical line 2), then move cursor home
+        // and write 11 chars without newline so rows 0-1 merge via WRAPLINE into logical line 0
+        // (shifting the prompt on row 2 to logical line 1). Entering alt-screen, resizing to 20 cols
+        // (unwrapping rows 0-1 onto row 0 and moving the prompt to row 1), and exiting alt-screen
+        // must remap `[c`/`]c` onto row 1 (`$ prompt`).
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b[3;1H\x1b]133;A\x07$ prompt");
+        assert_eq!(session.prompt_phys_rows, vec![2]);
+        assert_eq!(session.meta.prompt_lines, vec![2]);
+
+        // Wrap row 0 into row 1 and immediately enter alt-screen in the same chunk
+        session.feed_bytes(b"\x1b[1;1H0123456789A\x1b[?1049h");
+        assert!(session.is_alt_screen());
+
+        // Resize to 20 cols while in alt-screen, then return to primary screen
+        session.resize(20, 6);
+        session.feed_bytes(b"\x1b[?1049l");
+        assert!(!session.is_alt_screen());
+        assert_eq!(session.prompt_phys_rows, vec![1]);
+        assert_eq!(session.meta.prompt_lines, vec![1]);
+
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert!(session.vi_jump_prompt(false));
+        let snap = session.snapshot();
+        let (vrow, _) = snap.vi_cursor.expect("vi cursor visible");
+        assert_eq!(vrow, 1);
+        let row_txt: String = snap.cells[vrow].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(row_txt, "$ prompt");
+        assert!(!session.vi_jump_prompt(false));
     }
 }

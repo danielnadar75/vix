@@ -371,7 +371,7 @@ struct Osc99Meta {
     base64: bool,
 }
 
-fn parse_osc99_meta(meta: &str) -> Osc99Meta {
+fn parse_osc99_meta(meta: &str) -> Option<Osc99Meta> {
     let mut id = String::new();
     let mut done = true;
     let mut payload_kind = Osc99PayloadKind::Title;
@@ -383,8 +383,11 @@ fn parse_osc99_meta(meta: &str) -> Osc99Meta {
         };
         match key {
             "i" => {
+                if val.len() > MAX_OSC99_ID_BYTES {
+                    return None;
+                }
                 id.clear();
-                push_capped(&mut id, val, MAX_OSC99_ID_BYTES);
+                id.push_str(val);
             }
             "d" => {
                 done = val != "0";
@@ -405,12 +408,12 @@ fn parse_osc99_meta(meta: &str) -> Osc99Meta {
         }
     }
 
-    Osc99Meta {
+    Some(Osc99Meta {
         id,
         done,
         payload_kind,
         base64,
-    }
+    })
 }
 
 /// Stateful raw-byte OSC parser that safely spans arbitrary chunk boundaries.
@@ -468,7 +471,9 @@ impl OscCollector<'_> {
             return;
         }
         let meta_str = String::from_utf8_lossy(params[1]);
-        let meta = parse_osc99_meta(&meta_str);
+        let Some(meta) = parse_osc99_meta(&meta_str) else {
+            return;
+        };
 
         match meta.payload_kind {
             Osc99PayloadKind::ControlNoop => return,
@@ -810,6 +815,41 @@ mod tests {
         assert_eq!(osc.pending_osc99_count(), 0);
         // Subsequent finalizer for the cancelled ID has nothing buffered to emit
         assert!(osc.feed(b"\x1b]99;i=dropme:d=1;\x07").is_empty());
+
+        // Overlong IDs (> MAX_OSC99_ID_BYTES) are rejected cleanly and NEVER collide with
+        // a valid 128-byte ID sharing the same prefix or with each other.
+        let prefix = "p".repeat(MAX_OSC99_ID_BYTES);
+        let overlong_a = format!("{prefix}A");
+        let overlong_b = format!("{prefix}B");
+        assert!(
+            osc.feed(format!("\x1b]99;i={prefix}:d=0:p=title;Exact128\x07").as_bytes())
+                .is_empty()
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+
+        assert!(
+            osc.feed(format!("\x1b]99;i={overlong_a}:d=0:p=body;BAD_A\x07").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            osc.feed(format!("\x1b]99;i={overlong_b}:d=1:p=body;BAD_B\x07").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            osc.feed(format!("\x1b]99;i={overlong_a}:p=close;\x07").as_bytes())
+                .is_empty()
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+
+        let exact_done = osc.feed(format!("\x1b]99;i={prefix}:d=1:p=body;clean\x07").as_bytes());
+        assert_eq!(
+            exact_done,
+            vec![OscEvent::Notification {
+                title: Some("Exact128".into()),
+                body: "clean".into(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
     }
 
     #[test]
