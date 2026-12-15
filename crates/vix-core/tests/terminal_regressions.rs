@@ -580,9 +580,14 @@ fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
     );
 
     // 5b. Interactive `cat` PTY echoes written bytes and reaps cleanly on Drop with no hang
-    let mut cat_session =
-        TerminalSession::spawn(Some("/bin/cat"), None, 80, 24, BufferKind::Terminal)
-            .expect("spawn /bin/cat PTY");
+    let mut cat_session = TerminalSession::spawn(
+        Some("/bin/sh -c \"exec cat\""),
+        None,
+        80,
+        24,
+        BufferKind::Terminal,
+    )
+    .expect("spawn cat PTY");
     cat_session
         .write_bytes(b"ping_vix_pty\n")
         .expect("write to cat PTY");
@@ -597,19 +602,19 @@ fn cat5_real_pty_smoke_and_clean_reap_on_drop() {
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    assert!(saw_echo, "expected /bin/cat to echo written input");
+    assert!(saw_echo, "expected cat to echo written input");
     assert!(cat_session.is_live());
 
     let drop_start = Instant::now();
     drop(cat_session);
     assert!(
         drop_start.elapsed() < Duration::from_secs(2),
-        "Drop on live /bin/cat PTY should kill and reap promptly without hanging"
+        "Drop on live cat PTY should kill and reap promptly without hanging"
     );
 
     // 5c. Long-lived sleeping PTY killed via Command::KillTerminal reaps promptly
     let sleep_session = TerminalSession::spawn(
-        Some("/bin/sh -c \"sleep 30\""),
+        Some("/bin/sh -c \"exec sleep 30\""),
         None,
         80,
         24,

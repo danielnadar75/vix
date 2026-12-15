@@ -314,6 +314,8 @@ fn push_capped(dst: &mut String, src: &str, max_bytes: usize) {
 enum Osc99PayloadKind {
     Title,
     Body,
+    Close,
+    ControlNoop,
     Ignore,
 }
 
@@ -342,7 +344,7 @@ impl PendingOsc99 {
         match kind {
             Osc99PayloadKind::Title => push_capped(&mut self.title, text, remaining),
             Osc99PayloadKind::Body => push_capped(&mut self.body, text, remaining),
-            Osc99PayloadKind::Ignore => {}
+            Osc99PayloadKind::Close | Osc99PayloadKind::ControlNoop | Osc99PayloadKind::Ignore => {}
         }
     }
 
@@ -391,6 +393,8 @@ fn parse_osc99_meta(meta: &str) -> Osc99Meta {
                 payload_kind = match val {
                     "" | "title" => Osc99PayloadKind::Title,
                     "body" => Osc99PayloadKind::Body,
+                    "close" => Osc99PayloadKind::Close,
+                    "?" | "alive" => Osc99PayloadKind::ControlNoop,
                     _ => Osc99PayloadKind::Ignore,
                 };
             }
@@ -465,6 +469,17 @@ impl OscCollector<'_> {
         }
         let meta_str = String::from_utf8_lossy(params[1]);
         let meta = parse_osc99_meta(&meta_str);
+
+        match meta.payload_kind {
+            Osc99PayloadKind::ControlNoop => return,
+            Osc99PayloadKind::Close => {
+                if let Some(idx) = self.pending_osc99.iter().position(|p| p.id == meta.id) {
+                    self.pending_osc99.remove(idx);
+                }
+                return;
+            }
+            Osc99PayloadKind::Title | Osc99PayloadKind::Body | Osc99PayloadKind::Ignore => {}
+        }
 
         let raw_payload = if params.len() >= 3 {
             join_params(&params[2..])
@@ -756,6 +771,45 @@ mod tests {
             }]
         );
         assert_eq!(osc.pending_osc99_count(), 0);
+    }
+
+    #[test]
+    fn osc_99_control_packets_close_query_alive_and_final_icon() {
+        let mut osc = OscInterceptor::new();
+
+        // Start a pending notification (`d=0`)
+        assert!(
+            osc.feed(b"\x1b]99;i=keep:d=0:p=title;Pending\x07")
+                .is_empty()
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+
+        // `p=?` and `p=alive` are pure no-ops: neither flush, cancel, nor emit
+        assert!(osc.feed(b"\x1b]99;i=keep:p=?;\x07").is_empty());
+        assert!(osc.feed(b"\x1b]99;i=keep:d=1:p=alive;\x07").is_empty());
+        assert_eq!(osc.pending_osc99_count(), 1);
+
+        // Final `d=1:p=icon` still flushes the buffered notification as expected
+        let flushed = osc.feed(b"\x1b]99;i=keep:d=1:p=icon;ignored_bytes\x07");
+        assert_eq!(
+            flushed,
+            vec![OscEvent::Notification {
+                title: Some("Pending".into()),
+                body: String::new(),
+            }]
+        );
+        assert_eq!(osc.pending_osc99_count(), 0);
+
+        // `p=close` cancels a pending partial notification without emitting any event
+        assert!(
+            osc.feed(b"\x1b]99;i=dropme:d=0:p=title;NeverEmit\x07")
+                .is_empty()
+        );
+        assert_eq!(osc.pending_osc99_count(), 1);
+        assert!(osc.feed(b"\x1b]99;i=dropme:p=close;\x07").is_empty());
+        assert_eq!(osc.pending_osc99_count(), 0);
+        // Subsequent finalizer for the cancelled ID has nothing buffered to emit
+        assert!(osc.feed(b"\x1b]99;i=dropme:d=1;\x07").is_empty());
     }
 
     #[test]

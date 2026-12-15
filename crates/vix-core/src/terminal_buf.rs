@@ -268,11 +268,291 @@ impl Drop for ChildCleanupGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtScanState {
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+    OscString,
+    OscEsc,
+    StString,
+    StEsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VtBoundaryAction {
+    None,
+    FlushBefore,
+    FlushAfter { is_clear_viewport: bool },
+}
+
+#[derive(Debug, Clone)]
+struct VtSliceScanner {
+    state: VtScanState,
+    csi_buf: [u8; 64],
+    csi_len: usize,
+    csi_overflow: bool,
+    utf8_remaining: u8,
+}
+
+impl VtSliceScanner {
+    fn new() -> Self {
+        Self {
+            state: VtScanState::Ground,
+            csi_buf: [0; 64],
+            csi_len: 0,
+            csi_overflow: false,
+            utf8_remaining: 0,
+        }
+    }
+
+    fn reset_csi(&mut self) {
+        self.csi_len = 0;
+        self.csi_overflow = false;
+    }
+
+    fn start_utf8(&mut self, lead: u8) {
+        self.utf8_remaining = if lead < 0xE0 {
+            1
+        } else if lead < 0xF0 {
+            2
+        } else if lead < 0xF8 {
+            3
+        } else {
+            0
+        };
+    }
+
+    fn step(&mut self, b: u8) -> VtBoundaryAction {
+        if self.utf8_remaining > 0 {
+            if (b & 0xC0) == 0x80 {
+                self.utf8_remaining -= 1;
+                return VtBoundaryAction::None;
+            }
+            self.utf8_remaining = 0;
+        }
+
+        match self.state {
+            VtScanState::Ground => match b {
+                0x1b => {
+                    self.state = VtScanState::Esc;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x9b => {
+                    self.reset_csi();
+                    self.state = VtScanState::Csi;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x9d => {
+                    self.state = VtScanState::OscString;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x90 | 0x98 | 0x9e | 0x9f => {
+                    self.state = VtScanState::StString;
+                    VtBoundaryAction::None
+                }
+                0xC0..=0xF7 => {
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => VtBoundaryAction::None,
+            },
+            VtScanState::Esc => match b {
+                b'[' => {
+                    self.reset_csi();
+                    self.state = VtScanState::Csi;
+                    VtBoundaryAction::None
+                }
+                b']' => {
+                    self.state = VtScanState::OscString;
+                    VtBoundaryAction::None
+                }
+                b'P' | b'_' | b'^' | b'X' => {
+                    self.state = VtScanState::StString;
+                    VtBoundaryAction::None
+                }
+                0x20..=0x2f => {
+                    self.state = VtScanState::EscIntermediate;
+                    VtBoundaryAction::None
+                }
+                0x1b => VtBoundaryAction::FlushBefore,
+                0xC0..=0xF7 => {
+                    self.state = VtScanState::Ground;
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+            },
+            VtScanState::EscIntermediate => match b {
+                0x20..=0x2f => VtBoundaryAction::None,
+                0x1b => {
+                    self.state = VtScanState::Esc;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x18 | 0x1a | 0x30..=0x7e => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                0xC0..=0xF7 => {
+                    self.state = VtScanState::Ground;
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => VtBoundaryAction::None,
+            },
+            VtScanState::Csi => match b {
+                0x18 | 0x1a => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                0x1b => {
+                    self.state = VtScanState::Esc;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x20..=0x3f => {
+                    if self.csi_len < self.csi_buf.len() {
+                        self.csi_buf[self.csi_len] = b;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_overflow = true;
+                    }
+                    VtBoundaryAction::None
+                }
+                0x40..=0x7e => {
+                    let params = &self.csi_buf[..self.csi_len];
+                    let is_clear_viewport =
+                        b == b'J' && !self.csi_overflow && csi_is_clear_viewport(params);
+                    let is_ed = b == b'J';
+                    let is_private_mode = matches!(b, b'h' | b'l') && params.first() == Some(&b'?');
+                    self.state = VtScanState::Ground;
+                    if is_ed || is_private_mode {
+                        VtBoundaryAction::FlushAfter { is_clear_viewport }
+                    } else {
+                        VtBoundaryAction::None
+                    }
+                }
+                0xC0..=0xF7 => {
+                    self.state = VtScanState::Ground;
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => VtBoundaryAction::None,
+            },
+            VtScanState::OscString => match b {
+                0x07 | 0x9c => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::FlushAfter {
+                        is_clear_viewport: false,
+                    }
+                }
+                0x1b => {
+                    self.state = VtScanState::OscEsc;
+                    VtBoundaryAction::None
+                }
+                0x18 | 0x1a => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                0xC0..=0xF7 => {
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => VtBoundaryAction::None,
+            },
+            VtScanState::OscEsc => match b {
+                b'\\' => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::FlushAfter {
+                        is_clear_viewport: false,
+                    }
+                }
+                b'[' => {
+                    self.reset_csi();
+                    self.state = VtScanState::Csi;
+                    VtBoundaryAction::None
+                }
+                b']' => {
+                    self.state = VtScanState::OscString;
+                    VtBoundaryAction::None
+                }
+                0x18 | 0x1a => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                0x1b => VtBoundaryAction::None,
+                0xC0..=0xF7 => {
+                    self.state = VtScanState::Ground;
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+            },
+            VtScanState::StString => match b {
+                0x9c | 0x18 | 0x1a => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                0x1b => {
+                    self.state = VtScanState::StEsc;
+                    VtBoundaryAction::None
+                }
+                0xC0..=0xF7 => {
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => VtBoundaryAction::None,
+            },
+            VtScanState::StEsc => match b {
+                b'\\' | 0x18 | 0x1a => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+                b'[' => {
+                    self.reset_csi();
+                    self.state = VtScanState::Csi;
+                    VtBoundaryAction::None
+                }
+                b']' => {
+                    self.state = VtScanState::OscString;
+                    VtBoundaryAction::None
+                }
+                0x1b => VtBoundaryAction::None,
+                0xC0..=0xF7 => {
+                    self.state = VtScanState::Ground;
+                    self.start_utf8(b);
+                    VtBoundaryAction::None
+                }
+                _ => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::None
+                }
+            },
+        }
+    }
+}
+
+fn csi_is_clear_viewport(params: &[u8]) -> bool {
+    !params.is_empty()
+        && params.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(params)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            == Some(2)
+}
+
 /// Live or headless terminal/agent session wrapping `alacritty_terminal::Term` and an optional PTY.
 pub struct TerminalSession {
     term: Term<PtyEventListener>,
     processor: Processor,
     osc: OscInterceptor,
+    vt_scanner: VtSliceScanner,
     pub meta: TerminalMeta,
     cols: u16,
     rows: u16,
@@ -418,6 +698,7 @@ impl TerminalSession {
             term,
             processor: Processor::new(),
             osc: OscInterceptor::new(),
+            vt_scanner: VtSliceScanner::new(),
             meta: TerminalMeta::new(display_cmd, kind, cwd.map(Path::to_path_buf)),
             cols,
             rows,
@@ -468,6 +749,7 @@ impl TerminalSession {
             term,
             processor: Processor::new(),
             osc: OscInterceptor::new(),
+            vt_scanner: VtSliceScanner::new(),
             meta: TerminalMeta::new(command, kind, None),
             cols,
             rows,
@@ -1354,34 +1636,38 @@ impl TerminalSession {
             exited: None,
         };
 
-        // Process slices bounded by:
-        // - OSC terminators (BEL `0x07`, 7-bit ST `\x1b\\`, 8-bit ST `0x9c`) so cursor-relative
-        //   events like `OSC 133;A` capture the exact cursor row even when multiple prompts arrive
-        //   in one PTY chunk.
-        // - CSI Erase Display final byte (`J`, e.g. `CSI 2 J` / `CSI 3 J`) so clear-screen +
-        //   clear-scrollback sequences are observed in distinct steps for exact prompt rebasing.
-        // - Alt-screen enter/exit final bytes (`?1049h`/`l`, `?1047h`/`l`, `?47h`/`l`) so primary
-        //   vs alt-screen transitions cleanly isolate prompt markers.
+        // Process slices using the stateful VT boundary scanner so:
+        // - Preceding plain output is flushed before entering CSI/OSC sequences (so newlines and
+        //   scrollback eviction run before `CSI 2 J`, `CSI 3 J`, or `CSI ? ... h/l`).
+        // - `CSI 2 J` / `CSI 3 J` / `CSI ? ... h/l` (including compound modes like `?1049;2004h`
+        //   and chunk-split `ESC[2` + `J`) are isolated into exact slices without false positives
+        //   from plain text or OSC payloads containing `"2J"`.
+        // - OSC terminators (BEL / 7-bit ST / 8-bit ST) flush immediately so cursor-relative
+        //   events like `OSC 133;A` capture the exact cursor row.
         let mut start = 0;
         for (idx, &b) in bytes.iter().enumerate() {
-            let is_osc_term = matches!(b, 0x07 | 0x9c | b'\\');
-            let is_csi_ed =
-                b == b'J' && (idx == 0 || matches!(bytes[idx - 1], b'[' | b'0'..=b'9' | b';'));
-            let is_alt_mode =
-                matches!(b, b'h' | b'l') && (idx == 0 || matches!(bytes[idx - 1], b'9' | b'7'));
-            if is_osc_term || is_csi_ed || is_alt_mode {
-                self.feed_slice(&bytes[start..=idx], &mut outcome);
-                start = idx + 1;
+            match self.vt_scanner.step(b) {
+                VtBoundaryAction::None => {}
+                VtBoundaryAction::FlushBefore => {
+                    if start < idx {
+                        self.feed_slice(&bytes[start..idx], false, &mut outcome);
+                        start = idx;
+                    }
+                }
+                VtBoundaryAction::FlushAfter { is_clear_viewport } => {
+                    self.feed_slice(&bytes[start..=idx], is_clear_viewport, &mut outcome);
+                    start = idx + 1;
+                }
             }
         }
         if start < bytes.len() {
-            self.feed_slice(&bytes[start..], &mut outcome);
+            self.feed_slice(&bytes[start..], false, &mut outcome);
         }
 
         outcome
     }
 
-    fn feed_slice(&mut self, slice: &[u8], outcome: &mut PollOutcome) {
+    fn feed_slice(&mut self, slice: &[u8], is_clear_viewport: bool, outcome: &mut PollOutcome) {
         let events = self.osc.feed(slice);
         let hist_before = self.term.grid().history_size();
         let in_alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -1391,7 +1677,7 @@ impl TerminalSession {
         let clear_viewport_scroll = if !in_alt_before
             && self.scrollback_limit > 0
             && hist_before.saturating_add(screen_lines) > self.scrollback_limit
-            && slice.ends_with(b"2J")
+            && is_clear_viewport
         {
             let grid = self.term.grid();
             let cols = grid.columns();
@@ -3947,5 +4233,92 @@ mod tests {
 
         assert!(session.vi_jump_prompt(true));
         assert_eq!(session.vi_cursor_abs_pos().0, 2);
+    }
+
+    #[test]
+    fn vt_scanner_avoids_false_2j_handles_split_csi_and_compound_alt_modes() {
+        // (a) Plain text "2Jan" and OSC title "\x1b]2;Branch 2J\x07" on saturated scrollback
+        // must NEVER falsely trigger clear_viewport_scroll or shift prompt_phys_rows.
+        let mut sat = TerminalSession::new_headless_with_scrollback(
+            30,
+            4,
+            4,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        for i in 0..8 {
+            sat.feed_bytes(format!("\x1b]133;A\x07$ p{i}\r\n").as_bytes());
+        }
+        assert_eq!(sat.history_size(), 4);
+        let rows_before = sat.prompt_phys_rows.clone();
+        let logical_before = sat.meta.prompt_lines.clone();
+        assert!(!rows_before.is_empty());
+
+        // Plain stdout containing "2J" and OSC 2 title ending with "2J" (no newlines)
+        sat.feed_bytes(b"2J");
+        sat.feed_bytes(b"2Jan");
+        sat.feed_bytes(b"\x1b]2;Branch 2J\x07");
+        assert_eq!(sat.meta.title.as_deref(), Some("Branch 2J"));
+        assert_eq!(
+            sat.prompt_phys_rows, rows_before,
+            "plain text '2Jan' and OSC title 'Branch 2J' must not shift prompt_phys_rows"
+        );
+        assert_eq!(sat.meta.prompt_lines, logical_before);
+
+        // (b) Chunk-split `ESC[H ESC[2` + `J ESC[3J OSC133;A $ fresh` on saturated scrollback
+        // must detect CSI 2 J across the split boundary and leave zero ghost prompts.
+        sat.feed_bytes(b"\x1b[H\x1b[2");
+        sat.feed_bytes(b"J\x1b[3J\x1b]133;A\x07$ fresh");
+        assert_eq!(sat.history_size(), 0);
+        assert_eq!(sat.prompt_phys_rows, vec![0]);
+        assert_eq!(sat.meta.prompt_lines, vec![0]);
+
+        // (c) Preceding newlines before a compound private mode (`?1049;2004h` / `?1049;1000l`)
+        // must flush on the primary screen BEFORE entering alt-screen so primary scrollback
+        // prompt alignment stays exact across alt-screen enter -> resize -> exit.
+        let mut comp = TerminalSession::new_headless_with_scrollback(
+            20,
+            4,
+            4,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        comp.feed_bytes(b"\x1b]133;A\x07$ p0\r\n");
+        comp.feed_bytes(b"\x1b]133;A\x07$ p1\r\n");
+        comp.feed_bytes(b"a\r\nb\r\nc\r\n");
+        comp.feed_bytes(b"\x1b]133;A\x07$ p_keep\r\n");
+        // Now feed newlines that evict oldest primary lines immediately followed by compound ?1049;2004h
+        comp.feed_bytes(b"out1\r\nout2\r\n\x1b[?1049;2004h\x1b]133;A\x07alt_line\x1b[?1049;1000l");
+        assert!(!comp.is_alt_screen());
+
+        let (text, prompts) = comp.scrollback_text_with_prompts();
+        let lines: Vec<&str> = text.lines().collect();
+        let p1_idx = lines
+            .iter()
+            .position(|&l| l == "$ p1")
+            .expect("$ p1 must remain in primary scrollback");
+        let p_keep_idx = lines
+            .iter()
+            .position(|&l| l == "$ p_keep")
+            .expect("$ p_keep must remain in primary scrollback");
+        assert_eq!(
+            prompts,
+            vec![p1_idx, p_keep_idx],
+            "expected prompt alignment on '$ p1' and '$ p_keep'; lines={lines:?}"
+        );
+        assert_eq!(comp.meta.prompt_lines, vec![p1_idx, p_keep_idx]);
+
+        // (d) Preceding newlines before `CSI 2 J` + `CSI 3 J` flush first so eviction + clear stay exact
+        // (without `CSI H`, cursor remains on row 3 so `$ clean` lands at row 3 with zero ghost prompts)
+        comp.feed_bytes(b"n1\r\nn2\r\n\x1b[2J\x1b[3J\x1b]133;A\x07$ clean");
+        assert_eq!(comp.history_size(), 0);
+        assert_eq!(comp.prompt_phys_rows, vec![3]);
+        assert_eq!(comp.meta.prompt_lines, vec![3]);
+
+        // With `CSI H` preceding `CSI 2 J` + `CSI 3 J`, cursor homes to row 0 with zero ghost prompts
+        comp.feed_bytes(b"\r\nn3\r\n\x1b[H\x1b[2J\x1b[3J\x1b]133;A\x07$ home");
+        assert_eq!(comp.history_size(), 0);
+        assert_eq!(comp.prompt_phys_rows, vec![0]);
+        assert_eq!(comp.meta.prompt_lines, vec![0]);
     }
 }
