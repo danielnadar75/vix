@@ -47,6 +47,12 @@ pub fn map_crossterm_event(event: Event) -> Option<TuiInput> {
                     modifiers.ctrl = true;
                     KeyCode::Char(' ')
                 }
+                // Legacy non-CSI-u Unix terminals transmit Ctrl+\ as ASCII FS (0x1C).
+                // Only normalize '\x1c' so explicit Ctrl+4 on CSI-u terminals stays distinct.
+                crossterm::event::KeyCode::Char('\x1c') => {
+                    modifiers.ctrl = true;
+                    KeyCode::Char('\\')
+                }
                 crossterm::event::KeyCode::Char(c) => KeyCode::Char(c),
                 crossterm::event::KeyCode::Enter => KeyCode::Enter,
                 crossterm::event::KeyCode::Esc => KeyCode::Esc,
@@ -138,6 +144,39 @@ mod tests {
             ))),
             Some(TuiInput::Key(KeyEvent::new(
                 KeyCode::Char(' '),
+                Modifiers::CTRL
+            )))
+        );
+
+        // Legacy Unix terminals sending FS (0x1C) for Ctrl+\
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('\x1c'),
+                KeyModifiers::empty()
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('\\'),
+                Modifiers::CTRL
+            )))
+        );
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('\x1c'),
+                KeyModifiers::CONTROL
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('\\'),
+                Modifiers::CTRL
+            )))
+        );
+        // Explicit Ctrl+4 must NOT be aliased to Ctrl+\
+        assert_eq!(
+            map_crossterm_event(Event::Key(CTKeyEvent::new(
+                CTKeyCode::Char('4'),
+                KeyModifiers::CONTROL
+            ))),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('4'),
                 Modifiers::CTRL
             )))
         );

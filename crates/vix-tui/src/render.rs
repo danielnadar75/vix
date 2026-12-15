@@ -671,9 +671,7 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 .title(truncate_to_width(" New Agent Session ", max_w));
             frame.render_widget(block, popup_rect);
 
-            let input = prompt.prompt.input();
-            let cursor_col = prompt.prompt.cursor_display_width() as u16;
-            let display_input = truncate_to_width(input, max_w);
+            let (display_input, cursor_col) = prompt.prompt.horizontal_window(max_w);
             frame.render_widget(
                 Paragraph::new(display_input),
                 Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
@@ -686,10 +684,12 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 .style(Style::default().fg(theme.gutter_fg)),
                 Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
             );
-            frame.set_cursor_position(ratatui::layout::Position {
-                x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                y: inner_rect.y,
-            });
+            if inner_rect.width > 0 {
+                frame.set_cursor_position(ratatui::layout::Position {
+                    x: inner_rect.x + (cursor_col as u16).min(inner_rect.width.saturating_sub(1)),
+                    y: inner_rect.y,
+                });
+            }
         }
         AgentsPanelPromptKind::Rename { .. } => {
             let block = Block::default()
@@ -699,9 +699,7 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 .title(truncate_to_width(" Rename Session ", max_w));
             frame.render_widget(block, popup_rect);
 
-            let input = prompt.prompt.input();
-            let cursor_col = prompt.prompt.cursor_display_width() as u16;
-            let display_input = truncate_to_width(input, max_w);
+            let (display_input, cursor_col) = prompt.prompt.horizontal_window(max_w);
             frame.render_widget(
                 Paragraph::new(display_input),
                 Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
@@ -711,10 +709,12 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     .style(Style::default().fg(theme.gutter_fg)),
                 Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
             );
-            frame.set_cursor_position(ratatui::layout::Position {
-                x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                y: inner_rect.y,
-            });
+            if inner_rect.width > 0 {
+                frame.set_cursor_position(ratatui::layout::Position {
+                    x: inner_rect.x + (cursor_col as u16).min(inner_rect.width.saturating_sub(1)),
+                    y: inner_rect.y,
+                });
+            }
         }
         AgentsPanelPromptKind::ConfirmKill { title, .. } => {
             let block = Block::default()
@@ -2056,6 +2056,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         );
     }
 
+    // Render floating attention toast BEFORE modal popups so active popups always paint on top.
+    if let Some(ref toast) = state.attention_toast {
+        render_attention_toast(frame, area, areas.workspace.y, areas.status.y, toast, theme);
+    }
+
     if let Some(ref prompt) = state.git.prompt {
         if (state.mode == Mode::GitSidebar || state.mode == Mode::GitDiff)
             && area.width >= 10
@@ -2523,10 +2528,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     }
 
     render_agents_prompt(frame, area, state, theme);
-
-    if let Some(ref toast) = state.attention_toast {
-        render_attention_toast(frame, area, areas.workspace.y, areas.status.y, toast, theme);
-    }
 
     #[allow(clippy::collapsible_if)]
     if state.mode == Mode::Picker {
@@ -5288,6 +5289,120 @@ mod tests {
         assert!(
             !inner_row.contains("Preview details"),
             "1-row sidebar should anchor on title row, not preview row: {inner_row:?}"
+        );
+    }
+
+    #[test]
+    fn agents_popups_scroll_horizontally_with_cursor_and_handle_unicode_and_tiny_terminals() {
+        use vix_core::{BufferKind, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        let file_doc = state.active_doc;
+        let session = TerminalSession::new_headless(40, 6, "claude", BufferKind::Agent);
+        state.attach_terminal_session(session, None);
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        state.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        // NewAgent popup with long command exceeding popup inner width (50 cols at width=80)
+        state.dispatch(Command::AgentsPromptNewAgent);
+        let long_cmd = "claude --resume 12345678-90ab-cdef-1234-567890abcdef --model sonnet-tail";
+        for c in long_cmd.chars() {
+            state.dispatch(Command::AgentsPromptPushChar(c));
+        }
+        let (buf_end, cursor_end) = render_to_buffer_and_cursor(&mut state, 80, 14);
+        let popup_x = (80u16 - 52) / 2;
+        let popup_y = (14u16 - 5) / 2;
+        let input_row = get_line(&buf_end, popup_y + 1);
+        assert!(
+            input_row.contains("sonnet-tail"),
+            "expected horizontally scrolled tail in NewAgent popup, got: {input_row:?}"
+        );
+        let (cx_end, cy_end) = cursor_end.expect("NewAgent popup must position cursor");
+        assert_eq!(cy_end, popup_y + 1);
+        assert!(
+            cx_end > popup_x && cx_end < popup_x + 51,
+            "cursor_end=({cx_end}, {cy_end})"
+        );
+
+        // Move cursor to Home -> viewport scrolls back to beginning of command
+        state
+            .agents_panel
+            .prompt
+            .as_mut()
+            .unwrap()
+            .prompt
+            .move_home();
+        let (buf_home, cursor_home) = render_to_buffer_and_cursor(&mut state, 80, 14);
+        let home_row = get_line(&buf_home, popup_y + 1);
+        assert!(
+            home_row.contains("claude --resume"),
+            "expected start of command after Home, got: {home_row:?}"
+        );
+        assert_eq!(cursor_home.unwrap().0, popup_x + 1);
+
+        // Rename popup with wide CJK, combining diacritics, and ZWJ emoji
+        state.dispatch(Command::AgentsPromptCancel);
+        state.dispatch(Command::AgentsPromptRename);
+        let prompt_state = &mut state.agents_panel.prompt.as_mut().unwrap().prompt;
+        prompt_state.open("前缀_e\u{0301}_👨‍👩‍👧‍👦_1234567890_SUFFIX");
+        let (buf_ren, cursor_ren) = render_to_buffer_and_cursor(&mut state, 30, 12);
+        let ren_popup_y = (12u16 - 5) / 2;
+        let ren_row = get_line(&buf_ren, ren_popup_y + 1);
+        assert!(
+            ren_row.contains("SUFFIX"),
+            "expected scrolled tail in narrow Unicode Rename popup, got: {ren_row:?}"
+        );
+        let (cx_ren, _) = cursor_ren.expect("Rename popup must position cursor");
+        assert!(cx_ren < 30);
+
+        // Tiny / zero terminal dimensions must never panic
+        for &(w, h) in &[(0, 0), (1, 1), (4, 2), (10, 5), (14, 5)] {
+            let _ = render_to_buffer_and_cursor(&mut state, w, h);
+        }
+    }
+
+    #[test]
+    fn agents_popup_renders_above_active_attention_toast() {
+        use vix_core::{AttentionKind, AttentionToast, DocId};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        state.dispatch(Command::ToggleAgentsPanel);
+        state.dispatch(Command::AgentsPromptNewAgent);
+        for c in "claude-task".chars() {
+            state.dispatch(Command::AgentsPromptPushChar(c));
+        }
+        state.attention_toast = Some(AttentionToast {
+            doc_id: DocId(9),
+            title: "agent-alert".to_string(),
+            message: "TOAST_SHOULD_STAY_UNDERNEATH".to_string(),
+            kind: AttentionKind::Permission,
+        });
+
+        // Compact 60x8 area: toast sits at y=1..4 on right; popup sits centered at x=4..56, y=1..6.
+        // They directly overlap, so the modal popup MUST paint cleanly on top of the toast!
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 60, 8);
+        let popup_x = (60u16 - 52) / 2;
+        let popup_y = (8u16 - 5) / 2;
+        let popup_title_slice: String = (popup_x..popup_x + 52)
+            .map(|x| buf.cell((x, popup_y)).unwrap().symbol())
+            .collect();
+        let popup_input_slice: String = (popup_x..popup_x + 52)
+            .map(|x| buf.cell((x, popup_y + 1)).unwrap().symbol())
+            .collect();
+        assert!(
+            popup_title_slice.contains("New Agent Session"),
+            "popup title was obscured by toast: {popup_title_slice:?}"
+        );
+        assert!(
+            popup_input_slice.contains("claude-task"),
+            "popup input was obscured by toast: {popup_input_slice:?}"
+        );
+        assert!(
+            !popup_input_slice.contains("TOAST_SHOULD_STAY_UNDERNEATH"),
+            "toast bled over active popup input row: {popup_input_slice:?}"
         );
     }
 }
