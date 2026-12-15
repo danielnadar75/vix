@@ -568,7 +568,7 @@ impl SyntaxState {
             cursor.captures(&compiled.query, tree.root_node(), RopeTextProvider(buffer));
 
         while let Some((m, _)) = captures.next() {
-            for cap in m.captures {
+            for cap in m.captures() {
                 if let Some(kind) = compiled.capture_kinds[cap.index as usize] {
                     let s_byte = cap.node.start_byte().clamp(line_start, line_end);
                     let e_byte = cap.node.end_byte().clamp(line_start, line_end);
