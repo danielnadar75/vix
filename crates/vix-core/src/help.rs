@@ -64,6 +64,8 @@ In-Buffer Search & Substitute:
 Unified Global Search (Project Files, Open Buffers, Live Agents & Terminals):
   <leader>fg            Open interactive unified search modal with live preview
   :Rg [query]           Open unified search modal (aliases: :rg, :Grep, :grep)
+  Disk search walks the process working directory (cwd); launch vix from your
+  project root to search the entire repository.
   Navigation:
     Up / Down / Ctrl+p / Ctrl+n       Select previous / next hit
     PageUp / PageDown / Ctrl+u / Ctrl+d

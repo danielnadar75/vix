@@ -226,7 +226,7 @@ Format: `[count][register][operator][motion|text-object]`
 *(Note: In-buffer `/` search currently uses literal string matching; use `<leader>fg` / `:Rg` with `Ctrl+r` for project-wide regex search.)*
 
 ### Unified Global Search (`<leader>fg`, `:Rg` / `:Grep`)
-Live streaming search across **project files** (`.gitignore`-aware), **open buffers** (including unsaved edits), and **live AI Agents & Terminals** (full scrollback), with a responsive side-by-side preview pane (`inner width >= 72`).
+Live streaming search across **project files** (`.gitignore`-aware, walking the process working directory `cwd` — launch `vix` from your project root to search the whole repo), **open buffers** (including unsaved edits), and **live AI Agents & Terminals** (full scrollback), with a responsive side-by-side preview pane (`inner width >= 72`).
 
 | Key / Command | Action |
 |---|---|
