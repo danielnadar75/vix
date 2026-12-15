@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Tests & Zero-C-Grammar Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests (default features)
+        run: cargo test --workspace --locked
+      - name: Run no-default-features tests (per crate)
+        run: |
+          cargo test -p vix-core --no-default-features --locked
+          cargo test -p vix-tui --no-default-features --locked
+          cargo test -p vix --no-default-features --locked
+      - name: Verify zero tree-sitter deps with --no-default-features
+        run: |
+          if cargo tree -p vix --no-default-features --locked | grep -i "tree-sitter"; then
+            echo "ERROR: tree-sitter dependency leaked into --no-default-features build!" >&2
+            exit 1
+          fi
