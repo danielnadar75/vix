@@ -418,4 +418,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_global_search_styling_across_all_themes() {
+        assert_eq!(vix_core::config::VALID_THEMES.len(), 5);
+        for name in vix_core::config::VALID_THEMES {
+            let theme = Theme::by_name(name).expect("valid theme");
+            assert_eq!(
+                theme.border_style(Mode::GlobalSearch).fg,
+                Some(theme.command_accent),
+                "theme {name} Mode::GlobalSearch border should use command_accent"
+            );
+            let pill = theme.mode_pill_style(Mode::GlobalSearch);
+            assert_eq!(
+                pill.bg,
+                Some(theme.command_accent),
+                "theme {name} Mode::GlobalSearch pill bg"
+            );
+            assert_eq!(
+                pill.fg,
+                Some(theme.pill_fg),
+                "theme {name} Mode::GlobalSearch pill fg"
+            );
+            assert_ne!(
+                pill.bg, pill.fg,
+                "theme {name} Mode::GlobalSearch pill must have contrasting fg/bg"
+            );
+            assert_ne!(
+                theme.search_current_bg, theme.search_current_fg,
+                "theme {name} search match highlight must have contrasting fg/bg"
+            );
+            assert_ne!(
+                theme.agents_accent, theme.terminal_accent,
+                "theme {name} agent and terminal source badges should be distinct"
+            );
+            assert_ne!(
+                theme.error_fg, theme.gutter_fg,
+                "theme {name} error banner should stand out from muted gutter"
+            );
+        }
+    }
 }

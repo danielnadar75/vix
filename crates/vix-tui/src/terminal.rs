@@ -40,6 +40,20 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
+pub(crate) fn cursor_style_for_mode(mode: Mode) -> SetCursorStyle {
+    match mode {
+        Mode::Normal => SetCursorStyle::SteadyBlock,
+        Mode::Command | Mode::Insert | Mode::Search | Mode::Picker | Mode::GlobalSearch => {
+            SetCursorStyle::SteadyBar
+        }
+        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
+        Mode::Explorer => SetCursorStyle::SteadyBlock,
+        Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
+        Mode::AgentsSidebar => SetCursorStyle::SteadyBlock,
+        Mode::Terminal => SetCursorStyle::SteadyBlock,
+    }
+}
+
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     last_mode: Option<Mode>,
@@ -101,17 +115,7 @@ impl TerminalGuard {
         F: FnOnce(&mut ratatui::Frame),
     {
         if self.last_mode != Some(mode) {
-            let style = match mode {
-                Mode::Normal => SetCursorStyle::SteadyBlock,
-                Mode::Command | Mode::Insert | Mode::Search | Mode::Picker | Mode::GlobalSearch => {
-                    SetCursorStyle::SteadyBar
-                }
-                Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
-                Mode::Explorer => SetCursorStyle::SteadyBlock,
-                Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
-                Mode::AgentsSidebar => SetCursorStyle::SteadyBlock,
-                Mode::Terminal => SetCursorStyle::SteadyBlock,
-            };
+            let style = cursor_style_for_mode(mode);
             queue!(self.terminal.backend_mut(), style)?;
             self.last_mode = Some(mode);
         }
@@ -275,5 +279,29 @@ mod tests {
         let term = state.terminal.as_ref().unwrap();
         assert_eq!(term.cols(), 68);
         assert_eq!(term.rows(), 26);
+    }
+
+    #[test]
+    fn cursor_style_uses_steady_bar_for_global_search_and_prompt_modes() {
+        assert_eq!(
+            cursor_style_for_mode(Mode::GlobalSearch),
+            SetCursorStyle::SteadyBar
+        );
+        assert_eq!(
+            cursor_style_for_mode(Mode::Picker),
+            SetCursorStyle::SteadyBar
+        );
+        assert_eq!(
+            cursor_style_for_mode(Mode::Search),
+            SetCursorStyle::SteadyBar
+        );
+        assert_eq!(
+            cursor_style_for_mode(Mode::Insert),
+            SetCursorStyle::SteadyBar
+        );
+        assert_eq!(
+            cursor_style_for_mode(Mode::Normal),
+            SetCursorStyle::SteadyBlock
+        );
     }
 }

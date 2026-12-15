@@ -34,6 +34,169 @@ fn truncate_to_width(s: &str, max_w: usize) -> String {
     out
 }
 
+/// Group text into display clusters (base char + combining marks / variation selectors / ZWJ
+/// emoji sequences) with `(byte_start, byte_end, display_width, cluster_str)`.
+fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, c)) = iter.next() {
+        let mut end = start + c.len_utf8();
+        let mut prev_was_zwj = c == '\u{200d}';
+        while let Some(&(next_idx, nc)) = iter.peek() {
+            let nw = unicode_width::UnicodeWidthChar::width(nc).unwrap_or(0);
+            if prev_was_zwj {
+                iter.next();
+                end = next_idx + nc.len_utf8();
+                prev_was_zwj = nc == '\u{200d}';
+            } else if nc == '\u{200d}' {
+                iter.next();
+                end = next_idx + nc.len_utf8();
+                prev_was_zwj = true;
+            } else if nw == 0 && !nc.is_control() {
+                iter.next();
+                end = next_idx + nc.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let cluster = &s[start..end];
+        let w = if cluster == "\t" {
+            1
+        } else if cluster.chars().all(char::is_control) {
+            0
+        } else {
+            unicode_width::UnicodeWidthStr::width(cluster)
+        };
+        out.push((start, end, w, cluster));
+    }
+    out
+}
+
+/// Collapse multi-line or tab-containing strings (such as regex error messages) into a crisp
+/// single line without raw control characters.
+fn sanitize_single_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('\t', " ")
+}
+
+/// Truncate a sequence of styled spans to `max_w` display columns, preserving styles and never
+/// splitting multi-byte UTF-8 characters, CJK wide chars, combining marks, or ZWJ emoji.
+fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<'static>> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let total_w: usize = spans
+        .iter()
+        .flat_map(|sp| iter_display_clusters(sp.content.as_ref()))
+        .map(|(_, _, w, _)| w)
+        .sum();
+    if total_w <= max_w {
+        return spans;
+    }
+
+    let limit = max_w.saturating_sub(1);
+    let mut out = Vec::new();
+    let mut used_w = 0usize;
+    let mut ellipsis_style = Style::default();
+
+    'outer: for sp in spans {
+        ellipsis_style = sp.style;
+        let mut buf = String::new();
+        for (_, _, w, cluster) in iter_display_clusters(sp.content.as_ref()) {
+            if w == 0 && cluster.chars().all(char::is_control) {
+                continue;
+            }
+            if used_w + w > limit {
+                if !buf.is_empty() {
+                    out.push(Span::styled(buf, sp.style));
+                }
+                break 'outer;
+            }
+            used_w += w;
+            if cluster == "\t" {
+                buf.push(' ');
+            } else {
+                buf.push_str(cluster);
+            }
+        }
+        if !buf.is_empty() {
+            out.push(Span::styled(buf, sp.style));
+        }
+    }
+    out.push(Span::styled("…".to_string(), ellipsis_style));
+    out
+}
+
+/// Push `text` onto `out` truncated to `max_w` display columns, highlighting any cluster whose
+/// byte range overlaps `match_range` without ever slicing on arbitrary byte indices.
+fn push_highlighted_truncated_spans(
+    out: &mut Vec<Span<'static>>,
+    text: &str,
+    match_range: Option<(usize, usize)>,
+    max_w: usize,
+    normal_style: Style,
+    highlight_style: Style,
+) {
+    if max_w == 0 || text.is_empty() {
+        return;
+    }
+    let clusters = iter_display_clusters(text);
+    let total_w: usize = clusters.iter().map(|&(_, _, w, _)| w).sum();
+    let needs_ellipsis = total_w > max_w;
+    let limit = if needs_ellipsis {
+        max_w.saturating_sub(1)
+    } else {
+        max_w
+    };
+
+    let mut used_w = 0usize;
+    let mut cur_buf = String::new();
+    let mut cur_hl: Option<bool> = None;
+
+    for (start, end, w, cluster) in clusters {
+        if w == 0 && cluster.chars().all(char::is_control) {
+            continue;
+        }
+        if used_w + w > limit {
+            break;
+        }
+        used_w += w;
+        let is_hl = match_range.is_some_and(|(ms, me)| ms < me && start < me && end > ms);
+        if cur_hl != Some(is_hl) {
+            if !cur_buf.is_empty() {
+                let st = if cur_hl == Some(true) {
+                    highlight_style
+                } else {
+                    normal_style
+                };
+                out.push(Span::styled(std::mem::take(&mut cur_buf), st));
+            }
+            cur_hl = Some(is_hl);
+        }
+        if cluster == "\t" {
+            cur_buf.push(' ');
+        } else {
+            cur_buf.push_str(cluster);
+        }
+    }
+
+    if !cur_buf.is_empty() {
+        let st = if cur_hl == Some(true) {
+            highlight_style
+        } else {
+            normal_style
+        };
+        out.push(Span::styled(cur_buf, st));
+    }
+    if needs_ellipsis {
+        out.push(Span::styled("…".to_string(), normal_style));
+    }
+}
+
 fn wrap_input_with_cursor(
     input: &str,
     cursor_display_w: usize,
@@ -784,6 +947,417 @@ fn render_attention_toast(
             )),
             inner,
         );
+    }
+}
+
+fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    if state.mode != Mode::GlobalSearch || area.width < 12 || area.height < 5 {
+        return;
+    }
+    let Some(gs) = state.global_search() else {
+        return;
+    };
+
+    use vix_core::{BufferKind, GlobalSearchFilter, SearchTarget};
+
+    let modal_w = (area.width as usize * 9 / 10)
+        .clamp(40, 140)
+        .min(area.width as usize) as u16;
+    let modal_h = (area.height as usize * 4 / 5)
+        .clamp(10, 34)
+        .min(area.height as usize) as u16;
+    let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+    frame.render_widget(ratatui::widgets::Clear, modal_rect);
+
+    let title_budget = modal_rect.width.saturating_sub(2) as usize;
+    let muted = Style::default().fg(theme.gutter_fg);
+    let active_pill_style = Style::default()
+        .fg(theme.command_accent)
+        .add_modifier(Modifier::BOLD);
+
+    let mut top_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let filter_pills = [
+        (GlobalSearchFilter::All, "All"),
+        (GlobalSearchFilter::Files, "Files"),
+        (GlobalSearchFilter::Buffers, "Buffers"),
+        (GlobalSearchFilter::Agents, "Agents"),
+        (GlobalSearchFilter::Terminals, "Terms"),
+    ];
+    for (idx, (kind, label)) in filter_pills.iter().enumerate() {
+        if idx > 0 {
+            top_spans.push(Span::styled(" · ", muted));
+        }
+        let st = if gs.filter == *kind {
+            active_pill_style
+        } else {
+            muted
+        };
+        top_spans.push(Span::styled((*label).to_string(), st));
+    }
+
+    let hits_label = if gs.truncated {
+        format!("{}+ hits · truncated", gs.hits.len())
+    } else if gs.hits.len() == 1 {
+        "1 hit".to_string()
+    } else {
+        format!("{} hits", gs.hits.len())
+    };
+    let regex_label = if gs.regex_mode { "Regex" } else { "Literal" };
+    let hidden_suffix = if gs.include_hidden { " · Hidden" } else { "" };
+    top_spans.push(Span::styled(
+        format!(
+            " ({hits_label} · {} · {regex_label}{hidden_suffix})",
+            gs.case_mode.label()
+        ),
+        muted,
+    ));
+    if gs.searching {
+        top_spans.push(Span::styled(" [scanning…]".to_string(), active_pill_style));
+    }
+    top_spans.push(Span::raw(" "));
+    let top_title = Line::from(truncate_spans_to_width(top_spans, title_budget));
+
+    let bottom_hint = truncate_to_width(
+        " Enter:open · Ctrl+v/x:split · Tab:filter · Ctrl+t:case · Ctrl+r:regex · Alt+h:hidden · Esc:close ",
+        title_budget,
+    );
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(Mode::GlobalSearch))
+        .title(top_title)
+        .title_bottom(Line::from(Span::styled(bottom_hint, muted)));
+    frame.render_widget(block, modal_rect);
+
+    let inner = Rect::new(
+        modal_rect.x + 1,
+        modal_rect.y + 1,
+        modal_rect.width.saturating_sub(2),
+        modal_rect.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    // Row 0: Prompt input bar (`> ` + grapheme-safe horizontal viewport)
+    if inner.width > 2 {
+        let avail_w = (inner.width - 2) as usize;
+        let (display_input, cursor_col) = gs.prompt.horizontal_window(avail_w);
+        let prompt_line = Line::from(vec![
+            Span::styled("> ", active_pill_style),
+            Span::raw(display_input),
+        ]);
+        frame.render_widget(
+            Paragraph::new(prompt_line),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let cx = (inner.x + 2 + cursor_col as u16).min(inner.right().saturating_sub(1));
+        frame.set_cursor_position((cx, inner.y));
+    } else {
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(">", inner.width as usize)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        frame.set_cursor_position((inner.x, inner.y));
+    }
+
+    if inner.height <= 1 {
+        return;
+    }
+
+    let show_preview = inner.width >= 72 && !gs.hits.is_empty();
+    let left_w = if show_preview {
+        (inner.width - 1) / 2
+    } else {
+        inner.width
+    };
+
+    // Row 1: Horizontal separator (with clean `┬` junction when side-by-side preview is active)
+    let sep = if show_preview && gs.error.is_none() {
+        let mut s = "─".repeat(left_w as usize);
+        s.push('┬');
+        s.push_str(&"─".repeat(inner.width.saturating_sub(left_w + 1) as usize));
+        s
+    } else {
+        "─".repeat(inner.width as usize)
+    };
+    frame.render_widget(
+        Paragraph::new(sep).style(muted),
+        Rect::new(inner.x, inner.y + 1, inner.width, 1),
+    );
+
+    let mut body_y = inner.y + 2;
+    let mut body_h = inner.height.saturating_sub(2);
+    if body_h == 0 {
+        return;
+    }
+
+    // Optional error banner (e.g. invalid regex syntax)
+    if let Some(ref err) = gs.error {
+        let clean_err = sanitize_single_line(err);
+        let banner = truncate_to_width(&format!(" ✖ {clean_err}"), inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(banner).style(
+                Style::default()
+                    .fg(theme.error_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(inner.x, body_y, inner.width, 1),
+        );
+        body_y = body_y.saturating_add(1);
+        body_h = body_h.saturating_sub(1);
+        if body_h == 0 {
+            return;
+        }
+    }
+
+    let list_rect = Rect::new(inner.x, body_y, left_w, body_h);
+    let preview_rect = if show_preview {
+        let divider_x = inner.x + left_w;
+        for row in 0..body_h {
+            frame.render_widget(
+                Paragraph::new("│").style(muted),
+                Rect::new(divider_x, body_y + row, 1, 1),
+            );
+        }
+        let right_w = inner.width.saturating_sub(left_w + 1);
+        Some(Rect::new(divider_x + 1, body_y, right_w, body_h))
+    } else {
+        None
+    };
+
+    let match_style = Style::default()
+        .bg(theme.search_current_bg)
+        .fg(theme.search_current_fg)
+        .add_modifier(Modifier::BOLD);
+
+    // Left pane: scrollable hit list (or friendly empty state)
+    if gs.hits.is_empty() {
+        if gs.error.is_none() && list_rect.height > 0 && list_rect.width > 0 {
+            let empty_msg = if gs.query().is_empty() {
+                "  Type to search files, open buffers, agents & terminals..."
+            } else if gs.searching {
+                "  Searching…"
+            } else {
+                "  No matches found"
+            };
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(empty_msg, list_rect.width as usize)).style(muted),
+                Rect::new(list_rect.x, list_rect.y, list_rect.width, 1),
+            );
+        }
+    } else {
+        let visible_rows = list_rect.height as usize;
+        let selected = gs.selected.min(gs.hits.len().saturating_sub(1));
+        let max_start = gs.hits.len().saturating_sub(visible_rows);
+        let start_idx = selected.saturating_sub(visible_rows / 2).min(max_start);
+
+        for i in 0..visible_rows {
+            let Some(hit) = gs.hits.get(start_idx + i) else {
+                break;
+            };
+            let is_selected = start_idx + i == selected;
+            let row_style = if is_selected {
+                Style::default().bg(theme.selection_bg)
+            } else {
+                Style::default()
+            };
+
+            let (badge, badge_style, target_label) = match &hit.target {
+                SearchTarget::DiskFile { rel_path, .. } => ("[FILE]", muted, rel_path.as_str()),
+                SearchTarget::OpenBuffer {
+                    display_name,
+                    is_dirty: true,
+                    ..
+                } => ("[BUF+]", active_pill_style, display_name.as_str()),
+                SearchTarget::OpenBuffer {
+                    display_name,
+                    is_dirty: false,
+                    ..
+                } => (
+                    "[BUF]",
+                    Style::default().fg(theme.normal_accent),
+                    display_name.as_str(),
+                ),
+                SearchTarget::Terminal {
+                    kind: BufferKind::Agent,
+                    title,
+                    ..
+                } => (
+                    "[AGNT]",
+                    Style::default()
+                        .fg(theme.agents_accent)
+                        .add_modifier(Modifier::BOLD),
+                    title.as_str(),
+                ),
+                SearchTarget::Terminal { title, .. } => (
+                    "[TERM]",
+                    Style::default()
+                        .fg(theme.terminal_accent)
+                        .add_modifier(Modifier::BOLD),
+                    title.as_str(),
+                ),
+            };
+
+            let caret = if is_selected { "> " } else { "  " };
+            let caret_style = if is_selected {
+                active_pill_style
+            } else {
+                Style::default()
+            };
+
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled(caret.to_string(), caret_style),
+                Span::styled(badge.to_string(), badge_style),
+                Span::raw(" "),
+            ];
+
+            let prefix_w = 2 + badge.len() + 1;
+            let row_w = list_rect.width as usize;
+            let rem = row_w.saturating_sub(prefix_w);
+
+            if rem > 0 {
+                let trimmed_start = hit.line_text.trim_start();
+                let lead_bytes = hit.line_text.len().saturating_sub(trimmed_start.len());
+                let snippet = trimmed_start.trim_end();
+                let adj_range = (
+                    hit.match_byte_range
+                        .0
+                        .saturating_sub(lead_bytes)
+                        .min(snippet.len()),
+                    hit.match_byte_range
+                        .1
+                        .saturating_sub(lead_bytes)
+                        .min(snippet.len()),
+                );
+
+                let loc_full = format!("{}:{}", target_label, hit.line + 1);
+                let max_loc_w = if !snippet.is_empty() && rem >= 16 {
+                    (rem / 2).max(12).min(rem)
+                } else {
+                    rem
+                };
+                let loc_disp = truncate_to_width(&loc_full, max_loc_w);
+                let loc_w = unicode_width::UnicodeWidthStr::width(loc_disp.as_str());
+                let loc_style = if is_selected {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                spans.push(Span::styled(loc_disp, loc_style));
+
+                let after_loc = rem.saturating_sub(loc_w);
+                if !snippet.is_empty() && after_loc > 2 {
+                    spans.push(Span::raw("  "));
+                    let snippet_w = after_loc - 2;
+                    push_highlighted_truncated_spans(
+                        &mut spans,
+                        snippet,
+                        Some(adj_range),
+                        snippet_w,
+                        muted,
+                        match_style,
+                    );
+                }
+            }
+
+            let final_spans = truncate_spans_to_width(spans, row_w);
+            frame.render_widget(
+                Paragraph::new(Line::from(final_spans)).style(row_style),
+                Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1),
+            );
+        }
+    }
+
+    // Right pane: cached live preview (zero filesystem I/O!)
+    if let Some(p_rect) = preview_rect {
+        if p_rect.width == 0 || p_rect.height == 0 {
+            return;
+        }
+        let pw = p_rect.width as usize;
+        if let Some(ref preview) = gs.preview {
+            let header = truncate_to_width(&format!(" {}", preview.title), pw);
+            frame.render_widget(
+                Paragraph::new(header).style(active_pill_style),
+                Rect::new(p_rect.x, p_rect.y, p_rect.width, 1),
+            );
+
+            let (lines_start_y, avail_lines) = if p_rect.height >= 4 {
+                frame.render_widget(
+                    Paragraph::new("─".repeat(pw)).style(muted),
+                    Rect::new(p_rect.x, p_rect.y + 1, p_rect.width, 1),
+                );
+                (p_rect.y + 2, (p_rect.height - 2) as usize)
+            } else {
+                (p_rect.y + 1, p_rect.height.saturating_sub(1) as usize)
+            };
+
+            if avail_lines > 0 && !preview.lines.is_empty() {
+                let match_idx = preview.lines.iter().position(|l| l.is_match).unwrap_or(0);
+                let max_p_start = preview.lines.len().saturating_sub(avail_lines);
+                let p_start = match_idx.saturating_sub(avail_lines / 2).min(max_p_start);
+
+                let num_w = preview
+                    .lines
+                    .iter()
+                    .map(|l| l.line_num)
+                    .max()
+                    .unwrap_or(1)
+                    .to_string()
+                    .len()
+                    .max(2);
+
+                for row in 0..avail_lines {
+                    let Some(pl) = preview.lines.get(p_start + row) else {
+                        break;
+                    };
+                    let row_style = if pl.is_match {
+                        Style::default().bg(theme.selection_bg)
+                    } else {
+                        Style::default()
+                    };
+                    let ind = if pl.is_match { "▸" } else { " " };
+                    let ind_style = if pl.is_match {
+                        active_pill_style
+                    } else {
+                        muted
+                    };
+                    let num_str = format!("{:>width$} ", pl.line_num, width = num_w);
+                    let prefix_w = 1 + 1 + num_str.len();
+
+                    let mut spans: Vec<Span<'static>> = vec![
+                        Span::raw(" "),
+                        Span::styled(ind.to_string(), ind_style),
+                        Span::styled(num_str, muted),
+                    ];
+                    let text_w = pw.saturating_sub(prefix_w);
+                    if text_w > 0 {
+                        push_highlighted_truncated_spans(
+                            &mut spans,
+                            &pl.text,
+                            pl.match_byte_range,
+                            text_w,
+                            Style::default(),
+                            match_style,
+                        );
+                    }
+                    let final_spans = truncate_spans_to_width(spans, pw);
+                    frame.render_widget(
+                        Paragraph::new(Line::from(final_spans)).style(row_style),
+                        Rect::new(p_rect.x, lines_start_y + row as u16, p_rect.width, 1),
+                    );
+                }
+            }
+        } else if !gs.hits.is_empty() {
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(" Preview unavailable", pw)).style(muted),
+                Rect::new(p_rect.x, p_rect.y, p_rect.width, 1),
+            );
+        }
     }
 }
 
@@ -1988,7 +2562,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::VisualBlock => " V-BLOCK ",
             Mode::Search => " SEARCH ",
             Mode::Picker => " PICKER ",
-            Mode::GlobalSearch => " GREP ",
+            Mode::GlobalSearch => " SEARCH ",
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
             Mode::GitDiff => " GIT DIFF ",
@@ -2690,6 +3264,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
     }
+
+    render_global_search(frame, area, state, theme);
 }
 #[cfg(test)]
 #[allow(unused_variables)]
@@ -5405,5 +5981,526 @@ mod tests {
             !popup_input_slice.contains("TOAST_SHOULD_STAY_UNDERNEATH"),
             "toast bled over active popup input row: {popup_input_slice:?}"
         );
+    }
+
+    fn make_test_global_search_state(
+        hits: Vec<vix_core::GlobalSearchHit>,
+        preview: Option<vix_core::SearchPreview>,
+    ) -> AppState {
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("fn main() {}\n", None), &config);
+        state.open_global_search_in(PathBuf::from("."), None);
+        let gs = state.global_search.as_mut().unwrap();
+        gs.prompt.open("needle");
+        gs.hits = hits;
+        gs.preview = preview;
+        state
+    }
+
+    fn sample_global_search_hits() -> Vec<vix_core::GlobalSearchHit> {
+        use vix_core::{BufferKind, DocId, GlobalSearchHit, SearchTarget};
+        vec![
+            GlobalSearchHit {
+                target: SearchTarget::DiskFile {
+                    path: PathBuf::from("src/main.rs"),
+                    rel_path: "src/main.rs".to_string(),
+                    line_byte_offset: 0,
+                },
+                line: 41,
+                match_byte_range: (8, 14),
+                line_text: "    let needle = 42;".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "needle".to_string(),
+            },
+            GlobalSearchHit {
+                target: SearchTarget::OpenBuffer {
+                    doc_id: DocId(2),
+                    display_name: "notes.md".to_string(),
+                    path: Some(PathBuf::from("notes.md")),
+                    is_dirty: true,
+                },
+                line: 2,
+                match_byte_range: (4, 10),
+                line_text: "See needle here".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "needle".to_string(),
+            },
+            GlobalSearchHit {
+                target: SearchTarget::OpenBuffer {
+                    doc_id: DocId(3),
+                    display_name: "clean.rs".to_string(),
+                    path: Some(PathBuf::from("clean.rs")),
+                    is_dirty: false,
+                },
+                line: 0,
+                match_byte_range: (0, 6),
+                line_text: "needle()".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "needle".to_string(),
+            },
+            GlobalSearchHit {
+                target: SearchTarget::Terminal {
+                    doc_id: DocId(4),
+                    kind: BufferKind::Agent,
+                    title: "claude-1".to_string(),
+                    abs_phys_row: 10,
+                    phys_col: 0,
+                    history_at_capture: 20,
+                    evicted_at_capture: 0,
+                },
+                line: 9,
+                match_byte_range: (6, 12),
+                line_text: "Found needle in logs".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "needle".to_string(),
+            },
+            GlobalSearchHit {
+                target: SearchTarget::Terminal {
+                    doc_id: DocId(5),
+                    kind: BufferKind::Terminal,
+                    title: "zsh".to_string(),
+                    abs_phys_row: 4,
+                    phys_col: 0,
+                    history_at_capture: 5,
+                    evicted_at_capture: 0,
+                },
+                line: 3,
+                match_byte_range: (5, 11),
+                line_text: "echo needle".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "needle".to_string(),
+            },
+        ]
+    }
+
+    fn sample_global_search_preview() -> vix_core::SearchPreview {
+        use vix_core::{PreviewLine, SearchPreview};
+        SearchPreview {
+            title: "src/main.rs".to_string(),
+            lines: vec![
+                PreviewLine {
+                    line_num: 41,
+                    text: "fn compute() {".to_string(),
+                    is_match: false,
+                    match_byte_range: None,
+                },
+                PreviewLine {
+                    line_num: 42,
+                    text: "    let needle = 42;".to_string(),
+                    is_match: true,
+                    match_byte_range: Some((8, 14)),
+                },
+                PreviewLine {
+                    line_num: 43,
+                    text: "    needle + 1".to_string(),
+                    is_match: false,
+                    match_byte_range: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn renders_global_search_modal_wide_layout_badges_highlights_preview_and_cursor() {
+        let theme = Theme::default();
+        let mut state = make_test_global_search_state(
+            sample_global_search_hits(),
+            Some(sample_global_search_preview()),
+        );
+        state.global_search.as_mut().unwrap().filter = vix_core::GlobalSearchFilter::Agents;
+
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 120, 35);
+        let full: String = (0..35)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Status bar shows " SEARCH " mode pill
+        let status_row = get_line(&buf, 33);
+        assert!(
+            status_row.contains(" SEARCH "),
+            "expected SEARCH mode pill in status bar, got: {status_row:?}"
+        );
+
+        // Modal geometry at 120x35: modal_w=108 (x=6..114), modal_h=28 (y=3..31)
+        let modal_x = (120u16 - 108) / 2;
+        let modal_y = (35u16 - 28) / 2;
+        let top_border = get_line(&buf, modal_y);
+        assert!(
+            top_border.contains("All · Files · Buffers · Agents · Terms"),
+            "expected source filter pills in top border: {top_border:?}"
+        );
+        assert!(
+            top_border.contains("(5 hits · Smart · Literal)"),
+            "expected live count/status badge in top border: {top_border:?}"
+        );
+
+        // Active filter pill ("Agents") highlighted in command_accent
+        let agents_col = top_border.find("Agents").expect("Agents pill present");
+        let agents_x = unicode_width::UnicodeWidthStr::width(&top_border[..agents_col]) as u16;
+        assert_eq!(
+            buf.cell((agents_x, modal_y)).unwrap().fg,
+            theme.command_accent,
+            "active filter pill must use theme.command_accent"
+        );
+
+        // Bottom hint bar
+        let bottom_border = get_line(&buf, modal_y + 27);
+        assert!(
+            bottom_border.contains("Enter:open")
+                && bottom_border.contains("Tab:filter")
+                && bottom_border.contains("Ctrl+t:case")
+                && bottom_border.contains("Ctrl+r:regex")
+                && bottom_border.contains("Alt+h:hidden")
+                && bottom_border.contains("Esc:close"),
+            "expected bottom hint bar: {bottom_border:?}"
+        );
+
+        // Prompt bar & cursor position inside prompt
+        let prompt_y = modal_y + 1;
+        let prompt_row = get_line(&buf, prompt_y);
+        assert!(prompt_row.contains("> needle"), "prompt_row={prompt_row:?}");
+        let (cx, cy) = cursor.expect("global search must place cursor in prompt");
+        assert_eq!(cy, prompt_y);
+        assert_eq!(cx, modal_x + 1 + 2 + 6); // inner.x + "> " + "needle"
+
+        // All 5 source badges present with distinct theme colors
+        for (badge, expected_fg) in [
+            ("[FILE]", theme.gutter_fg),
+            ("[BUF+]", theme.command_accent),
+            ("[BUF]", theme.normal_accent),
+            ("[AGNT]", theme.agents_accent),
+            ("[TERM]", theme.terminal_accent),
+        ] {
+            assert!(
+                full.contains(badge),
+                "expected badge {badge} in render:\n{full}"
+            );
+            let mut found_colored = false;
+            for y in (modal_y + 3)..(modal_y + 10) {
+                let row = get_line(&buf, y);
+                if let Some(byte_pos) = row.find(badge) {
+                    let col = unicode_width::UnicodeWidthStr::width(&row[..byte_pos]) as u16;
+                    if buf.cell((col, y)).unwrap().fg == expected_fg {
+                        found_colored = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                found_colored,
+                "badge {badge} did not have expected fg {expected_fg:?}"
+            );
+        }
+
+        // First hit snippet highlights "needle" in search_current_bg / search_current_fg
+        let first_hit_y = modal_y + 3;
+        let first_hit_row = get_line(&buf, first_hit_y);
+        assert!(first_hit_row.contains("> [FILE] src/main.rs:42"));
+        let left_needle_byte = first_hit_row.find("needle").expect("needle in hit snippet");
+        let left_needle_x =
+            unicode_width::UnicodeWidthStr::width(&first_hit_row[..left_needle_byte]) as u16;
+        let hit_cell = buf.cell((left_needle_x, first_hit_y)).unwrap();
+        assert_eq!(hit_cell.bg, theme.search_current_bg);
+        assert_eq!(hit_cell.fg, theme.search_current_fg);
+
+        // Side-by-side preview pane (right side): title, ▸ match line, line number in gutter_fg, match highlight
+        assert!(
+            full.contains("▸42"),
+            "expected preview ▸42 match indicator:\n{full}"
+        );
+        let mut found_preview_match_hl = false;
+        for y in (modal_y + 3)..(modal_y + 20) {
+            let row = get_line(&buf, y);
+            if let Some(ind_byte) = row.find("▸42") {
+                let ind_x = unicode_width::UnicodeWidthStr::width(&row[..ind_byte]) as u16;
+                assert_eq!(
+                    buf.cell((ind_x + 1, y)).unwrap().fg,
+                    theme.gutter_fg,
+                    "preview line number should use muted gutter_fg"
+                );
+                let after = &row[ind_byte..];
+                let rel_needle = after.find("needle").expect("needle in preview match line");
+                let needle_x =
+                    ind_x + unicode_width::UnicodeWidthStr::width(&after[..rel_needle]) as u16;
+                let pcell = buf.cell((needle_x, y)).unwrap();
+                assert_eq!(pcell.bg, theme.search_current_bg);
+                assert_eq!(pcell.fg, theme.search_current_fg);
+                found_preview_match_hl = true;
+                break;
+            }
+        }
+        assert!(found_preview_match_hl, "expected highlighted preview match");
+    }
+
+    #[test]
+    fn renders_global_search_narrow_collapses_preview_and_tiny_terminals_never_panic() {
+        let mut state = make_test_global_search_state(
+            sample_global_search_hits(),
+            Some(sample_global_search_preview()),
+        );
+
+        // 60x20 -> modal_w=54, inner.width=52 (< 72) -> collapses cleanly to hit-list-only!
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 60, 20);
+        let full: String = (0..20)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full.contains("[FILE]") && full.contains("[BUF+]"),
+            "narrow modal should still render hit list:\n{full}"
+        );
+        assert!(
+            !full.contains("▸42") && !full.contains("fn compute()"),
+            "narrow modal (<72 inner cols) must collapse preview pane:\n{full}"
+        );
+        let (cx, cy) = cursor.expect("narrow modal still positions prompt cursor");
+        assert!(cx < 60 && cy < 20);
+
+        // Tiny & degenerate terminals must NEVER panic
+        for &(w, h) in &[(0, 0), (1, 1), (8, 2), (10, 2), (12, 5), (15, 6), (40, 10)] {
+            let _ = render_to_buffer_and_cursor(&mut state, w, h);
+        }
+    }
+
+    #[test]
+    fn renders_global_search_unicode_cjk_zwj_combining_prompt_scroll_and_snippets() {
+        use vix_core::{GlobalSearchHit, PreviewLine, SearchPreview, SearchTarget};
+
+        let hit_text = "前_e\u{0301}_👨‍👩‍👧‍👦_日本語_MATCH_中文字_tail";
+        let match_start = hit_text.find("MATCH").unwrap();
+        let match_end = match_start + "MATCH".len();
+
+        let hits = vec![
+            GlobalSearchHit {
+                target: SearchTarget::DiskFile {
+                    path: PathBuf::from("目录/café_👨‍👩‍👧‍👦.rs"),
+                    rel_path: "目录/cafe\u{0301}_👨‍👩‍👧‍👦.rs".to_string(),
+                    line_byte_offset: 0,
+                },
+                line: 7,
+                match_byte_range: (match_start, match_end),
+                line_text: hit_text.to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "MATCH".to_string(),
+            },
+            // Intentionally non-char-boundary byte range inside multi-byte CJK/ZWJ must never panic!
+            GlobalSearchHit {
+                target: SearchTarget::DiskFile {
+                    path: PathBuf::from("wide.rs"),
+                    rel_path: "wide.rs".to_string(),
+                    line_byte_offset: 0,
+                },
+                line: 8,
+                match_byte_range: (1, 7),
+                line_text: "日本語👨‍👩‍👧‍👦e\u{0301}".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "本".to_string(),
+            },
+        ];
+        let preview = SearchPreview {
+            title: "目录/cafe\u{0301}_👨‍👩‍👧‍👦.rs".to_string(),
+            lines: vec![PreviewLine {
+                line_num: 8,
+                text: format!("\t{hit_text}"),
+                is_match: true,
+                match_byte_range: Some((match_start + 1, match_end + 1)),
+            }],
+        };
+
+        let mut state = make_test_global_search_state(hits, Some(preview));
+        // Long Unicode query exceeding prompt width so horizontal_window scrolls with cursor
+        let long_query =
+            "前缀_e\u{0301}_👨‍👩‍👧‍👦_日本語検索_1234567890_abcdefghijklmnopqrstuvwxyz_TAIL_QUERY";
+        state
+            .global_search
+            .as_mut()
+            .unwrap()
+            .prompt
+            .open(long_query);
+
+        // Render at narrow width (50x16) so prompt MUST scroll horizontally
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 50, 16);
+        let modal_w = (50usize * 9 / 10).clamp(40, 140).min(50) as u16;
+        let modal_h = (16usize * 4 / 5).clamp(10, 34).min(16) as u16;
+        let modal_x = (50 - modal_w) / 2;
+        let modal_y = (16 - modal_h) / 2;
+        let prompt_row = get_line(&buf, modal_y + 1);
+        assert!(
+            prompt_row.contains("TAIL_QUERY"),
+            "expected horizontally scrolled tail in Unicode prompt, got: {prompt_row:?}"
+        );
+        let (cx, cy) = cursor.expect("cursor positioned");
+        assert_eq!(cy, modal_y + 1);
+        assert!(
+            cx >= modal_x + 3 && cx < modal_x + modal_w - 1,
+            "cursor must stay clamped inside input rect: cx={cx}, modal_x={modal_x}, modal_w={modal_w}"
+        );
+
+        // Render wide (110x28) so both Unicode hit list and Unicode preview render cleanly
+        let (buf_wide, _) = render_to_buffer_and_cursor(&mut state, 110, 28);
+        let wide_full: String = (0..28)
+            .map(|y| get_line(&buf_wide, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wide_full.contains("MATCH"), "wide_full=\n{wide_full}");
+        // Ratatui stores double-width CJK chars across two cells (char + spacer)
+        assert!(
+            wide_full.contains("日 本 語")
+                && wide_full.contains("e\u{0301}")
+                && wide_full.contains("👨‍👩‍👧‍👦"),
+            "expected CJK, combining mark, and ZWJ emoji intact in wide render:\n{wide_full}"
+        );
+    }
+
+    #[test]
+    fn renders_global_search_states_empty_error_truncated_scanning_scroll_and_toast_zorder() {
+        use vix_core::{AttentionKind, AttentionToast, DocId, GlobalSearchHit, SearchTarget};
+
+        let theme = Theme::default();
+
+        // 1. Empty query friendly hint
+        let mut state = make_test_global_search_state(Vec::new(), None);
+        state.global_search.as_mut().unwrap().prompt.clear_input();
+        let (buf_empty, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_empty: String = (0..24)
+            .map(|y| get_line(&buf_empty, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_empty.contains("Type to search files, open buffers, agents & terminals..."),
+            "expected empty-query hint:\n{full_empty}"
+        );
+
+        // 2. Non-empty query with zero matches & not searching -> "No matches found"
+        state
+            .global_search
+            .as_mut()
+            .unwrap()
+            .prompt
+            .open("zzz_none");
+        let (buf_none, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full_none: String = (0..24)
+            .map(|y| get_line(&buf_none, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_none.contains("No matches found"),
+            "expected 'No matches found':\n{full_none}"
+        );
+
+        // 3. Invalid regex error banner (multi-line error sanitized cleanly in theme.error_fg)
+        {
+            let gs = state.global_search.as_mut().unwrap();
+            gs.regex_mode = true;
+            gs.error = Some(
+                "regex parse error:\n    [unclosed\nerror: unclosed character class".to_string(),
+            );
+        }
+        let (buf_err, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let modal_h = (24usize * 4 / 5).clamp(10, 34).min(24) as u16;
+        let modal_y = (24 - modal_h) / 2;
+        let err_y = modal_y + 3;
+        let err_row = get_line(&buf_err, err_y);
+        assert!(
+            err_row.contains("regex parse error:") && err_row.contains("unclosed character class"),
+            "expected sanitized single-line error banner, got: {err_row:?}"
+        );
+        let err_col = unicode_width::UnicodeWidthStr::width(
+            &err_row[..err_row.find("regex parse error:").unwrap()],
+        ) as u16;
+        assert_eq!(buf_err.cell((err_col, err_y)).unwrap().fg, theme.error_fg);
+
+        // 4. Truncated (1000+) + Regex + Hidden + [scanning…] + deep scroll + painted ABOVE attention toast
+        let many_hits: Vec<GlobalSearchHit> = (0..1000)
+            .map(|i| GlobalSearchHit {
+                target: SearchTarget::DiskFile {
+                    path: PathBuf::from(format!("src/file_{i}.rs")),
+                    rel_path: format!("src/file_{i}.rs"),
+                    line_byte_offset: 0,
+                },
+                line: i,
+                match_byte_range: (0, 6),
+                line_text: format!("target_{i}"),
+                snippet_byte_offset: 0,
+                matched_text: "target".to_string(),
+            })
+            .collect();
+        {
+            let gs = state.global_search.as_mut().unwrap();
+            gs.error = None;
+            gs.hits = many_hits;
+            gs.selected = 750;
+            gs.truncated = true;
+            gs.regex_mode = true;
+            gs.include_hidden = true;
+            gs.searching = true;
+        }
+        state.attention_toast = Some(AttentionToast {
+            doc_id: DocId(9),
+            title: "agent-alert".to_string(),
+            message: "TOAST_MUST_STAY_UNDER_SEARCH_MODAL".to_string(),
+            kind: AttentionKind::Permission,
+        });
+
+        let (buf_busy, _) = render_to_buffer_and_cursor(&mut state, 120, 24);
+        let busy_modal_y = (24 - (24usize * 4 / 5).clamp(10, 34).min(24) as u16) / 2;
+        let top_row = get_line(&buf_busy, busy_modal_y);
+        assert!(
+            top_row.contains("1000+ hits · truncated")
+                && top_row.contains("Regex")
+                && top_row.contains("Hidden")
+                && top_row.contains("[scanning…]"),
+            "expected truncated + regex + hidden + scanning badges in top row: {top_row:?}"
+        );
+        let full_busy: String = (0..24)
+            .map(|y| get_line(&buf_busy, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_busy.contains("> [FILE] src/file_750.rs:751"),
+            "expected scrolled selected hit #750 visible:\n{full_busy}"
+        );
+        assert!(
+            !full_busy.contains("TOAST_MUST_STAY_UNDER_SEARCH_MODAL"),
+            "GlobalSearch modal must paint cleanly above active attention toast:\n{full_busy}"
+        );
+    }
+
+    #[test]
+    fn renders_global_search_modal_cleanly_across_all_five_themes() {
+        let mut state = make_test_global_search_state(
+            sample_global_search_hits(),
+            Some(sample_global_search_preview()),
+        );
+
+        for name in vix_core::config::VALID_THEMES {
+            let theme = Theme::by_name(name).expect("valid theme");
+            let backend = TestBackend::new(100, 26);
+            let mut terminal = Terminal::new(backend).unwrap();
+            crate::terminal::sync_viewport(&mut state, Rect::new(0, 0, 100, 26));
+            terminal.draw(|f| render(f, &state, &theme)).unwrap();
+            let buf = terminal.backend().buffer();
+
+            // Status bar mode pill uses theme.command_accent bg and theme.pill_fg fg
+            let status_row = get_line(buf, 24);
+            assert!(
+                status_row.contains(" SEARCH "),
+                "theme {name}: expected SEARCH mode pill, got {status_row:?}"
+            );
+            assert_eq!(buf.cell((0, 24)).unwrap().bg, theme.command_accent);
+            assert_eq!(buf.cell((0, 24)).unwrap().fg, theme.pill_fg);
+
+            // Modal border uses theme.command_accent
+            let modal_w = (100usize * 9 / 10).clamp(40, 140).min(100) as u16;
+            let modal_h = (26usize * 4 / 5).clamp(10, 34).min(26) as u16;
+            let modal_x = (100 - modal_w) / 2;
+            let modal_y = (26 - modal_h) / 2;
+            assert_eq!(
+                buf.cell((modal_x, modal_y)).unwrap().fg,
+                theme.command_accent,
+                "theme {name}: expected modal border in command_accent"
+            );
+        }
     }
 }

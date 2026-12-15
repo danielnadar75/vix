@@ -236,7 +236,7 @@ pub fn run_with_log(
             needs_redraw = false;
         }
 
-        if !state.has_live_terminals() {
+        if !state.needs_background_poll() {
             let event = crossterm::event::read()?;
             if let Some(tui_input) = map_crossterm_event_with_kitty(event, guard.kitty_enabled()) {
                 let sz = guard.terminal_mut().size()?;
@@ -274,7 +274,7 @@ pub fn run_with_log(
                     }
                 }
             }
-            if state.poll_terminals() {
+            if state.poll_background() {
                 needs_redraw = true;
             }
         }
@@ -423,5 +423,71 @@ mod tests {
         assert!(!modal_click.redraw);
         assert_eq!(state.mode, vix_core::Mode::AgentsSidebar);
         assert!(state.agents_panel.prompt.is_some());
+    }
+
+    #[test]
+    fn background_poll_drives_global_search_without_live_terminals_and_returns_idle() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_bg_poll_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("sample.rs"),
+            "fn alpha() {}\nfn beta_needle() {}\nfn gamma() {}\n",
+        )
+        .unwrap();
+
+        let mut state = AppState::new(Buffer::empty(), &Config::default());
+        assert!(!state.has_live_terminals());
+        assert!(!state.needs_background_poll());
+
+        // Open modal with empty query -> idle (0% CPU blocking read)
+        state.open_global_search_in(dir.clone(), None);
+        assert_eq!(state.mode, Mode::GlobalSearch);
+        assert!(!state.needs_background_poll());
+
+        // Type query via handle_tui_input -> schedules debounce -> needs_background_poll() == true
+        let area = Rect::new(0, 0, 100, 30);
+        for ch in "beta_needle".chars() {
+            let outcome = handle_tui_input(
+                &mut state,
+                TuiInput::Key(KeyEvent::plain(KeyCode::Char(ch))),
+                area,
+                None,
+            );
+            assert!(outcome.redraw);
+            assert!(!outcome.quit);
+        }
+        assert!(!state.has_live_terminals());
+        assert!(
+            state.needs_background_poll(),
+            "debouncing global search must trigger background polling even with zero live terminals"
+        );
+
+        // Poll at 16ms intervals (same cadence as the event loop) until search completes & returns idle.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_dirty = false;
+        while state.needs_background_poll() && Instant::now() < deadline {
+            std::thread::sleep(LIVE_TERMINAL_POLL_INTERVAL);
+            if state.poll_background() {
+                saw_dirty = true;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(saw_dirty, "expected poll_background() to report redraw");
+        assert!(
+            !state.needs_background_poll(),
+            "event loop must return to blocking idle read once search completes"
+        );
+        let gs = state.global_search().expect("global search still open");
+        assert_eq!(gs.hits.len(), 1);
+        assert!(gs.hits[0].line_text.contains("beta_needle"));
+        assert!(
+            gs.preview.is_some(),
+            "poll_background() should refresh cached preview"
+        );
     }
 }
