@@ -293,7 +293,6 @@ struct VtSliceScanner {
     csi_buf: [u8; 64],
     csi_len: usize,
     csi_overflow: bool,
-    utf8_remaining: u8,
 }
 
 impl VtSliceScanner {
@@ -303,7 +302,6 @@ impl VtSliceScanner {
             csi_buf: [0; 64],
             csi_len: 0,
             csi_overflow: false,
-            utf8_remaining: 0,
         }
     }
 
@@ -312,52 +310,16 @@ impl VtSliceScanner {
         self.csi_overflow = false;
     }
 
-    fn start_utf8(&mut self, lead: u8) {
-        self.utf8_remaining = if lead < 0xE0 {
-            1
-        } else if lead < 0xF0 {
-            2
-        } else if lead < 0xF8 {
-            3
-        } else {
-            0
-        };
-    }
-
     fn step(&mut self, b: u8) -> VtBoundaryAction {
-        if self.utf8_remaining > 0 {
-            if (b & 0xC0) == 0x80 {
-                self.utf8_remaining -= 1;
-                return VtBoundaryAction::None;
-            }
-            self.utf8_remaining = 0;
-        }
-
         match self.state {
-            VtScanState::Ground => match b {
-                0x1b => {
+            VtScanState::Ground => {
+                if b == 0x1b {
                     self.state = VtScanState::Esc;
                     VtBoundaryAction::FlushBefore
-                }
-                0x9b => {
-                    self.reset_csi();
-                    self.state = VtScanState::Csi;
-                    VtBoundaryAction::FlushBefore
-                }
-                0x9d => {
-                    self.state = VtScanState::OscString;
-                    VtBoundaryAction::FlushBefore
-                }
-                0x90 | 0x98 | 0x9e | 0x9f => {
-                    self.state = VtScanState::StString;
+                } else {
                     VtBoundaryAction::None
                 }
-                0xC0..=0xF7 => {
-                    self.start_utf8(b);
-                    VtBoundaryAction::None
-                }
-                _ => VtBoundaryAction::None,
-            },
+            }
             VtScanState::Esc => match b {
                 b'[' => {
                     self.reset_csi();
@@ -377,15 +339,13 @@ impl VtSliceScanner {
                     VtBoundaryAction::None
                 }
                 0x1b => VtBoundaryAction::FlushBefore,
-                0xC0..=0xF7 => {
-                    self.state = VtScanState::Ground;
-                    self.start_utf8(b);
-                    VtBoundaryAction::None
-                }
-                _ => {
+                0x18 | 0x1a | 0x30..=0x7e => {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::None
                 }
+                // C0 controls (0x00..=0x17, 0x19, 0x1c..=0x1f), DEL (0x7f), and 0x80..=0xff
+                // stay in Esc, matching vte-0.15.0.
+                _ => VtBoundaryAction::None,
             },
             VtScanState::EscIntermediate => match b {
                 0x20..=0x2f => VtBoundaryAction::None,
@@ -395,11 +355,6 @@ impl VtSliceScanner {
                 }
                 0x18 | 0x1a | 0x30..=0x7e => {
                     self.state = VtScanState::Ground;
-                    VtBoundaryAction::None
-                }
-                0xC0..=0xF7 => {
-                    self.state = VtScanState::Ground;
-                    self.start_utf8(b);
                     VtBoundaryAction::None
                 }
                 _ => VtBoundaryAction::None,
@@ -435,15 +390,10 @@ impl VtSliceScanner {
                         VtBoundaryAction::None
                     }
                 }
-                0xC0..=0xF7 => {
-                    self.state = VtScanState::Ground;
-                    self.start_utf8(b);
-                    VtBoundaryAction::None
-                }
                 _ => VtBoundaryAction::None,
             },
             VtScanState::OscString => match b {
-                0x07 | 0x9c => {
+                0x07 | 0x18 | 0x1a => {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
@@ -451,14 +401,6 @@ impl VtSliceScanner {
                 }
                 0x1b => {
                     self.state = VtScanState::OscEsc;
-                    VtBoundaryAction::None
-                }
-                0x18 | 0x1a => {
-                    self.state = VtScanState::Ground;
-                    VtBoundaryAction::None
-                }
-                0xC0..=0xF7 => {
-                    self.start_utf8(b);
                     VtBoundaryAction::None
                 }
                 _ => VtBoundaryAction::None,
@@ -473,38 +415,34 @@ impl VtSliceScanner {
                 b'[' => {
                     self.reset_csi();
                     self.state = VtScanState::Csi;
-                    VtBoundaryAction::None
+                    VtBoundaryAction::FlushBefore
                 }
                 b']' => {
                     self.state = VtScanState::OscString;
-                    VtBoundaryAction::None
+                    VtBoundaryAction::FlushBefore
                 }
-                0x18 | 0x1a => {
+                b'P' | b'_' | b'^' | b'X' => {
+                    self.state = VtScanState::StString;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x20..=0x2f => {
+                    self.state = VtScanState::EscIntermediate;
+                    VtBoundaryAction::FlushBefore
+                }
+                0x1b => VtBoundaryAction::FlushBefore,
+                0x18 | 0x1a | 0x30..=0x7e => {
                     self.state = VtScanState::Ground;
-                    VtBoundaryAction::None
+                    VtBoundaryAction::FlushBefore
                 }
-                0x1b => VtBoundaryAction::None,
-                0xC0..=0xF7 => {
-                    self.state = VtScanState::Ground;
-                    self.start_utf8(b);
-                    VtBoundaryAction::None
-                }
-                _ => {
-                    self.state = VtScanState::Ground;
-                    VtBoundaryAction::None
-                }
+                _ => VtBoundaryAction::None,
             },
             VtScanState::StString => match b {
-                0x9c | 0x18 | 0x1a => {
+                0x18 | 0x1a => {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::None
                 }
                 0x1b => {
                     self.state = VtScanState::StEsc;
-                    VtBoundaryAction::None
-                }
-                0xC0..=0xF7 => {
-                    self.start_utf8(b);
                     VtBoundaryAction::None
                 }
                 _ => VtBoundaryAction::None,
@@ -517,22 +455,26 @@ impl VtSliceScanner {
                 b'[' => {
                     self.reset_csi();
                     self.state = VtScanState::Csi;
-                    VtBoundaryAction::None
+                    VtBoundaryAction::FlushBefore
                 }
                 b']' => {
                     self.state = VtScanState::OscString;
+                    VtBoundaryAction::FlushBefore
+                }
+                b'P' | b'_' | b'^' | b'X' => {
+                    self.state = VtScanState::StString;
                     VtBoundaryAction::None
                 }
-                0x1b => VtBoundaryAction::None,
-                0xC0..=0xF7 => {
+                0x20..=0x2f => {
+                    self.state = VtScanState::EscIntermediate;
+                    VtBoundaryAction::None
+                }
+                0x1b => VtBoundaryAction::FlushBefore,
+                0x30..=0x7e => {
                     self.state = VtScanState::Ground;
-                    self.start_utf8(b);
                     VtBoundaryAction::None
                 }
-                _ => {
-                    self.state = VtScanState::Ground;
-                    VtBoundaryAction::None
-                }
+                _ => VtBoundaryAction::None,
             },
         }
     }
@@ -4254,14 +4196,16 @@ mod tests {
         let logical_before = sat.meta.prompt_lines.clone();
         assert!(!rows_before.is_empty());
 
-        // Plain stdout containing "2J" and OSC 2 title ending with "2J" (no newlines)
+        // Plain stdout containing "2J", stray 8-bit C1 byte `\x9b2J`, and OSC 2 title ending with "2J"
+        // must NEVER falsely trigger clear_viewport_scroll or shift prompt_phys_rows.
         sat.feed_bytes(b"2J");
         sat.feed_bytes(b"2Jan");
+        sat.feed_bytes(b"\x9b2J");
         sat.feed_bytes(b"\x1b]2;Branch 2J\x07");
         assert_eq!(sat.meta.title.as_deref(), Some("Branch 2J"));
         assert_eq!(
             sat.prompt_phys_rows, rows_before,
-            "plain text '2Jan' and OSC title 'Branch 2J' must not shift prompt_phys_rows"
+            "plain text '2Jan', stray 0x9b2J, and OSC title 'Branch 2J' must not shift prompt_phys_rows"
         );
         assert_eq!(sat.meta.prompt_lines, logical_before);
 
