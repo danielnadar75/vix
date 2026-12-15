@@ -479,7 +479,7 @@ impl GlobalSearchState {
                         continue;
                     }
                     self.searching = false;
-                    self.truncated = truncated || self.hits.len() >= MAX_HITS;
+                    self.truncated = truncated;
                     self.files_searched = files_searched;
                     changed = true;
                 }
@@ -715,7 +715,10 @@ fn build_matcher(
     case_mode: SearchCaseMode,
 ) -> Result<RegexMatcher, String> {
     let mut builder = RegexMatcherBuilder::new();
-    builder.fixed_strings(!regex_mode);
+    builder
+        .fixed_strings(!regex_mode)
+        .crlf(true)
+        .line_terminator(None);
     match case_mode {
         SearchCaseMode::Smart => {
             builder.case_smart(true);
@@ -894,8 +897,7 @@ fn execute_search(
                 {
                     return WalkState::Quit;
                 }
-                if hit_count.load(Ordering::Acquire) >= MAX_HITS {
-                    truncated.store(true, Ordering::Release);
+                if truncated.load(Ordering::Acquire) {
                     return WalkState::Quit;
                 }
 
@@ -2047,6 +2049,7 @@ mod tests {
         let matcher = build_matcher("NEVER_MATCHES", false, SearchCaseMode::Sensitive).unwrap();
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(b'\x00'))
+            .bom_sniffing(false)
             .memory_map(MmapChoice::never())
             .heap_limit(Some(SEARCHER_HEAP_LIMIT_BYTES))
             .line_number(true)
@@ -2135,6 +2138,16 @@ mod tests {
             SearchTarget::DiskFile { rel_path, .. } => assert_eq!(rel_path, "utf8.txt"),
             other => panic!("expected DiskFile(utf8.txt), got {other:?}"),
         }
+
+        // CRLF and LF lines both match anchored regex `^foo$` consistently on disk.
+        fs::write(dir.join("crlf.txt"), "foo\r\nbar\r\nfoo\n").unwrap();
+        let mut crlf_req = base_request(dir.clone(), "^foo$");
+        crlf_req.regex_mode = true;
+        let crlf_res = run_search_sync(crlf_req);
+        assert!(crlf_res.error.is_none());
+        assert_eq!(crlf_res.hits.len(), 2);
+        assert_eq!(crlf_res.hits[0].line, 0);
+        assert_eq!(crlf_res.hits[1].line, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

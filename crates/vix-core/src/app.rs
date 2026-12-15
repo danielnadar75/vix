@@ -5594,25 +5594,37 @@ impl AppState {
                 self.git.active = false;
 
                 // Seed literal highlight string: prefer exact literal query when it matches the
-                // hit text, otherwise use the hit's concrete matched_text (e.g. regex or smart-case).
+                // hit text, otherwise use the hit's concrete matched_text (and leave empty for
+                // zero-width regex matches like `^$` so `n`/`N` never searches literal `"^$"`).
                 let file_highlight = if !was_regex && !query.is_empty() && hit.matched_text == query
                 {
                     query.clone()
                 } else if !hit.matched_text.is_empty() {
                     hit.matched_text.clone()
-                } else {
+                } else if !was_regex {
                     query.clone()
+                } else {
+                    String::new()
                 };
                 let term_highlight = if !was_regex && !query.is_empty() {
                     query
                 } else if !hit.matched_text.is_empty() {
                     hit.matched_text.clone()
-                } else {
+                } else if !was_regex {
                     query
+                } else {
+                    String::new()
                 };
 
                 match hit.target.clone() {
                     SearchTarget::DiskFile { path, .. } => {
+                        if !path.is_file() {
+                            self.set_message(
+                                MessageKind::Error,
+                                format!("E484: File no longer exists: {}", path.display()),
+                            );
+                            return DispatchOutcome::Continue;
+                        }
                         self.record_jump();
                         self.message = None;
                         if let Some(axis) = split {
