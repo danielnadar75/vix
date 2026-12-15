@@ -8,7 +8,7 @@ use crate::command::{CharFindKind, Direction, Motion, OperatorTarget, VisualKind
 use crate::key::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseKind};
 use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
@@ -278,6 +278,8 @@ pub struct TerminalSession {
     rows: u16,
     scrollback_limit: usize,
     prompt_phys_rows: Vec<usize>,
+    primary_logical_prompts: Vec<usize>,
+    primary_prompts_need_remap: bool,
     search_query: Option<String>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer_tx: Option<SyncSender<Vec<u8>>>,
@@ -421,6 +423,8 @@ impl TerminalSession {
             rows,
             scrollback_limit: Self::DEFAULT_SCROLLBACK,
             prompt_phys_rows: Vec::new(),
+            primary_logical_prompts: Vec::new(),
+            primary_prompts_need_remap: false,
             search_query: None,
             master: Some(pair.master),
             writer_tx: Some(writer_tx),
@@ -469,6 +473,8 @@ impl TerminalSession {
             rows,
             scrollback_limit,
             prompt_phys_rows: Vec::new(),
+            primary_logical_prompts: Vec::new(),
+            primary_prompts_need_remap: false,
             search_query: None,
             master: None,
             writer_tx: None,
@@ -1264,24 +1270,26 @@ impl TerminalSession {
     /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
     pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
         self.ensure_vi_mode();
-        if self.prompt_phys_rows.is_empty() {
+        if self.is_alt_screen() || self.prompt_phys_rows.is_empty() {
             return false;
         }
         let grid = self.term.grid();
         let top = grid.topmost_line().0;
         let bottom = grid.screen_lines() as i32 - 1;
+        let total_lines = grid.total_lines();
         let cur_phys = (self.term.vi_mode_cursor.point.line.0 - top).max(0) as usize;
         let target_phys = if next {
             self.prompt_phys_rows
                 .iter()
                 .copied()
-                .find(|&p| p > cur_phys)
+                .filter(|&p| p < total_lines && p > cur_phys)
+                .min()
         } else {
             self.prompt_phys_rows
                 .iter()
-                .rev()
                 .copied()
-                .find(|&p| p < cur_phys)
+                .filter(|&p| p < total_lines && p < cur_phys)
+                .max()
         };
         let Some(phys) = target_phys else {
             return false;
@@ -1346,12 +1354,22 @@ impl TerminalSession {
             exited: None,
         };
 
-        // Process slices bounded by OSC terminators (BEL `0x07`, 7-bit ST `\x1b\\`,
-        // 8-bit ST `0x9c`) so cursor-relative events like `OSC 133;A` capture the
-        // exact cursor row even when multiple prompts arrive in one PTY chunk.
+        // Process slices bounded by:
+        // - OSC terminators (BEL `0x07`, 7-bit ST `\x1b\\`, 8-bit ST `0x9c`) so cursor-relative
+        //   events like `OSC 133;A` capture the exact cursor row even when multiple prompts arrive
+        //   in one PTY chunk.
+        // - CSI Erase Display final byte (`J`, e.g. `CSI 2 J` / `CSI 3 J`) so clear-screen +
+        //   clear-scrollback sequences are observed in distinct steps for exact prompt rebasing.
+        // - Alt-screen enter/exit final bytes (`?1049h`/`l`, `?1047h`/`l`, `?47h`/`l`) so primary
+        //   vs alt-screen transitions cleanly isolate prompt markers.
         let mut start = 0;
         for (idx, &b) in bytes.iter().enumerate() {
-            if matches!(b, 0x07 | 0x9c | b'\\') {
+            let is_osc_term = matches!(b, 0x07 | 0x9c | b'\\');
+            let is_csi_ed =
+                b == b'J' && (idx == 0 || matches!(bytes[idx - 1], b'[' | b'0'..=b'9' | b';'));
+            let is_alt_mode =
+                matches!(b, b'h' | b'l') && (idx == 0 || matches!(bytes[idx - 1], b'9' | b'7'));
+            if is_osc_term || is_csi_ed || is_alt_mode {
                 self.feed_slice(&bytes[start..=idx], &mut outcome);
                 start = idx + 1;
             }
@@ -1370,22 +1388,64 @@ impl TerminalSession {
         let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
         let screen_lines = self.term.grid().screen_lines();
 
+        let clear_viewport_scroll = if !in_alt_before
+            && self.scrollback_limit > 0
+            && hist_before.saturating_add(screen_lines) > self.scrollback_limit
+            && slice.ends_with(b"2J")
+        {
+            let grid = self.term.grid();
+            let cols = grid.columns();
+            let mut last_nonempty: Option<usize> = None;
+            for r in (0..screen_lines).rev() {
+                let row = &grid[Line(r as i32)];
+                if (0..cols).any(|c| !row[Column(c)].is_empty()) {
+                    last_nonempty = Some(r);
+                    break;
+                }
+            }
+            last_nonempty.map_or(0, |r| r + 1)
+        } else {
+            0
+        };
+
         self.processor.advance(&mut self.term, slice);
+        let in_alt_after = self.term.mode().contains(TermMode::ALT_SCREEN);
+
+        if in_alt_before && !in_alt_after {
+            // Returning to primary screen: remap primary prompt markers if resized in alt-screen.
+            if self.primary_prompts_need_remap {
+                let logical = self.primary_logical_prompts.clone();
+                self.remap_prompt_rows_from_logical(&logical);
+                self.primary_prompts_need_remap = false;
+            } else {
+                self.meta.prompt_lines = self.primary_logical_prompts.clone();
+            }
+        }
 
         let mut prompts_changed = false;
-        if !in_alt_before
-            && !self.term.mode().contains(TermMode::ALT_SCREEN)
-            && !self.prompt_phys_rows.is_empty()
-            && self.scrollback_limit > 0
-        {
+        if !in_alt_before && !in_alt_after && !self.prompt_phys_rows.is_empty() {
             let hist_after = self.term.grid().history_size();
-            if hist_after == self.scrollback_limit {
+            if hist_after < hist_before {
+                // Scrollback history was cleared/truncated (e.g. `CSI 3 J` / `RIS`).
+                let dropped = hist_before - hist_after;
+                self.prompt_phys_rows.retain_mut(|row| {
+                    if *row < dropped {
+                        false
+                    } else {
+                        *row -= dropped;
+                        true
+                    }
+                });
+                prompts_changed = true;
+            } else if self.scrollback_limit > 0 && hist_after == self.scrollback_limit {
                 let grew = hist_after.saturating_sub(hist_before);
                 let newlines = slice.iter().filter(|&&b| b == b'\n').count();
                 let headroom = screen_lines
                     .saturating_sub(1)
                     .saturating_sub(cursor_line_before);
-                let scrolled = newlines.saturating_sub(headroom);
+                let scrolled = newlines
+                    .saturating_sub(headroom)
+                    .saturating_add(clear_viewport_scroll);
                 let evicted = scrolled.saturating_sub(grew);
                 if evicted > 0 {
                     self.prompt_phys_rows.retain_mut(|row| {
@@ -1430,13 +1490,15 @@ impl TerminalSession {
                 },
                 OscEvent::PromptZone(zone) => match zone {
                     PromptZone::PromptStart => {
-                        let grid = self.term.grid();
-                        let phys_row = grid
-                            .history_size()
-                            .saturating_add(grid.cursor.point.line.0.max(0) as usize);
-                        if self.prompt_phys_rows.last().copied() != Some(phys_row) {
-                            self.prompt_phys_rows.push(phys_row);
-                            prompts_changed = true;
+                        if !self.is_alt_screen() {
+                            let grid = self.term.grid();
+                            let phys_row = grid
+                                .history_size()
+                                .saturating_add(grid.cursor.point.line.0.max(0) as usize);
+                            if let Err(pos) = self.prompt_phys_rows.binary_search(&phys_row) {
+                                self.prompt_phys_rows.insert(pos, phys_row);
+                                prompts_changed = true;
+                            }
                         }
                     }
                     PromptZone::CommandEnd { exit_code } => {
@@ -1496,8 +1558,8 @@ impl TerminalSession {
             }
         }
 
-        if prompts_changed {
-            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        if prompts_changed && !self.is_alt_screen() {
+            self.sync_primary_prompt_lines();
         }
     }
 
@@ -1593,7 +1655,8 @@ impl TerminalSession {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let logical_prompts_before = if !self.prompt_phys_rows.is_empty() {
+        let in_alt = self.is_alt_screen();
+        let logical_prompts_before = if !in_alt && !self.prompt_phys_rows.is_empty() {
             Some(self.compute_logical_prompt_lines())
         } else {
             None
@@ -1602,26 +1665,16 @@ impl TerminalSession {
         self.rows = rows;
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         self.term.resize(dims);
-        if let Some(logical_prompts) = logical_prompts_before {
-            let grid = self.term.grid();
-            let g_cols = grid.columns();
-            let top = grid.topmost_line().0;
-            let bottom = grid.screen_lines() as i32 - 1;
-            let mut logical_to_first_phys = Vec::new();
-            let mut at_logical_start = true;
-            for (phys_idx, line_idx) in (top..=bottom).enumerate() {
-                if at_logical_start {
-                    logical_to_first_phys.push(phys_idx);
-                }
-                let row = &grid[Line(line_idx)];
-                let wraps = g_cols > 0 && row[Column(g_cols - 1)].flags.contains(Flags::WRAPLINE);
-                at_logical_start = !wraps;
+        if in_alt {
+            // Do not read alt-screen grid dimensions into primary prompt tracking;
+            // alacritty_terminal reflowed the hidden primary grid, so defer remapping
+            // until we return to the primary screen.
+            if !self.primary_logical_prompts.is_empty() || !self.prompt_phys_rows.is_empty() {
+                self.primary_prompts_need_remap = true;
             }
-            self.prompt_phys_rows = logical_prompts
-                .into_iter()
-                .filter_map(|lp| logical_to_first_phys.get(lp).copied())
-                .collect();
-            self.meta.prompt_lines = self.compute_logical_prompt_lines();
+        } else if let Some(logical_prompts) = logical_prompts_before {
+            self.remap_prompt_rows_from_logical(&logical_prompts);
+            self.primary_prompts_need_remap = false;
         }
         if let Some(master) = self.master.as_ref() {
             let _ = master.resize(PtySize {
@@ -1815,6 +1868,43 @@ impl TerminalSession {
         }
     }
 
+    fn normalize_prompt_rows(&mut self) {
+        let total_lines = self.term.grid().total_lines();
+        self.prompt_phys_rows.retain(|&p| p < total_lines);
+        self.prompt_phys_rows.sort_unstable();
+        self.prompt_phys_rows.dedup();
+    }
+
+    fn sync_primary_prompt_lines(&mut self) {
+        self.normalize_prompt_rows();
+        let logical = self.compute_logical_prompt_lines();
+        self.primary_logical_prompts = logical.clone();
+        self.meta.prompt_lines = logical;
+    }
+
+    fn remap_prompt_rows_from_logical(&mut self, logical_prompts: &[usize]) {
+        let grid = self.term.grid();
+        let g_cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let mut logical_to_first_phys = Vec::new();
+        let mut at_logical_start = true;
+        for (phys_idx, line_idx) in (top..=bottom).enumerate() {
+            if at_logical_start {
+                logical_to_first_phys.push(phys_idx);
+            }
+            let row = &grid[Line(line_idx)];
+            let wraps = g_cols > 0 && row[Column(g_cols - 1)].flags.contains(Flags::WRAPLINE);
+            at_logical_start = !wraps;
+        }
+        self.prompt_phys_rows = logical_prompts
+            .iter()
+            .copied()
+            .filter_map(|lp| logical_to_first_phys.get(lp).copied())
+            .collect();
+        self.sync_primary_prompt_lines();
+    }
+
     fn compute_logical_prompt_lines(&self) -> Vec<usize> {
         if self.prompt_phys_rows.is_empty() {
             return Vec::new();
@@ -1913,6 +2003,9 @@ impl TerminalSession {
         }
 
         let final_line_count = logical_lines.len();
+        if self.is_alt_screen() {
+            return (logical_lines.join("\n"), Vec::new());
+        }
         let mut prompt_lines: Vec<usize> = self
             .prompt_phys_rows
             .iter()
@@ -3688,5 +3781,171 @@ mod tests {
             session.vi_yank_char_find(CharFindKind::TillBackward, '_', 1, false),
             Some(("cc".to_string(), false))
         );
+    }
+
+    #[test]
+    fn osc133_prompt_jump_sorted_deduped_and_nearest_after_cursor_reposition() {
+        let mut session = TerminalSession::new_headless(40, 8, "/bin/sh", BufferKind::Terminal);
+        // Emit prompts out of row order using cursor addressing (row 0, row 5, row 2, duplicate row 0)
+        session.feed_bytes(b"\x1b]133;A\x07$ prompt_row0");
+        session.feed_bytes(b"\x1b[6;1H\x1b]133;A\x07$ prompt_row5");
+        session.feed_bytes(b"\x1b[3;1H\x1b]133;A\x07$ prompt_row2");
+        session.feed_bytes(b"\x1b[1;1H\x1b]133;A\x07$ prompt_row0");
+
+        assert_eq!(session.prompt_phys_rows, vec![0, 2, 5]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2, 5]);
+
+        session.enter_vi_mode();
+        // Start at row 1 -> ]c must jump to nearest next (row 2), then row 5, then false
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        session.vi_move_dir(Direction::Down, 1).unwrap();
+        assert_eq!(session.vi_cursor_abs_pos().0, 1);
+
+        assert!(session.vi_jump_prompt(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, 2);
+        assert!(session.vi_jump_prompt(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, 5);
+        assert!(!session.vi_jump_prompt(true));
+
+        // Move to row 7 -> [c must jump to nearest prev (row 5), then row 2, then row 0, then false
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert_eq!(session.vi_cursor_abs_pos().0, 7);
+
+        assert!(session.vi_jump_prompt(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 5);
+        assert!(session.vi_jump_prompt(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 2);
+        assert!(session.vi_jump_prompt(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 0);
+        assert!(!session.vi_jump_prompt(false));
+    }
+
+    #[test]
+    fn osc133_csi_3j_clear_scrollback_and_full_clear_rebase_prompts() {
+        // Case 1: Standalone `CSI 3 J` clears scrollback while preserving & rebasing visible-screen prompts
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ old_in_scrollback\r\n");
+        for i in 0..12 {
+            session.feed_bytes(format!("out_{i:02}\r\n").as_bytes());
+        }
+        session.feed_bytes(b"\x1b]133;A\x07$ visible_p1\r\nout_a\r\n\x1b]133;A\x07$ visible_p2");
+        assert!(session.history_size() > 0);
+        assert_eq!(session.prompt_phys_rows.len(), 3);
+
+        // Emit standalone CSI 3 J (clear scrollback only)
+        session.feed_bytes(b"\x1b[3J");
+        assert_eq!(session.history_size(), 0);
+        // Scrollback prompt was pruned; both visible prompts remain at their exact screen rows
+        assert_eq!(session.prompt_phys_rows.len(), 2);
+        let snap = session.snapshot();
+        for &row in &session.prompt_phys_rows {
+            assert!(row < snap.rows);
+            let line: String = snap.cells[row].iter().take(10).map(|c| c.ch).collect();
+            assert!(
+                line.starts_with("$ visible_"),
+                "expected rebased prompt at row {row}, got {line:?}"
+            );
+        }
+
+        session.enter_vi_mode();
+        // FileEnd lands on row 5 (`$ visible_p2`), so `[c` jumps to row 3 (`$ visible_p1`),
+        // another `[c` returns false, and `]c` jumps back forward to row 5 (`$ visible_p2`).
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert_eq!(session.vi_cursor_abs_pos().0, session.prompt_phys_rows[1]);
+        assert!(session.vi_jump_prompt(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, session.prompt_phys_rows[0]);
+        assert!(!session.vi_jump_prompt(false));
+        assert!(session.vi_jump_prompt(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, session.prompt_phys_rows[1]);
+        assert!(!session.vi_jump_prompt(true));
+        session.exit_vi_mode();
+
+        // Case 2: Standard shell `clear` (`ESC[H ESC[2J ESC[3J`) followed by a fresh prompt in one chunk
+        session.feed_bytes(b"\x1b[H\x1b[2J\x1b[3J\x1b]133;A\x07$ after_clear");
+        assert_eq!(session.history_size(), 0);
+        assert_eq!(session.prompt_phys_rows, vec![0]);
+        assert_eq!(session.meta.prompt_lines, vec![0]);
+
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert!(session.vi_jump_prompt(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 0);
+        assert!(!session.vi_jump_prompt(false));
+        assert!(!session.vi_jump_prompt(true));
+
+        // Case 3: Full `clear` when scrollback is already saturated at scrollback_limit
+        let mut bounded = TerminalSession::new_headless_with_scrollback(
+            30,
+            4,
+            4,
+            "/bin/sh",
+            BufferKind::Terminal,
+        );
+        for i in 0..8 {
+            bounded.feed_bytes(format!("\x1b]133;A\x07$ p{i}\r\n").as_bytes());
+        }
+        assert_eq!(bounded.history_size(), 4);
+        bounded.feed_bytes(b"\x1b[H\x1b[2J\x1b[3J\x1b]133;A\x07$ fresh");
+        assert_eq!(bounded.history_size(), 0);
+        assert_eq!(bounded.prompt_phys_rows, vec![0]);
+        assert_eq!(bounded.meta.prompt_lines, vec![0]);
+    }
+
+    #[test]
+    fn osc133_primary_prompts_survive_alt_screen_resize_and_ignore_alt_prompts() {
+        // Start narrow (10x6) so the middle line wraps across 3 physical rows:
+        // logical 0 -> phys 0 ("$ first")
+        // logical 1 -> phys 1..=3 ("0123456789abcdefghijklmno")
+        // logical 2 -> phys 4 ("$ second")
+        let mut session = TerminalSession::new_headless(10, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(
+            b"\x1b]133;A\x07$ first\r\n0123456789abcdefghijklmno\r\n\x1b]133;A\x07$ second\r\n",
+        );
+        assert_eq!(session.prompt_phys_rows, vec![0, 4]);
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+
+        // Enter alt-screen (`?1049h`)
+        session.feed_bytes(b"\x1b[?1049h");
+        assert!(session.is_alt_screen());
+
+        // Emit OSC 133;A inside alt-screen -> must NOT pollute primary prompt markers
+        session.feed_bytes(b"\x1b[2;1H\x1b]133;A\x07alt_ui_line");
+        assert_eq!(
+            session.scrollback_text_with_prompts().1,
+            Vec::<usize>::new()
+        );
+        // vi_jump_prompt is a clean no-op while in alt-screen
+        session.enter_vi_mode();
+        assert!(!session.vi_jump_prompt(false));
+        assert!(!session.vi_jump_prompt(true));
+        session.exit_vi_mode();
+
+        // Resize while in alt-screen (first tiny 4x3, then wider 30x6 so the 25-char line unwraps to 1 row!)
+        session.resize(4, 3);
+        session.resize(30, 6);
+
+        // Exit alt-screen (`?1049l`) -> primary prompts remap accurately onto reflowed primary grid!
+        session.feed_bytes(b"\x1b[?1049l");
+        assert!(!session.is_alt_screen());
+        assert_eq!(session.meta.prompt_lines, vec![0, 2]);
+        assert_eq!(session.prompt_phys_rows, vec![0, 2]);
+
+        // Verify `[c` / `]c` land on exact primary prompt lines ("$ second" at row 2, "$ first" at row 0)
+        session.enter_vi_mode();
+        session.vi_apply_motion(Motion::FileEnd, 1).unwrap();
+        assert!(session.vi_jump_prompt(false));
+        let snap_second = session.snapshot();
+        let (r2, _) = snap_second.vi_cursor.unwrap();
+        let txt2: String = snap_second.cells[r2].iter().take(8).map(|c| c.ch).collect();
+        assert_eq!(txt2, "$ second");
+
+        assert!(session.vi_jump_prompt(false));
+        let snap_first = session.snapshot();
+        let (r1, _) = snap_first.vi_cursor.unwrap();
+        let txt1: String = snap_first.cells[r1].iter().take(7).map(|c| c.ch).collect();
+        assert_eq!(txt1, "$ first");
+
+        assert!(session.vi_jump_prompt(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, 2);
     }
 }
