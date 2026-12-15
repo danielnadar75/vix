@@ -1,4 +1,7 @@
 # Default code owner for all files in the repository.
-# Protects `main` so every PR requires review/approval from the maintainer once
-# "Require review from Code Owners" is enabled in the branch ruleset.
+# Auto-requests review from the maintainer on external and Dependabot PRs.
+# Note (solo-maintainer repo): GitHub does not allow PR authors to approve
+# their own PRs. If "Require review from Code Owners" is enabled in the `main`
+# branch ruleset, add Repository Admin (`@danielnadar75`) to the ruleset bypass
+# list (or add a second eligible owner below) so owner-authored PRs can merge.
 * @danielnadar75

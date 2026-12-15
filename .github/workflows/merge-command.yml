@@ -61,6 +61,11 @@ jobs:
             if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
               return await fail(`PR #${pull_number} has merge conflicts.`);
             }
+            if (pr.base.ref !== 'main') {
+              return await fail(
+                `PR #${pull_number} targets \`${pr.base.ref}\`, not \`main\`; merge manually.`
+              );
+            }
 
             // Conventional Commit sanity check
             const ccRegex = /^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)(\([a-z0-9._/,-]+\))?!?: .+/;
@@ -106,18 +111,24 @@ jobs:
               per_page: 100,
             });
             const selfCheckName = 'Handle [merge] / [squash] command';
-            const latestByName = new Map();
+            const latestByKey = new Map();
             for (const run of checkRuns) {
-              if (run.name === selfCheckName) continue;
-              const prev = latestByName.get(run.name);
+              const appSlug = run.app ? run.app.slug : 'unknown';
+              if (appSlug === 'github-actions' && run.name === selfCheckName) continue;
+              const key = `${appSlug}:${run.name}`;
+              const prev = latestByKey.get(key);
               if (!prev || run.id > prev.id) {
-                latestByName.set(run.name, run);
+                latestByKey.set(key, run);
               }
             }
-            const latestChecks = Array.from(latestByName.values());
+            const latestChecks = Array.from(latestByKey.values());
             const requiredCheckName = 'Format, Clippy, Tests & Zero-C-Grammar Check';
-            const requiredCheck = latestByName.get(requiredCheckName);
-            if (!requiredCheck || requiredCheck.status !== 'completed' || requiredCheck.conclusion !== 'success') {
+            const requiredCheck = latestByKey.get(`github-actions:${requiredCheckName}`);
+            if (
+              !requiredCheck ||
+              requiredCheck.status !== 'completed' ||
+              requiredCheck.conclusion !== 'success'
+            ) {
               const state = requiredCheck
                 ? `${requiredCheck.status}/${requiredCheck.conclusion || 'pending'}`
                 : 'missing';
@@ -187,7 +198,8 @@ jobs:
             }
 
             // Auto-delete head branch when it lives in this repository (never delete base/main)
-            // and still points to the merged SHA so newly pushed commits are never lost.
+            // and still points to the merged SHA so newly pushed commits are never lost
+            // (best-effort: GitHub's deleteRef API does not accept an expected-SHA precondition).
             let branchDeleted = false;
             if (
               pr.head.repo &&
@@ -219,12 +231,16 @@ jobs:
               }
             }
 
-            await github.rest.reactions.createForIssueComment({
-              owner,
-              repo,
-              comment_id,
-              content: 'rocket',
-            });
+            try {
+              await github.rest.reactions.createForIssueComment({
+                owner,
+                repo,
+                comment_id,
+                content: 'rocket',
+              });
+            } catch (err) {
+              core.warning(`Merged successfully, but failed to add rocket reaction: ${err.message}`);
+            }
             core.info(
               `Merged PR #${pull_number} via ${mergeParams.merge_method}` +
                 (branchDeleted ? ` and deleted branch ${pr.head.ref}` : '')
