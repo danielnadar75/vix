@@ -1,0 +1,26 @@
+language: en-US
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: false
+  path_filters:
+    - "!Cargo.lock"
+  path_instructions:
+    - path: "crates/vix-core/**"
+      instructions: >
+        Verify zero TUI dependencies (no ratatui/crossterm), zero println!/eprintln!/dbg!
+        in non-test code, UTF-8/grapheme/wide-char cursor safety, exact undo/redo round-trips,
+        clean PTY child cleanup on Drop/kill, and clean #[cfg(feature = "syntax")] gating so
+        --no-default-features has zero tree-sitter dependencies.
+    - path: "crates/vix-tui/**"
+      instructions: >
+        Verify zero panics on tiny or zero-width terminals, Unicode display-width clamping,
+        no redundant full-grid allocations on the hot render path, and layout height parity
+        between render.rs and terminal.rs::sync_viewport.
+    - path: ".github/workflows/**"
+      instructions: >
+        Verify Node-24-native action versions (e.g., actions/checkout@v7), --locked cargo
+        invocations, and least-privilege workflow permissions.
+chat:
+  auto_reply: true
