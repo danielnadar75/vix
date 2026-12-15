@@ -2,8 +2,47 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(clippy::unnecessary_map_or)]
 use crate::layout_tree::DocId;
+use crate::terminal_buf::BufferKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PickerBufferFilter {
+    #[default]
+    All,
+    Files,
+    Agents,
+    Terminals,
+}
+
+impl PickerBufferFilter {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::All => Self::Files,
+            Self::Files => Self::Agents,
+            Self::Agents => Self::Terminals,
+            Self::Terminals => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Files => "Files",
+            Self::Agents => "Agents",
+            Self::Terminals => "Terminals",
+        }
+    }
+
+    pub fn matches(self, kind: Option<BufferKind>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Files => kind == Some(BufferKind::File),
+            Self::Agents => kind == Some(BufferKind::Agent),
+            Self::Terminals => kind == Some(BufferKind::Terminal),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PickerKind {
@@ -19,6 +58,7 @@ pub struct PickerItem {
     pub path: Option<PathBuf>,
     pub doc_id: Option<DocId>,
     pub badge: String,
+    pub kind_tag: Option<BufferKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,6 +260,7 @@ pub fn collect_project_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
 pub struct PickerState {
     pub kind: PickerKind,
     pub query: String,
+    pub filter: PickerBufferFilter,
     pub all_items: Vec<PickerItem>,
     pub filtered: Vec<FilteredItem>,
     pub selected: usize,
@@ -229,6 +270,9 @@ impl PickerState {
     fn refilter(&mut self) {
         self.filtered.clear();
         for (idx, item) in self.all_items.iter().enumerate() {
+            if self.kind == PickerKind::Buffers && !self.filter.matches(item.kind_tag) {
+                continue;
+            }
             if let Some((score, matched_indices)) = fuzzy_match(&self.query, &item.label) {
                 self.filtered.push(FilteredItem {
                     item_idx: idx,
@@ -255,12 +299,26 @@ impl PickerState {
         let mut state = Self {
             kind,
             query: String::new(),
+            filter: PickerBufferFilter::All,
             all_items: items,
             filtered: Vec::new(),
             selected: 0,
         };
         state.refilter();
         state
+    }
+
+    pub fn cycle_filter(&mut self) {
+        if self.kind != PickerKind::Buffers {
+            return;
+        }
+        self.filter = self.filter.cycle();
+        self.selected = 0;
+        self.refilter();
+    }
+
+    pub fn filter(&self) -> PickerBufferFilter {
+        self.filter
     }
 
     pub fn push_char(&mut self, c: char) {
@@ -385,18 +443,21 @@ mod tests {
                 path: None,
                 doc_id: None,
                 badge: "".into(),
+                kind_tag: None,
             },
             PickerItem {
                 label: "src/lib.rs".into(),
                 path: None,
                 doc_id: None,
                 badge: "".into(),
+                kind_tag: None,
             },
             PickerItem {
                 label: "Cargo.toml".into(),
                 path: None,
                 doc_id: None,
                 badge: "".into(),
+                kind_tag: None,
             },
         ];
 
@@ -426,5 +487,60 @@ mod tests {
         // Test move_up wrapping
         state.move_up();
         assert_eq!(state.selected_index(), 1);
+    }
+
+    #[test]
+    fn test_buffer_picker_type_filter_and_fuzzy_scoring() {
+        let items = vec![
+            PickerItem {
+                label: "1: main.rs".into(),
+                path: None,
+                doc_id: Some(DocId(1)),
+                badge: "*".into(),
+                kind_tag: Some(BufferKind::File),
+            },
+            PickerItem {
+                label: "2: claude".into(),
+                path: None,
+                doc_id: Some(DocId(2)),
+                badge: "[BLOCKED]".into(),
+                kind_tag: Some(BufferKind::Agent),
+            },
+            PickerItem {
+                label: "3: zsh".into(),
+                path: None,
+                doc_id: Some(DocId(3)),
+                badge: "[TERM]".into(),
+                kind_tag: Some(BufferKind::Terminal),
+            },
+        ];
+
+        let mut state = PickerState::new(PickerKind::Buffers, items);
+        assert_eq!(state.filter(), PickerBufferFilter::All);
+        assert_eq!(state.filtered().len(), 3);
+
+        state.cycle_filter();
+        assert_eq!(state.filter(), PickerBufferFilter::Files);
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.selected_item().unwrap().doc_id, Some(DocId(1)));
+
+        state.cycle_filter();
+        assert_eq!(state.filter(), PickerBufferFilter::Agents);
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.selected_item().unwrap().doc_id, Some(DocId(2)));
+
+        state.cycle_filter();
+        assert_eq!(state.filter(), PickerBufferFilter::Terminals);
+        assert_eq!(state.filtered().len(), 1);
+        assert_eq!(state.selected_item().unwrap().doc_id, Some(DocId(3)));
+
+        state.cycle_filter();
+        assert_eq!(state.filter(), PickerBufferFilter::All);
+        assert_eq!(state.filtered().len(), 3);
+
+        // Non-buffer pickers ignore cycle_filter
+        let mut files_picker = PickerState::new(PickerKind::Files, vec![]);
+        files_picker.cycle_filter();
+        assert_eq!(files_picker.filter(), PickerBufferFilter::All);
     }
 }

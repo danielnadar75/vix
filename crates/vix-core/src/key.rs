@@ -18,6 +18,7 @@ pub enum Mode {
     Search,
     Picker,
     Explorer,
+    AgentsSidebar,
     Terminal,
 }
 
@@ -559,6 +560,9 @@ impl KeyMapper {
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
                         }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
+                        }
                         return None;
                     }
                     _ => {}
@@ -734,6 +738,9 @@ impl KeyMapper {
                         }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
+                        }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
                         }
                         return None;
                     }
@@ -921,6 +928,9 @@ impl KeyMapper {
                         if event.code == KeyCode::Char('g') {
                             return Some(Command::ToggleGit);
                         }
+                        if event.code == KeyCode::Char('a') {
+                            return Some(Command::ToggleAgentsPanel);
+                        }
                         return None;
                     }
                     _ => {}
@@ -1023,9 +1033,79 @@ impl KeyMapper {
                     }
                 }
             }
+            Mode::AgentsSidebar => {
+                if self.pending_state == PendingState::Leader {
+                    self.clear_pending();
+                    return match event.code {
+                        KeyCode::Char('a') => Some(Command::ToggleAgentsPanel),
+                        KeyCode::Char('e') => Some(Command::ToggleExplorer),
+                        KeyCode::Char('g') => Some(Command::ToggleGit),
+                        _ => None,
+                    };
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsMoveDown)
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsMoveUp)
+                    }
+                    KeyCode::Enter if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsOpenSelected)
+                    }
+                    KeyCode::Char('n') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsNewTerminal)
+                    }
+                    KeyCode::Char('a') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptNewAgent)
+                    }
+                    KeyCode::Char('r') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptRename)
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsPromptKill)
+                    }
+                    KeyCode::Char('f') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsCycleFilter)
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('L') if event.modifiers.ctrl => {
+                        self.clear_pending();
+                        Some(Command::AgentsFocusEditor)
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ToggleAgentsPanel)
+                    }
+                    KeyCode::Esc => {
+                        self.clear_pending();
+                        Some(Command::ToggleAgentsPanel)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
             Mode::Picker => match event.code {
                 KeyCode::Esc => Some(Command::ClosePicker),
                 KeyCode::Enter => Some(Command::PickerSelect { split: None }),
+                KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                    Some(Command::PickerCycleFilter)
+                }
                 KeyCode::Char('v') if event.modifiers.ctrl => Some(Command::PickerSelect {
                     split: Some(crate::layout_tree::SplitAxis::Vertical),
                 }),
@@ -1235,6 +1315,10 @@ impl KeyMapper {
                         }
                     }
                     PendingState::Leader => match c {
+                        'a' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleAgentsPanel);
+                        }
                         'e' => {
                             self.clear_pending();
                             return Some(Command::ToggleExplorer);
@@ -4558,6 +4642,98 @@ mod new_tests {
                 as_agent: false,
                 split: None,
             })
+        );
+    }
+
+    #[test]
+    fn maps_agents_sidebar_and_picker_tab_filter_keys() {
+        let mut km = KeyMapper::new(' ');
+        let plain = |c| KeyEvent::plain(KeyCode::Char(c));
+        let ctrl = |c| {
+            KeyEvent::new(
+                KeyCode::Char(c),
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            )
+        };
+
+        // <leader>a in Normal mode -> ToggleAgentsPanel
+        assert_eq!(km.map(Mode::Normal, plain(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, plain('a')),
+            Some(Command::ToggleAgentsPanel)
+        );
+
+        // Mode::AgentsSidebar keys
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('j')),
+            Some(Command::AgentsMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Down)),
+            Some(Command::AgentsMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('k')),
+            Some(Command::AgentsMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Up)),
+            Some(Command::AgentsMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::AgentsOpenSelected)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('n')),
+            Some(Command::AgentsNewTerminal)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('a')),
+            Some(Command::AgentsPromptNewAgent)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('r')),
+            Some(Command::AgentsPromptRename)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('x')),
+            Some(Command::AgentsPromptKill)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('d')),
+            Some(Command::AgentsPromptKill)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('f')),
+            Some(Command::AgentsCycleFilter)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, ctrl('l')),
+            Some(Command::AgentsFocusEditor)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('q')),
+            Some(Command::ToggleAgentsPanel)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::ToggleAgentsPanel)
+        );
+        // <leader>a inside AgentsSidebar toggles closed
+        assert_eq!(km.map(Mode::AgentsSidebar, plain(' ')), None);
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('a')),
+            Some(Command::ToggleAgentsPanel)
+        );
+
+        // Mode::Picker Tab -> PickerCycleFilter
+        assert_eq!(
+            km.map(Mode::Picker, KeyEvent::plain(KeyCode::Tab)),
+            Some(Command::PickerCycleFilter)
         );
     }
 }

@@ -96,6 +96,7 @@ impl TerminalGuard {
                 Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
                 Mode::Explorer => SetCursorStyle::SteadyBlock,
                 Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
+                Mode::AgentsSidebar => SetCursorStyle::SteadyBlock,
                 Mode::Terminal => SetCursorStyle::SteadyBlock,
             };
             queue!(self.terminal.backend_mut(), style)?;
@@ -138,6 +139,15 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         let diff_w = areas.workspace.width.saturating_sub(2) as usize;
         let diff_h = areas.workspace.height.saturating_sub(2) as usize;
         state.git.set_viewport_sizes(sidebar_h, diff_w, diff_h);
+    }
+
+    if let (true, Some(r)) = (
+        state.sidebar == vix_core::SidebarKind::Agents,
+        areas.explorer,
+    ) {
+        state
+            .agents_panel
+            .set_viewport_height(r.height.saturating_sub(2) as usize);
     }
 
     let ws_rect = LayoutRect {

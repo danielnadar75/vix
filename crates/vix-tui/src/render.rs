@@ -282,7 +282,13 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
     let sep_style = Style::default().fg(theme.gutter_fg);
 
     let mut segments: Vec<(String, Style)> = Vec::new();
-    for (idx, summary) in state.buffer_summaries().into_iter().enumerate() {
+    let visible_tabs = state.visible_tabline_summaries();
+    let tab_summaries = if visible_tabs.is_empty() {
+        state.buffer_summaries()
+    } else {
+        visible_tabs
+    };
+    for (idx, summary) in tab_summaries.into_iter().enumerate() {
         if idx > 0 {
             segments.push(("│".to_string(), sep_style));
         }
@@ -1242,6 +1248,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     }
                 }
                 frame.render_widget(Paragraph::new(lines), inner_rect);
+            } else if state.sidebar == vix_core::SidebarKind::Agents {
+                let border_style = if state.mode == Mode::AgentsSidebar {
+                    theme.border_style(Mode::AgentsSidebar)
+                } else {
+                    Style::default().fg(theme.gutter_fg)
+                };
+                let title = format!(" Agents [{}] ", state.agents_panel.filter.label());
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(border_style)
+                    .title(title);
+                frame.render_widget(block, exp_rect);
             } else {
                 let border_style = if state.mode == Mode::Explorer {
                     theme.border_style(Mode::Explorer)
@@ -1349,6 +1368,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Explorer => " EXPLORER ",
             Mode::GitSidebar => " GIT ",
             Mode::GitDiff => " GIT DIFF ",
+            Mode::AgentsSidebar => " AGENTS ",
             Mode::Terminal => " TERMINAL ",
         };
         let file_name =
@@ -1821,6 +1841,26 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     };
                     frame.render_widget(
                         Paragraph::new(hint).style(Style::default().fg(theme.gutter_fg)),
+                        areas.command,
+                    );
+                }
+            }
+            Mode::AgentsSidebar => {
+                if let Some(msg) = &state.message {
+                    let style = match msg.kind {
+                        MessageKind::Error => Style::default().fg(theme.error_fg),
+                        MessageKind::Info => Style::default(),
+                    };
+                    frame.render_widget(
+                        Paragraph::new(msg.text.as_str()).style(style),
+                        areas.command,
+                    );
+                } else {
+                    frame.render_widget(
+                        Paragraph::new(
+                            "(Enter:open n:term a:agent r:rename x:kill f:filter q:close)",
+                        )
+                        .style(Style::default().fg(theme.gutter_fg)),
                         areas.command,
                     );
                 }
@@ -2912,6 +2952,7 @@ mod tests {
             path: None,
             doc_id: None,
             badge: "".to_string(),
+            kind_tag: None,
         }];
         state.picker = Some(vix_core::picker::PickerState::new(PickerKind::Files, items));
         state.mode = Mode::Picker;

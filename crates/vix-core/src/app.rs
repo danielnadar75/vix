@@ -93,6 +93,7 @@ pub enum SidebarKind {
     None,
     Files,
     Git,
+    Agents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -123,10 +124,12 @@ pub struct AppState {
     pub syntax_enabled: bool,
     pub wrap: bool,
     pub tabline: bool,
+    pub tabline_filter: crate::command::TablineFilter,
     pub theme_name: String,
     pub icon_style: String,
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
+    pub agents_panel: crate::agents_panel::AgentsPanelState,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub language_override: Option<Option<crate::syntax::LanguageId>>,
     pub terminal: Option<crate::terminal_buf::TerminalSession>,
@@ -207,6 +210,7 @@ impl AppState {
                 path: Some(root.join(&rel)),
                 doc_id: None,
                 badge: String::new(),
+                kind_tag: None,
             })
             .collect();
         self.picker = Some(PickerState::new(PickerKind::Files, items));
@@ -260,10 +264,12 @@ impl AppState {
             syntax_enabled: config.syntax,
             wrap: config.wrap,
             tabline: config.tabline,
+            tabline_filter: crate::command::TablineFilter::All,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
+            agents_panel: crate::agents_panel::AgentsPanelState::new(),
             syntax: None,
             language_override: None,
             terminal: None,
@@ -550,6 +556,53 @@ impl AppState {
         }
         summaries.sort_by_key(|s| s.id);
         summaries
+    }
+
+    pub fn visible_tabline_summaries(&self) -> Vec<BufferSummary> {
+        self.buffer_summaries()
+            .into_iter()
+            .filter(|s| self.tabline_filter.matches(s.kind))
+            .collect()
+    }
+
+    pub fn session_entries(&self) -> Vec<crate::agents_panel::SessionEntry> {
+        let mut entries = Vec::new();
+        if let Some(session) = self.terminal.as_ref() {
+            entries.push(crate::agents_panel::SessionEntry {
+                doc_id: self.active_doc,
+                kind: session.meta.kind,
+                title: session.meta.display_title(),
+                status: session.meta.status,
+                attention_kind: session.meta.attention_kind,
+                status_msg: session.meta.status_msg.clone(),
+                progress: session.meta.progress,
+                needs_attention: session.meta.needs_attention,
+                exited: session.meta.exited,
+                is_active: true,
+            });
+        }
+        for (&doc_id, doc) in &self.other_docs {
+            if let Some(session) = doc.terminal.as_ref() {
+                entries.push(crate::agents_panel::SessionEntry {
+                    doc_id,
+                    kind: session.meta.kind,
+                    title: session.meta.display_title(),
+                    status: session.meta.status,
+                    attention_kind: session.meta.attention_kind,
+                    status_msg: session.meta.status_msg.clone(),
+                    progress: session.meta.progress,
+                    needs_attention: session.meta.needs_attention,
+                    exited: session.meta.exited,
+                    is_active: false,
+                });
+            }
+        }
+        entries
+    }
+
+    pub fn refresh_agents_panel(&mut self) {
+        let entries = self.session_entries();
+        self.agents_panel.rebuild(&entries);
     }
 
     pub fn buffer_for_doc(&self, id: DocId) -> Option<&Buffer> {
@@ -1016,6 +1069,7 @@ impl AppState {
         }
         self.key_mapper.clear_pending();
         self.clear_attention_for_active_doc();
+        self.refresh_agents_panel();
         new_doc_id
     }
 
@@ -1107,6 +1161,10 @@ impl AppState {
 
         if let Some(toast) = new_toast {
             self.attention_toast = Some(toast);
+        }
+
+        if any_dirty && self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
         }
 
         any_dirty
@@ -1273,6 +1331,9 @@ impl AppState {
         self.clear_attention_for_active_doc();
         self.search.recompute_confirmed(&self.buffer);
         self.ensure_cursor_visible();
+        if self.sidebar == SidebarKind::Agents {
+            self.refresh_agents_panel();
+        }
     }
 
     pub fn record_render_us(&mut self, duration_us: u64) {
@@ -1446,7 +1507,8 @@ impl AppState {
         match command {
             Command::FocusEditor => {
                 self.explorer.prompt = None;
-                if self.mode == Mode::Explorer {
+                self.agents_panel.prompt = None;
+                if matches!(self.mode, Mode::Explorer | Mode::AgentsSidebar) {
                     self.mode = Mode::Normal;
                 }
             }
@@ -1458,6 +1520,7 @@ impl AppState {
                     self.sidebar = SidebarKind::Files;
                     self.explorer.visible = true;
                     self.git.active = false;
+                    self.agents_panel.prompt = None;
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
                 } else if self.mode != Mode::Explorer {
@@ -1489,6 +1552,7 @@ impl AppState {
                     } else {
                         self.sidebar = SidebarKind::Git;
                         self.explorer.visible = false;
+                        self.agents_panel.prompt = None;
                         self.git.active = true;
                         if !self.git.diff_rows.is_empty() {
                             self.mode = Mode::GitDiff;
@@ -2754,6 +2818,12 @@ impl AppState {
                 Ok(ExCommand::RenameSession(name)) => {
                     return self.dispatch(Command::RenameSession { doc_id: None, name });
                 }
+                Ok(ExCommand::Agents) => {
+                    return self.dispatch(Command::ToggleAgentsPanel);
+                }
+                Ok(ExCommand::SetTablineFilter(filter)) => {
+                    return self.dispatch(Command::SetTablineFilter(filter));
+                }
 
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -3627,7 +3697,7 @@ impl AppState {
                                 self.ensure_cursor_visible();
                             }
                         }
-                        Mode::Terminal => {}
+                        Mode::AgentsSidebar | Mode::Terminal => {}
                     }
                 }
             }
@@ -3951,6 +4021,9 @@ impl AppState {
                     self.focus_pane(target);
                 } else if dir == Direction::Left && self.explorer.visible {
                     self.mode = Mode::Explorer;
+                } else if dir == Direction::Left && self.sidebar == SidebarKind::Agents {
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
                 }
             }
             Command::FocusNextPane => {
@@ -4018,25 +4091,46 @@ impl AppState {
                 self.other_panes.clear();
             }
             Command::NextBuffer => {
-                let mut all = vec![self.active_doc];
-                all.extend(self.other_docs.keys().copied());
-                all.sort();
-                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
-                    let target = all[(pos + 1) % all.len()];
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
+                if !summaries.is_empty() {
+                    let target =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == self.active_doc) {
+                            summaries[(pos + 1) % summaries.len()].id
+                        } else {
+                            summaries
+                                .iter()
+                                .find(|s| s.id > self.active_doc)
+                                .unwrap_or(&summaries[0])
+                                .id
+                        };
                     self.switch_to_doc(target);
                 }
             }
             Command::PrevBuffer => {
-                let mut all = vec![self.active_doc];
-                all.extend(self.other_docs.keys().copied());
-                all.sort();
-                if let Some(pos) = all.iter().position(|id| *id == self.active_doc) {
-                    let target = if pos == 0 {
-                        all.last().unwrap()
-                    } else {
-                        &all[pos - 1]
-                    };
-                    self.switch_to_doc(*target);
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
+                if !summaries.is_empty() {
+                    let target =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == self.active_doc) {
+                            if pos == 0 {
+                                summaries.last().unwrap().id
+                            } else {
+                                summaries[pos - 1].id
+                            }
+                        } else {
+                            summaries
+                                .iter()
+                                .rev()
+                                .find(|s| s.id < self.active_doc)
+                                .unwrap_or_else(|| summaries.last().unwrap())
+                                .id
+                        };
+                    self.switch_to_doc(target);
                 }
             }
             Command::SwitchBuffer(n) => {
@@ -4051,7 +4145,10 @@ impl AppState {
                 }
             }
             Command::SelectBufferByIndex(idx) => {
-                let summaries = self.buffer_summaries();
+                let mut summaries = self.visible_tabline_summaries();
+                if summaries.is_empty() {
+                    summaries = self.buffer_summaries();
+                }
                 if idx >= 1 && idx <= summaries.len() {
                     let target = summaries[idx - 1].id;
                     self.switch_to_doc(target);
@@ -4133,6 +4230,7 @@ impl AppState {
                 self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
                 self.ensure_cursor_visible();
+                self.refresh_agents_panel();
             }
             Command::ListBuffers => {
                 let summaries = self.buffer_summaries();
@@ -4225,18 +4323,44 @@ impl AppState {
                                 } else {
                                     format!("{}: {}", s.id.0, s.display_name)
                                 };
-                                let mut badge = String::new();
+                                let mut parts: Vec<&str> = Vec::new();
+                                match s.kind {
+                                    crate::terminal_buf::BufferKind::Agent => {
+                                        let status_tag = match s.agent_status {
+                                            Some(crate::osc::AgentState::Blocked) => "[BLOCKED]",
+                                            Some(crate::osc::AgentState::Error) => "[ERR]",
+                                            Some(crate::osc::AgentState::Working) => "[WORK]",
+                                            Some(crate::osc::AgentState::Done) => "[DONE]",
+                                            Some(crate::osc::AgentState::Idle) | None => "[AGENT]",
+                                        };
+                                        parts.push(status_tag);
+                                        if s.exited.is_some() {
+                                            parts.push("[EXITED]");
+                                        }
+                                    }
+                                    crate::terminal_buf::BufferKind::Terminal => {
+                                        parts.push("[TERM]");
+                                        if s.needs_attention {
+                                            parts.push("[!]");
+                                        }
+                                        if s.exited.is_some() {
+                                            parts.push("[EXITED]");
+                                        }
+                                    }
+                                    crate::terminal_buf::BufferKind::File => {}
+                                }
                                 if s.is_dirty {
-                                    badge.push_str("[+]");
+                                    parts.push("[+]");
                                 }
                                 if s.is_active {
-                                    badge.push_str(" *");
+                                    parts.push("*");
                                 }
                                 PickerItem {
                                     label,
                                     path: None,
                                     doc_id: Some(s.id),
-                                    badge: badge.trim().to_string(),
+                                    badge: parts.join(" "),
+                                    kind_tag: Some(s.kind),
                                 }
                             })
                             .collect();
@@ -4256,6 +4380,7 @@ impl AppState {
                                 } else {
                                     String::new()
                                 },
+                                kind_tag: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Themes, items);
@@ -4294,6 +4419,7 @@ impl AppState {
                                 } else {
                                     String::new()
                                 },
+                                kind_tag: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Languages, items);
@@ -5611,6 +5737,7 @@ impl AppState {
                             pane.last_visual_lines = None;
                         }
                     }
+                    self.refresh_agents_panel();
                 } else {
                     self.set_message(
                         MessageKind::Error,
@@ -5639,6 +5766,7 @@ impl AppState {
                             MessageKind::Info,
                             format!("Renamed session to {trimmed}"),
                         );
+                        self.refresh_agents_panel();
                     } else {
                         self.set_message(MessageKind::Error, "Not a terminal buffer");
                     }
@@ -5656,6 +5784,7 @@ impl AppState {
                             MessageKind::Info,
                             format!("Renamed session to {trimmed}"),
                         );
+                        self.refresh_agents_panel();
                     } else {
                         self.set_message(MessageKind::Error, "Not a terminal buffer");
                     }
@@ -5692,6 +5821,156 @@ impl AppState {
             }
             Command::DismissAttentionToast => {
                 self.attention_toast = None;
+            }
+            Command::ToggleAgentsPanel => {
+                if self.sidebar != SidebarKind::Agents {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
+                    self.explorer.visible = false;
+                    self.explorer.prompt = None;
+                    self.git.active = false;
+                    self.git.prompt = None;
+                    self.sidebar = SidebarKind::Agents;
+                    self.agents_panel.prompt = None;
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
+                    self.key_mapper.clear_pending();
+                } else if self.mode != Mode::AgentsSidebar {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
+                    self.agents_panel.prompt = None;
+                    self.refresh_agents_panel();
+                    self.mode = Mode::AgentsSidebar;
+                    self.key_mapper.clear_pending();
+                } else {
+                    self.sidebar = SidebarKind::None;
+                    self.agents_panel.prompt = None;
+                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
+                }
+            }
+            Command::AgentsMoveUp => {
+                self.agents_panel.move_up();
+            }
+            Command::AgentsMoveDown => {
+                self.agents_panel.move_down();
+            }
+            Command::AgentsOpenSelected => {
+                if let Some(entry) = self.agents_panel.selected_entry().cloned() {
+                    self.agents_panel.prompt = None;
+                    self.switch_to_doc(entry.doc_id);
+                    let is_live = self
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|t| t.meta.exited.is_none());
+                    if is_live {
+                        self.mode = Mode::Terminal;
+                        self.visual_anchor = None;
+                        self.key_mapper.clear_pending();
+                        self.clear_attention_for_active_doc();
+                    } else {
+                        self.mode = Mode::Normal;
+                        self.key_mapper.clear_pending();
+                    }
+                    if self.sidebar == SidebarKind::Agents {
+                        self.refresh_agents_panel();
+                    }
+                }
+            }
+            Command::AgentsNewTerminal => {
+                self.agents_panel.prompt = None;
+                return self.dispatch(Command::OpenTerminal {
+                    command: None,
+                    as_agent: false,
+                    split: None,
+                });
+            }
+            Command::AgentsPromptNewAgent => {
+                self.agents_panel.start_new_agent();
+            }
+            Command::AgentsPromptRename => {
+                if self.agents_panel.selected_entry().is_some() {
+                    self.agents_panel.start_rename();
+                }
+            }
+            Command::AgentsPromptKill => {
+                if self.agents_panel.selected_entry().is_some() {
+                    self.agents_panel.start_confirm_kill();
+                }
+            }
+            Command::AgentsCycleFilter => {
+                self.agents_panel.cycle_filter();
+                self.refresh_agents_panel();
+            }
+            Command::AgentsFocusEditor => {
+                self.agents_panel.prompt = None;
+                if self.mode == Mode::AgentsSidebar {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Command::AgentsPromptPushChar(c) => {
+                if let Some(p) = self.agents_panel.prompt.as_mut() {
+                    p.prompt.push_char(c);
+                }
+            }
+            Command::AgentsPromptBackspace => {
+                if let Some(p) = self.agents_panel.prompt.as_mut() {
+                    p.prompt.backspace();
+                }
+            }
+            Command::AgentsPromptCancel => {
+                self.agents_panel.cancel_prompt();
+            }
+            Command::AgentsPromptSubmit => {
+                let Some(prompt_state) = self.agents_panel.prompt.take() else {
+                    return DispatchOutcome::Continue;
+                };
+                match prompt_state.kind {
+                    crate::agents_panel::AgentsPanelPromptKind::NewAgent => {
+                        let input = prompt_state.prompt.input().trim().to_string();
+                        let command = if input.is_empty() { None } else { Some(input) };
+                        return self.dispatch(Command::OpenTerminal {
+                            command,
+                            as_agent: true,
+                            split: None,
+                        });
+                    }
+                    crate::agents_panel::AgentsPanelPromptKind::Rename { doc_id } => {
+                        let name = prompt_state.prompt.input().trim().to_string();
+                        if name.is_empty() {
+                            self.set_message(MessageKind::Error, "Session name cannot be empty");
+                        } else {
+                            let _ = self.dispatch(Command::RenameSession {
+                                doc_id: Some(doc_id),
+                                name,
+                            });
+                        }
+                        self.refresh_agents_panel();
+                    }
+                    crate::agents_panel::AgentsPanelPromptKind::ConfirmKill { doc_id, .. } => {
+                        let _ = self.dispatch(Command::KillTerminal {
+                            doc_id: Some(doc_id),
+                        });
+                        self.refresh_agents_panel();
+                    }
+                }
+            }
+            Command::SetTablineFilter(filter) => {
+                self.tabline_filter = filter;
+                let count = self.visible_tabline_summaries().len();
+                self.set_message(
+                    MessageKind::Info,
+                    format!("Tabline filter: {} ({count})", filter.label()),
+                );
+            }
+            Command::PickerCycleFilter => {
+                if let Some(p) = self.picker.as_mut()
+                    && p.kind == PickerKind::Buffers
+                {
+                    p.cycle_filter();
+                }
             }
         }
         if buffer_changed {
@@ -5761,6 +6040,44 @@ impl AppState {
                     crate::key::KeyCode::End => Some(Command::GitPromptEnd),
                     crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
                         Some(Command::GitPromptChar(c))
+                    }
+                    _ => None,
+                };
+                if let Some(c) = cmd {
+                    return self.dispatch(c);
+                }
+                return DispatchOutcome::Continue;
+            }
+        }
+
+        if self.mode == Mode::AgentsSidebar && self.agents_panel.prompt.is_some() {
+            let is_confirm_kill = matches!(
+                self.agents_panel.prompt.as_ref().map(|p| &p.kind),
+                Some(crate::agents_panel::AgentsPanelPromptKind::ConfirmKill { .. })
+            );
+            if is_confirm_kill {
+                match key.code {
+                    crate::key::KeyCode::Enter => {
+                        return self.dispatch(Command::AgentsPromptSubmit);
+                    }
+                    crate::key::KeyCode::Char('y' | 'Y') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::AgentsPromptSubmit);
+                    }
+                    crate::key::KeyCode::Esc => {
+                        return self.dispatch(Command::AgentsPromptCancel);
+                    }
+                    crate::key::KeyCode::Char('n' | 'N') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::AgentsPromptCancel);
+                    }
+                    _ => return DispatchOutcome::Continue,
+                }
+            } else {
+                let cmd = match key.code {
+                    crate::key::KeyCode::Enter => Some(Command::AgentsPromptSubmit),
+                    crate::key::KeyCode::Esc => Some(Command::AgentsPromptCancel),
+                    crate::key::KeyCode::Backspace => Some(Command::AgentsPromptBackspace),
+                    crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                        Some(Command::AgentsPromptPushChar(c))
                     }
                     _ => None,
                 };
@@ -13185,5 +13502,451 @@ mod theme_picker_and_write_tests {
                 .terminal
                 .is_some()
         );
+    }
+
+    fn make_agents_test_app(text: &str) -> AppState {
+        AppState::new(Buffer::from_text(text, None), &Config::default())
+    }
+
+    #[test]
+    fn agents_sidebar_open_sort_filter_rename_kill_and_hop() {
+        use crate::agents_panel::{AgentsPanelPromptKind, SessionFilter};
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+        use crate::osc::AgentState;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("hello world");
+        let file_doc = app.active_doc;
+
+        // Attach a plain terminal, an idle agent, and a blocked agent.
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("shell".to_string());
+        let term_doc = app.attach_terminal_session(s_term, None);
+
+        let mut s_idle = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_idle.meta.title = Some("idle-claude".to_string());
+        let idle_doc = app.attach_terminal_session(s_idle, None);
+
+        let mut s_blocked = TerminalSession::new_headless(80, 24, "codex", BufferKind::Agent);
+        s_blocked.meta.title = Some("blocked-codex".to_string());
+        let blocked_doc = app.attach_terminal_session(s_blocked, None);
+
+        // Return to file buffer in Normal mode
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Feed OSC 7501 Blocked status to blocked_doc in background
+        app.other_docs
+            .get_mut(&blocked_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+
+        // Open Agents sidebar via <leader>a
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Blocked agent is pinned at index 0, idle agent at 1, terminal at 2
+        let ids: Vec<DocId> = app.agents_panel.entries.iter().map(|e| e.doc_id).collect();
+        assert_eq!(ids, vec![blocked_doc, idle_doc, term_doc]);
+        assert_eq!(app.agents_panel.entries[0].status, AgentState::Blocked);
+
+        // Cycle filter with 'f': All -> Agents -> Terminals -> All
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::Agents);
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::Terminals);
+        assert_eq!(app.agents_panel.entries.len(), 1);
+        assert_eq!(app.agents_panel.entries[0].doc_id, term_doc);
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        assert_eq!(app.agents_panel.filter, SessionFilter::All);
+        assert_eq!(app.agents_panel.entries.len(), 3);
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, term_doc);
+
+        // Move up from term_doc to idle_doc and rename via 'r' prompt
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, idle_doc);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::Rename { doc_id: idle_doc }
+        );
+        // Clear prefilled text with Backspace then type "Fixer"
+        let prefill_len = app
+            .agents_panel
+            .prompt
+            .as_ref()
+            .unwrap()
+            .prompt
+            .input()
+            .chars()
+            .count();
+        for _ in 0..prefill_len {
+            app.handle_key(KeyEvent::plain(KeyCode::Backspace));
+        }
+        for c in "Fixer".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(app.agents_panel.prompt.is_none());
+        assert_eq!(
+            app.agents_panel
+                .entries
+                .iter()
+                .find(|e| e.doc_id == idle_doc)
+                .unwrap()
+                .title,
+            "Fixer"
+        );
+
+        // ConfirmKill cancel with 'n' then confirm with 'y' on term_doc
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(app.agents_panel.selected_entry().unwrap().doc_id, term_doc);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('x')));
+        assert!(matches!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::ConfirmKill { doc_id, .. } if doc_id == term_doc
+        ));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')));
+        assert!(app.agents_panel.prompt.is_none());
+        assert!(app.other_docs.contains_key(&term_doc));
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert!(app.agents_panel.prompt.is_none());
+        assert!(!app.other_docs.contains_key(&term_doc));
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        // Focus editor via Ctrl+l (sidebar stays open), then re-focus via :Agents
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+
+        app.dispatch(Command::ExecuteExCommand("Agents".to_string()));
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Select blocked_doc (index 0) and press Enter -> enters Mode::Terminal (live)
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(
+            app.agents_panel.selected_entry().unwrap().doc_id,
+            blocked_doc
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.active_doc, blocked_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Exit terminal mode, mark idle_doc exited, open it from sidebar -> Mode::Normal
+        app.dispatch(Command::ExitTerminalMode);
+        app.other_docs
+            .get_mut(&idle_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .meta
+            .exited = Some(0);
+        app.dispatch(Command::ExecuteExCommand("Agent".to_string()));
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        // Move to idle_doc
+        while app.agents_panel.selected_entry().unwrap().doc_id != idle_doc {
+            app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(app.active_doc, idle_doc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Re-focus and close sidebar with 'q'
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')));
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn agents_sidebar_spawn_terminal_and_new_agent_prompt() {
+        use crate::agents_panel::AgentsPanelPromptKind;
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::terminal_buf::BufferKind;
+
+        let mut app = make_agents_test_app("hello");
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Spawn new terminal with 'n'
+        app.handle_key(KeyEvent::plain(KeyCode::Char('n')));
+        assert!(app.terminal.is_some());
+        let spawned_term_doc = app.active_doc;
+        assert_eq!(app.agents_panel.entries.len(), 1);
+        assert_eq!(app.agents_panel.entries[0].doc_id, spawned_term_doc);
+
+        // Re-focus Agents sidebar, press 'a' to prompt for new agent, cancel with Esc
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        assert_eq!(
+            app.agents_panel.prompt.as_ref().unwrap().kind,
+            AgentsPanelPromptKind::NewAgent
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.agents_panel.prompt.is_none());
+
+        // Press 'a', type "/bin/sh -c 'echo hi'", press Enter -> spawns as BufferKind::Agent
+        app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
+        for c in "/bin/sh -c 'echo hi'".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(app.agents_panel.prompt.is_none());
+        assert_eq!(app.terminal.as_ref().unwrap().meta.kind, BufferKind::Agent);
+        assert_eq!(app.agents_panel.entries.len(), 2);
+
+        // Clean up spawned PTYs
+        let all_term_ids: Vec<DocId> = app.agents_panel.entries.iter().map(|e| e.doc_id).collect();
+        for id in all_term_ids {
+            app.dispatch(Command::KillTerminal { doc_id: Some(id) });
+        }
+    }
+
+    #[test]
+    fn buffer_picker_tab_cycles_type_filter_and_shows_rich_badges() {
+        use crate::key::{KeyCode, KeyEvent};
+        use crate::picker::{PickerBufferFilter, PickerKind};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("file content");
+        let file_doc = app.active_doc;
+
+        let mut s_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_agent.feed_bytes(b"\x1b]7501;state=blocked:kind=permission\x07");
+        s_agent.meta.title = Some("claude-auth".to_string());
+        let agent_doc = app.attach_terminal_session(s_agent, None);
+
+        let mut s_work = TerminalSession::new_headless(80, 24, "agy", BufferKind::Agent);
+        s_work.feed_bytes(b"\x1b]7501;state=working\x07");
+        s_work.meta.title = Some("agy-build".to_string());
+        let work_doc = app.attach_terminal_session(s_work, None);
+
+        let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_term.meta.title = Some("zsh".to_string());
+        let term_doc = app.attach_terminal_session(s_term, None);
+
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+
+        // Open buffer picker via <leader>fb
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('b')));
+        assert_eq!(app.mode, Mode::Picker);
+
+        let picker = app.picker().unwrap();
+        assert_eq!(picker.kind(), PickerKind::Buffers);
+        assert_eq!(picker.filter(), PickerBufferFilter::All);
+        assert_eq!(picker.filtered().len(), 4);
+
+        // Verify rich badges on items
+        let badge_for = |id: DocId| {
+            app.picker()
+                .unwrap()
+                .all_items
+                .iter()
+                .find(|it| it.doc_id == Some(id))
+                .unwrap()
+                .badge
+                .clone()
+        };
+        assert!(badge_for(agent_doc).contains("[BLOCKED]"));
+        assert!(badge_for(work_doc).contains("[WORK]"));
+        assert!(badge_for(term_doc).contains("[TERM]"));
+        assert!(badge_for(file_doc).contains('*'));
+
+        // Tab -> Files
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::Files);
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+        assert_eq!(
+            app.picker().unwrap().selected_item().unwrap().doc_id,
+            Some(file_doc)
+        );
+
+        // Tab -> Agents
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::Agents);
+        assert_eq!(app.picker().unwrap().filtered().len(), 2);
+
+        // Tab -> Terminals
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(
+            app.picker().unwrap().filter(),
+            PickerBufferFilter::Terminals
+        );
+        assert_eq!(app.picker().unwrap().filtered().len(), 1);
+        assert_eq!(
+            app.picker().unwrap().selected_item().unwrap().doc_id,
+            Some(term_doc)
+        );
+
+        // Tab -> All
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::All);
+        assert_eq!(app.picker().unwrap().filtered().len(), 4);
+
+        // Non-buffer picker ignores Tab
+        app.dispatch(Command::ClosePicker);
+        app.dispatch(Command::OpenPicker(PickerKind::Themes));
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(app.picker().unwrap().filter(), PickerBufferFilter::All);
+    }
+
+    #[test]
+    fn tabline_filter_and_navigation_operate_on_visible_summaries() {
+        use crate::command::TablineFilter;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("file 1");
+        let file1 = app.active_doc;
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("file2.rs"),
+            force: false,
+        });
+        let file2 = app.active_doc;
+
+        let s_agent1 = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        let agent1 = app.attach_terminal_session(s_agent1, None);
+        let s_agent2 = TerminalSession::new_headless(80, 24, "codex", BufferKind::Agent);
+        let agent2 = app.attach_terminal_session(s_agent2, None);
+        let s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        let term1 = app.attach_terminal_session(s_term, None);
+
+        app.dispatch(Command::SwitchBuffer(file1.0));
+        assert_eq!(app.tabline_filter, TablineFilter::All);
+        assert_eq!(app.visible_tabline_summaries().len(), 5);
+
+        // :tabs files
+        app.dispatch(Command::ExecuteExCommand("tabs files".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Files);
+        let vis_files: Vec<DocId> = app
+            .visible_tabline_summaries()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(vis_files, vec![file1, file2]);
+
+        // NextBuffer / PrevBuffer stay within visible files
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file2);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file1);
+        app.dispatch(Command::PrevBuffer);
+        assert_eq!(app.active_doc, file2);
+
+        // :tabs agents -> <leader>1 / <leader>2 select agent1 / agent2
+        app.dispatch(Command::ExecuteExCommand("tabs agents".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Agents);
+        assert_eq!(
+            app.visible_tabline_summaries()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![agent1, agent2]
+        );
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, agent1);
+        app.dispatch(Command::SelectBufferByIndex(2));
+        assert_eq!(app.active_doc, agent2);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, agent1);
+
+        // :tabs terms
+        app.dispatch(Command::ExecuteExCommand("tabs terms".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::Terminals);
+        assert_eq!(
+            app.visible_tabline_summaries()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![term1]
+        );
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, term1);
+
+        // Kill the only terminal -> visible_tabline_summaries() is empty, navigation falls back cleanly
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(term1),
+        });
+        assert!(app.visible_tabline_summaries().is_empty());
+        app.dispatch(Command::SelectBufferByIndex(1));
+        assert_eq!(app.active_doc, file1);
+        app.dispatch(Command::NextBuffer);
+        assert_eq!(app.active_doc, file2);
+
+        // :tabs all restores full list
+        app.dispatch(Command::ExecuteExCommand("tabs all".to_string()));
+        assert_eq!(app.tabline_filter, TablineFilter::All);
+        assert_eq!(app.visible_tabline_summaries().len(), 4);
+    }
+
+    #[test]
+    fn poll_terminals_refreshes_agents_panel_when_visible() {
+        use crate::osc::AgentState;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = make_agents_test_app("root");
+        let file_doc = app.active_doc;
+
+        // First attach an idle agent (DocId 2)
+        let s_idle = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        let idle_doc = app.attach_terminal_session(s_idle, None);
+
+        // Spawn a real PTY agent that emits OSC 7501 state=blocked
+        let pty_session = TerminalSession::spawn(
+            Some(r#"/bin/sh -c 'printf "\033]7501;state=blocked:kind=permission:msg=NeedApproval\007"; sleep 0.2'"#),
+            None,
+            80,
+            24,
+            BufferKind::Agent,
+        )
+        .expect("spawn pty agent");
+        let pty_doc = app.attach_terminal_session(pty_session, None);
+
+        // Return to file buffer and open Agents sidebar
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut promoted = false;
+        while Instant::now() < deadline {
+            if app.poll_terminals()
+                && app
+                    .agents_panel
+                    .entries
+                    .first()
+                    .is_some_and(|e| e.doc_id == pty_doc && e.status == AgentState::Blocked)
+            {
+                promoted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            promoted,
+            "expected poll_terminals to refresh agents_panel and pin blocked agent first; entries={:?}",
+            app.agents_panel.entries
+        );
+        assert_eq!(app.agents_panel.entries[1].doc_id, idle_doc);
+
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(pty_doc),
+        });
     }
 }

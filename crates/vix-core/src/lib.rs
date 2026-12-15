@@ -6,6 +6,7 @@ pub mod review;
 pub use review::{
     ReviewComment, ReviewSide, ReviewStore, comments_to_json_pretty, resolve_review_store_path,
 };
+pub mod agents_panel;
 pub mod app;
 pub mod buffer;
 pub mod command;
@@ -25,6 +26,9 @@ pub mod workspace;
 pub mod wrap;
 pub use wrap::VisualRow;
 
+pub use agents_panel::{
+    AgentsPanelPrompt, AgentsPanelPromptKind, AgentsPanelState, SessionEntry, SessionFilter,
+};
 pub use app::{
     AppState, AttentionToast, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage,
     Viewport,
@@ -32,7 +36,8 @@ pub use app::{
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
     CharFindKind, Command, Direction, ExCommand, ExParseError, InsertPosition, Motion,
-    SubstituteRange, TextObjectKind, TextObjectScope, ViewportAlign, parse_ex_command,
+    SubstituteRange, TablineFilter, TextObjectKind, TextObjectScope, ViewportAlign,
+    parse_ex_command,
 };
 pub use config::{Config, ConfigError, VALID_ICON_STYLES, is_valid_icon_style};
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
@@ -54,7 +59,8 @@ pub use syntax::{ALL_LANGUAGE_NAMES, LanguageId, SyntaxState};
 
 pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
 pub use picker::{
-    FilteredItem, PickerItem, PickerKind, PickerState, collect_project_files, fuzzy_match,
+    FilteredItem, PickerBufferFilter, PickerItem, PickerKind, PickerState, collect_project_files,
+    fuzzy_match,
 };
 pub use workspace::{BufferSummary, Document, Pane, PaneView};
 

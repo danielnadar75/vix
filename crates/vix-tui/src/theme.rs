@@ -271,6 +271,7 @@ impl Theme {
             Mode::Explorer => Style::default().fg(self.syntax_property),
             Mode::GitSidebar => Style::default().fg(self.syntax_keyword),
             Mode::GitDiff => Style::default().fg(self.syntax_property),
+            Mode::AgentsSidebar => Style::default().fg(self.syntax_function),
             Mode::Terminal => Style::default().fg(self.insert_accent),
         }
     }
@@ -289,6 +290,7 @@ impl Theme {
             Mode::Explorer => Style::default().bg(self.syntax_property).fg(self.pill_fg),
             Mode::GitSidebar => Style::default().bg(self.syntax_keyword).fg(self.pill_fg),
             Mode::GitDiff => Style::default().bg(self.syntax_property).fg(self.pill_fg),
+            Mode::AgentsSidebar => Style::default().bg(self.syntax_function).fg(self.pill_fg),
             Mode::Terminal => Style::default().bg(self.insert_accent).fg(self.pill_fg),
         }
     }

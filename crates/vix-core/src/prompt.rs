@@ -196,6 +196,12 @@ pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     {
         return Some(complete_from_list(input, crate::config::VALID_THEMES));
     }
+    if lower_input.starts_with("tabs ") {
+        return Some(complete_from_list(
+            input,
+            &["all", "files", "agents", "terms"],
+        ));
+    }
     if lower_input.starts_with("lang ")
         || lower_input.starts_with("ft ")
         || lower_input.starts_with("filetype ")

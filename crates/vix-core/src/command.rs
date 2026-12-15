@@ -125,6 +125,36 @@ pub enum SubstituteRange {
     VisualRange,
 }
 
+/// Filter controlling which buffer kinds appear in the top tabline and tab navigation.
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum TablineFilter {
+    #[default]
+    All,
+    Files,
+    Agents,
+    Terminals,
+}
+
+impl TablineFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Files => "files",
+            Self::Agents => "agents",
+            Self::Terminals => "terms",
+        }
+    }
+
+    pub fn matches(self, kind: crate::terminal_buf::BufferKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Files => kind == crate::terminal_buf::BufferKind::File,
+            Self::Agents => kind == crate::terminal_buf::BufferKind::Agent,
+            Self::Terminals => kind == crate::terminal_buf::BufferKind::Terminal,
+        }
+    }
+}
+
 /// Canonical serializable command bus representing all state mutations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -413,6 +443,22 @@ pub enum Command {
         next: bool,
     },
     DismissAttentionToast,
+    ToggleAgentsPanel,
+    AgentsMoveUp,
+    AgentsMoveDown,
+    AgentsOpenSelected,
+    AgentsNewTerminal,
+    AgentsPromptNewAgent,
+    AgentsPromptRename,
+    AgentsPromptKill,
+    AgentsCycleFilter,
+    AgentsFocusEditor,
+    AgentsPromptSubmit,
+    AgentsPromptCancel,
+    AgentsPromptPushChar(char),
+    AgentsPromptBackspace,
+    SetTablineFilter(TablineFilter),
+    PickerCycleFilter,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -473,6 +519,8 @@ pub enum ExCommand {
         split: Option<SplitAxis>,
     },
     RenameSession(String),
+    Agents,
+    SetTablineFilter(TablineFilter),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -823,6 +871,30 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 })
             } else {
                 Ok(ExCommand::RenameSession(rest.to_string()))
+            }
+        }
+        "Agents" | "Agent" | "agents" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Agents)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabs" => {
+            if rest.is_empty() {
+                Err(ExParseError::UnknownOption(
+                    "tabs requires all|files|agents|terms".to_string(),
+                ))
+            } else {
+                match rest.to_lowercase().as_str() {
+                    "all" => Ok(ExCommand::SetTablineFilter(TablineFilter::All)),
+                    "files" => Ok(ExCommand::SetTablineFilter(TablineFilter::Files)),
+                    "agents" => Ok(ExCommand::SetTablineFilter(TablineFilter::Agents)),
+                    "terms" | "terminals" => {
+                        Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+                    }
+                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                }
             }
         }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
@@ -1701,11 +1773,61 @@ mod help_tests {
             Command::JumpPromptZone { next: true },
             Command::JumpPromptZone { next: false },
             Command::DismissAttentionToast,
+            Command::ToggleAgentsPanel,
+            Command::AgentsMoveUp,
+            Command::AgentsMoveDown,
+            Command::AgentsOpenSelected,
+            Command::AgentsNewTerminal,
+            Command::AgentsPromptNewAgent,
+            Command::AgentsPromptRename,
+            Command::AgentsPromptKill,
+            Command::AgentsCycleFilter,
+            Command::AgentsFocusEditor,
+            Command::AgentsPromptSubmit,
+            Command::AgentsPromptCancel,
+            Command::AgentsPromptPushChar('c'),
+            Command::AgentsPromptBackspace,
+            Command::SetTablineFilter(TablineFilter::All),
+            Command::SetTablineFilter(TablineFilter::Files),
+            Command::SetTablineFilter(TablineFilter::Agents),
+            Command::SetTablineFilter(TablineFilter::Terminals),
+            Command::PickerCycleFilter,
         ];
         for cmd in cmds {
             let serialized = serde_json::to_string(&cmd).unwrap();
             let deserialized: Command = serde_json::from_str(&serialized).unwrap();
             assert_eq!(cmd, deserialized);
         }
+    }
+
+    #[test]
+    fn parse_ex_command_agents_and_tabs() {
+        assert_eq!(parse_ex_command("Agents"), Ok(ExCommand::Agents));
+        assert_eq!(parse_ex_command("Agent"), Ok(ExCommand::Agents));
+        assert_eq!(parse_ex_command("agents"), Ok(ExCommand::Agents));
+        assert!(parse_ex_command("Agents extra").is_err());
+
+        assert_eq!(
+            parse_ex_command("tabs all"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::All))
+        );
+        assert_eq!(
+            parse_ex_command("tabs files"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Files))
+        );
+        assert_eq!(
+            parse_ex_command("tabs agents"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Agents))
+        );
+        assert_eq!(
+            parse_ex_command("tabs terms"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+        );
+        assert_eq!(
+            parse_ex_command("tabs TERMINALS"),
+            Ok(ExCommand::SetTablineFilter(TablineFilter::Terminals))
+        );
+        assert!(parse_ex_command("tabs").is_err());
+        assert!(parse_ex_command("tabs invalid").is_err());
     }
 }
