@@ -287,30 +287,44 @@ enum VtBoundaryAction {
     FlushAfter {
         is_clear_viewport: bool,
         is_private_mode: bool,
+        is_ris: bool,
     },
 }
 
 #[derive(Debug, Clone)]
 struct VtSliceScanner {
     state: VtScanState,
-    csi_buf: [u8; 64],
-    csi_len: usize,
-    csi_overflow: bool,
+    first_param: u16,
+    in_first_param: bool,
+    at_csi_entry: bool,
+    has_question_prefix: bool,
+    has_other_prefix: bool,
+    saw_intermediate: bool,
+    csi_invalid: bool,
 }
 
 impl VtSliceScanner {
     fn new() -> Self {
         Self {
             state: VtScanState::Ground,
-            csi_buf: [0; 64],
-            csi_len: 0,
-            csi_overflow: false,
+            first_param: 0,
+            in_first_param: true,
+            at_csi_entry: true,
+            has_question_prefix: false,
+            has_other_prefix: false,
+            saw_intermediate: false,
+            csi_invalid: false,
         }
     }
 
     fn reset_csi(&mut self) {
-        self.csi_len = 0;
-        self.csi_overflow = false;
+        self.first_param = 0;
+        self.in_first_param = true;
+        self.at_csi_entry = true;
+        self.has_question_prefix = false;
+        self.has_other_prefix = false;
+        self.saw_intermediate = false;
+        self.csi_invalid = false;
     }
 
     fn step(&mut self, b: u8) -> VtBoundaryAction {
@@ -336,6 +350,14 @@ impl VtSliceScanner {
                 b'P' | b'_' | b'^' | b'X' => {
                     self.state = VtScanState::StString;
                     VtBoundaryAction::None
+                }
+                b'c' => {
+                    self.state = VtScanState::Ground;
+                    VtBoundaryAction::FlushAfter {
+                        is_clear_viewport: false,
+                        is_private_mode: false,
+                        is_ris: true,
+                    }
                 }
                 0x20..=0x2f => {
                     self.state = VtScanState::EscIntermediate;
@@ -371,26 +393,63 @@ impl VtSliceScanner {
                     self.state = VtScanState::Esc;
                     VtBoundaryAction::FlushBefore
                 }
-                0x20..=0x3f => {
-                    if self.csi_len < self.csi_buf.len() {
-                        self.csi_buf[self.csi_len] = b;
-                        self.csi_len += 1;
+                0x20..=0x2f => {
+                    self.saw_intermediate = true;
+                    self.at_csi_entry = false;
+                    VtBoundaryAction::None
+                }
+                0x30..=0x39 => {
+                    if self.saw_intermediate {
+                        self.csi_invalid = true;
+                    } else if self.in_first_param {
+                        self.first_param = self
+                            .first_param
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(b - b'0'));
+                    }
+                    self.at_csi_entry = false;
+                    VtBoundaryAction::None
+                }
+                0x3a | 0x3b => {
+                    if self.saw_intermediate {
+                        self.csi_invalid = true;
+                    }
+                    self.in_first_param = false;
+                    self.at_csi_entry = false;
+                    VtBoundaryAction::None
+                }
+                0x3c..=0x3f => {
+                    if self.at_csi_entry {
+                        if b == b'?' {
+                            self.has_question_prefix = true;
+                        } else {
+                            self.has_other_prefix = true;
+                        }
+                        self.at_csi_entry = false;
                     } else {
-                        self.csi_overflow = true;
+                        self.csi_invalid = true;
                     }
                     VtBoundaryAction::None
                 }
                 0x40..=0x7e => {
-                    let params = &self.csi_buf[..self.csi_len];
-                    let is_clear_viewport =
-                        b == b'J' && !self.csi_overflow && csi_is_clear_viewport(params);
-                    let is_ed = b == b'J';
-                    let is_private_mode = matches!(b, b'h' | b'l') && params.first() == Some(&b'?');
+                    let clean_csi = !self.csi_invalid
+                        && !self.has_question_prefix
+                        && !self.has_other_prefix
+                        && !self.saw_intermediate;
+                    let is_clear_viewport = clean_csi && b == b'J' && self.first_param == 2;
+                    let is_ed = !self.csi_invalid && b == b'J';
+                    let is_private_mode = !self.csi_invalid
+                        && self.has_question_prefix
+                        && !self.saw_intermediate
+                        && matches!(b, b'h' | b'l');
+                    let is_cursor_move =
+                        clean_csi && matches!(b, b'H' | b'f' | b'A' | b'B' | b'd' | b'E' | b'F');
                     self.state = VtScanState::Ground;
-                    if is_ed || is_private_mode {
+                    if is_ed || is_private_mode || is_cursor_move {
                         VtBoundaryAction::FlushAfter {
                             is_clear_viewport,
                             is_private_mode,
+                            is_ris: false,
                         }
                     } else {
                         VtBoundaryAction::None
@@ -404,6 +463,7 @@ impl VtSliceScanner {
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
                         is_private_mode: false,
+                        is_ris: false,
                     }
                 }
                 0x1b => {
@@ -418,6 +478,7 @@ impl VtSliceScanner {
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
                         is_private_mode: false,
+                        is_ris: false,
                     }
                 }
                 b'[' => {
@@ -486,15 +547,6 @@ impl VtSliceScanner {
             },
         }
     }
-}
-
-fn csi_is_clear_viewport(params: &[u8]) -> bool {
-    !params.is_empty()
-        && params.iter().all(u8::is_ascii_digit)
-        && std::str::from_utf8(params)
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            == Some(2)
 }
 
 /// Live or headless terminal/agent session wrapping `alacritty_terminal::Term` and an optional PTY.
@@ -1501,8 +1553,11 @@ impl TerminalSession {
     /// Jump Vi cursor and viewport to the next (`next == true`) or previous (`next == false`)
     /// `OSC 133;A` prompt zone in `prompt_phys_rows`.
     pub fn vi_jump_prompt(&mut self, next: bool) -> bool {
+        if self.is_alt_screen() {
+            return false;
+        }
         self.ensure_vi_mode();
-        if self.is_alt_screen() || self.prompt_phys_rows.is_empty() {
+        if self.prompt_phys_rows.is_empty() {
             return false;
         }
         let grid = self.term.grid();
@@ -1600,18 +1655,20 @@ impl TerminalSession {
                 VtBoundaryAction::None => {}
                 VtBoundaryAction::FlushBefore => {
                     if start < idx {
-                        self.feed_slice(&bytes[start..idx], false, false, &mut outcome);
+                        self.feed_slice(&bytes[start..idx], false, false, false, &mut outcome);
                         start = idx;
                     }
                 }
                 VtBoundaryAction::FlushAfter {
                     is_clear_viewport,
                     is_private_mode,
+                    is_ris,
                 } => {
                     self.feed_slice(
                         &bytes[start..=idx],
                         is_clear_viewport,
                         is_private_mode,
+                        is_ris,
                         &mut outcome,
                     );
                     start = idx + 1;
@@ -1619,7 +1676,7 @@ impl TerminalSession {
             }
         }
         if start < bytes.len() {
-            self.feed_slice(&bytes[start..], false, false, &mut outcome);
+            self.feed_slice(&bytes[start..], false, false, false, &mut outcome);
         }
 
         outcome
@@ -1630,6 +1687,7 @@ impl TerminalSession {
         slice: &[u8],
         is_clear_viewport: bool,
         is_private_mode: bool,
+        is_ris: bool,
         outcome: &mut PollOutcome,
     ) {
         let events = self.osc.feed(slice);
@@ -1667,7 +1725,13 @@ impl TerminalSession {
         self.processor.advance(&mut self.term, slice);
         let in_alt_after = self.term.mode().contains(TermMode::ALT_SCREEN);
 
-        if in_alt_before && !in_alt_after {
+        if is_ris {
+            // Full terminal reset (`ESC c`) clears grid + scrollback and exits alt-screen.
+            self.prompt_phys_rows.clear();
+            self.primary_logical_prompts.clear();
+            self.meta.prompt_lines.clear();
+            self.primary_prompts_need_remap = false;
+        } else if in_alt_before && !in_alt_after {
             // Returning to primary screen: remap primary prompt markers if resized in alt-screen.
             if self.primary_prompts_need_remap {
                 let logical = self.primary_logical_prompts.clone();
@@ -4326,5 +4390,79 @@ mod tests {
         let row_txt: String = snap.cells[vrow].iter().take(8).map(|c| c.ch).collect();
         assert_eq!(row_txt, "$ prompt");
         assert!(!session.vi_jump_prompt(false));
+    }
+
+    #[test]
+    fn vi_jump_prompt_alt_screen_guard_ris_reset_and_csi_ed_cup_edge_cases() {
+        // 1. vi_jump_prompt on alt-screen returns false WITHOUT enabling TermMode::VI
+        let mut session = TerminalSession::new_headless(30, 6, "/bin/sh", BufferKind::Terminal);
+        session.feed_bytes(b"\x1b]133;A\x07$ p0\r\n\x1b]133;A\x07$ p1\r\n\x1b[?1049h");
+        assert!(session.is_alt_screen());
+        assert!(!session.is_vi_mode());
+        assert!(!session.vi_jump_prompt(false));
+        assert!(!session.vi_jump_prompt(true));
+        assert!(
+            !session.is_vi_mode(),
+            "vi_jump_prompt on alt-screen must not enable TermMode::VI"
+        );
+
+        // 2. RIS (`ESC c`) from alt-screen resets all primary prompt markers instead of restoring them
+        session.feed_bytes(b"\x1bc");
+        assert!(!session.is_alt_screen());
+        assert!(session.prompt_phys_rows.is_empty());
+        assert!(session.primary_logical_prompts.is_empty());
+        assert!(session.meta.prompt_lines.is_empty());
+        assert!(!session.vi_jump_prompt(false));
+        session.exit_vi_mode();
+
+        // 3. `CSI 2;0 J` and `CSI <70 zeroes>2 J` on saturated scrollback clear viewport cleanly
+        for seq in [
+            "\x1b[H\x1b[2;0J\x1b[3J\x1b]133;A\x07$ ok".to_string(),
+            format!("\x1b[H\x1b[{}2J\x1b[3J\x1b]133;A\x07$ ok", "0".repeat(70)),
+        ] {
+            let mut sat = TerminalSession::new_headless_with_scrollback(
+                30,
+                4,
+                4,
+                "/bin/sh",
+                BufferKind::Terminal,
+            );
+            for i in 0..8 {
+                sat.feed_bytes(format!("\x1b]133;A\x07$ p{i}\r\n").as_bytes());
+            }
+            assert_eq!(sat.history_size(), 4);
+            sat.feed_bytes(seq.as_bytes());
+            assert_eq!(sat.history_size(), 0);
+            assert_eq!(sat.prompt_phys_rows, vec![0]);
+            assert_eq!(sat.meta.prompt_lines, vec![0]);
+        }
+
+        // 4. `b"\x1b[1;1H\n"` on saturated scrollback in one read vs split read must behave
+        // identically (LF runs after CUP moves cursor to row 0, so zero lines scroll/evict).
+        let make_sat = || {
+            let mut s = TerminalSession::new_headless_with_scrollback(
+                30,
+                4,
+                4,
+                "/bin/sh",
+                BufferKind::Terminal,
+            );
+            for i in 0..8 {
+                s.feed_bytes(format!("\x1b]133;A\x07$ p{i}\r\n").as_bytes());
+            }
+            s
+        };
+        let mut combined = make_sat();
+        let mut split = make_sat();
+        let before = combined.prompt_phys_rows.clone();
+        assert_eq!(combined.history_size(), 4);
+
+        combined.feed_bytes(b"\x1b[1;1H\n");
+        split.feed_bytes(b"\x1b[1;1H");
+        split.feed_bytes(b"\n");
+
+        assert_eq!(combined.prompt_phys_rows, before);
+        assert_eq!(combined.prompt_phys_rows, split.prompt_phys_rows);
+        assert_eq!(combined.meta.prompt_lines, split.meta.prompt_lines);
     }
 }
