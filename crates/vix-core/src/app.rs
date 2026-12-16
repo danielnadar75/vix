@@ -1747,7 +1747,14 @@ impl AppState {
                 self.set_message(MessageKind::Error, "Terminal is still running");
                 return false;
             }
-            let (cols, rows) = (session.cols(), session.rows());
+            let (cols, rows) = if self.viewport.width > 0 && self.viewport.height > 0 {
+                (
+                    self.viewport.width.min(u16::MAX as usize).max(2) as u16,
+                    self.viewport.height.min(u16::MAX as usize).max(1) as u16,
+                )
+            } else {
+                (session.cols(), session.rows())
+            };
             if let Err(err) = session.restart(cols, rows) {
                 self.set_message(MessageKind::Error, err);
                 return false;
@@ -1770,6 +1777,22 @@ impl AppState {
             return true;
         }
 
+        let dest_dims = if focus_after && self.viewport.width > 0 && self.viewport.height > 0 {
+            Some((
+                self.viewport.width.min(u16::MAX as usize).max(2) as u16,
+                self.viewport.height.min(u16::MAX as usize).max(1) as u16,
+            ))
+        } else {
+            self.other_panes
+                .values()
+                .find(|p| p.doc_id == target_id && p.viewport.width > 0 && p.viewport.height > 0)
+                .map(|p| {
+                    (
+                        p.viewport.width.min(u16::MAX as usize).max(2) as u16,
+                        p.viewport.height.min(u16::MAX as usize).max(1) as u16,
+                    )
+                })
+        };
         let Some(doc) = self.other_docs.get_mut(&target_id) else {
             self.set_message(
                 MessageKind::Error,
@@ -1785,7 +1808,7 @@ impl AppState {
             self.set_message(MessageKind::Error, "Terminal is still running");
             return false;
         }
-        let (cols, rows) = (session.cols(), session.rows());
+        let (cols, rows) = dest_dims.unwrap_or_else(|| (session.cols(), session.rows()));
         if let Err(err) = session.restart(cols, rows) {
             self.set_message(MessageKind::Error, err);
             return false;
@@ -17137,6 +17160,11 @@ mod theme_picker_and_write_tests {
             Some((MessageKind::Error, "Terminal is still running"))
         );
 
+        // Resize the active destination pane to a different size while the exited agent is hidden
+        // so we prove `R` spawns using the destination pane's current dimensions, not stale ones.
+        app.viewport.width = 100;
+        app.viewport.height = 30;
+
         // Select the exited Codex agent (index 0) and press R -> restarts in-place & focuses Mode::Terminal!
         app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
         assert_eq!(
@@ -17146,6 +17174,10 @@ mod theme_picker_and_write_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
         assert_eq!(app.active_doc, agent_doc);
         assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.terminal.as_ref().map(|s| (s.cols(), s.rows())),
+            Some((100, 30))
+        );
         assert_eq!(
             app.terminal
                 .as_ref()
