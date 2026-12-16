@@ -26,6 +26,9 @@ Print help information
 \fB\-V\fR, \fB\-\-version\fR
 Print version information
 .TP
+\fB\-\-skill\fR
+Print the bundled AI agent skill (\fBskills/vix/SKILL.md\fR) to stdout and exit 0 (e.g. \fBvix \-\-skill > ~/.claude/skills/vix/SKILL.md\fR).
+.TP
 \fB\-\-update\fR [\fIVERSION\fR]
 Update vix in-place to latest release or specified VERSION (e.g. 0.2.4) with progress output on stderr, curl timeouts, and SHA-256 verification via sha256sum or shasum.
 .TP
@@ -95,6 +98,10 @@ Open directory in file explorer:
 Update vix to latest version:
 .IP
 .B vix --update
+.PP
+Install bundled AI agent skill:
+.IP
+.B mkdir -p ~/.claude/skills/vix && vix --skill > ~/.claude/skills/vix/SKILL.md
 .PP
 Open help for a specific topic:
 .IP

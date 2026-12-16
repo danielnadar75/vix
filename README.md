@@ -101,6 +101,9 @@ vix path/to/project
 # Update vix in-place to latest GitHub release (or specific version)
 vix --update [version]
 
+# Print/install the bundled concise AI agent skill (skills/vix/SKILL.md)
+mkdir -p ~/.claude/skills/vix && vix --skill > ~/.claude/skills/vix/SKILL.md
+
 # Enable opt-in JSONL Flight Recorder + Hang Watchdog (>2s freeze detector)
 vix --log /tmp/vix.jsonl [file ...]
 # or via environment variable
@@ -378,6 +381,7 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 - `vix review delete <id>`: Delete comment `#<id>`.
 - `vix review clear [--resolved]`: Remove all comments (or only resolved comments).
 - `vix review path`: Print the absolute path of the `.git/vix-review.json` store file.
+- `vix --skill`: Print the bundled concise AI agent skill ([`skills/vix/SKILL.md`](skills/vix/SKILL.md)) to `stdout` for installing into Claude Code, Codex, or other agent skill directories (`vix --skill > ~/.claude/skills/vix/SKILL.md`).
 
 ### File Explorer Sidebar
 
