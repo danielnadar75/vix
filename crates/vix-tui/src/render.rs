@@ -1173,15 +1173,23 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     top_spans.push(Span::raw(" "));
     let top_title = Line::from(truncate_spans_to_width(top_spans, title_budget));
 
-    let bottom_hint = truncate_to_width(
-        " Enter:open · Ctrl+v/x:split · Tab:filter · Ctrl+t:case · Ctrl+r:regex · Alt+h:hidden · Esc:close ",
-        title_budget,
-    );
+    let raw_bottom_hint = if gs.nav_mode {
+        " j/k:move · g/G:top/end · Enter:open · v/s:split · i:edit · Tab:filter · c/r/h:opts · Esc/q:close "
+    } else {
+        " Esc:nav · Enter:open · Ctrl+v/s:split · Tab:filter · Ctrl+t:case · Ctrl+r:regex · Alt+h:hidden "
+    };
+    let bottom_hint = truncate_to_width(raw_bottom_hint, title_budget);
+
+    let border_style = if gs.nav_mode {
+        theme.border_style(Mode::Normal)
+    } else {
+        theme.border_style(Mode::GlobalSearch)
+    };
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme.border_style(Mode::GlobalSearch))
+        .border_style(border_style)
         .title(top_title)
         .title_bottom(Line::from(Span::styled(bottom_hint, muted)));
     frame.render_widget(block, modal_rect);
@@ -1196,26 +1204,58 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         return;
     }
 
-    // Row 0: Prompt input bar (`> ` + grapheme-safe horizontal viewport)
+    // Row 0: Prompt input bar (`> ` + grapheme-safe horizontal viewport + right-aligned [EDIT]/[NAV] badge)
+    let prompt_prefix_style = if gs.nav_mode {
+        muted
+    } else {
+        active_pill_style
+    };
+    let mode_badge = if gs.nav_mode { "[NAV]" } else { "[EDIT]" };
+    let mode_badge_style = if gs.nav_mode {
+        Style::default()
+            .fg(theme.normal_accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        active_pill_style
+    };
+    let show_mode_badge = inner.width >= 18;
+    let badge_reserve = if show_mode_badge {
+        mode_badge.len() + 1
+    } else {
+        0
+    };
     if inner.width > 2 {
-        let avail_w = (inner.width - 2) as usize;
+        let avail_w = (inner.width as usize).saturating_sub(2 + badge_reserve);
         let (display_input, cursor_col) = gs.prompt.horizontal_window(avail_w);
         let prompt_line = Line::from(vec![
-            Span::styled("> ", active_pill_style),
+            Span::styled("> ", prompt_prefix_style),
             Span::raw(display_input),
         ]);
+        let prompt_w = inner.width.saturating_sub(badge_reserve as u16);
         frame.render_widget(
             Paragraph::new(prompt_line),
-            Rect::new(inner.x, inner.y, inner.width, 1),
+            Rect::new(inner.x, inner.y, prompt_w, 1),
         );
-        let cx = (inner.x + 2 + cursor_col as u16).min(inner.right().saturating_sub(1));
-        frame.set_cursor_position((cx, inner.y));
+        if show_mode_badge {
+            let badge_w = mode_badge.len() as u16;
+            let badge_x = inner.right().saturating_sub(badge_w);
+            frame.render_widget(
+                Paragraph::new(Span::styled(mode_badge, mode_badge_style)),
+                Rect::new(badge_x, inner.y, badge_w, 1),
+            );
+        }
+        if !gs.nav_mode {
+            let cx = (inner.x + 2 + cursor_col as u16).min(inner.right().saturating_sub(1));
+            frame.set_cursor_position((cx, inner.y));
+        }
     } else {
         frame.render_widget(
-            Paragraph::new(truncate_to_width(">", inner.width as usize)),
+            Paragraph::new(truncate_to_width(">", inner.width as usize)).style(prompt_prefix_style),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
-        frame.set_cursor_position((inner.x, inner.y));
+        if !gs.nav_mode {
+            frame.set_cursor_position((inner.x, inner.y));
+        }
     }
 
     if inner.height <= 1 {
@@ -6418,14 +6458,17 @@ mod tests {
                 && bottom_border.contains("Ctrl+t:case")
                 && bottom_border.contains("Ctrl+r:regex")
                 && bottom_border.contains("Alt+h:hidden")
-                && bottom_border.contains("Esc:close"),
+                && bottom_border.contains("Esc:nav"),
             "expected bottom hint bar: {bottom_border:?}"
         );
 
-        // Prompt bar & cursor position inside prompt
+        // Prompt bar, [EDIT] badge, & cursor position inside prompt
         let prompt_y = modal_y + 1;
         let prompt_row = get_line(&buf, prompt_y);
-        assert!(prompt_row.contains("> needle"), "prompt_row={prompt_row:?}");
+        assert!(
+            prompt_row.contains("> needle") && prompt_row.contains("[EDIT]"),
+            "prompt_row={prompt_row:?}"
+        );
         let (cx, cy) = cursor.expect("global search must place cursor in prompt");
         assert_eq!(cy, prompt_y);
         assert_eq!(cx, modal_x + 1 + 2 + 6); // inner.x + "> " + "needle"
@@ -7095,6 +7138,59 @@ mod tests {
                 cell.bg, theme.search_current_bg,
                 "matched indentation space -{offset} should be highlighted"
             );
+        }
+    }
+
+    #[test]
+    fn renders_global_search_nav_mode_hides_cursor_and_handles_tiny_terminals() {
+        let theme = Theme::default();
+        let mut state = make_test_global_search_state(
+            sample_global_search_hits(),
+            Some(sample_global_search_preview()),
+        );
+        state.global_search.as_mut().unwrap().nav_mode = true;
+
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 120, 35);
+        let modal_w = (120usize * 9 / 10).clamp(40, 140).min(120) as u16;
+        let modal_h = (35usize * 4 / 5).clamp(10, 34).min(35) as u16;
+        let modal_x = (120 - modal_w) / 2;
+        let modal_y = (35 - modal_h) / 2;
+        let prompt_y = modal_y + 1;
+
+        // NAV sub-mode must not place the cursor in the prompt bar (cursor remains hidden at default (0, 0))
+        assert_eq!(
+            cursor,
+            Some((0, 0)),
+            "Global Search NAV sub-mode must hide the prompt text input cursor"
+        );
+
+        let prompt_row = get_line(&buf, prompt_y);
+        assert!(
+            prompt_row.contains("[NAV]"),
+            "expected [NAV] badge in prompt row: {prompt_row:?}"
+        );
+        assert_eq!(
+            Some(buf.cell((modal_x, modal_y)).unwrap().fg),
+            theme.border_style(Mode::Normal).fg,
+            "NAV sub-mode should use Normal border cue"
+        );
+
+        let bottom_border = get_line(&buf, modal_y + modal_h - 1);
+        assert!(
+            bottom_border.contains("j/k:move")
+                && bottom_border.contains("Enter:open")
+                && bottom_border.contains("v/s:split")
+                && bottom_border.contains("i:edit")
+                && bottom_border.contains("Esc/q:close"),
+            "expected NAV footer hints, got: {bottom_border:?}"
+        );
+
+        // Zero panics on narrow/tiny terminals in both EDIT and NAV sub-modes
+        for nav in [false, true] {
+            state.global_search.as_mut().unwrap().nav_mode = nav;
+            for (w, h) in [(0, 0), (1, 1), (4, 2), (10, 2), (12, 5), (20, 6), (40, 10)] {
+                let _ = render_to_buffer_and_cursor(&mut state, w, h);
+            }
         }
     }
 }

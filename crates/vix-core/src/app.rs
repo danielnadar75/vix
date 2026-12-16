@@ -140,6 +140,50 @@ fn command_perf_label(command: &Command) -> String {
     }
 }
 
+fn format_yank_message(
+    text: &str,
+    linewise: bool,
+    blockwise: bool,
+    synced_clipboard: bool,
+) -> String {
+    let base = if blockwise {
+        let n = text.split('\n').count().max(1);
+        if n == 1 {
+            "1 line yanked (block)".to_string()
+        } else {
+            format!("{n} lines yanked (block)")
+        }
+    } else if linewise {
+        let n = text.split('\n').count().max(1);
+        if n == 1 {
+            "1 line yanked".to_string()
+        } else {
+            format!("{n} lines yanked")
+        }
+    } else if text.contains('\n') {
+        let trimmed = text.strip_suffix('\n').unwrap_or(text);
+        let n = trimmed.split('\n').count().max(1);
+        if n == 1 {
+            "1 line yanked".to_string()
+        } else {
+            format!("{n} lines yanked")
+        }
+    } else {
+        let n = text.chars().count();
+        if n == 1 {
+            "1 char yanked".to_string()
+        } else {
+            format!("{n} chars yanked")
+        }
+    };
+
+    if synced_clipboard {
+        format!("{base} (+clipboard)")
+    } else {
+        base
+    }
+}
+
 pub struct AppState {
     pub buffer: Buffer,
     pub cursor: Cursor,
@@ -156,6 +200,7 @@ pub struct AppState {
     pub tabline_filter: crate::command::TablineFilter,
     pub theme_name: String,
     pub icon_style: String,
+    pub clipboard: String,
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
     pub agents_panel: crate::agents_panel::AgentsPanelState,
@@ -538,6 +583,26 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    pub fn clipboard_sync_enabled(&self) -> bool {
+        crate::config::is_clipboard_sync_enabled(&self.clipboard)
+    }
+
+    fn close_active_sidebar(&mut self) {
+        self.sidebar = SidebarKind::None;
+        self.explorer.visible = false;
+        self.explorer.prompt = None;
+        self.git.active = false;
+        self.git.prompt = None;
+        self.agents_panel.prompt = None;
+        if matches!(
+            self.mode,
+            Mode::Explorer | Mode::GitSidebar | Mode::GitDiff | Mode::AgentsSidebar
+        ) {
+            self.mode = Mode::Normal;
+        }
+        self.key_mapper.clear_pending();
+    }
+
     pub fn apply_config(&mut self, config: &Config) {
         self.key_mapper = KeyMapper::new(config.leader);
         self.relative_number = config.relative_number;
@@ -551,6 +616,7 @@ impl AppState {
 
         self.theme_name = config.theme.clone();
         self.tabline = config.tabline;
+        self.clipboard = config.clipboard.clone();
 
         #[cfg(feature = "syntax")]
         {
@@ -584,6 +650,7 @@ impl AppState {
             tabline_filter: crate::command::TablineFilter::All,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
+            clipboard: config.clipboard.clone(),
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
             agents_panel: crate::agents_panel::AgentsPanelState::new(),
@@ -1459,14 +1526,26 @@ impl AppState {
             if linewise && let Some(stripped) = text.strip_suffix('\n') {
                 text = stripped.to_string();
             }
-            let clipboard_payload = if blockwise {
-                self.registers.write_blockwise(register, text)
+            let effective_reg = if register.is_none() && self.clipboard_sync_enabled() {
+                Some('+')
             } else {
-                self.registers.write(register, text, linewise)
+                register
             };
-            if let Some(osc52) = clipboard_payload {
+            let clipboard_payload = if blockwise {
+                self.registers.write_blockwise(effective_reg, text.clone())
+            } else {
+                self.registers.write(effective_reg, text.clone(), linewise)
+            };
+            let synced_clipboard = if let Some(osc52) = clipboard_payload {
                 self.pending_clipboard_write = Some(osc52);
-            }
+                true
+            } else {
+                false
+            };
+            self.set_message(
+                MessageKind::Info,
+                format_yank_message(&text, linewise, blockwise, synced_clipboard),
+            );
         }
     }
 
@@ -2456,28 +2535,27 @@ impl AppState {
                 }
             }
             Command::ToggleExplorer => {
-                if self.sidebar == SidebarKind::Git {
-                    self.git.active = false;
-                }
-                if self.sidebar != SidebarKind::Files {
+                if self.sidebar != SidebarKind::None || self.explorer.visible {
+                    self.close_active_sidebar();
+                } else {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
                     self.sidebar = SidebarKind::Files;
                     self.explorer.visible = true;
+                    self.explorer.prompt = None;
                     self.git.active = false;
+                    self.git.prompt = None;
                     self.agents_panel.prompt = None;
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
-                } else if self.mode != Mode::Explorer {
-                    self.explorer.refresh();
-                    self.mode = Mode::Explorer;
-                } else {
-                    self.sidebar = SidebarKind::None;
-                    self.explorer.visible = false;
-                    self.explorer.prompt = None;
-                    self.mode = Mode::Normal;
+                    self.key_mapper.clear_pending();
                 }
             }
             Command::ToggleGit => {
-                if self.sidebar != SidebarKind::Git {
+                if self.sidebar == SidebarKind::Git {
+                    self.close_active_sidebar();
+                } else {
                     let mut start_dir =
                         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                     if let Some(p) = self.buffer.path().as_ref() {
@@ -2493,27 +2571,22 @@ impl AppState {
                             text: "Not inside a git repository".to_string(),
                         });
                     } else {
+                        if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                            self.commit_transient_modes();
+                        }
                         self.sidebar = SidebarKind::Git;
                         self.explorer.visible = false;
+                        self.explorer.prompt = None;
                         self.agents_panel.prompt = None;
                         self.git.active = true;
+                        self.git.prompt = None;
                         if !self.git.diff_rows.is_empty() {
                             self.mode = Mode::GitDiff;
                         } else {
                             self.mode = Mode::GitSidebar;
                         }
+                        self.key_mapper.clear_pending();
                     }
-                } else if self.mode != Mode::GitSidebar && self.mode != Mode::GitDiff {
-                    if !self.git.diff_rows.is_empty() {
-                        self.mode = Mode::GitDiff;
-                    } else {
-                        self.mode = Mode::GitSidebar;
-                    }
-                } else {
-                    self.git.active = false;
-                    self.git.prompt = None;
-                    self.sidebar = SidebarKind::None;
-                    self.mode = Mode::Normal;
                 }
             }
             Command::CloseGit => {
@@ -3259,6 +3332,25 @@ impl AppState {
                     },
                 });
             }
+            Command::SetClipboard(val) => {
+                let normalized = val.trim().to_lowercase();
+                if crate::config::is_valid_clipboard(&normalized) {
+                    self.clipboard = normalized.clone();
+                    let label = if normalized.is_empty() {
+                        "Clipboard: off".to_string()
+                    } else {
+                        format!("Clipboard: {normalized}")
+                    };
+                    self.set_message(MessageKind::Info, label);
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!(
+                            "Invalid clipboard '{val}' (available: \"\", \"unnamed\", \"unnamedplus\")"
+                        ),
+                    );
+                }
+            }
             Command::SetTheme(opt) => {
                 if let Some(name) = opt {
                     if crate::config::is_valid_theme(&name) {
@@ -3756,6 +3848,9 @@ impl AppState {
                 }
                 Ok(ExCommand::SetTabline(opt)) => {
                     return self.dispatch(Command::SetTabline(opt));
+                }
+                Ok(ExCommand::SetClipboard(val)) => {
+                    return self.dispatch(Command::SetClipboard(val));
                 }
                 Ok(ExCommand::SetTheme(opt)) => {
                     return self.dispatch(Command::SetTheme(opt));
@@ -5700,6 +5795,23 @@ impl AppState {
                 }
                 self.refresh_global_search_preview();
             }
+            Command::GlobalSearchMoveTop => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.move_top();
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchMoveBottom => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.move_bottom();
+                }
+                self.refresh_global_search_preview();
+            }
+            Command::GlobalSearchSetNavMode(nav_mode) => {
+                if let Some(gs) = self.global_search.as_mut() {
+                    gs.nav_mode = nav_mode;
+                }
+            }
             Command::GlobalSearchPageUp => {
                 let step = (self.workspace_area.height as usize / 2).max(5);
                 if let Some(gs) = self.global_search.as_mut() {
@@ -7231,7 +7343,9 @@ impl AppState {
                 self.attention_toast = None;
             }
             Command::ToggleAgentsPanel => {
-                if self.sidebar != SidebarKind::Agents {
+                if self.sidebar == SidebarKind::Agents {
+                    self.close_active_sidebar();
+                } else {
                     if matches!(self.mode, Mode::Insert | Mode::Terminal) {
                         self.commit_transient_modes();
                     }
@@ -7243,19 +7357,6 @@ impl AppState {
                     self.agents_panel.prompt = None;
                     self.refresh_agents_panel();
                     self.mode = Mode::AgentsSidebar;
-                    self.key_mapper.clear_pending();
-                } else if self.mode != Mode::AgentsSidebar {
-                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
-                        self.commit_transient_modes();
-                    }
-                    self.agents_panel.prompt = None;
-                    self.refresh_agents_panel();
-                    self.mode = Mode::AgentsSidebar;
-                    self.key_mapper.clear_pending();
-                } else {
-                    self.sidebar = SidebarKind::None;
-                    self.agents_panel.prompt = None;
-                    self.mode = Mode::Normal;
                     self.key_mapper.clear_pending();
                 }
             }
@@ -7530,6 +7631,16 @@ impl AppState {
                 doc_id: None,
                 force_fresh: false,
             });
+        }
+
+        if self.mode == Mode::GlobalSearch
+            && self.global_search.as_ref().is_some_and(|gs| gs.nav_mode)
+        {
+            return if let Some(cmd) = self.key_mapper.map_global_search_nav(key) {
+                self.dispatch(cmd)
+            } else {
+                DispatchOutcome::Continue
+            };
         }
 
         let mode = self.mode;
@@ -8815,15 +8926,29 @@ impl AppState {
             }
             let text = yanked_rows.join("\n");
 
-            if let Some(osc52) = self.registers.write_blockwise(register, text) {
-                self.pending_clipboard_write = Some(osc52);
-            }
+            let effective_reg =
+                if op == Operator::Yank && register.is_none() && self.clipboard_sync_enabled() {
+                    Some('+')
+                } else {
+                    register
+                };
+            let synced_clipboard =
+                if let Some(osc52) = self.registers.write_blockwise(effective_reg, text.clone()) {
+                    self.pending_clipboard_write = Some(osc52);
+                    true
+                } else {
+                    false
+                };
 
             if op == Operator::Yank {
                 self.dispatch(Command::ExitVisual);
                 self.cursor.line = min_line;
                 self.cursor.col = min_col.min(self.max_col_for_mode(min_line));
                 self.update_desired_display_col();
+                self.set_message(
+                    MessageKind::Info,
+                    format_yank_message(&text, false, true, synced_clipboard),
+                );
                 return;
             }
 
@@ -8912,11 +9037,27 @@ impl AppState {
                 .slice_chars(selection.start_char, selection.end_char)
                 .to_string()
         };
-        if let Some(osc52) = self.registers.write(register, yanked, selection.linewise) {
+        let effective_reg =
+            if op == Operator::Yank && register.is_none() && self.clipboard_sync_enabled() {
+                Some('+')
+            } else {
+                register
+            };
+        let synced_clipboard = if let Some(osc52) =
+            self.registers
+                .write(effective_reg, yanked.clone(), selection.linewise)
+        {
             self.pending_clipboard_write = Some(osc52);
-        }
+            true
+        } else {
+            false
+        };
 
         if op == Operator::Yank {
+            self.set_message(
+                MessageKind::Info,
+                format_yank_message(&yanked, selection.linewise, false, synced_clipboard),
+            );
             return;
         }
 
@@ -12471,7 +12612,12 @@ mod task4_workspace_tests {
             count: 1,
             register: None,
         });
-        assert!(app.message.is_none());
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "2 chars yanked"))
+        );
         assert_eq!(app.mode, Mode::Normal);
 
         app.dispatch(Command::ExecuteExCommand(
@@ -13148,7 +13294,7 @@ mod explorer_app_tests {
     }
 
     #[test]
-    fn test_toggle_explorer_3_state_cycle() {
+    fn test_toggle_explorer_2_state_cycle() {
         let mut app = setup_app("auto_refresh");
         app.explorer.visible = false;
         app.mode = Mode::Normal;
@@ -13157,27 +13303,40 @@ mod explorer_app_tests {
         // closed -> open+focused
         app.dispatch(Command::ToggleExplorer);
         assert!(app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::Files);
         assert_eq!(app.mode, Mode::Explorer);
 
-        // open+focused -> unfocused (via FocusEditor)
+        // open+focused -> closed immediately
+        app.dispatch(Command::ToggleExplorer);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // open, focus editor (unfocused sidebar), then ToggleExplorer closes immediately from editor!
+        app.dispatch(Command::ToggleExplorer);
+        assert!(app.explorer.visible);
+        assert_eq!(app.mode, Mode::Explorer);
         app.dispatch(Command::FocusEditor);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Normal);
+        app.cursor.line = 0;
+        app.cursor.col = 0;
 
-        // open+unfocused -> focused
-        app.dispatch(Command::ToggleExplorer);
-        assert!(app.explorer.visible);
-        assert_eq!(app.mode, Mode::Explorer);
-
-        // open+focused -> closed
         app.dispatch(Command::ToggleExplorer);
         assert!(!app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::None);
         assert_eq!(app.mode, Mode::Normal);
 
-        // Ex-command
+        // Ex-command opens and closes cleanly
         app.dispatch(Command::ExecuteExCommand("Ex".to_string()));
         assert!(app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::Files);
         assert_eq!(app.mode, Mode::Explorer);
+
+        app.dispatch(Command::ExecuteExCommand("Ex".to_string()));
+        assert!(!app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
@@ -13450,9 +13609,18 @@ mod task2_git_tests {
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('q')));
         assert_eq!(app.other_panes.len(), 1); // pane_count == 2
 
-        // <leader>e while in Git switches cleanly to SidebarKind::Files
+        // <leader>e while in Git closes the active sidebar immediately (2-state Option 1);
+        // pressing <leader>e again opens SidebarKind::Files.
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert!(!app.git.active);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.mode, Mode::Normal);
+
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
         assert_eq!(app.sidebar, SidebarKind::Files);
@@ -15059,12 +15227,12 @@ mod theme_picker_and_write_tests {
         assert!(!app.other_docs.contains_key(&term_doc));
         assert_eq!(app.agents_panel.entries.len(), 2);
 
-        // Focus editor via Ctrl+l (sidebar stays open), then re-focus via :Agents
+        // Focus editor via Ctrl+l (sidebar stays open), then re-focus via Ctrl+h
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.sidebar, SidebarKind::Agents);
 
-        app.dispatch(Command::ExecuteExCommand("Agents".to_string()));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), Modifiers::CTRL));
         assert_eq!(app.mode, Mode::AgentsSidebar);
 
         // Select blocked_doc (index 0) and press Enter -> enters Mode::Terminal (live)
@@ -15087,7 +15255,8 @@ mod theme_picker_and_write_tests {
             .unwrap()
             .meta
             .exited = Some(0);
-        app.dispatch(Command::ExecuteExCommand("Agent".to_string()));
+        // Sidebar is still open; Ctrl+h focuses Agents sidebar
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), Modifiers::CTRL));
         assert_eq!(app.mode, Mode::AgentsSidebar);
         // Move to idle_doc
         while app.agents_panel.selected_entry().unwrap().doc_id != idle_doc {
@@ -15097,8 +15266,8 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.active_doc, idle_doc);
         assert_eq!(app.mode, Mode::Normal);
 
-        // Re-focus and close sidebar with 'q'
-        app.dispatch(Command::ToggleAgentsPanel);
+        // Focus sidebar with Ctrl+h and close with 'q'
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), Modifiers::CTRL));
         assert_eq!(app.mode, Mode::AgentsSidebar);
         app.handle_key(KeyEvent::plain(KeyCode::Char('q')));
         assert_eq!(app.sidebar, SidebarKind::None);
@@ -15122,8 +15291,9 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.agents_panel.entries.len(), 1);
         assert_eq!(app.agents_panel.entries[0].doc_id, spawned_term_doc);
 
-        // Re-focus Agents sidebar, press 'a' to prompt for new agent, cancel with Esc
-        app.dispatch(Command::ToggleAgentsPanel);
+        // Exit terminal mode and focus Agents sidebar via Ctrl+h, press 'a' to prompt for new agent
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::FocusPane(crate::command::Direction::Left));
         assert_eq!(app.mode, Mode::AgentsSidebar);
         app.handle_key(KeyEvent::plain(KeyCode::Char('a')));
         assert_eq!(
@@ -17572,5 +17742,475 @@ mod theme_picker_and_write_tests {
         app.dispatch(Command::KillTerminal {
             doc_id: Some(doc_id),
         });
+    }
+
+    #[test]
+    fn clipboard_sync_and_yank_status_notifications() {
+        let buf = Buffer::from_text("hello world\nsecond line\nthird line\n", None);
+        let mut app = AppState::new(buf, &Config::default());
+        assert!(!app.clipboard_sync_enabled());
+
+        // 1. Default clipboard = "" -> yanks do NOT sync OSC 52, emit clean status messages
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app.take_pending_clipboard_write(), None);
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Info, "1 line yanked"))
+        );
+
+        // Multi-line linewise yank
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 2,
+            register: None,
+        });
+        assert_eq!(app.take_pending_clipboard_write(), None);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("2 lines yanked")
+        );
+
+        // Single-char charwise yank -> "1 char yanked"
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Char));
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 char yanked")
+        );
+
+        // Multi-char single-line yank -> "5 chars yanked"
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: crate::command::Direction::Right,
+            count: 4,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("5 chars yanked")
+        );
+
+        // Multi-line charwise yank -> "2 lines yanked"
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Char));
+        app.dispatch(Command::Move {
+            dir: crate::command::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("2 lines yanked")
+        );
+
+        // Visual blockwise yank -> "2 lines yanked (block)"
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: crate::command::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::Move {
+            dir: crate::command::Direction::Right,
+            count: 2,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app.take_pending_clipboard_write(), None);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("2 lines yanked (block)")
+        );
+
+        // Explicit "+yy works regardless of config
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: Some('+'),
+        });
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 line yanked (+clipboard)")
+        );
+
+        // 2. Enable via :set clipboard=unnamedplus
+        app.dispatch(Command::ExecuteExCommand(
+            "set clipboard=unnamedplus".to_string(),
+        ));
+        assert!(app.clipboard_sync_enabled());
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Clipboard: unnamedplus")
+        );
+
+        // Default unnamed yy now auto-syncs to OSC 52 and shows (+clipboard)
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            app.take_pending_clipboard_write().as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 line yanked (+clipboard)")
+        );
+
+        // Explicit named register "ayy does NOT clobber system clipboard
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: Some('a'),
+        });
+        assert_eq!(app.take_pending_clipboard_write(), None);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 line yanked")
+        );
+
+        // Blockwise yank with clipboard=unnamedplus auto-syncs
+        app.cursor.line = 0;
+        app.cursor.col = 0;
+        app.dispatch(Command::EnterVisual(crate::command::VisualKind::Block));
+        app.dispatch(Command::Move {
+            dir: crate::command::Direction::Down,
+            count: 1,
+        });
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::VisualSelection,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app.take_pending_clipboard_write().as_deref(), Some("h\ns"));
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("2 lines yanked (block) (+clipboard)")
+        );
+
+        // Delete/Change MUST NOT emit a "yanked" message or auto-sync clipboard
+        app.message = None;
+        app.dispatch(Command::ApplyOperator {
+            op: Operator::Delete,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(app.take_pending_clipboard_write(), None);
+        assert!(
+            app.message
+                .as_ref()
+                .is_none_or(|m| !m.text.contains("yanked")),
+            "delete must not emit yank notification: {:?}",
+            app.message
+        );
+
+        // :set clipboard=unnamed also enables sync, :set clipboard= disables it
+        app.dispatch(Command::ExecuteExCommand(
+            "set clipboard=unnamed".to_string(),
+        ));
+        assert!(app.clipboard_sync_enabled());
+        app.dispatch(Command::ExecuteExCommand("set clipboard=".to_string()));
+        assert!(!app.clipboard_sync_enabled());
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Clipboard: off")
+        );
+
+        // :source <temp_vixrc> reloads clipboard setting cleanly
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "vix_test_clipboard_reload_{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_cfg, "clipboard = \"unnamedplus\"\n").unwrap();
+        app.dispatch(Command::ReloadConfig(Some(tmp_cfg.clone())));
+        let _ = std::fs::remove_file(&tmp_cfg);
+        assert!(app.clipboard_sync_enabled());
+        assert_eq!(app.clipboard, "unnamedplus");
+
+        // Terminal Vi Copy Mode yank auto-syncs & emits yank status notification
+        let mut term_app = AppState::new(
+            Buffer::empty(),
+            &Config::parse_toml("clipboard = \"unnamedplus\"").unwrap(),
+        );
+        let mut session = crate::terminal_buf::TerminalSession::new_headless(
+            40,
+            6,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Terminal,
+        );
+        session.feed_bytes(b"term_yank_line\r\nsecond_term_line");
+        term_app.attach_terminal_session(session, None);
+        term_app.dispatch(Command::ExitTerminalMode);
+        term_app.dispatch(Command::Motion {
+            motion: crate::command::Motion::FileStart,
+            count: None,
+        });
+        term_app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        assert_eq!(
+            term_app.take_pending_clipboard_write().as_deref(),
+            Some("term_yank_line")
+        );
+        assert_eq!(
+            term_app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 line yanked (+clipboard)")
+        );
+
+        // Named register in Terminal Vi Copy Mode does NOT sync clipboard
+        term_app.dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: Some('a'),
+        });
+        assert_eq!(term_app.take_pending_clipboard_write(), None);
+        assert_eq!(
+            term_app.message.as_ref().map(|m| m.text.as_str()),
+            Some("1 line yanked")
+        );
+    }
+
+    #[test]
+    fn global_search_two_step_esc_nav_mode_and_splits() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vix_app_gs_two_step_esc_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("notes.txt"),
+            "alpha hit_one\nalpha hit_two\nalpha hit_three\nalpha hit_four\n",
+        )
+        .unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.open_global_search_in(dir.clone(), Some("alpha".to_string()));
+        drain_global_search(&mut app);
+
+        assert_eq!(app.mode, Mode::GlobalSearch);
+        assert!(!app.global_search().unwrap().nav_mode);
+        assert_eq!(app.global_search().unwrap().hits.len(), 4);
+        assert_eq!(app.global_search().unwrap().selected, 0);
+
+        // 1st Esc: enters Results Normal sub-mode (modal stays open!)
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::GlobalSearch);
+        assert!(app.global_search().unwrap().nav_mode);
+
+        // j/k/G/g navigation in NAV sub-mode
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(app.global_search().unwrap().selected, 1);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(app.global_search().unwrap().selected, 0);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('G')));
+        assert_eq!(app.global_search().unwrap().selected, 3);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        assert_eq!(app.global_search().unwrap().selected, 0);
+
+        // c/r/h/Tab toggles in NAV sub-mode
+        let initial_case = app.global_search().unwrap().case_mode;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert_ne!(app.global_search().unwrap().case_mode, initial_case);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
+        assert!(app.global_search().unwrap().regex_mode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
+        assert!(!app.global_search().unwrap().regex_mode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('h')));
+        assert!(app.global_search().unwrap().include_hidden);
+        app.handle_key(KeyEvent::plain(KeyCode::Tab));
+        assert_eq!(
+            app.global_search().unwrap().filter,
+            crate::global_search::GlobalSearchFilter::Files
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Tab, Modifiers::SHIFT));
+        assert_eq!(
+            app.global_search().unwrap().filter,
+            crate::global_search::GlobalSearchFilter::All
+        );
+        drain_global_search(&mut app);
+
+        // i / a / '/' return to typing sub-mode
+        for resume_key in ['i', 'a', '/'] {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(resume_key)));
+            assert!(!app.global_search().unwrap().nav_mode);
+            app.handle_key(KeyEvent::plain(KeyCode::Esc));
+            assert!(app.global_search().unwrap().nav_mode);
+        }
+
+        // 2nd Esc in NAV sub-mode closes modal
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.global_search().is_none());
+
+        // Re-open, Esc -> NAV, q closes modal
+        app.open_global_search_in(dir.clone(), Some("alpha".to_string()));
+        drain_global_search(&mut app);
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.global_search().unwrap().nav_mode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('q')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.global_search().is_none());
+
+        // Re-open, Esc -> NAV, 'v' opens vertical split
+        app.open_global_search_in(dir.clone(), Some("alpha".to_string()));
+        drain_global_search(&mut app);
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), 2);
+
+        // Re-open, Esc -> NAV, 's' opens horizontal split
+        app.open_global_search_in(dir.clone(), Some("alpha".to_string()));
+        drain_global_search(&mut app);
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('s')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.pane_count(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_two_state_toggles_across_files_git_and_agents() {
+        let repo_dir =
+            std::env::temp_dir().join(format!("vix_test_sidebar_2state_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        std::fs::write(repo_dir.join("a.txt"), "hello\nworld\n").unwrap();
+
+        let mut app = AppState::new(
+            Buffer::from_text("line0\nline1\n", None),
+            &Config::default(),
+        );
+        app.explorer = crate::explorer::ExplorerState::new(repo_dir.clone());
+        app.explorer.visible = false;
+        app.sidebar = SidebarKind::None;
+        app.cursor.line = 1;
+        app.cursor.col = 2;
+
+        // <leader>a opens Agents; FocusEditor keeps sidebar open; <leader>a from editor closes immediately
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        app.dispatch(Command::FocusEditor);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert_eq!((app.cursor.line, app.cursor.col), (1, 2));
+
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!((app.cursor.line, app.cursor.col), (1, 2));
+
+        // <leader>e closes Agents immediately when Agents is open
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        app.dispatch(Command::ToggleExplorer);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // <leader>e opens Files from None; <leader>a switches from Files -> Agents
+        app.dispatch(Command::ToggleExplorer);
+        assert_eq!(app.sidebar, SidebarKind::Files);
+        assert!(app.explorer.visible);
+        assert_eq!(app.mode, Mode::Explorer);
+
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.sidebar, SidebarKind::Agents);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // <leader>g switches from Agents -> Git
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        assert!(app.git.active);
+
+        // <leader>g from editor closes Git immediately (even when focused in editor!)
+        app.mode = Mode::Normal;
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert!(!app.git.active);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!((app.cursor.line, app.cursor.col), (1, 2));
+
+        // <leader>e from Git closes Git immediately
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        app.dispatch(Command::ToggleExplorer);
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert!(!app.git.active);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // <leader>g switches from Files -> Git
+        app.dispatch(Command::ToggleExplorer);
+        assert_eq!(app.sidebar, SidebarKind::Files);
+        app.dispatch(Command::ToggleGit);
+        assert_eq!(app.sidebar, SidebarKind::Git);
+        assert!(!app.explorer.visible);
+        assert!(app.git.active);
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

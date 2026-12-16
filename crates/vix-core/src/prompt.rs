@@ -263,6 +263,9 @@ const SET_OPTIONS: &[&str] = &[
     "tabline",
     "notabline",
     "tabline!",
+    "clipboard=unnamedplus",
+    "clipboard=unnamed",
+    "clipboard=",
 ];
 
 fn complete_from_list(input: &str, candidates: &[&str]) -> Vec<String> {
@@ -712,5 +715,22 @@ mod tests {
 
         std::env::set_current_dir(old_pwd).unwrap();
         fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn test_complete_set_clipboard() {
+        let exact = complete_ex_command("set clipboard=").unwrap();
+        assert_eq!(
+            exact,
+            vec![
+                "set clipboard=unnamedplus".to_string(),
+                "set clipboard=unnamed".to_string(),
+                "set clipboard=".to_string(),
+            ]
+        );
+        let prefix = complete_ex_command("set clip").unwrap();
+        assert_eq!(prefix, exact);
+        let plus = complete_ex_command("set clipboard=unnamedp").unwrap();
+        assert_eq!(plus, vec!["set clipboard=unnamedplus".to_string()]);
     }
 }

@@ -13,6 +13,11 @@
 # Filter visible tabs at runtime with :tabs all|files|agents|terms
 # tabline = false
 
+# System clipboard sync for default unnamed yanks via OSC 52 (default is "")
+# Valid values: "" (internal only; explicit "+y still syncs), "unnamed", "unnamedplus"
+# Also configurable at runtime via :set clipboard=unnamedplus | unnamed | ""
+# clipboard = "unnamedplus"
+
 # Tip: Terminal & Agent buffers are built-in:
 #   <leader>t / :term / :vterm / :sterm / :agent   Spawn PTY terminal or AI agent buffers
 #   <leader>a / :Agents                            Toggle unified Agents & Terminals sidebar

@@ -62,6 +62,9 @@ wrap = true
 # Show top buffer tabline (default is false; toggle with :set tabline)
 tabline = true
 
+# Sync default yanks to the system clipboard via OSC 52 (default is ""; valid: "", "unnamed", "unnamedplus")
+clipboard = "unnamedplus"
+
 # Set color theme (default is "default")
 # Available: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
 theme = "default"
@@ -207,10 +210,12 @@ Format: `[count][register][operator][motion|text-object]`
 ### Registers & Clipboard
 | Register | Name / Content |
 |---|---|
-| `""` | Unnamed register |
-| `"a`–`"z` | Named registers |
+| `""` | Unnamed register (auto-syncs to OSC 52 system clipboard when `clipboard = "unnamedplus"` or `"unnamed"` is enabled) |
+| `"a`–`"z` | Named registers (never clobber system clipboard) |
 | `"A`–`"Z` | Append to named register |
-| `"+` | OSC 52 System clipboard (native Ghostty/Kitty integration) |
+| `"+` | OSC 52 System clipboard (native Ghostty/Kitty integration; always works regardless of `clipboard` setting) |
+
+Every yank (`y`, `yy`, `Y`, `y<motion>`, `y<textobj>`, Visual `y`, and Terminal Vi Copy Mode yanks) displays a concise status notification (e.g. `3 lines yanked`, `12 chars yanked (+clipboard)`). Enable system clipboard sync in `~/.vixrc` with `clipboard = "unnamedplus"` or at runtime with `:set clipboard=unnamedplus` (`:set clipboard=` disables it).
 
 ### Search & Substitute
 | Command | Action |
@@ -230,19 +235,21 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 
 | Key / Command | Action |
 |---|---|
-| `<leader>fg` | Open Unified Global Search modal |
+| `<leader>fg` | Open Unified Global Search modal (starts in `[EDIT]` typing sub-mode) |
 | `:Rg [query]` / `:Grep [query]` | Open Unified Global Search with optional initial query (`:rg` / `:grep` aliases) |
 | `Enter` | Jump to selected match in active pane (switches buffer/file or enters Terminal Vi Copy Mode on exact hit) |
 | `Ctrl+v` | Open selected match in a vertical split |
 | `Ctrl+x` / `Ctrl+s` | Open selected match in a horizontal split |
-| `Up` / `Down` / `Ctrl+p` / `Ctrl+n` | Navigate hits |
+| `Up` / `Down` / `Ctrl+p` / `Ctrl+n` / `Ctrl+k` / `Ctrl+j` | Navigate hits while typing |
 | `PageUp` / `PageDown` / `Ctrl+u` / `Ctrl+d` | Page through hits |
 | `Alt+Up` / `Alt+Down` | Recall search query history |
 | `Tab` / `Shift+Tab` | Cycle source filter (`All` → `Files` → `Buffers` → `Agents` → `Terms`) |
-| `Ctrl+t` / `Alt+c` | Cycle case sensitivity (`Smart` → `Exact` → `Ignore`) |
+| `Ctrl+t` / `Ctrl+i` / `Alt+c` | Cycle case sensitivity (`Smart` → `Exact` → `Ignore`) |
 | `Ctrl+r` / `Alt+r` | Toggle Regex vs Literal matching |
-| `Alt+h` | Toggle searching hidden files (dotfiles) |
-| `Esc` / `Ctrl+c` | Close modal |
+| `Alt+h` / `Ctrl+h` | Toggle searching hidden files (dotfiles) |
+| `Esc` (1st press, in `[EDIT]`) | Switch to Results Normal sub-mode (`[NAV]`) for single-key Vim navigation |
+| `[NAV]` keys | `j`/`k` move, `g`/`G` (or `Home`/`End`) top/bottom, `Ctrl+d`/`Ctrl+u` page, `Enter` open, `v`/`s` vertical/horizontal split, `Tab`/`Shift+Tab` filter, `c`/`r`/`h` case/regex/hidden, `i`/`a`/`/` return to `[EDIT]` |
+| `Esc` (2nd press, in `[NAV]`) / `q` / `Ctrl+c` | Close modal |
 
 ### Ex Commands & Prompt Editing
 | Command | Action |
@@ -251,6 +258,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
 | `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; opt-in buffer tabline) |
+| `:set clipboard=<mode>` | `unnamedplus` / `unnamed` / `` (empty disables; Tab completion supported; syncs default yanks via OSC 52) |
 | `:tabs all\|files\|agents\|terms` | Filter visible tabline buffers by kind (shows active filter pill & Agent/Terminal status badges) |
 | `:term [cmd]` | Open a PTY terminal buffer in the active pane (`:terminal` alias; defaults to `$SHELL`) |
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a PTY terminal buffer in a vertical / horizontal split |
@@ -319,7 +327,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `R` / `:TermRestart` / `:TermResume` | Resume an exited terminal/agent in-place via signed `OSC 7577` metadata (or restart fresh), preserving tab slot & custom name (`:TermRestart!` forces a fresh restart) |
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
 | Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
-| `<leader>a` / `:Agents` | Toggle the unified **Agents & Terminals** sidebar (Blocked-first urgency sorting) |
+| `<leader>a` / `:Agents` | 2-state toggle for the unified **Agents & Terminals** sidebar (closes from anywhere if open, otherwise opens/switches to Agents; Blocked-first urgency sorting) |
 | Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `R` restart exited session, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
 | `:tabs all\|files\|agents\|terms` | Filter the top tabline by buffer kind with live Agent/Terminal status badges |
 | `<leader>fb` + `Tab` | Cycle the Buffer Picker type filter (`All` → `Files` → `Agents` → `Terms`) |
@@ -336,7 +344,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 ### Git Paired Workbench & Inline Diff Review
 
 Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review:
-- **Git Sidebar (`<leader>g` or `:Git`)**: Browse modified files and hunks, or press `Tab` to toggle between **Changes** (working tree) and **Commits** (commit-by-commit review).
+- **Git Sidebar (`<leader>g` or `:Git`)**: 2-state toggle (closes immediately from anywhere when Git is open, or opens/switches to Git from another sidebar). Browse modified files and hunks, or press `Tab` to toggle between **Changes** (working tree) and **Commits** (commit-by-commit review).
 - **Continuous Diff**: Press `Enter` on any file or commit in the sidebar to open a continuous diff view showing all hunks. Use standard Vim motions to navigate and review.
 - **Commits View (`Tab`)**: Switch between `Changes` and `Commits` from either the sidebar or the diff pane to inspect commit history with full inline review comment support.
 - **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view (Changes view).
@@ -366,7 +374,7 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 | Command / Key | Action |
 |---|---|
 | `vix <dir>` | Launch vix with file explorer opened and focused on `<dir>` |
-| `<leader>e` | Toggle file explorer sidebar |
+| `<leader>e` | 2-state sidebar toggle: closes any open sidebar (`Files`, `Git`, or `Agents`) immediately from anywhere, or opens File Explorer if none is open |
 | `:Ex` / `:Explorer` | Open or toggle file explorer sidebar |
 | `Ctrl+h` / `Ctrl+l` | Switch focus between editor panes and file explorer |
 | `j` / `k` (or arrows) | Move cursor down / up (supports `[count]j` / `[count]k`) |

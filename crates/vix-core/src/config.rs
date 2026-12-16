@@ -10,6 +10,20 @@ pub struct Config {
     pub theme: String,
     pub icons: String,
     pub tabline: bool,
+    pub clipboard: String,
+}
+
+pub const VALID_CLIPBOARD_MODES: &[&str] = &["", "unnamed", "unnamedplus"];
+
+pub fn is_valid_clipboard(mode: &str) -> bool {
+    let mode = mode.trim();
+    VALID_CLIPBOARD_MODES
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(mode))
+}
+
+pub fn is_clipboard_sync_enabled(mode: &str) -> bool {
+    mode.eq_ignore_ascii_case("unnamed") || mode.eq_ignore_ascii_case("unnamedplus")
 }
 
 pub const VALID_ICON_STYLES: &[&str] = &["nerd", "ascii"];
@@ -45,6 +59,7 @@ impl Default for Config {
             theme: "default".to_string(),
             icons: "nerd".to_string(),
             tabline: false,
+            clipboard: String::new(),
         }
     }
 }
@@ -59,6 +74,7 @@ struct RawConfig {
     theme: Option<String>,
     icons: Option<String>,
     tabline: Option<bool>,
+    clipboard: Option<String>,
 }
 
 #[derive(Debug)]
@@ -68,6 +84,7 @@ pub enum ConfigError {
     InvalidLeader(String),
     InvalidTheme(String),
     InvalidIconStyle(String),
+    InvalidClipboard(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -82,6 +99,10 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidTheme(theme) => write!(
                 f,
                 "invalid theme '{theme}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
+            ),
+            ConfigError::InvalidClipboard(mode) => write!(
+                f,
+                "invalid clipboard '{mode}' (available: \"\", \"unnamed\", \"unnamedplus\")"
             ),
         }
     }
@@ -209,6 +230,12 @@ impl Config {
             return Err(ConfigError::InvalidIconStyle(icons));
         }
 
+        let clipboard = raw.clipboard.unwrap_or_default();
+        let clipboard_normalized = clipboard.trim().to_lowercase();
+        if !is_valid_clipboard(&clipboard_normalized) {
+            return Err(ConfigError::InvalidClipboard(clipboard));
+        }
+
         let log_path = raw.log_path.and_then(|s| {
             let t = s.trim();
             if t.is_empty() {
@@ -227,7 +254,12 @@ impl Config {
             theme: theme_normalized,
             icons: icons_normalized,
             tabline,
+            clipboard: clipboard_normalized,
         })
+    }
+
+    pub fn clipboard_sync_enabled(&self) -> bool {
+        matches!(self.clipboard.as_str(), "unnamed" | "unnamedplus")
     }
 
     /// Load configuration from a specified file path.
@@ -455,6 +487,7 @@ relative_number = true"#,
                 theme: "default".to_string(),
                 icons: "nerd".to_string(),
                 tabline: false,
+                clipboard: String::new(),
             })
         );
     }
@@ -604,5 +637,36 @@ wrap = false
         assert!(!reloaded.wrap);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_clipboard() {
+        let cfg = Config::default();
+        assert_eq!(cfg.clipboard, "");
+        assert!(!cfg.clipboard_sync_enabled());
+
+        let cfg_empty = Config::parse_toml("").unwrap();
+        assert_eq!(cfg_empty.clipboard, "");
+        assert!(!cfg_empty.clipboard_sync_enabled());
+
+        let cfg_explicit_empty = Config::parse_toml(r#"clipboard = """#).unwrap();
+        assert_eq!(cfg_explicit_empty.clipboard, "");
+        assert!(!cfg_explicit_empty.clipboard_sync_enabled());
+
+        let cfg_plus = Config::parse_toml(r#"clipboard = "unnamedplus""#).unwrap();
+        assert_eq!(cfg_plus.clipboard, "unnamedplus");
+        assert!(cfg_plus.clipboard_sync_enabled());
+
+        let cfg_unnamed = Config::parse_toml(r#"clipboard = " UNNAMED ""#).unwrap();
+        assert_eq!(cfg_unnamed.clipboard, "unnamed");
+        assert!(cfg_unnamed.clipboard_sync_enabled());
+
+        let cfg_upper = Config::parse_toml(r#"clipboard = "UnnamedPlus""#).unwrap();
+        assert_eq!(cfg_upper.clipboard, "unnamedplus");
+        assert!(cfg_upper.clipboard_sync_enabled());
+
+        let err = Config::parse_toml(r#"clipboard = "invalid""#).unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidClipboard(_)));
+        assert!(err.to_string().contains("invalid clipboard"));
     }
 }
