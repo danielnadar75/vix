@@ -122,6 +122,12 @@ fn short_write_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn exited_terminal_message(code: i32) -> String {
+    format!("Process exited (code {code}) — read-only scrollback (press R to restart)")
+}
+
+const ALT_SCREEN_VISUAL_COPY_HINT: &str = "Alt-screen TUI: Visual copy is limited to visible page";
+
 fn command_perf_label(command: &Command) -> String {
     match command {
         Command::SendTerminalKey(_) => "SendTerminalKey".to_string(),
@@ -1627,10 +1633,7 @@ impl AppState {
                     synced_buffer = true;
                     self.mode = Mode::Normal;
                     self.key_mapper.clear_pending();
-                    self.set_message(
-                        MessageKind::Info,
-                        format!("Process exited (code {code}) — read-only scrollback"),
-                    );
+                    self.set_message(MessageKind::Info, exited_terminal_message(code));
                 }
             }
             if !synced_buffer && is_exited && (outcome.dirty || outcome.exited.is_some()) {
@@ -1707,14 +1710,118 @@ impl AppState {
                 self.sync_terminal_scrollback_buffer(true);
                 self.mode = Mode::Normal;
                 self.key_mapper.clear_pending();
-                self.set_message(
-                    MessageKind::Info,
-                    format!("Process exited (code {code}) — read-only scrollback"),
-                );
+                self.set_message(MessageKind::Info, exited_terminal_message(code));
             }
         } else {
             self.set_message(MessageKind::Error, err);
         }
+    }
+
+    fn handle_terminal_vi_motion_result(
+        &mut self,
+        res: Option<Result<crate::terminal_buf::ViMotionOutcome, String>>,
+    ) {
+        match res {
+            Some(Ok(crate::terminal_buf::ViMotionOutcome::AltScreenVisualBoundary)) => {
+                self.set_message(MessageKind::Info, ALT_SCREEN_VISUAL_COPY_HINT);
+            }
+            Some(Ok(crate::terminal_buf::ViMotionOutcome::Ok)) | None => {}
+            Some(Err(err)) => {
+                self.handle_terminal_write_error(err);
+            }
+        }
+    }
+
+    /// Restart an exited terminal or agent session in-place, preserving its `DocId`, tab slot,
+    /// `BufferKind`, `cwd`, and `custom_name`.
+    ///
+    /// Returns `true` on success. When `focus_after` is `true` and `target_id` is a background
+    /// document, switches focus to it and enters `Mode::Terminal`.
+    fn restart_terminal_doc(&mut self, target_id: DocId, focus_after: bool) -> bool {
+        if target_id == self.active_doc {
+            let Some(session) = self.terminal.as_mut() else {
+                self.set_message(MessageKind::Error, "Not a terminal buffer");
+                return false;
+            };
+            if session.meta.exited.is_none() {
+                self.set_message(MessageKind::Error, "Terminal is still running");
+                return false;
+            }
+            let (cols, rows) = (session.cols(), session.rows());
+            if let Err(err) = session.restart(cols, rows) {
+                self.set_message(MessageKind::Error, err);
+                return false;
+            }
+            let title = session.meta.display_title();
+            for pane in self.other_panes.values_mut() {
+                if pane.doc_id == target_id {
+                    pane.cursor = Cursor::default();
+                    pane.viewport.top_line = 0;
+                    pane.viewport.left_col = 0;
+                    pane.visual_anchor = None;
+                    pane.last_visual = None;
+                    pane.last_visual_lines = None;
+                }
+            }
+            self.sync_terminal_scrollback_buffer(true);
+            self.enter_live_terminal_mode();
+            self.refresh_agents_panel();
+            self.set_message(MessageKind::Info, format!("Restarted {title}"));
+            return true;
+        }
+
+        let Some(doc) = self.other_docs.get_mut(&target_id) else {
+            self.set_message(
+                MessageKind::Error,
+                format!("E86: Buffer {} does not exist", target_id.0),
+            );
+            return false;
+        };
+        let Some(session) = doc.terminal.as_mut() else {
+            self.set_message(MessageKind::Error, "Not a terminal buffer");
+            return false;
+        };
+        if session.meta.exited.is_none() {
+            self.set_message(MessageKind::Error, "Terminal is still running");
+            return false;
+        }
+        let (cols, rows) = (session.cols(), session.rows());
+        if let Err(err) = session.restart(cols, rows) {
+            self.set_message(MessageKind::Error, err);
+            return false;
+        }
+        let title = session.meta.display_title();
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
+        doc.buffer = Buffer::from_read_only_virtual(&text, title.clone());
+        doc.syntax = None;
+        doc.language_override = None;
+        doc.last_cursor = (0, 0);
+
+        if self
+            .attention_toast
+            .as_ref()
+            .is_some_and(|t| t.doc_id == target_id)
+        {
+            self.attention_toast = None;
+        }
+        for pane in self.other_panes.values_mut() {
+            if pane.doc_id == target_id {
+                pane.cursor = Cursor::default();
+                pane.viewport.top_line = 0;
+                pane.viewport.left_col = 0;
+                pane.visual_anchor = None;
+                pane.last_visual = None;
+                pane.last_visual_lines = None;
+            }
+        }
+        if focus_after {
+            self.switch_to_doc(target_id);
+            self.enter_live_terminal_mode();
+        }
+        self.refresh_agents_panel();
+        self.set_message(MessageKind::Info, format!("Restarted {title}"));
+        true
     }
 
     /// Resize each visible pane's `TerminalSession` to match its inner pane `(cols, rows)`.
@@ -3191,13 +3298,11 @@ impl AppState {
             Command::MoveVisualLine { down, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
                     let dir = if down { Direction::Down } else { Direction::Up };
-                    let write_res = self
+                    let move_res = self
                         .terminal
                         .as_mut()
                         .map(|session| session.vi_move_dir(dir, count));
-                    if let Some(Err(err)) = write_res {
-                        self.handle_terminal_write_error(err);
-                    }
+                    self.handle_terminal_vi_motion_result(move_res);
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
                 }
@@ -3463,13 +3568,11 @@ impl AppState {
 
             Command::Move { dir, count } => {
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
-                    let write_res = self
+                    let move_res = self
                         .terminal
                         .as_mut()
                         .map(|session| session.vi_move_dir(dir, count));
-                    if let Some(Err(err)) = write_res {
-                        self.handle_terminal_write_error(err);
-                    }
+                    self.handle_terminal_vi_motion_result(move_res);
                     self.sync_cursor_from_terminal_vi();
                     return DispatchOutcome::Continue;
                 }
@@ -3629,6 +3732,9 @@ impl AppState {
                 }
                 Ok(ExCommand::RenameSession(name)) => {
                     return self.dispatch(Command::RenameSession { doc_id: None, name });
+                }
+                Ok(ExCommand::RestartTerminal) => {
+                    return self.dispatch(Command::RestartTerminal { doc_id: None });
                 }
                 Ok(ExCommand::Agents) => {
                     return self.dispatch(Command::ToggleAgentsPanel);
@@ -4297,10 +4403,7 @@ impl AppState {
                             self.sync_terminal_scrollback_buffer(true);
                             self.mode = Mode::Normal;
                             self.key_mapper.clear_pending();
-                            self.set_message(
-                                MessageKind::Info,
-                                format!("Process exited (code {code}) — read-only scrollback"),
-                            );
+                            self.set_message(MessageKind::Info, exited_terminal_message(code));
                             return DispatchOutcome::Continue;
                         }
                         session.scroll_bottom();
@@ -6778,13 +6881,11 @@ impl AppState {
                             }
                         }
                         other => {
-                            let write_res = self
+                            let move_res = self
                                 .terminal
                                 .as_mut()
                                 .map(|session| session.vi_apply_motion(other, rep));
-                            if let Some(Err(err)) = write_res {
-                                self.handle_terminal_write_error(err);
-                            }
+                            self.handle_terminal_vi_motion_result(move_res);
                         }
                     }
                     self.sync_cursor_from_terminal_vi();
@@ -6904,10 +7005,7 @@ impl AppState {
             }
             Command::EnterTerminalMode => {
                 if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
-                    self.set_message(
-                        MessageKind::Info,
-                        format!("Process exited (code {code}) — read-only scrollback"),
-                    );
+                    self.set_message(MessageKind::Info, exited_terminal_message(code));
                 } else {
                     self.enter_live_terminal_mode();
                 }
@@ -6930,10 +7028,7 @@ impl AppState {
                         self.sync_terminal_scrollback_buffer(true);
                         self.mode = Mode::Normal;
                         self.key_mapper.clear_pending();
-                        self.set_message(
-                            MessageKind::Info,
-                            format!("Process exited (code {code}) — read-only scrollback"),
-                        );
+                        self.set_message(MessageKind::Info, exited_terminal_message(code));
                         return DispatchOutcome::Continue;
                     }
                     if event.modifiers.shift
@@ -7006,6 +7101,10 @@ impl AppState {
                         format!("E86: Buffer {} does not exist", target_id.0),
                     );
                 }
+            }
+            Command::RestartTerminal { doc_id } => {
+                let target_id = doc_id.unwrap_or(self.active_doc);
+                self.restart_terminal_doc(target_id, false);
             }
             Command::RenameSession { doc_id, name } => {
                 let trimmed = name.trim();
@@ -7129,6 +7228,12 @@ impl AppState {
             Command::AgentsPromptRename => {
                 if self.agents_panel.selected_entry().is_some() {
                     self.agents_panel.start_rename();
+                }
+            }
+            Command::AgentsRestartSelected => {
+                if let Some(entry) = self.agents_panel.selected_entry().cloned() {
+                    self.agents_panel.prompt = None;
+                    self.restart_terminal_doc(entry.doc_id, true);
                 }
             }
             Command::AgentsPromptKill => {
@@ -7348,6 +7453,16 @@ impl AppState {
         {
             self.key_mapper.clear_pending();
             return self.dispatch(Command::EnterTerminalMode);
+        }
+
+        if self.mode == Mode::Normal
+            && self.terminal.is_some()
+            && self.key_mapper.pending_keys().is_none()
+            && key.code == crate::key::KeyCode::Char('R')
+            && !key.modifiers.has_non_shift()
+        {
+            self.key_mapper.clear_pending();
+            return self.dispatch(Command::RestartTerminal { doc_id: None });
         }
 
         let mode = self.mode;
@@ -14395,13 +14510,13 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(
             app.message.as_ref().map(|m| m.text.as_str()),
-            Some("Process exited (code 42) — read-only scrollback")
+            Some("Process exited (code 42) — read-only scrollback (press R to restart)")
         );
         app.handle_key(KeyEvent::plain(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(
             app.message.as_ref().map(|m| m.text.as_str()),
-            Some("Process exited (code 42) — read-only scrollback")
+            Some("Process exited (code 42) — read-only scrollback (press R to restart)")
         );
     }
 
@@ -16799,5 +16914,438 @@ mod theme_picker_and_write_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_terminal_in_place_preserves_doc_id_and_custom_name_and_rejects_live() {
+        use crate::key::KeyCode;
+        use crate::osc::AttentionKind;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("file.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Pressing R on a normal file buffer stays untouched (no terminal error).
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert!(app.message.is_none());
+        assert_eq!(app.mode, Mode::Normal);
+
+        // :TermRestart on a normal file buffer reports "Not a terminal buffer".
+        app.dispatch(Command::RestartTerminal { doc_id: None });
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Error, "Not a terminal buffer"))
+        );
+
+        // Live headless session rejects restart with "Terminal is still running".
+        let live_headless = TerminalSession::new_headless(40, 8, "/bin/sh", BufferKind::Terminal);
+        let live_doc = app.attach_terminal_session(live_headless, None);
+        app.dispatch(Command::ExitTerminalMode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Error, "Terminal is still running"))
+        );
+        assert_eq!(app.active_doc, live_doc);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Spawn a real fast-exiting PTY agent session and verify in-place restart preserves DocId & custom_name.
+        let mut real_session = TerminalSession::spawn(
+            Some("sh -c \"printf 'RUN_MARKER\\n'\""),
+            None,
+            40,
+            8,
+            BufferKind::Agent,
+        )
+        .expect("failed to spawn sh PTY");
+        real_session.meta.custom_name = Some("My Agent".to_string());
+        let agent_doc = app.attach_terminal_session(real_session, None);
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.poll_terminals();
+            if app
+                .terminal
+                .as_ref()
+                .is_some_and(|s| s.meta.exited.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.terminal.as_ref().and_then(|s| s.meta.exited),
+            Some(0),
+            "initial PTY command should exit with code 0"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 0) — read-only scrollback (press R to restart)")
+        );
+
+        // Mark attention + toast to verify restart clears both.
+        app.terminal.as_mut().unwrap().meta.needs_attention = true;
+        app.attention_toast = Some(AttentionToast {
+            doc_id: agent_doc,
+            title: "My Agent".to_string(),
+            message: "done".to_string(),
+            kind: AttentionKind::Notification,
+        });
+
+        // Press R in Normal mode on exited terminal buffer -> restarts in-place!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert_eq!(
+            app.active_doc, agent_doc,
+            "DocId / tab slot must be preserved"
+        );
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(app.attention_toast.is_none());
+        {
+            let sess = app.terminal.as_ref().unwrap();
+            assert_eq!(sess.meta.custom_name.as_deref(), Some("My Agent"));
+            assert_eq!(sess.meta.kind, BufferKind::Agent);
+            assert!(!sess.meta.needs_attention);
+            assert_eq!(sess.cols(), 40);
+            assert_eq!(sess.rows(), 8);
+        }
+
+        // Wait for restarted child to produce fresh output and exit cleanly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.poll_terminals();
+            if app.terminal.as_ref().is_some_and(|s| {
+                s.meta.exited.is_some() && s.scrollback_text().contains("RUN_MARKER")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("RUN_MARKER"),
+            "restarted PTY should emit RUN_MARKER"
+        );
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Also verify :termrestart Ex command works on exited session.
+        app.dispatch(Command::EnterCommandMode);
+        for c in "termrestart".chars() {
+            app.dispatch(Command::CommandPushChar(c));
+        }
+        app.dispatch(Command::SubmitCommandLine);
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+
+        // Verify spawn failure keeps exited scrollback intact and reports an Error.
+        let mut failing = TerminalSession::new_headless(
+            40,
+            8,
+            "/nonexistent_vix_binary_for_restart_test",
+            BufferKind::Terminal,
+        );
+        failing.feed_bytes(b"PRESERVE_THIS_SCROLLBACK");
+        failing.meta.exited = Some(127);
+        let fail_doc = app.attach_terminal_session(failing, None);
+        assert_eq!(app.active_doc, fail_doc);
+        assert_eq!(app.mode, Mode::Normal);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.kind.clone()),
+            Some(MessageKind::Error)
+        );
+        assert_eq!(app.terminal.as_ref().and_then(|s| s.meta.exited), Some(127));
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .scrollback_text()
+                .contains("PRESERVE_THIS_SCROLLBACK")
+        );
+
+        // Clean up by switching back to file_doc and killing terminals.
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(agent_doc),
+        });
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(live_doc),
+        });
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(fail_doc),
+        });
+    }
+
+    #[test]
+    fn agents_sidebar_restart_selected_exited_session_in_place() {
+        use crate::key::KeyCode;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file.rs", None), &Config::default());
+        let file_doc = app.active_doc;
+
+        // Exited headless session with a real shell command so restart spawns cleanly.
+        let mut exited_agent = TerminalSession::new_headless(
+            40,
+            8,
+            "sh -c \"printf 'SIDEBAR_RESTART\\n'\"",
+            BufferKind::Agent,
+        );
+        exited_agent.meta.custom_name = Some("Codex".to_string());
+        exited_agent.meta.exited = Some(0);
+        let agent_doc = app.attach_terminal_session(exited_agent, None);
+
+        // Live terminal session.
+        let live_term = TerminalSession::new_headless(40, 8, "/bin/sh", BufferKind::Terminal);
+        let live_doc = app.attach_terminal_session(live_term, None);
+
+        // Switch to file buffer and open Agents sidebar.
+        app.dispatch(Command::ExitTerminalMode);
+        app.dispatch(Command::SwitchBuffer(file_doc.0));
+        app.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+
+        // Verify `r` still opens Rename prompt untouched.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
+        assert!(app.agents_panel.prompt.is_some());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.agents_panel.prompt.is_none());
+
+        // Select the live terminal (index 1, after pinned Agent) and press R -> refused.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(
+            app.agents_panel.selected_entry().map(|e| e.doc_id),
+            Some(live_doc)
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert_eq!(app.mode, Mode::AgentsSidebar);
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((MessageKind::Error, "Terminal is still running"))
+        );
+
+        // Select the exited Codex agent (index 0) and press R -> restarts in-place & focuses Mode::Terminal!
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(
+            app.agents_panel.selected_entry().map(|e| e.doc_id),
+            Some(agent_doc)
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Char('R')));
+        assert_eq!(app.active_doc, agent_doc);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.terminal
+                .as_ref()
+                .and_then(|s| s.meta.custom_name.as_deref()),
+            Some("Codex")
+        );
+        assert!(
+            app.agents_panel
+                .entries
+                .iter()
+                .find(|e| e.doc_id == agent_doc)
+                .is_some_and(|e| e.exited.is_none())
+        );
+
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(agent_doc),
+        });
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(live_doc),
+        });
+    }
+
+    #[test]
+    fn terminal_primary_screen_visual_line_multipage_scrollback_yank() {
+        use crate::key::KeyCode;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file.rs", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 6, "/bin/zsh", BufferKind::Terminal);
+        for i in 0..60 {
+            if i > 0 && i % 10 == 0 {
+                session.feed_bytes(b"\r\n");
+            }
+            let suffix = if i + 1 < 60 { "\r\n" } else { "" };
+            session.feed_bytes(format!("line_{i:02}{suffix}").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.terminal.as_ref().unwrap().display_offset(), 0);
+
+        // Start Visual Line (`V`) at bottom of scrollback and scroll up across multiple pages.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('V')));
+        assert_eq!(app.mode, Mode::VisualLine);
+
+        // Scroll up via `k`, `Ctrl+u` (HalfPageUp), and `{` (ParagraphBackward).
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('{')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('{')));
+        // Also step back down slightly via `j` and `Ctrl+d`.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL));
+
+        assert!(
+            app.terminal.as_ref().unwrap().display_offset() > 6,
+            "VisualLine should scroll multiple pages into primary-screen scrollback"
+        );
+        assert!(
+            app.message.is_none(),
+            "primary-screen scrollback should not emit alt-screen hint, got {:?}",
+            app.message
+        );
+
+        // Yank the multi-page selection.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        let yanked = app
+            .registers
+            .read(None)
+            .expect("unnamed register should contain yanked scrollback lines");
+        assert!(yanked.linewise);
+        let yanked_lines: Vec<&str> = yanked.text.lines().collect();
+        assert!(
+            yanked_lines.len() >= 15,
+            "expected multi-page yank (>=15 lines), got {} lines: {:?}",
+            yanked_lines.len(),
+            yanked_lines
+        );
+        assert_eq!(yanked_lines.last().copied(), Some("line_59"));
+        assert!(
+            yanked_lines.contains(&"line_45"),
+            "expected scrollback history line_45 in yanked span, got {:?}",
+            yanked_lines
+        );
+    }
+
+    #[test]
+    fn terminal_alt_screen_visual_copy_boundary_hint() {
+        use crate::key::KeyCode;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = AppState::new(Buffer::from_text("file.rs", None), &Config::default());
+        let mut session = TerminalSession::new_headless(40, 8, "codex", BufferKind::Agent);
+        session.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        for row in 0..8 {
+            let suffix = if row < 7 { "\r\n" } else { "" };
+            session.feed_bytes(format!("alt_row_{row}{suffix}").as_bytes());
+        }
+        app.attach_terminal_session(session, None);
+        assert!(app.terminal.as_ref().unwrap().is_alt_screen());
+
+        app.dispatch(Command::ExitTerminalMode);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Move to middle row (row 4) and start Visual Line mode.
+        app.dispatch(Command::Motion {
+            motion: Motion::FileStart,
+            count: None,
+        });
+        app.dispatch(Command::Move {
+            dir: Direction::Down,
+            count: 4,
+        });
+        app.handle_key(KeyEvent::plain(KeyCode::Char('V')));
+        assert_eq!(app.mode, Mode::VisualLine);
+
+        // Moving inside the visible page does NOT trigger the boundary hint.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert!(app.message.is_none());
+
+        // Reaching top edge and pressing `k` again shows the alt-screen Visual boundary hint.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert!(app.message.is_none());
+        app.handle_key(KeyEvent::plain(KeyCode::Char('k')));
+        assert_eq!(
+            app.message
+                .as_ref()
+                .map(|m| (m.kind.clone(), m.text.as_str())),
+            Some((
+                MessageKind::Info,
+                "Alt-screen TUI: Visual copy is limited to visible page"
+            ))
+        );
+
+        // HalfPageUp, PageUp, and ParagraphBackward at top edge also trigger the hint.
+        for key in [
+            KeyEvent::new(KeyCode::Char('u'), Modifiers::CTRL),
+            KeyEvent::plain(KeyCode::PageUp),
+            KeyEvent::plain(KeyCode::Char('{')),
+        ] {
+            app.message = None;
+            app.handle_key(key);
+            assert_eq!(
+                app.message
+                    .as_ref()
+                    .map(|m| (m.kind.clone(), m.text.as_str())),
+                Some((
+                    MessageKind::Info,
+                    "Alt-screen TUI: Visual copy is limited to visible page"
+                )),
+                "key {key:?} at top edge should emit alt-screen boundary hint"
+            );
+        }
+
+        // Move to bottom edge and verify Down, HalfPageDown, PageDown, ParagraphForward trigger the hint.
+        app.dispatch(Command::Motion {
+            motion: Motion::FileEnd,
+            count: None,
+        });
+        for key in [
+            KeyEvent::plain(KeyCode::Char('j')),
+            KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL),
+            KeyEvent::plain(KeyCode::PageDown),
+            KeyEvent::plain(KeyCode::Char('}')),
+        ] {
+            app.message = None;
+            app.handle_key(key);
+            assert_eq!(
+                app.message
+                    .as_ref()
+                    .map(|m| (m.kind.clone(), m.text.as_str())),
+                Some((
+                    MessageKind::Info,
+                    "Alt-screen TUI: Visual copy is limited to visible page"
+                )),
+                "key {key:?} at bottom edge should emit alt-screen boundary hint"
+            );
+        }
+
+        // Ensure zero scroll events leaked into the alt-screen PTY while selecting.
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty()
+        );
+
+        // Yanking still copies the visible selected range cleanly.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        assert_eq!(app.mode, Mode::Normal);
+        let yanked = app
+            .registers
+            .read(None)
+            .expect("yanked visible alt-screen lines");
+        assert!(yanked.text.contains("alt_row_4"));
+        assert!(yanked.text.contains("alt_row_7"));
     }
 }

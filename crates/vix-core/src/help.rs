@@ -149,7 +149,7 @@ Options:
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer), :Rg [query] (:rg, :Grep, :grep)
-  :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :Agents
+  :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart, :Agents
   :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
   :lang (:ft, :filetype) [name|none|auto]
@@ -263,6 +263,7 @@ Spawning Terminals & Agents:
                         (known CLIs like claude, agy, codex, aider, opencode are
                         also auto-promoted to Agent buffers)
     :rename <name>      Rename the active terminal or agent session
+    :TermRestart / R    Restart an exited terminal or agent buffer in-place (preserving tab slot & name)
 
 Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     Ctrl+Space          Toggle between live Mode::Terminal and colored Vi Copy Mode
@@ -287,6 +288,7 @@ Agents & Terminals Sidebar:
     n                   Spawn a new shell terminal
     a                   Open New Agent prompt (launch agent command)
     r                   Rename selected session
+    R                   Restart selected exited session in-place (focuses live Mode::Terminal)
     x / d               Kill selected session (with confirmation popup)
     f                   Cycle sidebar filter (All -> Agents -> Terminals)
     Ctrl+l              Return focus to active editor pane

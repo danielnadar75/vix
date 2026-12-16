@@ -242,6 +242,16 @@ pub struct TerminalSearchSnapshot {
     pub lines: Vec<TermLogicalLine>,
 }
 
+/// Outcome returned by `vi_move_dir` / `vi_apply_motion` on a `TerminalSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViMotionOutcome {
+    /// Motion completed normally.
+    Ok,
+    /// Motion hit the top/bottom visible edge of an alt-screen TUI while Visual selection
+    /// is active (alt-screen has no local scrollback and forwarding scroll would erase the anchor).
+    AltScreenVisualBoundary,
+}
+
 /// Outcome returned by `feed_bytes` / `poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PollOutcome {
@@ -846,6 +856,22 @@ impl TerminalSession {
         })
     }
 
+    /// Respawn a terminal or agent session in-place using its existing command, working directory,
+    /// `BufferKind`, and `custom_name`.
+    ///
+    /// On spawn failure, `self` is left completely untouched so exited scrollback stays intact.
+    /// On success, the old `TerminalSession` is replaced and dropped (invoking `Drop` -> `kill()`
+    /// so any child process and PTY handles are cleanly reaped).
+    pub fn restart(&mut self, cols: u16, rows: u16) -> Result<(), String> {
+        let cmd = (!self.meta.command.trim().is_empty()).then_some(self.meta.command.as_str());
+        let mut fresh = Self::spawn(cmd, self.meta.cwd.as_deref(), cols, rows, self.meta.kind)?;
+        fresh.meta.custom_name = self.meta.custom_name.clone();
+        fresh.meta.kind = self.meta.kind;
+        fresh.output_rev = self.output_rev.wrapping_add(1);
+        *self = fresh;
+        Ok(())
+    }
+
     /// Create a headless terminal session with no spawned PTY (ideal for deterministic tests).
     pub fn new_headless(cols: u16, rows: u16, command: &str, kind: BufferKind) -> Self {
         Self::new_headless_with_scrollback(cols, rows, Self::DEFAULT_SCROLLBACK, command, kind)
@@ -1144,8 +1170,10 @@ impl TerminalSession {
 
     /// Move the Vi cursor in a cardinal direction by `count` steps (clamped & early-exited).
     ///
-    /// Returns `Err` if forwarding an alt-screen edge-scroll failed due to PTY write backpressure.
-    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) -> Result<(), String> {
+    /// Returns `Ok(ViMotionOutcome::AltScreenVisualBoundary)` when vertical movement hits the
+    /// top/bottom visible edge on an alt-screen TUI while Visual selection is active, or `Err`
+    /// if forwarding an alt-screen edge-scroll failed due to PTY write backpressure.
+    pub fn vi_move_dir(&mut self, dir: Direction, count: usize) -> Result<ViMotionOutcome, String> {
         self.ensure_vi_mode();
         let motion = match dir {
             Direction::Up => ViMotion::Up,
@@ -1165,23 +1193,30 @@ impl TerminalSession {
             let before = self.term.vi_mode_cursor.point;
             self.term.vi_motion(motion);
             if self.term.vi_mode_cursor.point == before {
-                if matches!(dir, Direction::Up | Direction::Down)
-                    && self.is_alt_screen()
-                    && self.term.selection.is_none()
-                {
-                    let remaining = steps - step_idx;
-                    self.forward_alt_screen_scroll(dir == Direction::Up, remaining)?;
+                if matches!(dir, Direction::Up | Direction::Down) && self.is_alt_screen() {
+                    if self.term.selection.is_none() {
+                        let remaining = steps - step_idx;
+                        self.forward_alt_screen_scroll(dir == Direction::Up, remaining)?;
+                    } else {
+                        return Ok(ViMotionOutcome::AltScreenVisualBoundary);
+                    }
                 }
                 break;
             }
         }
-        Ok(())
+        Ok(ViMotionOutcome::Ok)
     }
 
     /// Apply a Vim `Motion` directly on the colored terminal grid in Vi copy mode.
     ///
-    /// Returns `Err` if forwarding an alt-screen page-scroll failed due to PTY write backpressure.
-    pub fn vi_apply_motion(&mut self, motion: Motion, count: usize) -> Result<(), String> {
+    /// Returns `Ok(ViMotionOutcome::AltScreenVisualBoundary)` when page/paragraph movement hits
+    /// the top/bottom visible edge on an alt-screen TUI while Visual selection is active, or `Err`
+    /// if forwarding an alt-screen page-scroll failed due to PTY write backpressure.
+    pub fn vi_apply_motion(
+        &mut self,
+        motion: Motion,
+        count: usize,
+    ) -> Result<ViMotionOutcome, String> {
         self.ensure_vi_mode();
         let count = count.max(1);
         match motion {
@@ -1206,17 +1241,18 @@ impl TerminalSession {
                 self.term.vi_goto_point(Point::new(bottom, Column(0)));
             }
             Motion::HalfPageUp | Motion::HalfPageDown | Motion::PageUp | Motion::PageDown => {
+                let up = matches!(motion, Motion::HalfPageUp | Motion::PageUp);
                 if self.is_alt_screen() && self.term.selection.is_none() {
-                    let up = matches!(motion, Motion::HalfPageUp | Motion::PageUp);
                     let base_ticks: usize = match motion {
                         Motion::HalfPageUp | Motion::HalfPageDown => 3,
                         Motion::PageUp | Motion::PageDown => 6,
                         _ => unreachable!(),
                     };
                     if self.forward_alt_screen_scroll(up, base_ticks.saturating_mul(count))? {
-                        return Ok(());
+                        return Ok(ViMotionOutcome::Ok);
                     }
                 }
+                let before_line = self.term.vi_mode_cursor.point.line;
                 let screen_lines = self.term.grid().screen_lines().max(1);
                 let step = match motion {
                     Motion::HalfPageUp | Motion::HalfPageDown => (screen_lines / 2).max(1),
@@ -1234,6 +1270,26 @@ impl TerminalSession {
                 let next_cursor = self.term.vi_mode_cursor.scroll(&self.term, signed_delta);
                 self.term.scroll_display(Scroll::Delta(signed_delta));
                 self.term.vi_goto_point(next_cursor.point);
+                if self.is_alt_screen() && self.term.selection.is_some() {
+                    let edge_line = if up {
+                        self.term.topmost_line()
+                    } else {
+                        self.term.bottommost_line()
+                    };
+                    let desired_line = if up {
+                        before_line.0.saturating_sub(total_delta)
+                    } else {
+                        before_line.0.saturating_add(total_delta)
+                    };
+                    let clamped_at_edge = if up {
+                        desired_line < edge_line.0
+                    } else {
+                        desired_line > edge_line.0
+                    };
+                    if clamped_at_edge || self.term.vi_mode_cursor.point.line == before_line {
+                        return Ok(ViMotionOutcome::AltScreenVisualBoundary);
+                    }
+                }
             }
             Motion::CharFind { kind, target } => {
                 self.vi_char_find(kind, target, count, false);
@@ -1257,7 +1313,7 @@ impl TerminalSession {
                     Motion::MatchBracket => ViMotion::Bracket,
                     Motion::ParagraphForward => ViMotion::ParagraphDown,
                     Motion::ParagraphBackward => ViMotion::ParagraphUp,
-                    _ => return Ok(()),
+                    _ => return Ok(ViMotionOutcome::Ok),
                 };
                 let repeats = match vi_motion {
                     ViMotion::First
@@ -1280,19 +1336,23 @@ impl TerminalSession {
                         self.term.vi_mode_cursor.point == before
                     };
                     if stalled {
-                        if is_paragraph && self.is_alt_screen() && self.term.selection.is_none() {
-                            let remaining = repeats - step_idx;
-                            self.forward_alt_screen_scroll(
-                                vi_motion == ViMotion::ParagraphUp,
-                                remaining.saturating_mul(3),
-                            )?;
+                        if is_paragraph && self.is_alt_screen() {
+                            if self.term.selection.is_none() {
+                                let remaining = repeats - step_idx;
+                                self.forward_alt_screen_scroll(
+                                    vi_motion == ViMotion::ParagraphUp,
+                                    remaining.saturating_mul(3),
+                                )?;
+                            } else {
+                                return Ok(ViMotionOutcome::AltScreenVisualBoundary);
+                            }
                         }
                         break;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(ViMotionOutcome::Ok)
     }
 
     /// Perform a single-line character find (`f`/`F`/`t`/`T` or `;`/`,` repeat) on the Vi grid.
@@ -4240,15 +4300,35 @@ mod tests {
             ]
         );
 
-        // Active Visual selection protects the viewport from scrolling out from under the selection.
+        // Active Visual selection protects the viewport from scrolling out from under the selection
+        // and reports AltScreenVisualBoundary when hitting the top/bottom visible edge.
         session.vi_apply_motion(Motion::FileStart, 1).unwrap();
         session.vi_start_selection(VisualKind::Line);
-        session.vi_move_dir(Direction::Up, 3).unwrap();
-        session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap();
-        session.vi_apply_motion(Motion::PageDown, 1).unwrap();
-        session
-            .vi_apply_motion(Motion::ParagraphBackward, 1)
-            .unwrap();
+        assert_eq!(
+            session.vi_move_dir(Direction::Up, 3).unwrap(),
+            ViMotionOutcome::AltScreenVisualBoundary
+        );
+        assert_eq!(
+            session.vi_apply_motion(Motion::HalfPageUp, 1).unwrap(),
+            ViMotionOutcome::AltScreenVisualBoundary
+        );
+        assert_eq!(
+            session.vi_apply_motion(Motion::PageDown, 1).unwrap(),
+            ViMotionOutcome::AltScreenVisualBoundary
+        );
+        assert_eq!(
+            session
+                .vi_apply_motion(Motion::ParagraphForward, 1)
+                .unwrap(),
+            ViMotionOutcome::AltScreenVisualBoundary
+        );
+        session.vi_apply_motion(Motion::FileStart, 1).unwrap();
+        assert_eq!(
+            session
+                .vi_apply_motion(Motion::ParagraphBackward, 1)
+                .unwrap(),
+            ViMotionOutcome::AltScreenVisualBoundary
+        );
         assert_eq!(
             session.handle_mouse_event(MouseKind::ScrollUp, 15, 7, Modifiers::NONE, false),
             Ok(false)

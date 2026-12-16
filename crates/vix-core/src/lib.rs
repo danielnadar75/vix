@@ -81,6 +81,6 @@ pub use global_search::{
 };
 pub use terminal_buf::{
     BufferKind, PollOutcome, TermCell, TermColor, TermLogicalLine, TermRowSegment, TermSnapshot,
-    TerminalDimensions, TerminalMeta, TerminalSearchSnapshot, TerminalSession, encode_key_for_pty,
-    encode_key_for_pty_with_mode, encode_mouse_for_pty, encode_paste_for_pty,
+    TerminalDimensions, TerminalMeta, TerminalSearchSnapshot, TerminalSession, ViMotionOutcome,
+    encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty, encode_paste_for_pty,
 };
