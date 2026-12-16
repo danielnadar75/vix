@@ -311,6 +311,21 @@ Supported OSC Sequences:
                         kind=permission|question|auth|notification, progress, title, msg)
     OSC 7577            Signed program resume protocol (MAC-authenticated argv/cwd via
                         OSC7577_TOKEN with 60s replay window; clear=1 discards resume record)
+
+Agent Hook Helper CLI (`vix hook`):
+    Writes OSC 7501 / signed OSC 7577 sequences to /dev/tty (never stdout) and exits
+    silently outside vix (when VIX_TERMINAL=1 and OSC7577_TOKEN are unset).
+    vix hook claude [--stdout] [--force]
+                        Read Claude Code hook JSON from stdin (OSC 7501 + OSC 7577)
+    vix hook codex [--stdout] [--force]
+                        Read Codex hook JSON from stdin (OSC 7501 + OSC 7577)
+    vix hook emit --state <working|blocked|done|error|idle|clear>
+                  [--kind <permission|input|notification|error>]
+                  [--msg <text>] [--progress <0-100>] [--app <name>]
+                  [--stdout] [--force]
+                        Emit a generic OSC 7501 agent status sequence
+    vix hook print-config <claude|codex>
+                        Print copy-paste JSON (claude) or TOML (codex) hook config
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -343,7 +358,8 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "ex" | "filetree" => "explorer",
         "diff" | "g" | "review" | "commits" => "git",
         "lang" | "ft" | "filetype" => "syntax",
-        "term" | "vterm" | "sterm" | "scrollback" | "osc" | "osc7501" | "mouse" => "terminal",
+        "term" | "vterm" | "sterm" | "scrollback" | "osc" | "osc7501" | "osc7577" | "hook"
+        | "mouse" => "terminal",
         "agent" | "tabs" => "agents",
         _ => "",
     };
@@ -429,6 +445,8 @@ mod tests {
             "scrollback",
             "osc",
             "osc7501",
+            "osc7577",
+            "hook",
             "agent",
             "tabs",
         ];

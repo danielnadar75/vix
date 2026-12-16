@@ -7,6 +7,9 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .br
 .B vix review
 \fISUBCOMMAND\fR [\fIARGS\fR ...]
+.br
+.B vix hook
+\fISUBCOMMAND\fR [\fIARGS\fR ...]
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
@@ -122,6 +125,12 @@ List code review comments as JSON:
 Add a review comment from the CLI:
 .IP
 .B vix review add src/main.rs:42 "Refactor this match block"
+.PP
+Print a copy-paste Claude Code or Codex hook config snippet:
+.IP
+.B vix hook print-config claude
+.br
+.B vix hook print-config codex
 .SH GIT PAIRED WORKBENCH
 Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review.
 .TP
@@ -163,6 +172,20 @@ Clear all comments or only resolved comments.
 .TP
 .B vix review path
 Print absolute path to .git/vix-review.json store.
+.SH HOOK CLI
+The \fBvix hook\fR command emits \fBOSC 7501\fR agent status and MAC-authenticated \fBOSC 7577\fR resume metadata directly to \fB/dev/tty\fR (keeping hook \fBstdout\fR clean for Claude Code and Codex JSON responses). Outside \fBvix\fR (when neither \fBVIX_TERMINAL=1\fR nor \fBOSC7577_TOKEN\fR is set), hooks exit 0 silently unless \fB\-\-force\fR is passed.
+.TP
+.B vix hook claude [\-\-stdout] [\-\-force]
+Read Claude Code hook JSON from stdin and emit OSC 7501 status plus signed OSC 7577 resume metadata (\fBclaude \-\-resume <session_id>\fR).
+.TP
+.B vix hook codex [\-\-stdout] [\-\-force]
+Read Codex hook JSON from stdin and emit OSC 7501 status plus signed OSC 7577 resume metadata (\fBcodex resume <session_id>\fR).
+.TP
+.B vix hook emit \-\-state <working|blocked|done|error|idle|clear> [\-\-kind <permission|input|notification|error>] [\-\-msg <text>] [\-\-progress <0-100>] [\-\-app <name>] [\-\-stdout] [\-\-force]
+Emit a generic OSC 7501 agent status sequence for custom scripts.
+.TP
+.B vix hook print-config <claude|codex>
+Print a copy-paste JSON (\fBclaude\fR) or TOML (\fBcodex\fR) hook config snippet to stdout without modifying dotfiles.
 
 .SH SEE ALSO
 .BR vi (1)

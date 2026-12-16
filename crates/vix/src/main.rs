@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use vix_core::{AppState, Buffer, Config, MessageKind, expand_tilde};
 
+mod hook_cli;
 mod review_cli;
 mod update;
 
@@ -59,6 +60,7 @@ OPTIONS & HELP:
     :perf            Open performance telemetry buffer
     --update [VER]   Update vix to a specific version or latest
     review ...       Manage code review comments (run `vix review help`)
+    hook ...         Emit OSC 7501/7577 agent hooks (run `vix hook --help`)
 
 CONFIGURATION (~/.vixrc):
     leader = \" \"
@@ -105,6 +107,19 @@ fn build_startup_state(file_args: &[String], config: &Config) -> Result<AppState
 
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
+    if raw_args.len() > 1 && raw_args[1] == "hook" {
+        let hook_args = &raw_args[2..];
+        match hook_cli::run_hook_cli(hook_args) {
+            Ok(()) => process::exit(0),
+            Err((code, msg)) => {
+                if !msg.is_empty() {
+                    eprintln!("{}", msg);
+                }
+                process::exit(code);
+            }
+        }
+    }
+
     if raw_args.len() > 1 && raw_args[1] == "review" {
         let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let review_args = &raw_args[2..];

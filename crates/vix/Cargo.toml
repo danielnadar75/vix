@@ -13,3 +13,7 @@ vix-core = { path = "../vix-core", default-features = false }
 vix-tui = { path = "../vix-tui", default-features = false }
 crossterm.workspace = true
 ratatui.workspace = true
+serde_json = "1"
+
+[dev-dependencies]
+toml.workspace = true
