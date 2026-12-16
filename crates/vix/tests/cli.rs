@@ -254,7 +254,7 @@ fn test_hook_claude_and_codex_e2e_osc_and_mac() {
         claude_token
     ));
 
-    // Claude SessionEnd emits state=clear + signed OSC 7577 clear
+    // Claude SessionEnd emits ONLY OSC 7501 state=clear (must preserve OSC 7577 resume metadata)
     let out = run_hook_with_stdin(
         &["claude", "--stdout", "--force"],
         r#"{"hook_event_name":"SessionEnd","session_id":"claude-s1"}"#,
@@ -263,24 +263,24 @@ fn test_hook_claude_and_codex_e2e_osc_and_mac() {
     );
     assert!(out.status.success());
     let events = osc.feed(&out.stdout);
-    assert_eq!(events.len(), 2);
     assert_eq!(
-        events[0],
-        OscEvent::AgentStatus(Osc7501Status {
+        events,
+        vec![OscEvent::AgentStatus(Osc7501Status {
             clear: true,
             app: Some("claude".to_string()),
             ..Default::default()
-        })
+        })]
     );
-    let OscEvent::Resume(clear_evt) = &events[1] else {
-        panic!("expected clear Resume event, got {:?}", events[1]);
-    };
-    assert!(clear_evt.clear);
-    assert!(verify_osc7577_mac(
-        &clear_evt.raw_body,
-        &clear_evt.mac,
-        claude_token
-    ));
+
+    // Claude SubagentStop must NOT emit state=done or clobber resume metadata
+    let out = run_hook_with_stdin(
+        &["claude", "--stdout", "--force"],
+        r#"{"hook_event_name":"SubagentStop","session_id":"claude-sub"}"#,
+        None,
+        Some(claude_token),
+    );
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
 
     // Empty and invalid JSON stdin exit 0 cleanly with empty stdout
     for bad in ["", "{not-json"] {
@@ -337,6 +337,24 @@ fn test_hook_claude_and_codex_e2e_osc_and_mac() {
         &resume.mac,
         codex_token
     ));
+
+    // Codex SessionEnd emits ONLY OSC 7501 state=clear (must preserve OSC 7577 resume metadata)
+    let out = run_hook_with_stdin(
+        &["codex", "--stdout", "--force"],
+        r#"{"hook_event_name":"SessionEnd","thread_id":"thr-42"}"#,
+        None,
+        Some(codex_token),
+    );
+    assert!(out.status.success());
+    let events = osc.feed(&out.stdout);
+    assert_eq!(
+        events,
+        vec![OscEvent::AgentStatus(Osc7501Status {
+            clear: true,
+            app: Some("codex".to_string()),
+            ..Default::default()
+        })]
+    );
 }
 
 #[test]
@@ -415,6 +433,10 @@ fn test_hook_print_config_and_help() {
     let parsed: serde_json::Value =
         serde_json::from_str(&stdout).expect("claude print-config must emit valid JSON");
     assert!(parsed["hooks"].is_object());
+    assert!(
+        parsed["hooks"].get("SubagentStop").is_none(),
+        "print-config claude must not include SubagentStop"
+    );
     assert!(stdout.contains("vix hook claude"));
 
     let out = get_bin()
@@ -494,4 +516,121 @@ fn test_hook_emit_e2e_and_validation() {
         );
         assert!(!out.stderr.is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_hook_real_pty_writes_to_dev_tty_and_preserves_resume_on_session_end() {
+    use std::time::{Duration, Instant};
+    use vix_core::{BufferKind, TerminalSession};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    fn drain_session(session: &mut TerminalSession) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.is_live() && Instant::now() < deadline {
+            let _ = session.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !session.is_live(),
+            "expected PTY hook command to finish exit and EOF within 5s"
+        );
+        assert_eq!(session.meta.exited, Some(0));
+    }
+
+    let temp_dir = env::temp_dir().join(format!("vix-hook-pty-e2e-{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let pre_tool_path = temp_dir.join("pre_tool.json");
+    let session_end_path = temp_dir.join("session_end.json");
+    let stdout1_path = temp_dir.join("stdout1.txt");
+    let stdout2_path = temp_dir.join("stdout2.txt");
+    let script1_path = temp_dir.join("run_pre_tool.sh");
+    let script2_path = temp_dir.join("run_lifecycle.sh");
+
+    fs::write(
+        &pre_tool_path,
+        r#"{"hook_event_name":"PreToolUse","session_id":"pty-sess-1","cwd":"/tmp/pty-demo","tool_name":"Bash"}"#,
+    )
+    .unwrap();
+    fs::write(
+        &session_end_path,
+        r#"{"hook_event_name":"SessionEnd","session_id":"pty-sess-1"}"#,
+    )
+    .unwrap();
+
+    let vix_q = sh_quote(env!("CARGO_BIN_EXE_vix"));
+    let pre_q = sh_quote(&pre_tool_path.to_string_lossy());
+    let end_q = sh_quote(&session_end_path.to_string_lossy());
+    let out1_q = sh_quote(&stdout1_path.to_string_lossy());
+    let out2_q = sh_quote(&stdout2_path.to_string_lossy());
+
+    // 1. Real controlling PTY: `vix hook claude` (no --stdout, no --force) writes
+    // OSC 7501 + signed OSC 7577 directly to /dev/tty while redirected stdout stays empty.
+    fs::write(
+        &script1_path,
+        format!("{vix_q} hook claude < {pre_q} > {out1_q}\n"),
+    )
+    .unwrap();
+    let cmd1 = format!("/bin/sh {}", sh_quote(&script1_path.to_string_lossy()));
+    let mut session =
+        TerminalSession::spawn(Some(&cmd1), Some(&temp_dir), 80, 24, BufferKind::Terminal)
+            .expect("spawn PTY for PreToolUse hook");
+    drain_session(&mut session);
+
+    assert!(
+        fs::read(&stdout1_path).unwrap().is_empty(),
+        "vix hook stdout must remain empty when writing to /dev/tty"
+    );
+    assert_eq!(session.meta.status, AgentState::Working);
+    assert_eq!(session.meta.status_msg.as_deref(), Some("Bash"));
+    let resume = session
+        .meta
+        .resume
+        .as_ref()
+        .expect("expected signed OSC 7577 resume metadata delivered via /dev/tty");
+    assert_eq!(resume.argv, vec!["claude", "--resume", "pty-sess-1"]);
+    assert_eq!(resume.cwd, Some(PathBuf::from("/tmp/pty-demo")));
+    assert_eq!(resume.app.as_deref(), Some("claude"));
+    assert_eq!(resume.session_id.as_deref(), Some("pty-sess-1"));
+
+    // 2. Full lifecycle in one real PTY: PreToolUse followed by SessionEnd clears
+    // OSC 7501 status back to Idle while preserving OSC 7577 meta.resume for `R`.
+    fs::write(
+        &script2_path,
+        format!(
+            "{vix_q} hook claude < {pre_q} > {out1_q} && {vix_q} hook claude < {end_q} > {out2_q}\n"
+        ),
+    )
+    .unwrap();
+    let cmd2 = format!("/bin/sh {}", sh_quote(&script2_path.to_string_lossy()));
+    let mut session =
+        TerminalSession::spawn(Some(&cmd2), Some(&temp_dir), 80, 24, BufferKind::Terminal)
+            .expect("spawn PTY for PreToolUse + SessionEnd lifecycle");
+    drain_session(&mut session);
+
+    assert!(fs::read(&stdout1_path).unwrap().is_empty());
+    assert!(fs::read(&stdout2_path).unwrap().is_empty());
+    assert_eq!(session.meta.status, AgentState::Idle);
+    assert_eq!(session.meta.status_msg, None);
+    let resume = session
+        .meta
+        .resume
+        .as_ref()
+        .expect("SessionEnd must preserve OSC 7577 resume metadata");
+    assert_eq!(resume.argv, vec!["claude", "--resume", "pty-sess-1"]);
+    assert_eq!(resume.cwd, Some(PathBuf::from("/tmp/pty-demo")));
+    assert_eq!(resume.app.as_deref(), Some("claude"));
+    assert_eq!(resume.session_id.as_deref(), Some("pty-sess-1"));
 }
