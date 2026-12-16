@@ -1104,6 +1104,10 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::AgentsPromptRename)
                     }
+                    KeyCode::Char('R') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsRestartSelected)
+                    }
                     KeyCode::Char('x') | KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::AgentsPromptKill)
@@ -4806,6 +4810,10 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::AgentsSidebar, plain('r')),
             Some(Command::AgentsPromptRename)
+        );
+        assert_eq!(
+            km.map(Mode::AgentsSidebar, plain('R')),
+            Some(Command::AgentsRestartSelected)
         );
         assert_eq!(
             km.map(Mode::AgentsSidebar, plain('x')),

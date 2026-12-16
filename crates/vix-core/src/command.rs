@@ -435,6 +435,9 @@ pub enum Command {
     KillTerminal {
         doc_id: Option<DocId>,
     },
+    RestartTerminal {
+        doc_id: Option<DocId>,
+    },
     RenameSession {
         doc_id: Option<DocId>,
         name: String,
@@ -450,6 +453,7 @@ pub enum Command {
     AgentsNewTerminal,
     AgentsPromptNewAgent,
     AgentsPromptRename,
+    AgentsRestartSelected,
     AgentsPromptKill,
     AgentsCycleFilter,
     AgentsFocusEditor,
@@ -545,6 +549,7 @@ pub enum ExCommand {
         split: Option<SplitAxis>,
     },
     RenameSession(String),
+    RestartTerminal,
     Agents,
     SetTablineFilter(TablineFilter),
     GlobalSearch(Option<String>),
@@ -898,6 +903,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 })
             } else {
                 Ok(ExCommand::RenameSession(rest.to_string()))
+            }
+        }
+        cmd if cmd.eq_ignore_ascii_case("termrestart") => {
+            if rest.is_empty() {
+                Ok(ExCommand::RestartTerminal)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
         }
         "Agents" | "Agent" | "agents" => {
@@ -1778,6 +1790,19 @@ mod help_tests {
                 command: "rename".to_string(),
             })
         );
+        assert_eq!(
+            parse_ex_command("TermRestart"),
+            Ok(ExCommand::RestartTerminal)
+        );
+        assert_eq!(
+            parse_ex_command("termrestart"),
+            Ok(ExCommand::RestartTerminal)
+        );
+        assert_eq!(
+            parse_ex_command("TERMRESTART"),
+            Ok(ExCommand::RestartTerminal)
+        );
+        assert!(parse_ex_command("TermRestart extra").is_err());
     }
 
     #[test]
@@ -1801,6 +1826,10 @@ mod help_tests {
             Command::KillTerminal {
                 doc_id: Some(DocId(4)),
             },
+            Command::RestartTerminal { doc_id: None },
+            Command::RestartTerminal {
+                doc_id: Some(DocId(7)),
+            },
             Command::RenameSession {
                 doc_id: Some(DocId(2)),
                 name: "Refactor".to_string(),
@@ -1815,6 +1844,7 @@ mod help_tests {
             Command::AgentsNewTerminal,
             Command::AgentsPromptNewAgent,
             Command::AgentsPromptRename,
+            Command::AgentsRestartSelected,
             Command::AgentsPromptKill,
             Command::AgentsCycleFilter,
             Command::AgentsFocusEditor,

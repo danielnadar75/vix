@@ -726,7 +726,8 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
     };
     let max_title_w = exp_rect.width.saturating_sub(2) as usize;
     let title = truncate_to_width(&format!(" Agents & Terms [{filter_tag}] "), max_title_w);
-    let bottom_hint = truncate_to_width(" n:term a:agent r:ren x:kill f:filter ", max_title_w);
+    let bottom_hint =
+        truncate_to_width(" n:term a:agent r:ren R:rst x:kill f:filter ", max_title_w);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3244,7 +3245,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 } else {
                     frame.render_widget(
                         Paragraph::new(
-                            "(Enter:open n:term a:agent r:rename x:kill f:filter q:close)",
+                            "(Enter:open n:term a:agent r:rename R:restart x:kill f:filter q:close)",
                         )
                         .style(Style::default().fg(theme.gutter_fg)),
                         areas.command,
