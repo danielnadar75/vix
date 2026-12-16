@@ -109,6 +109,10 @@ VIX_LOG=/tmp/vix.jsonl vix [file ...]
 # Manage code review comments for AI agents and scripts (.git/vix-review.json)
 vix review list --json
 vix review add src/main.rs:42 "Refactor this match block" --side new --author agent
+
+# Print copy-paste Claude Code / Codex hook snippets for OSC 7501 & OSC 7577
+vix hook print-config claude
+vix hook print-config codex
 ```
 
 Inside `vix`, run `:perf` at any time to open a live read-only `[Perf]` split showing dispatch & render latency percentiles (`p50`/`p95`/`p99`/`max`), slow-frame counts (`>16ms`), and recent commands.
@@ -340,6 +344,13 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 - **`OSC 133`**: Semantic prompt zones (`]c` / `[c` navigation) and command exit codes
 - **`OSC 7501`**: Structured agent status (`state=blocked|error|working|done|idle|clear`, `kind=permission|question|auth|notification`, `progress`, `title`, `msg`)
 - **`OSC 7577`**: Signed Program Resume Protocol (`pid`, `time`, base64 `argv`/`cwd`, `clear=1`, `app`, `session`, `mac=SHA256(body + ":" + OSC7577_TOKEN)` with 60s replay window; direct `argv` exec without shell parsing)
+
+**Agent Hook Helper (`vix hook`):**
+`vix hook` translates Claude Code and Codex lifecycle hooks into `OSC 7501` status updates and signed `OSC 7577` resume metadata. Sequences are written directly to `/dev/tty` (never `stdout`, keeping agent JSON hook output clean), and outside `vix` (`VIX_TERMINAL != 1` and `OSC7577_TOKEN` unset) hooks exit `0` silently without emitting escape sequences:
+- `vix hook claude [--stdout] [--force]`: Read Claude Code hook JSON from `stdin` and emit `OSC 7501` + signed `OSC 7577` (`claude --resume <session_id>`)
+- `vix hook codex [--stdout] [--force]`: Read Codex hook JSON from `stdin` and emit `OSC 7501` + signed `OSC 7577` (`codex resume <session_id>`)
+- `vix hook emit --state <working|blocked|done|error|idle|clear> [--kind <permission|input|notification|error>] [--msg <text>] [--progress <0-100>] [--app <name>] [--stdout] [--force]`: Generic `OSC 7501` emitter for custom scripts
+- `vix hook print-config <claude|codex>`: Print copy-paste JSON (`~/.claude/settings.json`) or TOML (`~/.codex/config.toml`) hook snippets without modifying user dotfiles
 
 ### Git Paired Workbench & Inline Diff Review
 
