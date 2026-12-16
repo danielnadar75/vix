@@ -267,7 +267,7 @@ jobs:
               const detail = err && err.message ? err.message : String(err);
               const status = err && err.status;
               if (
-                (status === 405 || status === 422) &&
+                (status === 403 || status === 405 || status === 422) &&
                 /asynchronous merge|stacked/i.test(detail)
               ) {
                 core.info(
