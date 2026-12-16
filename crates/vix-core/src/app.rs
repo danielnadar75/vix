@@ -4697,6 +4697,7 @@ impl AppState {
                                     pushed = true;
                                 }
                                 if pushed {
+                                    gs.nav_mode = false;
                                     gs.schedule_debounced();
                                 }
                             }
@@ -18212,5 +18213,23 @@ mod theme_picker_and_write_tests {
         assert!(app.git.active);
 
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn global_search_paste_in_nav_mode_switches_to_edit_and_updates_query() {
+        let mut app = AppState::new(Buffer::from_text("alpha beta", None), &Config::default());
+        app.dispatch(Command::OpenGlobalSearch {
+            initial_query: None,
+        });
+        app.dispatch(Command::GlobalSearchSetNavMode(true));
+        assert!(app.global_search().is_some_and(|gs| gs.nav_mode));
+
+        app.dispatch(Command::PasteText("beta".to_string()));
+        let gs = app.global_search().expect("global search open");
+        assert!(
+            !gs.nav_mode,
+            "pasting into GlobalSearch must return to [EDIT] mode"
+        );
+        assert_eq!(gs.query(), "beta");
     }
 }
