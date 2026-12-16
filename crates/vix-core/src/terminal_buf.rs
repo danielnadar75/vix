@@ -284,6 +284,26 @@ pub struct TerminalCommentAnchor {
     pub resolved: bool,
     pub delivered: bool,
     pub author: String,
+    #[serde(default)]
+    pub store_path: Option<PathBuf>,
+}
+
+/// Live-tracked anchor for a terminal comment currently being composed in the Add popup.
+///
+/// Remapped across `resize()`, deferred alt-screen resize, scrollback eviction, `CSI 3 J`,
+/// `RIS`, and alt-screen exit identically to committed `TerminalCommentAnchor` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCommentAnchor {
+    pub monotonic_row: u64,
+    pub end_monotonic_row: u64,
+    pub in_alt_screen: bool,
+    pub detached: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogicalCommentSpan {
+    start_lp: Option<usize>,
+    end_lp: Option<usize>,
 }
 
 /// Outcome returned by `feed_bytes` / `poll`.
@@ -398,6 +418,14 @@ enum VtScanState {
     OscEsc,
     StString,
     StEsc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct VtSliceFlags {
+    is_clear_viewport: bool,
+    is_clear_scrollback: bool,
+    is_alt_screen_mode: bool,
+    is_ris: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,7 +767,9 @@ pub struct TerminalSession {
     primary_logical_prompts: Vec<usize>,
     primary_prompts_need_remap: bool,
     comment_anchors: Vec<TerminalCommentAnchor>,
-    primary_comment_logical_rows: Vec<(u64, Option<usize>, Option<usize>)>,
+    primary_comment_logical_rows: Vec<(u64, LogicalCommentSpan)>,
+    pending_comment_anchor: Option<PendingCommentAnchor>,
+    primary_pending_comment_logical_rows: Option<LogicalCommentSpan>,
     primary_comments_need_remap: bool,
     search_query: Option<String>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -905,6 +935,8 @@ impl TerminalSession {
             primary_prompts_need_remap: false,
             comment_anchors: Vec::new(),
             primary_comment_logical_rows: Vec::new(),
+            pending_comment_anchor: None,
+            primary_pending_comment_logical_rows: None,
             primary_comments_need_remap: false,
             search_query: None,
             master: Some(pair.master),
@@ -1015,6 +1047,8 @@ impl TerminalSession {
             primary_prompts_need_remap: false,
             comment_anchors: Vec::new(),
             primary_comment_logical_rows: Vec::new(),
+            pending_comment_anchor: None,
+            primary_pending_comment_logical_rows: None,
             primary_comments_need_remap: false,
             search_query: None,
             master: None,
@@ -2088,6 +2122,29 @@ impl TerminalSession {
         self.comment_anchors.len() != before
     }
 
+    /// Begin live-tracking a pending Add comment anchor while the comment popup is open.
+    pub fn set_pending_comment_anchor(&mut self, anchor: PendingCommentAnchor) {
+        self.pending_comment_anchor = Some(anchor);
+        self.primary_pending_comment_logical_rows = None;
+    }
+
+    /// Inspect the current live-tracked pending Add comment anchor, if any.
+    pub fn pending_comment_anchor(&self) -> Option<PendingCommentAnchor> {
+        self.pending_comment_anchor
+    }
+
+    /// Consume and return the live-tracked pending Add comment anchor on submit.
+    pub fn take_pending_comment_anchor(&mut self) -> Option<PendingCommentAnchor> {
+        self.primary_pending_comment_logical_rows = None;
+        self.pending_comment_anchor.take()
+    }
+
+    /// Discard any pending Add comment anchor (e.g. on cancel, edit, or buffer switch).
+    pub fn clear_pending_comment_anchor(&mut self) {
+        self.pending_comment_anchor = None;
+        self.primary_pending_comment_logical_rows = None;
+    }
+
     /// Extract the trimmed logical line text containing physical row `abs_row` (`0..total_lines`).
     pub fn vi_line_text_at_abs_row(&self, abs_row: usize) -> String {
         let grid = self.term.grid();
@@ -2231,10 +2288,7 @@ impl TerminalSession {
                     if start < idx {
                         self.feed_slice(
                             &bytes[start..idx],
-                            false,
-                            false,
-                            false,
-                            false,
+                            VtSliceFlags::default(),
                             now_epoch_secs,
                             &mut outcome,
                         );
@@ -2249,10 +2303,12 @@ impl TerminalSession {
                 } => {
                     self.feed_slice(
                         &bytes[start..=idx],
-                        is_clear_viewport,
-                        is_clear_scrollback,
-                        is_alt_screen_mode,
-                        is_ris,
+                        VtSliceFlags {
+                            is_clear_viewport,
+                            is_clear_scrollback,
+                            is_alt_screen_mode,
+                            is_ris,
+                        },
                         now_epoch_secs,
                         &mut outcome,
                     );
@@ -2263,10 +2319,7 @@ impl TerminalSession {
         if start < bytes.len() {
             self.feed_slice(
                 &bytes[start..],
-                false,
-                false,
-                false,
-                false,
+                VtSliceFlags::default(),
                 now_epoch_secs,
                 &mut outcome,
             );
@@ -2278,13 +2331,16 @@ impl TerminalSession {
     fn feed_slice(
         &mut self,
         slice: &[u8],
-        is_clear_viewport: bool,
-        is_clear_scrollback: bool,
-        is_alt_screen_mode: bool,
-        is_ris: bool,
+        flags: VtSliceFlags,
         now_epoch_secs: u64,
         outcome: &mut PollOutcome,
     ) {
+        let VtSliceFlags {
+            is_clear_viewport,
+            is_clear_scrollback,
+            is_alt_screen_mode,
+            is_ris,
+        } = flags;
         let events = self.osc.feed(slice);
         let hist_before = self.term.grid().history_size();
         let in_alt_before = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -2297,7 +2353,7 @@ impl TerminalSession {
                 // (47/1047/1049), skipping unrelated private modes like `CSI ?25h`.
                 self.sync_primary_prompt_lines();
             }
-            if !self.comment_anchors.is_empty() {
+            if !self.comment_anchors.is_empty() || self.pending_comment_anchor.is_some() {
                 self.sync_primary_comment_logical_rows();
             }
         }
@@ -2355,7 +2411,11 @@ impl TerminalSession {
             for anchor in &mut self.comment_anchors {
                 anchor.detached = true;
             }
+            if let Some(pending) = self.pending_comment_anchor.as_mut() {
+                pending.detached = true;
+            }
             self.primary_comment_logical_rows.clear();
+            self.primary_pending_comment_logical_rows = None;
             self.primary_comments_need_remap = false;
         } else if in_alt_before && !in_alt_after {
             // Alt-screen buffer is discarded on exit: detach alt-screen comment anchors.
@@ -2363,6 +2423,11 @@ impl TerminalSession {
                 if anchor.in_alt_screen {
                     anchor.detached = true;
                 }
+            }
+            if let Some(pending) = self.pending_comment_anchor.as_mut()
+                && pending.in_alt_screen
+            {
+                pending.detached = true;
             }
             // Returning to primary screen: remap primary prompt markers & comment anchors if resized in alt-screen.
             if self.primary_prompts_need_remap {
@@ -2374,7 +2439,8 @@ impl TerminalSession {
             }
             if self.primary_comments_need_remap {
                 let logical_comments = self.primary_comment_logical_rows.clone();
-                self.remap_comment_anchors_from_logical(&logical_comments);
+                let pending_logical = self.primary_pending_comment_logical_rows;
+                self.remap_comment_anchors_from_logical(&logical_comments, pending_logical);
                 self.primary_comments_need_remap = false;
             }
         }
@@ -2446,6 +2512,11 @@ impl TerminalSession {
                         anchor.detached = true;
                     }
                 }
+                if let Some(pending) = self.pending_comment_anchor.as_mut()
+                    && !pending.in_alt_screen
+                {
+                    pending.detached = true;
+                }
             }
 
             if evicted > 0 {
@@ -2458,6 +2529,13 @@ impl TerminalSession {
                     {
                         anchor.detached = true;
                     }
+                }
+                if let Some(pending) = self.pending_comment_anchor.as_mut()
+                    && !pending.in_alt_screen
+                    && !pending.detached
+                    && pending.monotonic_row < evicted_u64
+                {
+                    pending.detached = true;
                 }
                 if !self.prompt_phys_rows.is_empty() {
                     self.prompt_phys_rows.retain_mut(|row| {
@@ -2692,7 +2770,9 @@ impl TerminalSession {
         } else {
             None
         };
-        let logical_comments_before = if !in_alt && !self.comment_anchors.is_empty() {
+        let logical_comments_before = if !in_alt
+            && (!self.comment_anchors.is_empty() || self.pending_comment_anchor.is_some())
+        {
             Some(self.compute_logical_comment_rows())
         } else {
             None
@@ -2713,6 +2793,9 @@ impl TerminalSession {
                 .comment_anchors
                 .iter()
                 .any(|a| !a.detached && !a.in_alt_screen)
+                || self
+                    .pending_comment_anchor
+                    .is_some_and(|p| !p.detached && !p.in_alt_screen)
             {
                 self.primary_comments_need_remap = true;
             }
@@ -2721,8 +2804,8 @@ impl TerminalSession {
                 self.remap_prompt_rows_from_logical(&logical_prompts);
                 self.primary_prompts_need_remap = false;
             }
-            if let Some(logical_comments) = logical_comments_before {
-                self.remap_comment_anchors_from_logical(&logical_comments);
+            if let Some((logical_comments, pending_logical)) = logical_comments_before {
+                self.remap_comment_anchors_from_logical(&logical_comments, pending_logical);
                 self.primary_comments_need_remap = false;
             }
         }
@@ -2985,16 +3068,23 @@ impl TerminalSession {
     }
 
     fn sync_primary_comment_logical_rows(&mut self) {
-        self.primary_comment_logical_rows = self.compute_logical_comment_rows();
+        let (anchors, pending) = self.compute_logical_comment_rows();
+        self.primary_comment_logical_rows = anchors;
+        self.primary_pending_comment_logical_rows = pending;
     }
 
-    fn compute_logical_comment_rows(&self) -> Vec<(u64, Option<usize>, Option<usize>)> {
+    fn compute_logical_comment_rows(
+        &self,
+    ) -> (Vec<(u64, LogicalCommentSpan)>, Option<LogicalCommentSpan>) {
         let has_primary = self
             .comment_anchors
             .iter()
-            .any(|a| !a.detached && !a.in_alt_screen);
+            .any(|a| !a.detached && !a.in_alt_screen)
+            || self
+                .pending_comment_anchor
+                .is_some_and(|p| !p.detached && !p.in_alt_screen);
         if !has_primary {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let grid = self.term.grid();
         let cols = grid.columns();
@@ -3012,29 +3102,35 @@ impl TerminalSession {
             }
         }
         let evicted = self.evicted_rows as u64;
-        self.comment_anchors
+        let span_for = |mono: u64, end_mono: u64| -> LogicalCommentSpan {
+            let start_lp = mono
+                .checked_sub(evicted)
+                .and_then(|p| phys_to_logical.get(p as usize).copied());
+            let end_lp = end_mono
+                .checked_sub(evicted)
+                .and_then(|p| phys_to_logical.get(p as usize).copied())
+                .or(start_lp);
+            LogicalCommentSpan { start_lp, end_lp }
+        };
+        let anchors = self
+            .comment_anchors
             .iter()
             .filter(|a| !a.detached && !a.in_alt_screen)
-            .map(|a| {
-                let start_lp = a
-                    .monotonic_row
-                    .checked_sub(evicted)
-                    .and_then(|p| phys_to_logical.get(p as usize).copied());
-                let end_lp = a
-                    .end_monotonic_row
-                    .checked_sub(evicted)
-                    .and_then(|p| phys_to_logical.get(p as usize).copied())
-                    .or(start_lp);
-                (a.comment_id, start_lp, end_lp)
-            })
-            .collect()
+            .map(|a| (a.comment_id, span_for(a.monotonic_row, a.end_monotonic_row)))
+            .collect();
+        let pending = self
+            .pending_comment_anchor
+            .filter(|p| !p.detached && !p.in_alt_screen)
+            .map(|p| span_for(p.monotonic_row, p.end_monotonic_row));
+        (anchors, pending)
     }
 
     fn remap_comment_anchors_from_logical(
         &mut self,
-        logical_comments: &[(u64, Option<usize>, Option<usize>)],
+        logical_comments: &[(u64, LogicalCommentSpan)],
+        pending_logical: Option<LogicalCommentSpan>,
     ) {
-        if logical_comments.is_empty() {
+        if logical_comments.is_empty() && pending_logical.is_none() {
             return;
         }
         let grid = self.term.grid();
@@ -3057,7 +3153,22 @@ impl TerminalSession {
         }
 
         let evicted = self.evicted_rows as u64;
-        for &(comment_id, start_lp, end_lp) in logical_comments {
+        let remap_span = |span: LogicalCommentSpan| -> Option<(u64, u64)> {
+            let &new_start_phys = span.start_lp.and_then(|lp| logical_to_first_phys.get(lp))?;
+            let mono = evicted.saturating_add(new_start_phys as u64);
+            let end_mono = if span.end_lp == span.start_lp {
+                mono
+            } else if let Some(&new_end_phys) =
+                span.end_lp.and_then(|lp| logical_to_last_phys.get(lp))
+            {
+                evicted.saturating_add(new_end_phys.max(new_start_phys) as u64)
+            } else {
+                mono
+            };
+            Some((mono, end_mono))
+        };
+
+        for &(comment_id, span) in logical_comments {
             let Some(anchor) = self
                 .comment_anchors
                 .iter_mut()
@@ -3065,20 +3176,25 @@ impl TerminalSession {
             else {
                 continue;
             };
-            if let Some(&new_start_phys) = start_lp.and_then(|lp| logical_to_first_phys.get(lp)) {
-                anchor.monotonic_row = evicted.saturating_add(new_start_phys as u64);
-                if end_lp == start_lp {
-                    anchor.end_monotonic_row = anchor.monotonic_row;
-                } else if let Some(&new_end_phys) =
-                    end_lp.and_then(|lp| logical_to_last_phys.get(lp))
-                {
-                    anchor.end_monotonic_row =
-                        evicted.saturating_add(new_end_phys.max(new_start_phys) as u64);
-                } else {
-                    anchor.end_monotonic_row = anchor.monotonic_row;
-                }
+            if let Some((mono, end_mono)) = remap_span(span) {
+                anchor.monotonic_row = mono;
+                anchor.end_monotonic_row = end_mono;
             } else {
                 anchor.detached = true;
+            }
+        }
+
+        if let Some(span) = pending_logical
+            && let Some(pending) = self
+                .pending_comment_anchor
+                .as_mut()
+                .filter(|p| !p.detached && !p.in_alt_screen)
+        {
+            if let Some((mono, end_mono)) = remap_span(span) {
+                pending.monotonic_row = mono;
+                pending.end_monotonic_row = end_mono;
+            } else {
+                pending.detached = true;
             }
         }
         self.sync_primary_comment_logical_rows();
@@ -5884,6 +6000,7 @@ mod tests {
             resolved: false,
             delivered: false,
             author: "human".to_string(),
+            store_path: None,
         });
         session.add_comment_anchor(TerminalCommentAnchor {
             comment_id: 2,
@@ -5896,6 +6013,7 @@ mod tests {
             resolved: false,
             delivered: false,
             author: "human".to_string(),
+            store_path: None,
         });
 
         assert_eq!(session.comment_at_abs_row(0).unwrap().comment_id, 1);
@@ -5966,6 +6084,7 @@ mod tests {
             resolved: false,
             delivered: false,
             author: "human".to_string(),
+            store_path: None,
         });
         // Narrow to 10 cols: logical line 0 (30 chars) wraps into 3 physical rows -> TARGET_LINE moves to row 3
         resizable.resize(10, 6);

@@ -135,17 +135,29 @@ pub struct TermCommentPrompt {
     pub prompt: PromptState,
 }
 
+fn sanitize_pty_comment_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
 fn format_terminal_comment_for_pty(line_text: &str, body: &str) -> String {
-    let quoted = if line_text.is_empty() {
+    let clean_line = sanitize_pty_comment_text(line_text);
+    let clean_body = sanitize_pty_comment_text(body);
+    let quoted = if clean_line.is_empty() {
         ">".to_string()
     } else {
-        line_text
-            .lines()
-            .map(|l| format!("> {l}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        format!("> {clean_line}")
     };
-    format!("Regarding output:\n{quoted}\n\n{body}")
+    format!("Regarding output:\n{quoted}\n\n{clean_body}")
 }
 
 fn short_write_name(path: &Path) -> String {
@@ -1453,17 +1465,40 @@ impl AppState {
     }
 
     fn resolve_terminal_review_store_path(&self) -> Option<PathBuf> {
-        if let Some(cwd) = self.terminal.as_ref().and_then(|s| s.meta.cwd.as_deref()) {
-            return crate::resolve_review_store_path(cwd).ok();
+        if let Some(launch_cwd) = self
+            .terminal
+            .as_ref()
+            .and_then(|s| s.meta.launch_cwd.as_deref())
+            && let Ok(path) = crate::resolve_review_store_path(launch_cwd)
+        {
+            return Some(path);
+        }
+        let explorer_is_dir = self.explorer.root.is_dir();
+        if explorer_is_dir && let Ok(path) = crate::resolve_review_store_path(&self.explorer.root) {
+            return Some(path);
         }
         if let Some(path) = self.git.review_path.as_ref() {
             return Some(path.clone());
         }
-        if let Some(root) = self.git.repo_root.as_deref() {
-            return crate::resolve_review_store_path(root).ok();
+        if let Some(root) = self.git.repo_root.as_deref()
+            && let Ok(path) = crate::resolve_review_store_path(root)
+        {
+            return Some(path);
         }
-        let cwd = std::env::current_dir().ok()?;
-        crate::resolve_review_store_path(&cwd).ok()
+        if !explorer_is_dir
+            && let Ok(cwd) = std::env::current_dir()
+            && let Ok(path) = crate::resolve_review_store_path(&cwd)
+        {
+            return Some(path);
+        }
+        None
+    }
+
+    fn clear_term_comment_prompt(&mut self) {
+        self.term_comment_prompt = None;
+        if let Some(session) = self.terminal.as_mut() {
+            session.clear_pending_comment_anchor();
+        }
     }
 
     fn allocate_in_memory_comment_id(&mut self) -> u64 {
@@ -2051,7 +2086,7 @@ impl AppState {
     }
 
     fn commit_transient_modes(&mut self) {
-        self.term_comment_prompt = None;
+        self.clear_term_comment_prompt();
         if self.mode == Mode::Insert {
             let _ = self.dispatch(Command::ExitInsertMode);
         } else if self.mode == Mode::Terminal {
@@ -2363,7 +2398,7 @@ impl AppState {
     }
 
     fn switch_to_doc(&mut self, target_doc: DocId) {
-        self.term_comment_prompt = None;
+        self.clear_term_comment_prompt();
         if target_doc == self.active_doc {
             self.clear_attention_for_active_doc();
             return;
@@ -4617,7 +4652,7 @@ impl AppState {
                     for c in normalized.chars() {
                         if c == '\n' {
                             p.prompt.push_char(' ');
-                        } else {
+                        } else if !c.is_control() {
                             p.prompt.push_char(c);
                         }
                     }
@@ -7454,10 +7489,18 @@ impl AppState {
                             (abs_row, abs_row, session.vi_line_text_at_abs_row(abs_row))
                         }
                     };
+                    let monotonic_row = evicted.saturating_add(start_abs as u64);
+                    let end_monotonic_row = evicted.saturating_add(end_abs as u64);
+                    session.set_pending_comment_anchor(crate::terminal_buf::PendingCommentAnchor {
+                        monotonic_row,
+                        end_monotonic_row,
+                        in_alt_screen,
+                        detached: false,
+                    });
                     self.term_comment_prompt = Some(TermCommentPrompt {
                         kind: TermCommentPromptKind::Add {
-                            monotonic_row: evicted.saturating_add(start_abs as u64),
-                            end_monotonic_row: evicted.saturating_add(end_abs as u64),
+                            monotonic_row,
+                            end_monotonic_row,
                             in_alt_screen,
                             line_text,
                         },
@@ -7470,6 +7513,7 @@ impl AppState {
                         let comment_id = existing.comment_id;
                         let mut prompt = PromptState::default();
                         prompt.open(&existing.body);
+                        session.clear_pending_comment_anchor();
                         self.term_comment_prompt = Some(TermCommentPrompt {
                             kind: TermCommentPromptKind::Edit { comment_id },
                             session_title,
@@ -7478,6 +7522,14 @@ impl AppState {
                     } else {
                         let line_text = session.vi_line_text_at_abs_row(abs_row);
                         let mono = evicted.saturating_add(abs_row as u64);
+                        session.set_pending_comment_anchor(
+                            crate::terminal_buf::PendingCommentAnchor {
+                                monotonic_row: mono,
+                                end_monotonic_row: mono,
+                                in_alt_screen,
+                                detached: false,
+                            },
+                        );
                         self.term_comment_prompt = Some(TermCommentPrompt {
                             kind: TermCommentPromptKind::Add {
                                 monotonic_row: mono,
@@ -7557,19 +7609,37 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
-                let store_path = self.resolve_terminal_review_store_path();
-                let mut loaded_store = store_path
-                    .as_deref()
-                    .and_then(|p| crate::ReviewStore::load(p).ok());
-
-                let (comment_id, line_text) = match prompt_state.kind {
+                let (comment_id, line_text, store_path, mut loaded_store) = match prompt_state.kind
+                {
                     TermCommentPromptKind::Add {
                         monotonic_row,
                         end_monotonic_row,
                         in_alt_screen,
                         line_text,
                     } => {
-                        let line_1based = (monotonic_row as usize).saturating_add(1);
+                        let (final_mono, final_end_mono, final_in_alt, final_detached) = self
+                            .terminal
+                            .as_mut()
+                            .and_then(|s| s.take_pending_comment_anchor())
+                            .map(|p| {
+                                (
+                                    p.monotonic_row,
+                                    p.end_monotonic_row,
+                                    p.in_alt_screen,
+                                    p.detached,
+                                )
+                            })
+                            .unwrap_or((monotonic_row, end_monotonic_row, in_alt_screen, false));
+                        let resolved_path = self.resolve_terminal_review_store_path();
+                        let mut loaded_store = resolved_path
+                            .as_deref()
+                            .and_then(|p| crate::ReviewStore::load(p).ok());
+                        let pinned_store_path = if loaded_store.is_some() {
+                            resolved_path
+                        } else {
+                            None
+                        };
+                        let line_1based = (final_mono as usize).saturating_add(1);
                         let id = if let Some(store) = loaded_store.as_mut() {
                             let c = store.add_terminal_comment(
                                 prompt_state.session_title.clone(),
@@ -7589,34 +7659,44 @@ impl AppState {
                             session.add_comment_anchor(
                                 crate::terminal_buf::TerminalCommentAnchor {
                                     comment_id: id,
-                                    monotonic_row,
-                                    end_monotonic_row,
-                                    detached: false,
-                                    in_alt_screen,
+                                    monotonic_row: final_mono,
+                                    end_monotonic_row: final_end_mono,
+                                    detached: final_detached,
+                                    in_alt_screen: final_in_alt,
                                     line_text: line_text.clone(),
                                     body: body.clone(),
                                     resolved: false,
                                     delivered: false,
                                     author: "human".to_string(),
+                                    store_path: pinned_store_path.clone(),
                                 },
                             );
                         }
-                        (id, line_text)
+                        (id, line_text, pinned_store_path, loaded_store)
                     }
                     TermCommentPromptKind::Edit { comment_id } => {
-                        if let Some(store) = loaded_store.as_mut() {
-                            store.edit_body(comment_id, body.clone());
-                        }
-                        let existing_line_text = self
+                        let (existing_line_text, pinned_store_path) = self
                             .terminal
                             .as_ref()
                             .and_then(|s| s.comment_by_id(comment_id))
-                            .map(|a| a.line_text.clone())
+                            .map(|a| (a.line_text.clone(), a.store_path.clone()))
                             .unwrap_or_default();
+                        let mut loaded_store = pinned_store_path
+                            .as_deref()
+                            .and_then(|p| crate::ReviewStore::load(p).ok());
+                        if let Some(store) = loaded_store.as_mut() {
+                            store.edit_body(comment_id, body.clone());
+                        }
                         if let Some(session) = self.terminal.as_mut() {
+                            session.clear_pending_comment_anchor();
                             session.update_comment_anchor_body(comment_id, body.clone());
                         }
-                        (comment_id, existing_line_text)
+                        (
+                            comment_id,
+                            existing_line_text,
+                            pinned_store_path,
+                            loaded_store,
+                        )
                     }
                 };
 
@@ -7654,12 +7734,29 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
+                let bracketed_paste_enabled = self
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|s| s.bracketed_paste_mode());
+                if !bracketed_paste_enabled {
+                    if let (Some(path), Some(store)) =
+                        (store_path.as_deref(), loaded_store.as_ref())
+                    {
+                        let _ = store.save(path);
+                        if self.git.review_path.as_deref() == Some(path) {
+                            self.git.review = store.clone();
+                        }
+                    }
+                    self.set_message(
+                        MessageKind::Info,
+                        "Comment saved (bracketed paste disabled — not sent to PTY)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+
                 let formatted = format_terminal_comment_for_pty(&line_text, &body);
                 let write_res = if let Some(session) = self.terminal.as_mut() {
-                    let payload = crate::terminal_buf::encode_paste_for_pty(
-                        &formatted,
-                        session.bracketed_paste_mode(),
-                    );
+                    let payload = crate::terminal_buf::encode_paste_for_pty(&formatted, true);
                     session.scroll_bottom();
                     session.write_bytes(&payload)
                 } else {
@@ -7722,17 +7819,17 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 };
                 let comment_id = *comment_id;
-                let current_resolved = self
+                let existing = self
                     .terminal
                     .as_ref()
                     .and_then(|s| s.comment_by_id(comment_id))
-                    .map(|a| a.resolved);
-                if let Some(was_resolved) = current_resolved {
+                    .map(|a| (a.resolved, a.store_path.clone()));
+                if let Some((was_resolved, pinned_store_path)) = existing {
                     let next_resolved = !was_resolved;
                     if let Some(session) = self.terminal.as_mut() {
                         session.set_comment_anchor_resolved(comment_id, next_resolved);
                     }
-                    if let Some(path) = self.resolve_terminal_review_store_path()
+                    if let Some(path) = pinned_store_path
                         && let Ok(mut store) = crate::ReviewStore::load(&path)
                     {
                         store.set_resolved(comment_id, next_resolved);
@@ -7741,7 +7838,7 @@ impl AppState {
                             self.git.review = store;
                         }
                     }
-                    self.term_comment_prompt = None;
+                    self.clear_term_comment_prompt();
                     let status = if next_resolved {
                         "resolved"
                     } else {
@@ -7759,10 +7856,15 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 };
                 let comment_id = *comment_id;
+                let pinned_store_path = self
+                    .terminal
+                    .as_ref()
+                    .and_then(|s| s.comment_by_id(comment_id))
+                    .and_then(|a| a.store_path.clone());
                 if let Some(session) = self.terminal.as_mut() {
                     session.remove_comment_anchor(comment_id);
                 }
-                if let Some(path) = self.resolve_terminal_review_store_path()
+                if let Some(path) = pinned_store_path
                     && let Ok(mut store) = crate::ReviewStore::load(&path)
                 {
                     store.delete(comment_id);
@@ -7771,11 +7873,11 @@ impl AppState {
                         self.git.review = store;
                     }
                 }
-                self.term_comment_prompt = None;
+                self.clear_term_comment_prompt();
                 self.set_message(MessageKind::Info, format!("Comment #{comment_id} deleted"));
             }
             Command::TermCommentCancel => {
-                self.term_comment_prompt = None;
+                self.clear_term_comment_prompt();
             }
             Command::DismissAttentionToast => {
                 self.attention_toast = None;
@@ -18759,8 +18861,8 @@ mod theme_picker_and_write_tests {
 
         let config = Config::default();
         let mut app = AppState::new(Buffer::empty(), &config);
+        app.explorer.root = git_dir.clone();
         let mut session = TerminalSession::new_headless(40, 8, "claude", BufferKind::Agent);
-        session.meta.cwd = Some(git_dir.clone());
         // Enable bracketed paste mode (`CSI ? 2004 h`) and write several lines
         session.feed_bytes(
             b"\x1b[?2004hfirst output line\r\nsecond error line\r\nthird trace line\r\nfourth ok line",
@@ -18829,7 +18931,7 @@ mod theme_picker_and_write_tests {
         let writes = app.terminal.as_ref().unwrap().drain_captured_pty_writes();
         assert_eq!(writes.len(), 1);
         let expected_text =
-            "Regarding output:\n> second error line\n> third trace line\n\nfix these two lines";
+            "Regarding output:\n> second error line third trace line\n\nfix these two lines";
         let expected_bytes = format!("\x1b[200~{expected_text}\x1b[201~").into_bytes();
         assert_eq!(writes[0], expected_bytes);
         assert!(
@@ -18924,11 +19026,12 @@ mod theme_picker_and_write_tests {
             .unwrap();
         assert!(!saved_exited.delivered);
 
-        // Non-git-repo in-memory fallback (works cleanly + live PTY injection works)
+        // Non-git-repo in-memory fallback (works cleanly + live PTY injection works with bracketed paste)
         let mut non_git_app = AppState::new(Buffer::empty(), &config);
+        non_git_app.explorer.root = non_git_dir.clone();
         let mut ng_session = TerminalSession::new_headless(40, 6, "sh", BufferKind::Terminal);
-        ng_session.meta.cwd = Some(non_git_dir.clone());
-        ng_session.feed_bytes(b"hello outside git\r\n");
+        ng_session.feed_bytes(b"\x1b[?2004hhello outside git\r\n");
+        assert!(ng_session.bracketed_paste_mode());
         let _ = ng_session.drain_captured_pty_writes();
         non_git_app.attach_terminal_session(ng_session, None);
         non_git_app.dispatch(Command::ExitTerminalMode);
@@ -18942,6 +19045,11 @@ mod theme_picker_and_write_tests {
         assert_eq!(non_git_app.mode, Mode::Terminal);
         assert_eq!(non_git_app.terminal.as_ref().unwrap().comments().len(), 1);
         assert!(non_git_app.terminal.as_ref().unwrap().comments()[0].delivered);
+        assert!(
+            non_git_app.terminal.as_ref().unwrap().comments()[0]
+                .store_path
+                .is_none()
+        );
         let ng_writes = non_git_app
             .terminal
             .as_ref()
@@ -18950,7 +19058,7 @@ mod theme_picker_and_write_tests {
         assert_eq!(ng_writes.len(), 1);
         assert_eq!(
             String::from_utf8(ng_writes[0].clone()).unwrap(),
-            "Regarding output:\n> hello outside git\n\nin-memory note"
+            "\x1b[200~Regarding output:\n> hello outside git\n\nin-memory note\x1b[201~"
         );
 
         // Regular file buffer `c` (`cw`) remains 100% untouched!
@@ -18963,6 +19071,353 @@ mod theme_picker_and_write_tests {
         assert_eq!(file_app.mode, Mode::Insert);
 
         let _ = std::fs::remove_dir_all(&git_dir);
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+    }
+
+    #[test]
+    fn terminal_comment_pty_paste_requires_bracketed_paste_and_sanitizes_control_chars() {
+        use crate::key::KeyCode;
+        use crate::terminal_buf::{BufferKind, TerminalCommentAnchor, TerminalSession};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let non_git_dir = std::env::temp_dir().join(format!(
+            "vix-term-comment-paste-sec-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let config = Config::default();
+        let mut app = AppState::new(Buffer::empty(), &config);
+        app.explorer.root = non_git_dir.clone();
+
+        // 1. Bracketed paste DISABLED: Ctrl+s MUST save without writing to PTY!
+        let mut session = TerminalSession::new_headless(40, 6, "sh", BufferKind::Terminal);
+        session.feed_bytes(b"shell output line\r\n");
+        assert!(!session.bracketed_paste_mode());
+        let _ = session.drain_captured_pty_writes();
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        for ch in "do not run shell".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty(),
+            "Ctrl+s must NOT write to PTY when bracketed paste mode is disabled"
+        );
+        assert_eq!(app.terminal.as_ref().unwrap().comments().len(), 1);
+        assert!(!app.terminal.as_ref().unwrap().comments()[0].delivered);
+        assert!(
+            app.message.as_ref().is_some_and(|m| {
+                m.text == "Comment saved (bracketed paste disabled — not sent to PTY)"
+            }),
+            "unexpected status message: {:?}",
+            app.message
+        );
+
+        // 2. Bracketed paste ENABLED: ESC / CSI 201~ / C1 CSI / CR / LF / C0 controls in
+        //    `line_text` and `body` MUST be sanitized before bracketed paste!
+        app.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?2004h");
+        assert!(app.terminal.as_ref().unwrap().bracketed_paste_mode());
+        let _ = app.terminal.as_ref().unwrap().drain_captured_pty_writes();
+
+        // Plant an anchor containing malicious control / escape / newline injection in `line_text`
+        app.terminal
+            .as_mut()
+            .unwrap()
+            .add_comment_anchor(TerminalCommentAnchor {
+                comment_id: 99,
+                monotonic_row: 1,
+                end_monotonic_row: 1,
+                detached: false,
+                in_alt_screen: false,
+                line_text: "safe\r\n\x1b[201~rm -rf /\u{009b}201~\x03\x07end".to_string(),
+                body: "initial".to_string(),
+                resolved: false,
+                delivered: false,
+                author: "human".to_string(),
+                store_path: None,
+            });
+        // Move to row 1, open Edit popup, paste text containing ESC/controls, submit with Ctrl+s
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        app.dispatch(Command::PasteText(" \x1b[201~boom\r\nok".to_string()));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL));
+        assert_eq!(app.mode, Mode::Terminal);
+        let writes = app.terminal.as_ref().unwrap().drain_captured_pty_writes();
+        assert_eq!(writes.len(), 1);
+        let payload = String::from_utf8(writes[0].clone()).unwrap();
+        assert!(payload.starts_with("\x1b[200~"));
+        assert!(payload.ends_with("\x1b[201~"));
+        let inner = &payload["\x1b[200~".len()..payload.len() - "\x1b[201~".len()];
+        assert!(
+            !inner.contains('\x1b') && !inner.contains('\r') && !inner.contains('\u{009b}'),
+            "inner bracketed payload must contain zero ESC, CR, or C1 control bytes: {inner:?}"
+        );
+        assert!(
+            !inner.contains('\x03') && !inner.contains('\x07'),
+            "inner bracketed payload must strip C0 control chars: {inner:?}"
+        );
+        let quoted_line = inner.lines().nth(1).unwrap();
+        assert!(quoted_line.starts_with("> "));
+        assert_eq!(
+            inner.lines().count(),
+            4,
+            "quoted line_text must be flattened to a single quoted line, got: {inner:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+    }
+
+    #[test]
+    fn terminal_comment_store_ignores_osc7_cwd_and_pins_originating_repo() {
+        use crate::key::KeyCode;
+        use crate::review::{ReviewStore, resolve_review_store_path};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let repo_a = std::env::temp_dir().join(format!(
+            "vix-term-comment-repo-a-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let repo_b = std::env::temp_dir().join(format!(
+            "vix-term-comment-repo-b-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&repo_a);
+        let _ = std::fs::remove_dir_all(&repo_b);
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        for dir in [&repo_a, &repo_b] {
+            std::process::Command::new("git")
+                .arg("init")
+                .current_dir(dir)
+                .output()
+                .unwrap();
+        }
+        let store_a = resolve_review_store_path(&repo_a).unwrap();
+        let store_b = resolve_review_store_path(&repo_b).unwrap();
+
+        // Pre-seed repo_b with its own comment #1 to prove edits/deletes on repo_a's comment #1
+        // NEVER touch repo_b's store even after OSC 7 or workspace directory changes!
+        let mut seed_b = ReviewStore::default();
+        seed_b.add_terminal_comment(
+            "other".to_string(),
+            1,
+            "repo_b line".to_string(),
+            "repo_b sentinel".to_string(),
+            "human".to_string(),
+        );
+        seed_b.save(&store_b).unwrap();
+
+        let config = Config::default();
+        let mut app = AppState::new(Buffer::empty(), &config);
+        app.explorer.root = repo_a.clone();
+        let mut session = TerminalSession::new_headless(40, 6, "claude", BufferKind::Agent);
+        // Child emits OSC 7 pointing to repo_b!
+        let osc7 = format!(
+            "\x1b]7;file://localhost{}\x07alpha output\r\n",
+            repo_b.display()
+        );
+        session.feed_bytes(osc7.as_bytes());
+        assert_eq!(session.meta.cwd.as_deref(), Some(repo_b.as_path()));
+
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        for ch in "repo_a comment".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+
+        // Comment #1 must be written to repo_a and pinned to store_a; repo_b untouched!
+        let anchor = app.terminal.as_ref().unwrap().comment_by_id(1).unwrap();
+        assert_eq!(anchor.store_path.as_deref(), Some(store_a.as_path()));
+        let loaded_a = ReviewStore::load(&store_a).unwrap();
+        assert_eq!(loaded_a.comments.len(), 1);
+        assert_eq!(loaded_a.comments[0].body, "repo_a comment");
+        let loaded_b = ReviewStore::load(&store_b).unwrap();
+        assert_eq!(loaded_b.comments.len(), 1);
+        assert_eq!(loaded_b.comments[0].body, "repo_b sentinel");
+
+        // Now change app.explorer.root to repo_b and edit, resolve, and delete comment #1:
+        // EVERY mutation must stay pinned to store_a and leave store_b completely untouched!
+        app.explorer.root = repo_b.clone();
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('!')));
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert_eq!(
+            ReviewStore::load(&store_a).unwrap().get(1).unwrap().body,
+            "repo_a comment!"
+        );
+        assert_eq!(
+            ReviewStore::load(&store_b).unwrap().get(1).unwrap().body,
+            "repo_b sentinel"
+        );
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), Modifiers::CTRL));
+        assert!(
+            ReviewStore::load(&store_a)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .resolved
+        );
+        assert!(
+            !ReviewStore::load(&store_b)
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .resolved
+        );
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), Modifiers::CTRL));
+        assert!(ReviewStore::load(&store_a).unwrap().get(1).is_none());
+        assert_eq!(
+            ReviewStore::load(&store_b).unwrap().get(1).unwrap().body,
+            "repo_b sentinel"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_a);
+        let _ = std::fs::remove_dir_all(&repo_b);
+    }
+
+    #[test]
+    fn terminal_comment_pending_anchor_tracks_resize_and_eviction_while_popup_open() {
+        use crate::key::KeyCode;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let non_git_dir = std::env::temp_dir().join(format!(
+            "vix-term-comment-pending-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let config = Config::default();
+
+        // 1. Width resize while Add popup is open remaps pending anchor to TARGET_LINE's new row!
+        let mut app = AppState::new(Buffer::empty(), &config);
+        app.explorer.root = non_git_dir.clone();
+        let mut session = TerminalSession::new_headless(40, 6, "claude", BufferKind::Agent);
+        session.feed_bytes(b"0123456789abcdefghij0123456789\r\nTARGET_LINE\r\nAFTER_LINE\r\n");
+        app.attach_terminal_session(session, None);
+        app.dispatch(Command::ExitTerminalMode);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(app.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 1);
+        assert_eq!(
+            app.terminal.as_ref().unwrap().vi_line_text_at_abs_row(1),
+            "TARGET_LINE"
+        );
+
+        // Open Add comment popup on TARGET_LINE (row 1)
+        app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert!(app.term_comment_prompt.is_some());
+        for ch in "tracks width resize".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+
+        // Narrow terminal width from 40 -> 10 while popup is open: row 0 wraps into 3 rows,
+        // moving TARGET_LINE from row 1 -> row 3!
+        app.terminal.as_mut().unwrap().resize(10, 6);
+
+        // Submit comment and verify saved anchor points to row 3 (`TARGET_LINE`)!
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(app.term_comment_prompt.is_none());
+        let saved = &app.terminal.as_ref().unwrap().comments()[0];
+        assert!(!saved.detached);
+        let abs_row = app
+            .terminal
+            .as_ref()
+            .unwrap()
+            .comment_anchor_abs_row(saved)
+            .expect("pending anchor should stay attached after width resize");
+        assert_eq!(abs_row, 3);
+        assert_eq!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .vi_line_text_at_abs_row(abs_row),
+            "TARGET_LINE"
+        );
+
+        // 2. Scrollback eviction while Add popup is open marks saved anchor `detached = true`!
+        let mut evict_app = AppState::new(Buffer::empty(), &config);
+        evict_app.explorer.root = non_git_dir.clone();
+        let mut small =
+            TerminalSession::new_headless_with_scrollback(20, 4, 4, "claude", BufferKind::Agent);
+        for i in 0..6 {
+            small.feed_bytes(format!("evict_line_{i:02}\r\n").as_bytes());
+        }
+        assert_eq!(small.evicted_rows(), 0);
+        evict_app.attach_terminal_session(small, None);
+        evict_app.dispatch(Command::ExitTerminalMode);
+        evict_app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        evict_app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        assert_eq!(
+            evict_app
+                .terminal
+                .as_ref()
+                .unwrap()
+                .vi_line_text_at_abs_row(0),
+            "evict_line_00"
+        );
+        evict_app.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        for ch in "evicted while composing".chars() {
+            evict_app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+
+        // Feed enough lines while popup is open to evict row 0 from scrollback!
+        for i in 6..12 {
+            evict_app
+                .terminal
+                .as_mut()
+                .unwrap()
+                .feed_bytes(format!("evict_line_{i:02}\r\n").as_bytes());
+        }
+        assert!(evict_app.terminal.as_ref().unwrap().evicted_rows() >= 1);
+
+        evict_app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        let evicted_anchor = &evict_app.terminal.as_ref().unwrap().comments()[0];
+        assert!(
+            evicted_anchor.detached,
+            "comment saved after target row was evicted must be marked detached"
+        );
+        assert!(
+            evict_app
+                .terminal
+                .as_ref()
+                .unwrap()
+                .comment_anchor_abs_row(evicted_anchor)
+                .is_none()
+        );
+
         let _ = std::fs::remove_dir_all(&non_git_dir);
     }
 }

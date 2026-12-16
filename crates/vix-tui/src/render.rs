@@ -689,7 +689,9 @@ fn render_terminal_snapshot(
                 .get(r)
                 .map_or(0, |v| v.iter().map(|(_, ls)| ls.len()).sum::<usize>())
         };
-        let mut needed: usize = (start_snap_row..vi_row).map(&row_total_h).sum::<usize>() + 1;
+        let selected_row_h = row_total_h(vi_row).min(viewport_h);
+        let mut needed: usize =
+            (start_snap_row..vi_row).map(&row_total_h).sum::<usize>() + selected_row_h;
         while needed > viewport_h && start_snap_row < vi_row {
             needed = needed.saturating_sub(row_total_h(start_snap_row));
             start_snap_row += 1;
@@ -7424,8 +7426,8 @@ mod tests {
         let config = Config::default();
         let theme = Theme::default();
         let mut state = AppState::new(VixBuffer::empty(), &config);
+        state.explorer.root = non_git_dir.clone();
         let mut session = TerminalSession::new_headless(78, 12, "claude", BufferKind::Agent);
-        session.meta.cwd = Some(non_git_dir.clone());
         session.feed_bytes(b"ROW_ZERO\r\nROW_ONE\r\nROW_TWO\r\nROW_THREE\r\n");
 
         // Attach an open delivered comment on ROW_ZERO (long enough to soft-wrap at 40 cols)
@@ -7442,6 +7444,7 @@ mod tests {
             resolved: false,
             delivered: true,
             author: "human".to_string(),
+            store_path: None,
         });
         session.add_comment_anchor(TerminalCommentAnchor {
             comment_id: 2,
@@ -7454,6 +7457,7 @@ mod tests {
             resolved: true,
             delivered: false,
             author: "human".to_string(),
+            store_path: None,
         });
 
         state.attach_terminal_session(session, None);
@@ -7557,5 +7561,80 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&non_git_dir);
+    }
+
+    #[test]
+    fn renders_selected_bottom_row_terminal_comment_strip_visible_and_tiny_safe() {
+        use vix_core::{BufferKind, KeyCode, KeyEvent, TerminalCommentAnchor, TerminalSession};
+
+        let config = Config::default();
+        let theme = Theme::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+
+        // Total frame height = 12 -> 1 top border + 8 inner rows + 1 bottom border + 1 status + 1 cmd.
+        // Fill all 8 visible rows (0..=7) and anchor a comment on the last visible row (row 7).
+        let mut session = TerminalSession::new_headless(60, 8, "claude", BufferKind::Agent);
+        session.feed_bytes(
+            b"LINE_0\r\nLINE_1\r\nLINE_2\r\nLINE_3\r\nLINE_4\r\nLINE_5\r\nLINE_6\r\nBOTTOM_ROW",
+        );
+        session.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 7,
+            monotonic_row: 7,
+            end_monotonic_row: 7,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "BOTTOM_ROW".to_string(),
+            body: "bottom comment strip must stay visible".to_string(),
+            resolved: false,
+            delivered: false,
+            author: "human".to_string(),
+            store_path: None,
+        });
+        state.attach_terminal_session(session, None);
+        state.dispatch(Command::ExitTerminalMode);
+
+        // Start at top (`gg`), then jump via `]m` directly to the bottom-row comment!
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char(']')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('m')));
+        assert_eq!(state.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 7);
+
+        let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 62, 12);
+        let rendered_rows: Vec<String> = (1..9u16).map(|y| get_line(&buf, y)).collect();
+        let bottom_row_pos = rendered_rows
+            .iter()
+            .position(|l| l.contains("BOTTOM_ROW"))
+            .expect("BOTTOM_ROW must remain visible inside the viewport");
+        let strip_pos = rendered_rows
+            .iter()
+            .position(|l| l.contains("#7") && l.contains("bottom comment strip must stay visible"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "comment strip on selected bottom row must be visible, got:\n{}",
+                    rendered_rows.join("\n")
+                )
+            });
+        assert_eq!(
+            strip_pos,
+            bottom_row_pos + 1,
+            "comment strip must appear immediately beneath BOTTOM_ROW"
+        );
+        assert_eq!(
+            cursor,
+            Some((1, 1 + bottom_row_pos as u16)),
+            "Vi cursor must remain accurately positioned on BOTTOM_ROW"
+        );
+
+        // Tiny terminal safety: never panic even when selected comment strip exceeds pane height!
+        for &(w, h) in &[(0, 0), (1, 1), (4, 3), (8, 3)] {
+            let mut backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, &state, &theme))
+                .unwrap();
+            backend = terminal.backend().clone();
+            let _ = backend.buffer();
+        }
     }
 }
