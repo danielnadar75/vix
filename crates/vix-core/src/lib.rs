@@ -71,8 +71,9 @@ pub mod git;
 pub use git::*;
 pub mod osc;
 pub use osc::{
-    AgentState, AttentionKind, Osc7501Status, OscEvent, OscInterceptor, ProgressState, PromptZone,
-    decode_base64,
+    AgentState, AttentionKind, Osc7501Status, Osc7577Payload, OscEvent, OscInterceptor,
+    ProgressState, PromptZone, decode_base64, encode_base64, encode_osc7501, encode_osc7577,
+    encode_osc7577_clear, sha256, sha256_hex, verify_osc7577_mac,
 };
 pub mod terminal_buf;
 pub use global_search::{
@@ -80,7 +81,8 @@ pub use global_search::{
     SearchCaseMode, SearchPreview, SearchRequest, SearchTarget, TerminalInput, window_line_snippet,
 };
 pub use terminal_buf::{
-    BufferKind, PollOutcome, TermCell, TermColor, TermLogicalLine, TermRowSegment, TermSnapshot,
-    TerminalDimensions, TerminalMeta, TerminalSearchSnapshot, TerminalSession, ViMotionOutcome,
-    encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty, encode_paste_for_pty,
+    BufferKind, PollOutcome, ResumeMetadata, TermCell, TermColor, TermLogicalLine, TermRowSegment,
+    TermSnapshot, TerminalDimensions, TerminalMeta, TerminalSearchSnapshot, TerminalSession,
+    ViMotionOutcome, encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty,
+    encode_paste_for_pty,
 };

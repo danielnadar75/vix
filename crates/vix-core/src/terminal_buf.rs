@@ -6,7 +6,10 @@
 
 use crate::command::{CharFindKind, Direction, Motion, OperatorTarget, VisualKind};
 use crate::key::{KeyCode, KeyEvent, Modifiers, MouseButton, MouseKind};
-use crate::osc::{AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone};
+use crate::osc::{
+    AgentState, AttentionKind, OscEvent, OscInterceptor, ProgressState, PromptZone,
+    verify_osc7577_mac,
+};
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -31,6 +34,16 @@ pub enum BufferKind {
     Agent,
 }
 
+/// Authenticated program resume metadata captured via `OSC 7577`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeMetadata {
+    pub argv: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub app: Option<String>,
+    pub session_id: Option<String>,
+    pub updated_at: u64,
+}
+
 /// Metadata tracked for a terminal or agent buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalMeta {
@@ -49,6 +62,7 @@ pub struct TerminalMeta {
     pub exited: Option<i32>,
     pub last_exit_code: Option<i32>,
     pub prompt_lines: Vec<usize>,
+    pub resume: Option<ResumeMetadata>,
 }
 
 impl TerminalMeta {
@@ -76,6 +90,7 @@ impl TerminalMeta {
             exited: None,
             last_exit_code: None,
             prompt_lines: Vec::new(),
+            resume: None,
         }
     }
 
@@ -709,6 +724,7 @@ pub struct TerminalSession {
     rx: Option<Receiver<PtyMsg>>,
     eof_seen: bool,
     pending_outcome: PollOutcome,
+    osc7577_token: String,
 }
 
 impl std::fmt::Debug for TerminalSession {
@@ -732,6 +748,18 @@ impl TerminalSession {
     /// Spawn a real PTY-backed terminal or agent session.
     pub fn spawn(
         command: Option<&str>,
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        kind: BufferKind,
+    ) -> Result<Self, String> {
+        let (cmd_builder, display_cmd) = build_pty_command(command);
+        Self::spawn_with_builder(cmd_builder, display_cmd, cwd, cols, rows, kind)
+    }
+
+    fn spawn_with_builder(
+        mut cmd_builder: CommandBuilder,
+        display_cmd: String,
         cwd: Option<&Path>,
         cols: u16,
         rows: u16,
@@ -761,13 +789,14 @@ impl TerminalSession {
             .take_writer()
             .map_err(|e| format!("failed to take PTY writer: {e}"))?;
 
-        let (mut cmd_builder, display_cmd) = build_pty_command(command);
+        let osc7577_token = generate_osc7577_token();
         if let Some(dir) = cwd {
             cmd_builder.cwd(dir);
         }
         cmd_builder.env("TERM", "xterm-256color");
         cmd_builder.env("COLORTERM", "truecolor");
         cmd_builder.env("VIX_TERMINAL", "1");
+        cmd_builder.env("OSC7577_TOKEN", &osc7577_token);
 
         let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(Self::PTY_INPUT_QUEUE_CAPACITY);
         let (tx, rx) = mpsc::sync_channel::<PtyMsg>(Self::PTY_OUTPUT_QUEUE_CAPACITY);
@@ -857,27 +886,57 @@ impl TerminalSession {
             rx: Some(rx),
             eof_seen: false,
             pending_outcome: PollOutcome::default(),
+            osc7577_token,
         })
     }
 
-    /// Respawn a terminal or agent session in-place using its existing command, working directory,
-    /// `BufferKind`, and `custom_name`.
+    /// Respawn a terminal or agent session in-place.
     ///
-    /// On spawn failure, `self` is left completely untouched so exited scrollback stays intact.
-    /// On success, the old `TerminalSession` is replaced and dropped (invoking `Drop` -> `kill()`
-    /// so any child process and PTY handles are cleanly reaped).
-    pub fn restart(&mut self, cols: u16, rows: u16) -> Result<(), String> {
-        let cmd = (!self.meta.command.trim().is_empty()).then_some(self.meta.command.as_str());
-        // Always respawn in the original user-chosen `launch_cwd` rather than `meta.cwd`,
-        // because untrusted PTY output can overwrite `meta.cwd` via OSC 7.
-        let mut fresh = Self::spawn(
-            cmd,
-            self.meta.launch_cwd.as_deref(),
-            cols,
-            rows,
-            self.meta.kind,
-        )?;
+    /// When `!force_fresh` and authenticated `OSC 7577` resume metadata is present,
+    /// spawns `resume.argv[0]` with `resume.argv[1..]` directly (never via `/bin/sh -lc`)
+    /// in `resume.cwd` (falling back to the original user-chosen `self.meta.launch_cwd`).
+    /// Otherwise falls back to spawning `self.meta.command` in `self.meta.launch_cwd`
+    /// (ignoring any untrusted `OSC 7` cwd overwrite).
+    ///
+    /// Always rotates `OSC7577_TOKEN`, clears `exited`/`eof_seen`/`needs_attention`, and
+    /// preserves `custom_name`, `launch_cwd`, and `kind`. On spawn failure, `self` is left
+    /// untouched so exited scrollback stays intact.
+    pub fn restart(&mut self, cols: u16, rows: u16, force_fresh: bool) -> Result<(), String> {
+        let mut fresh = if !force_fresh
+            && let Some(resume) = &self.meta.resume
+            && !resume.argv.is_empty()
+            && !resume.argv[0].is_empty()
+        {
+            let mut cmd_builder = CommandBuilder::new(&resume.argv[0]);
+            if resume.argv.len() > 1 {
+                cmd_builder.args(&resume.argv[1..]);
+            }
+            let effective_cwd = resume.cwd.as_deref().or(self.meta.launch_cwd.as_deref());
+            let display_cmd = if !self.meta.command.trim().is_empty() {
+                self.meta.command.clone()
+            } else {
+                resume.argv.join(" ")
+            };
+            Self::spawn_with_builder(
+                cmd_builder,
+                display_cmd,
+                effective_cwd,
+                cols,
+                rows,
+                self.meta.kind,
+            )?
+        } else {
+            let cmd = (!self.meta.command.trim().is_empty()).then_some(self.meta.command.as_str());
+            Self::spawn(
+                cmd,
+                self.meta.launch_cwd.as_deref(),
+                cols,
+                rows,
+                self.meta.kind,
+            )?
+        };
         fresh.meta.custom_name = self.meta.custom_name.clone();
+        fresh.meta.launch_cwd = self.meta.launch_cwd.clone();
         fresh.meta.kind = self.meta.kind;
         fresh.output_rev = self.output_rev.wrapping_add(1);
         *self = fresh;
@@ -934,7 +993,18 @@ impl TerminalSession {
             rx: None,
             eof_seen: false,
             pending_outcome: PollOutcome::default(),
+            osc7577_token: generate_osc7577_token(),
         }
+    }
+
+    /// Return this session's current per-PTY `OSC 7577` authentication token.
+    pub fn osc7577_token(&self) -> &str {
+        &self.osc7577_token
+    }
+
+    /// Override this session's `OSC 7577` authentication token (primarily for deterministic headless tests).
+    pub fn set_osc7577_token(&mut self, token: impl Into<String>) {
+        self.osc7577_token = token.into();
     }
 
     /// Returns `true` when DECCKM (Application Cursor Keys) mode is active.
@@ -1852,12 +1922,18 @@ impl TerminalSession {
 
     /// Feed raw PTY output bytes through the OSC tee and `alacritty_terminal` parser.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> PollOutcome {
-        let outcome = self.feed_bytes_inner(bytes);
+        self.feed_bytes_at(bytes, current_epoch_secs())
+    }
+
+    /// Feed raw PTY output bytes with an injectable Unix epoch clock (seconds) for deterministic
+    /// `OSC 7577` replay-window verification in headless tests.
+    pub fn feed_bytes_at(&mut self, bytes: &[u8], now_epoch_secs: u64) -> PollOutcome {
+        let outcome = self.feed_bytes_inner(bytes, now_epoch_secs);
         self.pending_outcome.merge(outcome.clone());
         outcome
     }
 
-    fn feed_bytes_inner(&mut self, bytes: &[u8]) -> PollOutcome {
+    fn feed_bytes_inner(&mut self, bytes: &[u8], now_epoch_secs: u64) -> PollOutcome {
         if bytes.is_empty() {
             return PollOutcome::default();
         }
@@ -1882,7 +1958,14 @@ impl TerminalSession {
                 VtBoundaryAction::None => {}
                 VtBoundaryAction::FlushBefore => {
                     if start < idx {
-                        self.feed_slice(&bytes[start..idx], false, false, false, &mut outcome);
+                        self.feed_slice(
+                            &bytes[start..idx],
+                            false,
+                            false,
+                            false,
+                            now_epoch_secs,
+                            &mut outcome,
+                        );
                         start = idx;
                     }
                 }
@@ -1896,6 +1979,7 @@ impl TerminalSession {
                         is_clear_viewport,
                         is_alt_screen_mode,
                         is_ris,
+                        now_epoch_secs,
                         &mut outcome,
                     );
                     start = idx + 1;
@@ -1903,7 +1987,14 @@ impl TerminalSession {
             }
         }
         if start < bytes.len() {
-            self.feed_slice(&bytes[start..], false, false, false, &mut outcome);
+            self.feed_slice(
+                &bytes[start..],
+                false,
+                false,
+                false,
+                now_epoch_secs,
+                &mut outcome,
+            );
         }
 
         outcome
@@ -1915,6 +2006,7 @@ impl TerminalSession {
         is_clear_viewport: bool,
         is_alt_screen_mode: bool,
         is_ris: bool,
+        now_epoch_secs: u64,
         outcome: &mut PollOutcome,
     ) {
         let events = self.osc.feed(slice);
@@ -2161,6 +2253,24 @@ impl TerminalSession {
                         }
                     }
                 }
+                OscEvent::Resume(payload) => {
+                    const OSC7577_MAX_SKEW_SECS: u64 = 60;
+                    if verify_osc7577_mac(&payload.raw_body, &payload.mac, &self.osc7577_token)
+                        && now_epoch_secs.abs_diff(payload.time) <= OSC7577_MAX_SKEW_SECS
+                    {
+                        if payload.clear {
+                            self.meta.resume = None;
+                        } else if !payload.argv.is_empty() && !payload.argv[0].is_empty() {
+                            self.meta.resume = Some(ResumeMetadata {
+                                argv: payload.argv,
+                                cwd: payload.cwd,
+                                app: payload.app,
+                                session_id: payload.session_id,
+                                updated_at: payload.time,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -2192,8 +2302,9 @@ impl TerminalSession {
             }
         }
 
+        let now = current_epoch_secs();
         for chunk in pending_chunks {
-            let sub = self.feed_bytes_inner(&chunk);
+            let sub = self.feed_bytes_inner(&chunk, now);
             outcome.merge(sub);
         }
 
@@ -3143,6 +3254,46 @@ fn is_known_agent_command(command: &str) -> bool {
     };
     let lower = base.to_ascii_lowercase();
     KNOWN_AGENTS.contains(&lower.as_str())
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn generate_osc7577_token() -> String {
+    let mut bytes = [0u8; 32];
+    let got_urandom = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !got_urandom {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let mut seed = Vec::with_capacity(64);
+        seed.extend_from_slice(&nanos.to_le_bytes());
+        seed.extend_from_slice(&pid.to_le_bytes());
+        seed.extend_from_slice(&seq.to_le_bytes());
+        seed.extend_from_slice(&(&bytes as *const _ as usize).to_le_bytes());
+        for i in 0u64..4 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(i);
+            h.write_u64(seq);
+            seed.extend_from_slice(&h.finish().to_le_bytes());
+        }
+        bytes = crate::osc::sha256(&seed);
+    }
+    crate::osc::hex_encode_lower(&bytes)
 }
 
 fn build_pty_command(command: Option<&str>) -> (CommandBuilder, String) {
@@ -5079,7 +5230,7 @@ mod tests {
         assert_eq!(session.meta.launch_cwd.as_deref(), Some(orig_dir.as_path()));
 
         // Restart must respawn in `launch_cwd`, not the OSC-7 spoofed path.
-        session.restart(80, 24).expect("restart sh");
+        session.restart(80, 24, false).expect("restart sh");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while session.meta.exited.is_none() && std::time::Instant::now() < deadline {
             let _ = session.poll();
@@ -5098,5 +5249,182 @@ mod tests {
         assert_eq!(session.meta.launch_cwd.as_deref(), Some(orig_dir.as_path()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn osc7577_session_mac_replay_window_clear_and_forged_rejection() {
+        use crate::osc::{encode_osc7577, encode_osc7577_clear};
+
+        let mut session = TerminalSession::new_headless(40, 8, "claude", BufferKind::Agent);
+        session.set_osc7577_token("test-session-token-64");
+        let now = 1_700_000_500u64;
+
+        // 1. Forged MAC (wrong token) is silently ignored
+        let forged = encode_osc7577(
+            100,
+            now,
+            &["evil", "--pwn"],
+            None,
+            Some("evil"),
+            None,
+            "wrong-token",
+        );
+        session.feed_bytes_at(forged.as_bytes(), now);
+        assert!(session.meta.resume.is_none());
+
+        // 2. Stale timestamp (>60s in past or future) is silently ignored
+        let stale_past = encode_osc7577(
+            100,
+            now - 61,
+            &["claude", "--resume", "old"],
+            None,
+            Some("claude"),
+            Some("old"),
+            "test-session-token-64",
+        );
+        session.feed_bytes_at(stale_past.as_bytes(), now);
+        assert!(session.meta.resume.is_none());
+
+        let stale_future = encode_osc7577(
+            100,
+            now + 61,
+            &["claude", "--resume", "future"],
+            None,
+            Some("claude"),
+            Some("future"),
+            "test-session-token-64",
+        );
+        session.feed_bytes_at(stale_future.as_bytes(), now);
+        assert!(session.meta.resume.is_none());
+
+        // 3. Exact 60s boundary with valid MAC is accepted
+        let valid_edge = encode_osc7577(
+            100,
+            now - 60,
+            &["claude", "--resume", "sess-edge"],
+            Some(Path::new("/tmp/repo")),
+            Some("claude"),
+            Some("sess-edge"),
+            "test-session-token-64",
+        );
+        session.feed_bytes_at(valid_edge.as_bytes(), now);
+        assert_eq!(
+            session.meta.resume,
+            Some(ResumeMetadata {
+                argv: vec!["claude".into(), "--resume".into(), "sess-edge".into()],
+                cwd: Some(PathBuf::from("/tmp/repo")),
+                app: Some("claude".into()),
+                session_id: Some("sess-edge".into()),
+                updated_at: now - 60,
+            })
+        );
+
+        // 4. Forged clear=1 does NOT clear valid resume metadata
+        let forged_clear = encode_osc7577_clear(100, now, "wrong-token");
+        session.feed_bytes_at(forged_clear.as_bytes(), now);
+        assert!(session.meta.resume.is_some());
+
+        // 5. Stale clear=1 does NOT clear valid resume metadata
+        let stale_clear = encode_osc7577_clear(100, now - 61, "test-session-token-64");
+        session.feed_bytes_at(stale_clear.as_bytes(), now);
+        assert!(session.meta.resume.is_some());
+
+        // 6. Valid clear=1 clears resume metadata
+        let valid_clear = encode_osc7577_clear(100, now, "test-session-token-64");
+        session.feed_bytes_at(valid_clear.as_bytes(), now);
+        assert!(session.meta.resume.is_none());
+    }
+
+    #[test]
+    fn osc7577_pty_env_injection_direct_argv_resume_and_token_rotation() {
+        use crate::osc::encode_osc7577;
+        use std::time::{Duration, Instant};
+
+        // 1. Spawn a real PTY that prints OSC7577_TOKEN and VIX_TERMINAL
+        let mut session = TerminalSession::spawn(
+            Some(
+                "sh -c \"printf 'TOK=%s|VIX=%s\\n' \\\"$OSC7577_TOKEN\\\" \\\"$VIX_TERMINAL\\\"\"",
+            ),
+            None,
+            120,
+            8,
+            BufferKind::Agent,
+        )
+        .expect("spawn PTY");
+        let initial_token = session.osc7577_token().to_string();
+        assert_eq!(initial_token.len(), 64);
+        assert!(
+            initial_token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            session.poll();
+            if session.meta.exited.is_some() && session.scrollback_text().contains(&initial_token) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = session.scrollback_text();
+        assert!(
+            text.contains(&format!("TOK={initial_token}|VIX=1")),
+            "child PTY must receive OSC7577_TOKEN and VIX_TERMINAL=1, got: {text:?}"
+        );
+        assert_eq!(session.meta.exited, Some(0));
+
+        // 2. Feed an authenticated OSC 7577 resume record whose argv contains spaces & semicolons
+        //    so we prove direct CommandBuilder exec (NEVER via `/bin/sh -lc`)!
+        let tmp_dir = std::env::temp_dir();
+        let now = current_epoch_secs();
+        let resume_wire = encode_osc7577(
+            1234,
+            now,
+            &[
+                "printf",
+                "DIRECT=[%s]|[%s]\\n",
+                "hello world; echo SHELL_INJECTED",
+                "a && b | c",
+            ],
+            Some(&tmp_dir),
+            Some("test-agent"),
+            Some("sess-direct"),
+            &initial_token,
+        );
+        session.feed_bytes_at(resume_wire.as_bytes(), now);
+        assert!(session.meta.resume.is_some());
+
+        // 3. Restart with force_fresh = false -> executes resume.argv directly and rotates token!
+        session
+            .restart(120, 8, false)
+            .expect("resumed restart should succeed");
+        let rotated_token = session.osc7577_token().to_string();
+        assert_eq!(rotated_token.len(), 64);
+        assert_ne!(
+            rotated_token, initial_token,
+            "OSC7577_TOKEN must rotate on every restart"
+        );
+        assert!(session.meta.exited.is_none());
+        assert!(session.meta.resume.is_none());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            session.poll();
+            if session.meta.exited.is_some()
+                && session
+                    .scrollback_text()
+                    .contains("DIRECT=[hello world; echo SHELL_INJECTED]|[a && b | c]")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resumed_text = session.scrollback_text();
+        assert!(
+            resumed_text.contains("DIRECT=[hello world; echo SHELL_INJECTED]|[a && b | c]"),
+            "resume must exec argv directly without shell parsing, got: {resumed_text:?}"
+        );
+        session.kill();
     }
 }

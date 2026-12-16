@@ -149,7 +149,7 @@ Options:
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer), :Rg [query] (:rg, :Grep, :grep)
-  :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart, :Agents
+  :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents
   :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
   :lang (:ft, :filetype) [name|none|auto]
@@ -263,7 +263,9 @@ Spawning Terminals & Agents:
                         (known CLIs like claude, agy, codex, aider, opencode are
                         also auto-promoted to Agent buffers)
     :rename <name>      Rename the active terminal or agent session
-    :TermRestart / R    Restart an exited terminal or agent buffer in-place (preserving tab slot & name)
+    :TermRestart / R    Restart or resume an exited terminal/agent in-place (uses OSC 7577 if set)
+    :TermResume         Alias for :TermRestart (resumes via signed OSC 7577 argv when available)
+    :TermRestart!       Force a fresh restart in-place, bypassing any OSC 7577 resume metadata
 
 Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     Ctrl+Space          Toggle between live Mode::Terminal and colored Vi Copy Mode
@@ -307,6 +309,8 @@ Supported OSC Sequences:
     OSC 133             Semantic prompt zones (]c / [c) and command exit codes
     OSC 7501            Structured agent status (state=blocked|error|working|done|idle,
                         kind=permission|question|auth|notification, progress, title, msg)
+    OSC 7577            Signed program resume protocol (MAC-authenticated argv/cwd via
+                        OSC7577_TOKEN with 60s replay window; clear=1 discards resume record)
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {

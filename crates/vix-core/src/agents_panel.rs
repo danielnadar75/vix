@@ -60,6 +60,7 @@ pub struct SessionEntry {
     pub progress: Option<u8>,
     pub needs_attention: bool,
     pub exited: Option<i32>,
+    pub resumable: bool,
     pub is_active: bool,
 }
 
@@ -266,6 +267,7 @@ mod tests {
             progress: None,
             needs_attention,
             exited: None,
+            resumable: false,
             is_active: false,
         }
     }

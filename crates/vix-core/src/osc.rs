@@ -2,12 +2,13 @@
 //!
 //! Sits as a tee in front of `alacritty_terminal::Term` so OSC sequences that
 //! terminal emulators typically discard (`OSC 9`, `OSC 99`, `OSC 133`, `OSC 777`,
-//! `OSC 7501`, as well as `OSC 0/2` titles and `OSC 7` working directory updates)
-//! are extracted into strongly-typed events across arbitrary byte-chunk boundaries.
+//! `OSC 7501`, `OSC 7577`, as well as `OSC 0/2` titles and `OSC 7` working
+//! directory updates) are extracted into strongly-typed events across arbitrary
+//! byte-chunk boundaries.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Maximum number of concurrent unfinished multi-part Kitty `OSC 99` notifications tracked.
 pub const MAX_PENDING_OSC99: usize = 16;
@@ -83,6 +84,20 @@ pub struct Osc7501Status {
     pub msg: Option<String>,
 }
 
+/// Authenticated program resume payload parsed from `OSC 7577;<body...>:mac=<sha256-hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Osc7577Payload {
+    pub raw_body: String,
+    pub mac: String,
+    pub pid: Option<u32>,
+    pub time: u64,
+    pub argv: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub clear: bool,
+    pub app: Option<String>,
+    pub session_id: Option<String>,
+}
+
 /// High-level OSC events intercepted from raw PTY output bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OscEvent {
@@ -98,6 +113,228 @@ pub enum OscEvent {
     },
     PromptZone(PromptZone),
     AgentStatus(Osc7501Status),
+    Resume(Osc7577Payload),
+}
+
+const B64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encode raw bytes as standard padded base64 (`+`/`/` with `=` padding).
+pub fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(B64_ENCODE_TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// Compute FIPS 180-4 SHA-256 digest in pure Rust (zero external dependencies, zero `unsafe`).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let pad_len = (56usize.wrapping_sub((data.len() + 1) % 64)) % 64;
+    let mut padded = Vec::with_capacity(data.len() + 1 + pad_len + 8);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    padded.resize(padded.len() + pad_len, 0);
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
+        let mut w = [0u32; 64];
+        let (words, _) = block.as_chunks::<4>();
+        for (i, word) in words.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        let vars = [a, b, c, d, e, f, g, hh];
+        for (slot, val) in h.iter_mut().zip(vars) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *chunk = word.to_be_bytes();
+    }
+    out
+}
+
+/// Encode raw bytes as lowercase hexadecimal.
+pub(crate) fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_encode_lower(&sha256(data))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn compute_osc7577_mac(raw_body: &str, token: &str) -> String {
+    let mut msg = Vec::with_capacity(raw_body.len() + 1 + token.len());
+    msg.extend_from_slice(raw_body.as_bytes());
+    msg.push(b':');
+    msg.extend_from_slice(token.as_bytes());
+    sha256_hex(&msg)
+}
+
+/// Verify an `OSC 7577` MAC (`SHA256("<raw_body>:" + token)`) in constant time.
+pub fn verify_osc7577_mac(raw_body: &str, expected_mac_hex: &str, token: &str) -> bool {
+    if token.is_empty() || expected_mac_hex.len() != 64 {
+        return false;
+    }
+    let computed = compute_osc7577_mac(raw_body, token);
+    constant_time_eq(computed.as_bytes(), expected_mac_hex.as_bytes())
 }
 
 /// Decode standard (`+`/`/`) or URL-safe (`-`/`_`) base64 with or without `=` padding
@@ -302,6 +539,238 @@ fn parse_osc7501(payload: &str) -> Option<Osc7501Status> {
     }
 
     any_field.then_some(status)
+}
+
+fn sanitize_osc_token_value(val: &str) -> String {
+    val.chars()
+        .filter(|&c| !c.is_control() && c != ':' && c != ';' && c != '=')
+        .collect()
+}
+
+fn sanitize_osc_text_value(val: &str) -> String {
+    val.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
+/// Encode an `OSC 7501` structured agent status sequence (`ESC ] 7501 ; ... ST`).
+///
+/// Sanitizes control characters and delimiters (`:`, `;`, `=`) on plain token fields
+/// and base64-encodes `title` and `msg` so output round-trips cleanly through `OscInterceptor`.
+/// Returns an empty string when `status` has no encodable fields.
+pub fn encode_osc7501(status: &Osc7501Status) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if status.clear {
+        parts.push("state=clear".to_string());
+    } else if let Some(state) = status.state {
+        let s = match state {
+            AgentState::Idle => "idle",
+            AgentState::Working => "working",
+            AgentState::Done => "done",
+            AgentState::Blocked => "blocked",
+            AgentState::Error => "error",
+        };
+        parts.push(format!("state={s}"));
+    }
+    if let Some(id) = status
+        .id
+        .as_deref()
+        .map(sanitize_osc_token_value)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("id={id}"));
+    }
+    if let Some(kind) = status.kind {
+        let k = match kind {
+            AttentionKind::Permission => "permission",
+            AttentionKind::Question => "question",
+            AttentionKind::Auth => "auth",
+            AttentionKind::Notification => "notification",
+        };
+        parts.push(format!("kind={k}"));
+    }
+    if let Some(progress) = status.progress {
+        parts.push(format!("progress={}", progress.min(100)));
+    }
+    if let Some(app) = status
+        .app
+        .as_deref()
+        .map(sanitize_osc_token_value)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("app={app}"));
+    }
+    if let Some(title) = status
+        .title
+        .as_deref()
+        .map(sanitize_osc_text_value)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("title={}", encode_base64(title.as_bytes())));
+    }
+    if let Some(msg) = status
+        .msg
+        .as_deref()
+        .map(sanitize_osc_text_value)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("msg={}", encode_base64(msg.as_bytes())));
+    }
+
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("\x1b]7501;{}\x1b\\", parts.join(":"))
+}
+
+fn parse_osc7577(payload: &str) -> Option<Osc7577Payload> {
+    let (raw_body, mac) = payload.rsplit_once(":mac=")?;
+    if raw_body.is_empty()
+        || mac.len() != 64
+        || !mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+
+    let mut pid: Option<u32> = None;
+    let mut time: Option<u64> = None;
+    let mut argv: Vec<String> = Vec::new();
+    let mut cwd: Option<PathBuf> = None;
+    let mut clear = false;
+    let mut app: Option<String> = None;
+    let mut session_id: Option<String> = None;
+
+    for pair in raw_body.split(':') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "mac" => return None,
+            "pid" => {
+                pid = Some(val.parse::<u32>().ok()?);
+            }
+            "time" => {
+                time = Some(val.parse::<u64>().ok()?);
+            }
+            "argv" => {
+                argv.clear();
+                if !val.is_empty() {
+                    for part in val.split(',') {
+                        let decoded = decode_base64(part)?;
+                        if decoded.contains('\0') {
+                            return None;
+                        }
+                        argv.push(decoded);
+                    }
+                }
+            }
+            "cwd" => {
+                if !val.is_empty() {
+                    let decoded = decode_base64(val)?;
+                    if decoded.is_empty() || decoded.contains('\0') {
+                        return None;
+                    }
+                    cwd = Some(PathBuf::from(decoded));
+                }
+            }
+            "clear" => match val {
+                "1" => clear = true,
+                "0" => clear = false,
+                _ => return None,
+            },
+            "app" if !val.is_empty() => {
+                if val.chars().any(char::is_control) {
+                    return None;
+                }
+                app = Some(val.to_string());
+            }
+            "session" if !val.is_empty() => {
+                if val.chars().any(char::is_control) {
+                    return None;
+                }
+                session_id = Some(val.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    let time = time?;
+    Some(Osc7577Payload {
+        raw_body: raw_body.to_string(),
+        mac: mac.to_string(),
+        pid,
+        time,
+        argv,
+        cwd,
+        clear,
+        app,
+        session_id,
+    })
+}
+
+/// Encode a signed `OSC 7577` program resume sequence (`ESC ] 7577 ; ... : mac=<sha256> ST`).
+///
+/// Rejects empty tokens, tokens containing control characters, empty `argv` / empty `argv[0]`,
+/// NUL bytes in `argv`, and control characters in `cwd` (returning an empty string).
+/// Sanitizes `app` and `session_id` to strip control characters and delimiters.
+pub fn encode_osc7577(
+    pid: u32,
+    time: u64,
+    argv: &[&str],
+    cwd: Option<&Path>,
+    app: Option<&str>,
+    session_id: Option<&str>,
+    token: &str,
+) -> String {
+    if token.is_empty()
+        || token.chars().any(char::is_control)
+        || argv.is_empty()
+        || argv[0].is_empty()
+        || argv.iter().any(|a| a.contains('\0'))
+    {
+        return String::new();
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(6);
+    parts.push(format!("pid={pid}"));
+    parts.push(format!("time={time}"));
+    let encoded_argv: Vec<String> = argv.iter().map(|a| encode_base64(a.as_bytes())).collect();
+    parts.push(format!("argv={}", encoded_argv.join(",")));
+
+    if let Some(dir_path) = cwd
+        && let Some(dir) = dir_path.to_str()
+        && !dir.is_empty()
+    {
+        if dir.chars().any(char::is_control) {
+            return String::new();
+        }
+        parts.push(format!("cwd={}", encode_base64(dir.as_bytes())));
+    }
+    if let Some(app_name) = app.map(sanitize_osc_token_value).filter(|s| !s.is_empty()) {
+        parts.push(format!("app={app_name}"));
+    }
+    if let Some(sess) = session_id
+        .map(sanitize_osc_token_value)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("session={sess}"));
+    }
+
+    let raw_body = parts.join(":");
+    let mac = compute_osc7577_mac(&raw_body, token);
+    format!("\x1b]7577;{raw_body}:mac={mac}\x1b\\")
+}
+
+/// Encode a signed `OSC 7577` clear sequence (`clear=1`) to discard prior resume metadata.
+///
+/// Returns an empty string if `token` is empty or contains control characters.
+pub fn encode_osc7577_clear(pid: u32, time: u64, token: &str) -> String {
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return String::new();
+    }
+    let raw_body = format!("pid={pid}:time={time}:clear=1");
+    let mac = compute_osc7577_mac(&raw_body, token);
+    format!("\x1b]7577;{raw_body}:mac={mac}\x1b\\")
 }
 
 fn push_capped(dst: &mut String, src: &str, max_bytes: usize) {
@@ -739,6 +1208,12 @@ impl vte::Perform for OscCollector<'_> {
                 let payload = join_params(&params[1..]);
                 if let Some(status) = parse_osc7501(&payload) {
                     self.events.push(OscEvent::AgentStatus(status));
+                }
+            }
+            b"7577" if params.len() >= 2 => {
+                let payload = join_params(&params[1..]);
+                if let Some(resume) = parse_osc7577(&payload) {
+                    self.events.push(OscEvent::Resume(resume));
                 }
             }
             _ => {}
@@ -1259,5 +1734,234 @@ mod tests {
         assert_eq!(AgentState::Working.sort_rank(), 2);
         assert_eq!(AgentState::Done.sort_rank(), 3);
         assert_eq!(AgentState::Idle.sort_rank(), 4);
+    }
+
+    #[test]
+    fn sha256_nist_fips_180_4_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 56-byte boundary (forces second 64-byte padding block)
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // 112-byte multi-block message
+        assert_eq!(
+            sha256_hex(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            ),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+    }
+
+    #[test]
+    fn osc7577_mac_verification_constant_time_and_strict() {
+        let body = "pid=42:time=1700000000:argv=Y2xhdWRl";
+        let token = "super-secret-token-32bytes";
+        let valid_mac = sha256_hex(format!("{body}:{token}").as_bytes());
+
+        assert!(verify_osc7577_mac(body, &valid_mac, token));
+        assert!(!verify_osc7577_mac(body, &valid_mac, "wrong-token"));
+        assert!(!verify_osc7577_mac(body, &valid_mac, ""));
+        assert!(!verify_osc7577_mac(
+            "pid=43:time=1700000000:argv=Y2xhdWRl",
+            &valid_mac,
+            token
+        ));
+        assert!(!verify_osc7577_mac(
+            body,
+            &valid_mac.to_ascii_uppercase(),
+            token
+        ));
+        assert!(!verify_osc7577_mac(body, &valid_mac[..63], token));
+        assert!(!verify_osc7577_mac(body, "", token));
+    }
+
+    #[test]
+    fn encode_osc7501_roundtrip_and_sanitization() {
+        let status = Osc7501Status {
+            state: Some(AgentState::Blocked),
+            clear: false,
+            id: Some("task-7".into()),
+            kind: Some(AttentionKind::Permission),
+            progress: Some(75),
+            app: Some("claude".into()),
+            title: Some("Build: step; 1=ok".into()),
+            msg: Some("Allow `rm -rf ./tmp`?\nLine 2\tindented".into()),
+        };
+        let wire = encode_osc7501(&status);
+        assert!(wire.starts_with("\x1b]7501;"));
+        assert!(wire.ends_with("\x1b\\"));
+
+        let mut osc = OscInterceptor::new();
+        let events = osc.feed(wire.as_bytes());
+        assert_eq!(events, vec![OscEvent::AgentStatus(status)]);
+
+        // Clear status round-trips cleanly
+        let clear_status = Osc7501Status {
+            clear: true,
+            ..Default::default()
+        };
+        let clear_wire = encode_osc7501(&clear_status);
+        assert_eq!(
+            osc.feed(clear_wire.as_bytes()),
+            vec![OscEvent::AgentStatus(clear_status)]
+        );
+
+        // Empty status emits nothing
+        assert!(encode_osc7501(&Osc7501Status::default()).is_empty());
+
+        // Control chars and delimiters are sanitized so they cannot inject keys or escape OSC
+        let dirty = Osc7501Status {
+            state: Some(AgentState::Working),
+            app: Some("claude:state=error;foo=bar\x07\x1b".into()),
+            msg: Some("safe\x07\x1b]0;pwn\x00text".into()),
+            ..Default::default()
+        };
+        let dirty_wire = encode_osc7501(&dirty);
+        assert!(!dirty_wire.contains('\x07'));
+        assert!(!dirty_wire.contains('\0'));
+        let parsed = osc.feed(dirty_wire.as_bytes());
+        assert_eq!(parsed.len(), 1);
+        match &parsed[0] {
+            OscEvent::AgentStatus(s) => {
+                assert_eq!(s.state, Some(AgentState::Working));
+                assert_eq!(s.app.as_deref(), Some("claudestateerrorfoobar"));
+                assert_eq!(s.msg.as_deref(), Some("safe]0;pwntext"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_osc7577_and_clear_roundtrip_and_strict_parsing() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let cwd = Path::new("/tmp/my project/sub;dir");
+        let argv = ["claude", "--resume", "sess 123; echo pwn", ""];
+        let wire = encode_osc7577(
+            9876,
+            1_700_000_123,
+            &argv,
+            Some(cwd),
+            Some("claude"),
+            Some("sess-123"),
+            token,
+        );
+        assert!(wire.starts_with("\x1b]7577;"));
+        assert!(wire.ends_with("\x1b\\"));
+
+        // Feed byte-by-byte to verify arbitrary chunk splitting
+        let mut osc = OscInterceptor::new();
+        let mut events = Vec::new();
+        for &b in wire.as_bytes() {
+            events.extend(osc.feed(&[b]));
+        }
+        assert_eq!(events.len(), 1);
+        let OscEvent::Resume(payload) = &events[0] else {
+            panic!("expected OscEvent::Resume, got {:?}", events[0]);
+        };
+        assert_eq!(payload.pid, Some(9876));
+        assert_eq!(payload.time, 1_700_000_123);
+        assert_eq!(
+            payload.argv,
+            vec!["claude", "--resume", "sess 123; echo pwn", ""]
+        );
+        assert_eq!(payload.cwd, Some(cwd.to_path_buf()));
+        assert!(!payload.clear);
+        assert_eq!(payload.app.as_deref(), Some("claude"));
+        assert_eq!(payload.session_id.as_deref(), Some("sess-123"));
+        assert!(verify_osc7577_mac(&payload.raw_body, &payload.mac, token));
+
+        // Clear encoder round-trips cleanly
+        let clear_wire = encode_osc7577_clear(9876, 1_700_000_130, token);
+        let clear_events = osc.feed(clear_wire.as_bytes());
+        assert_eq!(clear_events.len(), 1);
+        let OscEvent::Resume(clear_payload) = &clear_events[0] else {
+            panic!("expected clear Resume event");
+        };
+        assert!(clear_payload.clear);
+        assert_eq!(clear_payload.pid, Some(9876));
+        assert_eq!(clear_payload.time, 1_700_000_130);
+        assert!(verify_osc7577_mac(
+            &clear_payload.raw_body,
+            &clear_payload.mac,
+            token
+        ));
+
+        // Encoder rejects empty token, control chars in token/cwd, empty argv, NUL in argv
+        assert!(encode_osc7577(1, 100, &["sh"], None, None, None, "").is_empty());
+        assert!(encode_osc7577(1, 100, &["sh"], None, None, None, "bad\x07tok").is_empty());
+        assert!(encode_osc7577(1, 100, &[], None, None, None, token).is_empty());
+        assert!(encode_osc7577(1, 100, &[""], None, None, None, token).is_empty());
+        assert!(encode_osc7577(1, 100, &["sh", "a\0b"], None, None, None, token).is_empty());
+        assert!(
+            encode_osc7577(
+                1,
+                100,
+                &["sh"],
+                Some(Path::new("/tmp/\x1b")),
+                None,
+                None,
+                token
+            )
+            .is_empty()
+        );
+        assert!(encode_osc7577_clear(1, 100, "").is_empty());
+        assert!(encode_osc7577_clear(1, 100, "tok\n").is_empty());
+
+        // Control chars & delimiters in app/session_id are sanitized
+        let san_wire = encode_osc7577(
+            1,
+            100,
+            &["claude"],
+            None,
+            Some("claude:mac=evil\x07"),
+            Some("id;1=2\x1b"),
+            token,
+        );
+        assert!(!san_wire.contains('\x07'));
+        let san_events = osc.feed(san_wire.as_bytes());
+        assert_eq!(san_events.len(), 1);
+        let OscEvent::Resume(san_payload) = &san_events[0] else {
+            panic!("expected sanitized Resume event");
+        };
+        assert_eq!(san_payload.app.as_deref(), Some("claudemacevil"));
+        assert_eq!(san_payload.session_id.as_deref(), Some("id12"));
+        assert!(verify_osc7577_mac(
+            &san_payload.raw_body,
+            &san_payload.mac,
+            token
+        ));
+
+        // Parser rejects missing mac, non-final mac, duplicate mac, missing time, invalid base64
+        let fake_mac = "a".repeat(64);
+        assert!(
+            osc.feed(b"\x1b]7577;time=100:argv=Y2xhdWRl\x1b\\")
+                .is_empty()
+        );
+        assert!(
+            osc.feed(format!("\x1b]7577;time=100:mac={fake_mac}:clear=1\x1b\\").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            osc.feed(format!("\x1b]7577;time=100:mac={fake_mac}:mac={fake_mac}\x1b\\").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            osc.feed(format!("\x1b]7577;argv=Y2xhdWRl:mac={fake_mac}\x1b\\").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            osc.feed(
+                format!("\x1b]7577;time=100:argv=!!!notb64!!!:mac={fake_mac}\x1b\\").as_bytes()
+            )
+            .is_empty()
+        );
     }
 }

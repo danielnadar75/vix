@@ -256,7 +256,8 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a PTY terminal buffer in a vertical / horizontal split |
 | `:agent [cmd]` | Open a PTY session tagged as an AI Agent (known CLIs like `claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
 | `:rename <name>` | Rename the active terminal or agent session |
-| `:TermRestart` | Restart an exited terminal or agent buffer in-place (`:termrestart` alias; also `R` in Normal mode or Agents sidebar) |
+| `:TermRestart` / `:TermResume` | Restart or resume an exited terminal or agent buffer in-place (uses signed `OSC 7577` argv when present; also `R` in Normal mode or Agents sidebar) |
+| `:TermRestart!` | Force a fresh restart of an exited terminal or agent buffer in-place, bypassing any `OSC 7577` resume metadata |
 | `:Agents` | Toggle unified `Agents & Terminals` left-dock sidebar (`:Agent` / `:agents` aliases) |
 | `:theme [name]` | Open interactive live-preview theme picker (no args) or apply `<name>` with `Tab` completion (`:colorscheme`, `:colo` aliases) |
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
@@ -315,7 +316,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Toggle between live `Mode::Terminal` and colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
 | Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `{`/`}`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `Ctrl+b`/`Ctrl+f`, `PageUp`/`PageDown`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
 | `Ctrl+Space` / `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
-| `R` / `:TermRestart` | Restart an exited terminal or agent buffer in-place, preserving its tab slot and custom name |
+| `R` / `:TermRestart` / `:TermResume` | Resume an exited terminal/agent in-place via signed `OSC 7577` metadata (or restart fresh), preserving tab slot & custom name (`:TermRestart!` forces a fresh restart) |
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
 | Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
 | `<leader>a` / `:Agents` | Toggle the unified **Agents & Terminals** sidebar (Blocked-first urgency sorting) |
@@ -330,6 +331,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 - **`OSC 9;4`**: Progress percentage indicator (displayed in the Agents sidebar for `Working` sessions)
 - **`OSC 133`**: Semantic prompt zones (`]c` / `[c` navigation) and command exit codes
 - **`OSC 7501`**: Structured agent status (`state=blocked|error|working|done|idle|clear`, `kind=permission|question|auth|notification`, `progress`, `title`, `msg`)
+- **`OSC 7577`**: Signed Program Resume Protocol (`pid`, `time`, base64 `argv`/`cwd`, `clear=1`, `app`, `session`, `mac=SHA256(body + ":" + OSC7577_TOKEN)` with 60s replay window; direct `argv` exec without shell parsing)
 
 ### Git Paired Workbench & Inline Diff Review
 

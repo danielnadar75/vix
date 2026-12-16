@@ -122,8 +122,12 @@ fn short_write_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn exited_terminal_message(code: i32) -> String {
-    format!("Process exited (code {code}) — read-only scrollback (press R to restart)")
+fn exited_terminal_message(code: i32, resumable: bool) -> String {
+    if resumable {
+        format!("Process exited (code {code}) — read-only scrollback (press R to resume)")
+    } else {
+        format!("Process exited (code {code}) — read-only scrollback (press R to restart)")
+    }
 }
 
 const ALT_SCREEN_VISUAL_COPY_HINT: &str = "Alt-screen TUI: Visual copy is limited to visible page";
@@ -901,6 +905,7 @@ impl AppState {
                 progress: session.meta.progress,
                 needs_attention: session.meta.needs_attention,
                 exited: session.meta.exited,
+                resumable: session.meta.resume.is_some(),
                 is_active: true,
             });
         }
@@ -916,6 +921,7 @@ impl AppState {
                     progress: session.meta.progress,
                     needs_attention: session.meta.needs_attention,
                     exited: session.meta.exited,
+                    resumable: session.meta.resume.is_some(),
                     is_active: false,
                 });
             }
@@ -1633,7 +1639,11 @@ impl AppState {
                     synced_buffer = true;
                     self.mode = Mode::Normal;
                     self.key_mapper.clear_pending();
-                    self.set_message(MessageKind::Info, exited_terminal_message(code));
+                    let resumable = self
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|s| s.meta.resume.is_some());
+                    self.set_message(MessageKind::Info, exited_terminal_message(code, resumable));
                 }
             }
             if !synced_buffer && is_exited && (outcome.dirty || outcome.exited.is_some()) {
@@ -1704,13 +1714,17 @@ impl AppState {
         }
         if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
             if self.mode == Mode::Terminal {
+                let resumable = self
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|s| s.meta.resume.is_some());
                 if let Some(session) = self.terminal.as_mut() {
                     session.enter_vi_mode();
                 }
                 self.sync_terminal_scrollback_buffer(true);
                 self.mode = Mode::Normal;
                 self.key_mapper.clear_pending();
-                self.set_message(MessageKind::Info, exited_terminal_message(code));
+                self.set_message(MessageKind::Info, exited_terminal_message(code, resumable));
             }
         } else {
             self.set_message(MessageKind::Error, err);
@@ -1732,12 +1746,18 @@ impl AppState {
         }
     }
 
-    /// Restart an exited terminal or agent session in-place, preserving its `DocId`, tab slot,
-    /// `BufferKind`, `cwd`, and `custom_name`.
+    /// Restart or resume an exited terminal or agent session in-place, preserving its `DocId`,
+    /// tab slot, `BufferKind`, `cwd`, and `custom_name`.
     ///
     /// Returns `true` on success. When `focus_after` is `true` and `target_id` is a background
-    /// document, switches focus to it and enters `Mode::Terminal`.
-    fn restart_terminal_doc(&mut self, target_id: DocId, focus_after: bool) -> bool {
+    /// document, switches focus to it and enters `Mode::Terminal`. When `force_fresh` is `true`,
+    /// bypasses any `OSC 7577` resume metadata and respawns the original command cleanly.
+    fn restart_terminal_doc(
+        &mut self,
+        target_id: DocId,
+        focus_after: bool,
+        force_fresh: bool,
+    ) -> bool {
         if target_id == self.active_doc {
             let Some(session) = self.terminal.as_mut() else {
                 self.set_message(MessageKind::Error, "Not a terminal buffer");
@@ -1747,6 +1767,7 @@ impl AppState {
                 self.set_message(MessageKind::Error, "Terminal is still running");
                 return false;
             }
+            let was_resumed = !force_fresh && session.meta.resume.is_some();
             let (cols, rows) = if self.viewport.width > 0 && self.viewport.height > 0 {
                 (
                     self.viewport.width.min(u16::MAX as usize).max(2) as u16,
@@ -1755,7 +1776,7 @@ impl AppState {
             } else {
                 (session.cols(), session.rows())
             };
-            if let Err(err) = session.restart(cols, rows) {
+            if let Err(err) = session.restart(cols, rows, force_fresh) {
                 self.set_message(MessageKind::Error, err);
                 return false;
             }
@@ -1773,7 +1794,8 @@ impl AppState {
             self.sync_terminal_scrollback_buffer(true);
             self.enter_live_terminal_mode();
             self.refresh_agents_panel();
-            self.set_message(MessageKind::Info, format!("Restarted {title}"));
+            let verb = if was_resumed { "Resumed" } else { "Restarted" };
+            self.set_message(MessageKind::Info, format!("{verb} {title}"));
             return true;
         }
 
@@ -1808,8 +1830,9 @@ impl AppState {
             self.set_message(MessageKind::Error, "Terminal is still running");
             return false;
         }
+        let was_resumed = !force_fresh && session.meta.resume.is_some();
         let (cols, rows) = dest_dims.unwrap_or_else(|| (session.cols(), session.rows()));
-        if let Err(err) = session.restart(cols, rows) {
+        if let Err(err) = session.restart(cols, rows, force_fresh) {
             self.set_message(MessageKind::Error, err);
             return false;
         }
@@ -1843,7 +1866,8 @@ impl AppState {
             self.enter_live_terminal_mode();
         }
         self.refresh_agents_panel();
-        self.set_message(MessageKind::Info, format!("Restarted {title}"));
+        let verb = if was_resumed { "Resumed" } else { "Restarted" };
+        self.set_message(MessageKind::Info, format!("{verb} {title}"));
         true
     }
 
@@ -3756,8 +3780,11 @@ impl AppState {
                 Ok(ExCommand::RenameSession(name)) => {
                     return self.dispatch(Command::RenameSession { doc_id: None, name });
                 }
-                Ok(ExCommand::RestartTerminal) => {
-                    return self.dispatch(Command::RestartTerminal { doc_id: None });
+                Ok(ExCommand::RestartTerminal { force_fresh }) => {
+                    return self.dispatch(Command::RestartTerminal {
+                        doc_id: None,
+                        force_fresh,
+                    });
                 }
                 Ok(ExCommand::Agents) => {
                     return self.dispatch(Command::ToggleAgentsPanel);
@@ -4422,11 +4449,15 @@ impl AppState {
                         && let Some(session) = self.terminal.as_mut()
                     {
                         if let Some(code) = session.meta.exited {
+                            let resumable = session.meta.resume.is_some();
                             session.enter_vi_mode();
                             self.sync_terminal_scrollback_buffer(true);
                             self.mode = Mode::Normal;
                             self.key_mapper.clear_pending();
-                            self.set_message(MessageKind::Info, exited_terminal_message(code));
+                            self.set_message(
+                                MessageKind::Info,
+                                exited_terminal_message(code, resumable),
+                            );
                             return DispatchOutcome::Continue;
                         }
                         session.scroll_bottom();
@@ -7027,8 +7058,11 @@ impl AppState {
                 }
             }
             Command::EnterTerminalMode => {
-                if let Some(code) = self.terminal.as_ref().and_then(|s| s.meta.exited) {
-                    self.set_message(MessageKind::Info, exited_terminal_message(code));
+                if let Some(session) = self.terminal.as_ref()
+                    && let Some(code) = session.meta.exited
+                {
+                    let resumable = session.meta.resume.is_some();
+                    self.set_message(MessageKind::Info, exited_terminal_message(code, resumable));
                 } else {
                     self.enter_live_terminal_mode();
                 }
@@ -7047,11 +7081,15 @@ impl AppState {
             Command::SendTerminalKey(event) => {
                 if let Some(session) = self.terminal.as_mut() {
                     if let Some(code) = session.meta.exited {
+                        let resumable = session.meta.resume.is_some();
                         session.enter_vi_mode();
                         self.sync_terminal_scrollback_buffer(true);
                         self.mode = Mode::Normal;
                         self.key_mapper.clear_pending();
-                        self.set_message(MessageKind::Info, exited_terminal_message(code));
+                        self.set_message(
+                            MessageKind::Info,
+                            exited_terminal_message(code, resumable),
+                        );
                         return DispatchOutcome::Continue;
                     }
                     if event.modifiers.shift
@@ -7125,9 +7163,12 @@ impl AppState {
                     );
                 }
             }
-            Command::RestartTerminal { doc_id } => {
+            Command::RestartTerminal {
+                doc_id,
+                force_fresh,
+            } => {
                 let target_id = doc_id.unwrap_or(self.active_doc);
-                self.restart_terminal_doc(target_id, false);
+                self.restart_terminal_doc(target_id, false, force_fresh);
             }
             Command::RenameSession { doc_id, name } => {
                 let trimmed = name.trim();
@@ -7256,7 +7297,7 @@ impl AppState {
             Command::AgentsRestartSelected => {
                 if let Some(entry) = self.agents_panel.selected_entry().cloned() {
                     self.agents_panel.prompt = None;
-                    self.restart_terminal_doc(entry.doc_id, true);
+                    self.restart_terminal_doc(entry.doc_id, true, false);
                 }
             }
             Command::AgentsPromptKill => {
@@ -7485,7 +7526,10 @@ impl AppState {
             && !key.modifiers.has_non_shift()
         {
             self.key_mapper.clear_pending();
-            return self.dispatch(Command::RestartTerminal { doc_id: None });
+            return self.dispatch(Command::RestartTerminal {
+                doc_id: None,
+                force_fresh: false,
+            });
         }
 
         let mode = self.mode;
@@ -16955,7 +16999,10 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Normal);
 
         // :TermRestart on a normal file buffer reports "Not a terminal buffer".
-        app.dispatch(Command::RestartTerminal { doc_id: None });
+        app.dispatch(Command::RestartTerminal {
+            doc_id: None,
+            force_fresh: false,
+        });
         assert_eq!(
             app.message
                 .as_ref()
@@ -17379,5 +17426,151 @@ mod theme_picker_and_write_tests {
             .expect("yanked visible alt-screen lines");
         assert!(yanked.text.contains("alt_row_4"));
         assert!(yanked.text.contains("alt_row_7"));
+    }
+
+    #[test]
+    fn osc7577_term_resume_and_force_fresh_term_restart_bang_and_sidebar_resumable() {
+        use crate::osc::encode_osc7577;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+        use std::time::{Duration, Instant};
+
+        let mut app = AppState::new(Buffer::from_text("file.rs", None), &Config::default());
+
+        // Spawn a fast-exiting PTY that prints FRESH_RUN
+        let mut session = TerminalSession::spawn(
+            Some("sh -c \"printf 'FRESH_RUN\\n'\""),
+            None,
+            80,
+            8,
+            BufferKind::Agent,
+        )
+        .expect("spawn initial PTY");
+        session.meta.custom_name = Some("Claude".to_string());
+        let doc_id = app.attach_terminal_session(session, None);
+
+        // Wait for initial process to exit
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.poll_terminals();
+            if app
+                .terminal
+                .as_ref()
+                .is_some_and(|s| s.meta.exited.is_some())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 0) — read-only scrollback (press R to restart)")
+        );
+        assert!(
+            !app.session_entries()
+                .into_iter()
+                .find(|e| e.doc_id == doc_id)
+                .unwrap()
+                .resumable
+        );
+
+        // Inject authenticated OSC 7577 resume payload
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let sess = app.terminal.as_mut().unwrap();
+            let tok = sess.osc7577_token().to_string();
+            let wire = encode_osc7577(
+                555,
+                now,
+                &["printf", "RESUMED_RUN %s\\n", "with spaces; safe"],
+                None,
+                Some("claude"),
+                Some("sess-99"),
+                &tok,
+            );
+            sess.feed_bytes_at(wire.as_bytes(), now);
+        }
+
+        // Agents sidebar SessionEntry reports resumable == true
+        assert!(
+            app.session_entries()
+                .into_iter()
+                .find(|e| e.doc_id == doc_id)
+                .unwrap()
+                .resumable
+        );
+
+        // Attempting to enter Terminal mode on exited resumable session prints "press R to resume"
+        app.dispatch(Command::EnterTerminalMode);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Process exited (code 0) — read-only scrollback (press R to resume)")
+        );
+
+        // :TermRestart! bypasses resume metadata and runs FRESH_RUN
+        app.dispatch(Command::ExecuteExCommand("TermRestart!".to_string()));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Restarted Claude")
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.poll_terminals();
+            if app.terminal.as_ref().is_some_and(|s| {
+                s.meta.exited.is_some() && s.scrollback_text().contains("FRESH_RUN")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let fresh_text = app.terminal.as_ref().unwrap().scrollback_text();
+        assert!(fresh_text.contains("FRESH_RUN"), "got: {fresh_text:?}");
+        assert!(!fresh_text.contains("RESUMED_RUN"));
+
+        // Inject authenticated OSC 7577 with the rotated token and run :TermResume
+        {
+            let sess = app.terminal.as_mut().unwrap();
+            let tok = sess.osc7577_token().to_string();
+            let wire = encode_osc7577(
+                556,
+                now,
+                &["printf", "RESUMED_RUN %s\\n", "with spaces; safe"],
+                None,
+                Some("claude"),
+                Some("sess-100"),
+                &tok,
+            );
+            sess.feed_bytes_at(wire.as_bytes(), now);
+        }
+        app.dispatch(Command::ExecuteExCommand("TermResume".to_string()));
+        assert_eq!(app.mode, Mode::Terminal);
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Resumed Claude")
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.poll_terminals();
+            if app.terminal.as_ref().is_some_and(|s| {
+                s.meta.exited.is_some()
+                    && s.scrollback_text()
+                        .contains("RESUMED_RUN with spaces; safe")
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let resumed_text = app.terminal.as_ref().unwrap().scrollback_text();
+        assert!(
+            resumed_text.contains("RESUMED_RUN with spaces; safe"),
+            "expected resumed argv output, got: {resumed_text:?}"
+        );
+
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(doc_id),
+        });
     }
 }
