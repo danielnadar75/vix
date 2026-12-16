@@ -38,6 +38,8 @@ pub struct TerminalMeta {
     pub title: Option<String>,
     pub custom_name: Option<String>,
     pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub launch_cwd: Option<PathBuf>,
     pub command: String,
     pub status: AgentState,
     pub attention_kind: Option<AttentionKind>,
@@ -58,11 +60,13 @@ impl TerminalMeta {
         } else {
             kind
         };
+        let launch_cwd = cwd.clone();
         Self {
             kind: promoted_kind,
             title: None,
             custom_name: None,
             cwd,
+            launch_cwd,
             command,
             status: AgentState::Idle,
             attention_kind: None,
@@ -864,7 +868,15 @@ impl TerminalSession {
     /// so any child process and PTY handles are cleanly reaped).
     pub fn restart(&mut self, cols: u16, rows: u16) -> Result<(), String> {
         let cmd = (!self.meta.command.trim().is_empty()).then_some(self.meta.command.as_str());
-        let mut fresh = Self::spawn(cmd, self.meta.cwd.as_deref(), cols, rows, self.meta.kind)?;
+        // Always respawn in the original user-chosen `launch_cwd` rather than `meta.cwd`,
+        // because untrusted PTY output can overwrite `meta.cwd` via OSC 7.
+        let mut fresh = Self::spawn(
+            cmd,
+            self.meta.launch_cwd.as_deref(),
+            cols,
+            rows,
+            self.meta.kind,
+        )?;
         fresh.meta.custom_name = self.meta.custom_name.clone();
         fresh.meta.kind = self.meta.kind;
         fresh.output_rev = self.output_rev.wrapping_add(1);
@@ -5031,5 +5043,60 @@ mod tests {
         assert_eq!((r, c), (1, 10));
         agent.vi_goto_abs_pos(r, c, Some("match"));
         assert_eq!(agent.vi_cursor_abs_pos(), (1, 10));
+    }
+
+    #[test]
+    fn restart_ignores_osc7_overwritten_cwd_and_uses_launch_cwd() {
+        let base =
+            std::env::temp_dir().join(format!("vix_restart_launch_cwd_{}", std::process::id()));
+        let orig_dir = base.join("orig");
+        let spoof_dir = base.join("spoof");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        std::fs::create_dir_all(&spoof_dir).unwrap();
+        let orig_canon = std::fs::canonicalize(&orig_dir).unwrap();
+
+        let mut session = TerminalSession::spawn(
+            Some("sh -c \"pwd\""),
+            Some(&orig_dir),
+            80,
+            24,
+            BufferKind::Terminal,
+        )
+        .expect("spawn initial sh");
+        // Wait for initial process exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while session.meta.exited.is_none() && std::time::Instant::now() < deadline {
+            let _ = session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(session.meta.exited.is_some());
+
+        // Untrusted child output attempts to redirect cwd via OSC 7.
+        let osc7 = format!("\x1b]7;file://{}\x07", spoof_dir.display());
+        session.feed_bytes(osc7.as_bytes());
+        assert_eq!(session.meta.cwd.as_deref(), Some(spoof_dir.as_path()));
+        assert_eq!(session.meta.launch_cwd.as_deref(), Some(orig_dir.as_path()));
+
+        // Restart must respawn in `launch_cwd`, not the OSC-7 spoofed path.
+        session.restart(80, 24).expect("restart sh");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while session.meta.exited.is_none() && std::time::Instant::now() < deadline {
+            let _ = session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let out = session.scrollback_text();
+        assert!(
+            out.contains(&orig_canon.to_string_lossy().to_string())
+                || out.contains(&orig_dir.to_string_lossy().to_string()),
+            "expected restarted pwd to match orig dir ({orig_canon:?}), got: {out:?}"
+        );
+        assert!(
+            !out.contains("spoof"),
+            "restarted process must not run in OSC-7 spoofed directory: {out:?}"
+        );
+        assert_eq!(session.meta.launch_cwd.as_deref(), Some(orig_dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
