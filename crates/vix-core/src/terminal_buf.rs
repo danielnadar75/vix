@@ -5763,9 +5763,9 @@ mod tests {
             BufferKind::Terminal,
         )
         .expect("spawn initial sh");
-        // Wait for initial process exit.
+        // Wait for initial process exit and PTY reader EOF.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while session.meta.exited.is_none() && std::time::Instant::now() < deadline {
+        while session.is_live() && std::time::Instant::now() < deadline {
             let _ = session.poll();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -5780,10 +5780,11 @@ mod tests {
         // Restart must respawn in `launch_cwd`, not the OSC-7 spoofed path.
         session.restart(80, 24, false).expect("restart sh");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while session.meta.exited.is_none() && std::time::Instant::now() < deadline {
+        while session.is_live() && std::time::Instant::now() < deadline {
             let _ = session.poll();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(session.meta.exited.is_some());
         let out = session.scrollback_text();
         assert!(
             out.contains(&orig_canon.to_string_lossy().to_string())
