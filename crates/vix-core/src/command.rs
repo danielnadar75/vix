@@ -437,6 +437,8 @@ pub enum Command {
     },
     RestartTerminal {
         doc_id: Option<DocId>,
+        #[serde(default)]
+        force_fresh: bool,
     },
     RenameSession {
         doc_id: Option<DocId>,
@@ -549,7 +551,9 @@ pub enum ExCommand {
         split: Option<SplitAxis>,
     },
     RenameSession(String),
-    RestartTerminal,
+    RestartTerminal {
+        force_fresh: bool,
+    },
     Agents,
     SetTablineFilter(TablineFilter),
     GlobalSearch(Option<String>),
@@ -905,9 +909,18 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Ok(ExCommand::RenameSession(rest.to_string()))
             }
         }
-        cmd if cmd.eq_ignore_ascii_case("termrestart") => {
+        cmd if cmd.eq_ignore_ascii_case("termrestart")
+            || cmd.eq_ignore_ascii_case("termresume") =>
+        {
             if rest.is_empty() {
-                Ok(ExCommand::RestartTerminal)
+                Ok(ExCommand::RestartTerminal { force_fresh: false })
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        cmd if cmd.eq_ignore_ascii_case("termrestart!") => {
+            if rest.is_empty() {
+                Ok(ExCommand::RestartTerminal { force_fresh: true })
             } else {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
@@ -1792,17 +1805,35 @@ mod help_tests {
         );
         assert_eq!(
             parse_ex_command("TermRestart"),
-            Ok(ExCommand::RestartTerminal)
+            Ok(ExCommand::RestartTerminal { force_fresh: false })
         );
         assert_eq!(
             parse_ex_command("termrestart"),
-            Ok(ExCommand::RestartTerminal)
+            Ok(ExCommand::RestartTerminal { force_fresh: false })
         );
         assert_eq!(
             parse_ex_command("TERMRESTART"),
-            Ok(ExCommand::RestartTerminal)
+            Ok(ExCommand::RestartTerminal { force_fresh: false })
+        );
+        assert_eq!(
+            parse_ex_command("TermResume"),
+            Ok(ExCommand::RestartTerminal { force_fresh: false })
+        );
+        assert_eq!(
+            parse_ex_command("termresume"),
+            Ok(ExCommand::RestartTerminal { force_fresh: false })
+        );
+        assert_eq!(
+            parse_ex_command("TermRestart!"),
+            Ok(ExCommand::RestartTerminal { force_fresh: true })
+        );
+        assert_eq!(
+            parse_ex_command("termrestart!"),
+            Ok(ExCommand::RestartTerminal { force_fresh: true })
         );
         assert!(parse_ex_command("TermRestart extra").is_err());
+        assert!(parse_ex_command("TermResume extra").is_err());
+        assert!(parse_ex_command("TermRestart! extra").is_err());
     }
 
     #[test]
@@ -1826,9 +1857,13 @@ mod help_tests {
             Command::KillTerminal {
                 doc_id: Some(DocId(4)),
             },
-            Command::RestartTerminal { doc_id: None },
+            Command::RestartTerminal {
+                doc_id: None,
+                force_fresh: false,
+            },
             Command::RestartTerminal {
                 doc_id: Some(DocId(7)),
+                force_fresh: true,
             },
             Command::RenameSession {
                 doc_id: Some(DocId(2)),

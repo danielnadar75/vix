@@ -832,8 +832,16 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
         };
 
         if let Some(code) = entry.exited {
-            badge = format!("[exit {code}]");
-            badge_color = theme.gutter_fg;
+            badge = if entry.resumable {
+                format!("[exit {code} ↻]")
+            } else {
+                format!("[exit {code}]")
+            };
+            badge_color = if entry.resumable {
+                theme.terminal_accent
+            } else {
+                theme.gutter_fg
+            };
         }
 
         let active_marker = if entry.is_active { "▸" } else { " " };
@@ -2144,10 +2152,14 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         format!(" {base_title} ")
                     }
                 } else if view.is_active {
-                    if snap.in_alt_screen {
+                    if let Some(code) = session.meta.exited {
+                        if session.meta.resume.is_some() {
+                            format!(" {base_title} [EXITED {code} · R:resume] ")
+                        } else {
+                            format!(" {base_title} [EXITED {code} · R:restart] ")
+                        }
+                    } else if snap.in_alt_screen {
                         format!(" {base_title} [COPY · ALT SCREEN · i:live] ")
-                    } else if let Some(code) = session.meta.exited {
-                        format!(" {base_title} [EXITED {code} · SCROLLBACK] ")
                     } else if snap.display_offset > 0 {
                         format!(
                             " {base_title} [SCROLLBACK · -{}/{} · i:live] ",
@@ -2157,7 +2169,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         format!(" {base_title} [SCROLLBACK · i:live] ")
                     }
                 } else if let Some(code) = session.meta.exited {
-                    format!(" {base_title} [EXITED {code}] ")
+                    if session.meta.resume.is_some() {
+                        format!(" {base_title} [EXITED {code} · R:resume] ")
+                    } else {
+                        format!(" {base_title} [EXITED {code} · R:restart] ")
+                    }
                 } else if multi_pane {
                     format!(" {base_title} ")
                 } else {
@@ -5785,14 +5801,87 @@ mod tests {
         );
         state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
 
-        // Exited process shows [EXITED <code> · SCROLLBACK]
+        // Exited process shows [EXITED <code> · R:restart] without resume metadata
         state.terminal.as_mut().unwrap().meta.exited = Some(7);
         let (buf_exit, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
         let exit_border = get_line(&buf_exit, 0);
         assert!(
-            exit_border.contains("[EXITED 7 · SCROLLBACK]"),
-            "expected exited scrollback badge, got: {exit_border:?}"
+            exit_border.contains("[EXITED 7 · R:restart]"),
+            "expected exited restart badge, got: {exit_border:?}"
         );
+
+        // Exited process with authenticated OSC 7577 resume metadata shows [EXITED <code> · R:resume]
+        state.terminal.as_mut().unwrap().meta.resume = Some(vix_core::ResumeMetadata {
+            argv: vec!["claude".into(), "--resume".into(), "sess-42".into()],
+            cwd: None,
+            app: Some("claude".into()),
+            session_id: Some("sess-42".into()),
+            updated_at: 1_700_000_000,
+        });
+        let (buf_resume, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
+        let resume_border = get_line(&buf_resume, 0);
+        assert!(
+            resume_border.contains("[EXITED 7 · R:resume]"),
+            "expected exited resume badge, got: {resume_border:?}"
+        );
+
+        // Narrow/tiny terminal dimensions never panic with resume badges
+        for (w, h) in [(0, 0), (1, 1), (4, 2), (12, 2), (20, 3)] {
+            let _ = render_to_buffer_and_cursor(&mut state, w, h);
+        }
+    }
+
+    #[test]
+    fn renders_agents_sidebar_resumable_and_plain_exit_badges() {
+        use vix_core::{BufferKind, ResumeMetadata, TerminalSession};
+
+        let config = Config::default();
+        let mut state = AppState::new(VixBuffer::from_text("code", None), &config);
+        let file_doc = state.active_doc;
+
+        let mut s_resumable = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        s_resumable.meta.custom_name = Some("claude-1".to_string());
+        s_resumable.meta.exited = Some(0);
+        s_resumable.meta.resume = Some(ResumeMetadata {
+            argv: vec!["claude".into(), "--resume".into(), "s1".into()],
+            cwd: None,
+            app: Some("claude".into()),
+            session_id: Some("s1".into()),
+            updated_at: 1_700_000_000,
+        });
+        state.attach_terminal_session(s_resumable, None);
+
+        let mut s_plain = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        s_plain.meta.custom_name = Some("shell-1".to_string());
+        s_plain.meta.exited = Some(2);
+        state.attach_terminal_session(s_plain, None);
+
+        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        state.dispatch(Command::ToggleAgentsPanel);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
+        let full = (0..24)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full.contains("[exit 0 ↻]"),
+            "expected resumable exit badge `[exit 0 ↻]`, got:\n{full}"
+        );
+        assert!(
+            full.contains("[exit 2]"),
+            "expected non-resumable exit badge `[exit 2]`, got:\n{full}"
+        );
+        assert!(
+            !full.contains("[exit 2 ↻]"),
+            "non-resumable session must not show resume glyph, got:\n{full}"
+        );
+
+        // Narrow/tiny terminal dimensions never panic with Agents sidebar open
+        for (w, h) in [(0, 0), (1, 1), (8, 2), (16, 2), (24, 3)] {
+            let _ = render_to_buffer_and_cursor(&mut state, w, h);
+        }
     }
 
     #[test]
