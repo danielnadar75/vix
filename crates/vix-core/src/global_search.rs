@@ -261,6 +261,7 @@ pub struct GlobalSearchState {
     pub hits: Vec<GlobalSearchHit>,
     pub selected: usize,
     pub scroll_offset: usize,
+    pub nav_mode: bool,
     pub searching: bool,
     pub truncated: bool,
     pub files_searched: usize,
@@ -288,6 +289,7 @@ impl std::fmt::Debug for GlobalSearchState {
             .field("include_hidden", &self.include_hidden)
             .field("hits_len", &self.hits.len())
             .field("selected", &self.selected)
+            .field("nav_mode", &self.nav_mode)
             .field("searching", &self.searching)
             .field("truncated", &self.truncated)
             .field("files_searched", &self.files_searched)
@@ -321,6 +323,7 @@ impl GlobalSearchState {
             hits: Vec::new(),
             selected: 0,
             scroll_offset: 0,
+            nav_mode: false,
             searching: false,
             truncated: false,
             files_searched: 0,
@@ -526,6 +529,16 @@ impl GlobalSearchState {
         let len = self.hits.len();
         if len > 0 {
             self.selected = (self.selected + 1) % len;
+        }
+    }
+
+    pub fn move_top(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn move_bottom(&mut self) {
+        if !self.hits.is_empty() {
+            self.selected = self.hits.len() - 1;
         }
     }
 
@@ -2183,6 +2196,36 @@ mod tests {
             }
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nav_mode_defaults_false_and_move_top_bottom_clamps() {
+        let dir = make_temp_dir("nav_mode_top_bottom");
+        let mut gs = GlobalSearchState::new(dir.clone(), PromptState::new());
+        assert!(!gs.nav_mode);
+        gs.move_top();
+        gs.move_bottom();
+        assert_eq!(gs.selected, 0);
+
+        for line in 0..5 {
+            gs.hits.push(GlobalSearchHit {
+                target: SearchTarget::DiskFile {
+                    path: dir.join("a.txt"),
+                    rel_path: "a.txt".to_string(),
+                    line_byte_offset: 0,
+                },
+                line,
+                match_byte_range: (0, 1),
+                line_text: "x".to_string(),
+                snippet_byte_offset: 0,
+                matched_text: "x".to_string(),
+            });
+        }
+        gs.move_bottom();
+        assert_eq!(gs.selected, 4);
+        gs.move_top();
+        assert_eq!(gs.selected, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

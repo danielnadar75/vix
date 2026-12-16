@@ -56,6 +56,9 @@ Visual paste: p/P replaces the visual selection
 
 *registers*
 "", "a–"z, "A–"Z, "+ OSC 52 system clipboard
+  clipboard = "unnamedplus" (or "unnamed") in ~/.vixrc or :set clipboard=unnamedplus
+  automatically syncs default unnamed yanks to the system clipboard via OSC 52.
+  Every yank displays a concise status notification (with (+clipboard) when synced).
 
 *search* *substitute*
 In-Buffer Search & Substitute:
@@ -66,23 +69,34 @@ Unified Global Search (Project Files, Open Buffers, Live Agents & Terminals):
   :Rg [query]           Open unified search modal (aliases: :rg, :Grep, :grep)
   Disk search walks the process working directory (cwd); launch vix from your
   project root to search the entire repository.
-  Navigation:
-    Up / Down / Ctrl+p / Ctrl+n       Select previous / next hit
+  Navigation (Typing [EDIT] sub-mode):
+    Up / Down / Ctrl+p / Ctrl+n / Ctrl+k / Ctrl+j
+                                      Select previous / next hit
     PageUp / PageDown / Ctrl+u / Ctrl+d
                                       Scroll hits by page
     Alt+Up / Alt+Down                 Recall previous / next search history
     Left / Right / Home / End / Ctrl+a / Ctrl+e
                                       Move cursor in search prompt
-  Open & Split:
+  2-Step Esc & Results Normal [NAV] sub-mode:
+    Esc (1st press, in [EDIT])        Switch to Results Normal [NAV] sub-mode
+    j / k / Up / Down                 Move selection down / up
+    g / Home, G / End                 Jump to first / last hit
+    Ctrl+d / PageDown, Ctrl+u / PageUp
+                                      Scroll hits by page
+    Enter, v, s                       Open in active pane / vertical split / horizontal split
+    Tab / Shift+Tab, c, r, h          Cycle filter, cycle case, toggle regex, toggle hidden
+    i / a / /                         Return to typing [EDIT] sub-mode
+    Esc (2nd press) / q / Ctrl+c      Close modal
+  Open & Split (in [EDIT]):
     Enter                             Jump to selected match in active pane
     Ctrl+v                            Open selected match in vertical split
     Ctrl+x / Ctrl+s                   Open selected match in horizontal split
-    Esc / Ctrl+c                      Close modal
-  Filters & Toggles:
+    Ctrl+c                            Close modal immediately
+  Filters & Toggles (in [EDIT]):
     Tab / Shift+Tab                   Cycle source filter (All -> Files -> Buffers -> Agents -> Terms)
-    Ctrl+t / Alt+c                    Cycle case sensitivity (Smart -> Exact -> Ignore)
+    Ctrl+t / Ctrl+i / Alt+c           Cycle case sensitivity (Smart -> Exact -> Ignore)
     Ctrl+r / Alt+r                    Toggle Regex vs Literal matching
-    Alt+h                             Toggle hidden files (dotfiles)
+    Alt+h / Ctrl+h                    Toggle hidden files (dotfiles)
 
 *buffers*
 :e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
@@ -97,8 +111,9 @@ Tabline / Buffer Switching:
 
 *explorer*
 File Explorer:
-  <leader>e             Toggle file explorer sidebar
-  :Ex, :Explorer        Toggle or open file explorer
+  <leader>e             2-state sidebar toggle: closes any open sidebar (Files/Git/Agents)
+                        from anywhere, or opens File Explorer if no sidebar is open
+  :Ex, :Explorer        Toggle file explorer sidebar
   vix <dir>             Open vix with file explorer rooted at <dir>
   Ctrl+h / Ctrl+l       Switch focus between editor splits and explorer
 
@@ -134,12 +149,14 @@ Options:
   :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
   :set tabline (:set tl), :set notabline (:set notl), :set tabline! (:set tl!)
                                        Toggle top buffer tabline (default: off)
+  :set clipboard=unnamedplus|unnamed|  Sync default yanks to system clipboard (Tab completion)
   :source [file] (or :so [file], :reload) Reload ~/.vixrc configuration
   Configuration (~/.vixrc):
     leader = " "
     relative_number = true
     wrap = true
     tabline = false
+    clipboard = "unnamedplus"
     theme = "default"
     syntax = true
     icons = "nerd"
@@ -155,6 +172,7 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :lang (:ft, :filetype) [name|none|auto]
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
   :set tabline|notabline|tabline! (or tl|notl|tl!)
+  :set clipboard=unnamedplus|unnamed|
   :syntax on|off|toggle, :set syntax|nosyntax
   Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo), language names (:lang/:ft/:filetype)
 
@@ -193,8 +211,8 @@ from your editor. It consists of the Git Sidebar for staging and committing,
 and Continuous Diff mode for inline hunk-by-hunk review and editing.
 
 Opening Git Mode:
-    <leader>g     Open the Git Sidebar.
-    :Git or :G    Open the Git Sidebar via ex command.
+    <leader>g     2-state Git Sidebar toggle (closes Git from anywhere, or opens/switches to Git).
+    :Git or :G    Toggle the Git Sidebar via ex command.
 
 Git Sidebar Keybindings:
     Tab           Toggle between Changes (working tree) and Commits view.
@@ -282,8 +300,9 @@ Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     colored terminal grid across full scrollback history (and forward scroll to alt-screen agents).
 
 Agents & Terminals Sidebar:
-    <leader>a / :Agents Toggle the unified Agents & Terminals sidebar
-                        (Agents pinned at top, sorted Blocked -> Error -> Working
+    <leader>a / :Agents 2-state toggle for the unified Agents & Terminals sidebar
+                        (closes from anywhere if open, or opens/switches to Agents;
+                        Agents pinned at top, sorted Blocked -> Error -> Working
                         -> Done -> Idle, followed by plain Terminals)
     j / k               Select next / previous session
     Enter               Focus selected session in the editor

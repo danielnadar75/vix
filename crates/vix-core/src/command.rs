@@ -416,6 +416,7 @@ pub enum Command {
     PickerPersist,
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
+    SetClipboard(String),
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
@@ -480,8 +481,11 @@ pub enum Command {
     GlobalSearchHistoryNext,
     GlobalSearchMoveUp,
     GlobalSearchMoveDown,
+    GlobalSearchMoveTop,
+    GlobalSearchMoveBottom,
     GlobalSearchPageUp,
     GlobalSearchPageDown,
+    GlobalSearchSetNavMode(bool),
     GlobalSearchCycleFilter {
         reverse: bool,
     },
@@ -542,6 +546,7 @@ pub enum ExCommand {
     Perf,
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
+    SetClipboard(String),
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
     ReloadConfig(Option<PathBuf>),
@@ -824,7 +829,21 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "tabline" | "tl" => Ok(ExCommand::SetTabline(Some(true))),
                     "notabline" | "notl" => Ok(ExCommand::SetTabline(Some(false))),
                     "tabline!" | "tl!" => Ok(ExCommand::SetTabline(None)),
-                    _ => Err(ExParseError::UnknownOption(rest.to_string())),
+                    _ => {
+                        if let Some(val) = rest
+                            .strip_prefix("clipboard=")
+                            .or_else(|| rest.strip_prefix("cb="))
+                        {
+                            let normalized = val.trim().to_lowercase();
+                            if crate::config::is_valid_clipboard(&normalized) {
+                                Ok(ExCommand::SetClipboard(normalized))
+                            } else {
+                                Err(ExParseError::UnknownOption(rest.to_string()))
+                            }
+                        } else {
+                            Err(ExParseError::UnknownOption(rest.to_string()))
+                        }
+                    }
                 }
             }
         }
@@ -1134,6 +1153,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_ex_command_set_clipboard() {
+        assert_eq!(
+            parse_ex_command("set clipboard=unnamedplus"),
+            Ok(ExCommand::SetClipboard("unnamedplus".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("set clipboard=unnamed"),
+            Ok(ExCommand::SetClipboard("unnamed".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("set clipboard="),
+            Ok(ExCommand::SetClipboard(String::new()))
+        );
+        assert_eq!(
+            parse_ex_command("set clipboard=UnnamedPlus"),
+            Ok(ExCommand::SetClipboard("unnamedplus".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("set cb=unnamedplus"),
+            Ok(ExCommand::SetClipboard("unnamedplus".to_string()))
+        );
+        assert!(parse_ex_command("set clipboard=bogus").is_err());
+    }
+
+    #[test]
     fn parse_ex_command_set_language() {
         assert_eq!(parse_ex_command("lang"), Ok(ExCommand::SetLanguage(None)));
         assert_eq!(parse_ex_command("ft"), Ok(ExCommand::SetLanguage(None)));
@@ -1436,6 +1480,9 @@ mod tests {
             Command::SetTabline(Some(true)),
             Command::SetTabline(Some(false)),
             Command::SetTabline(None),
+            Command::SetClipboard("unnamedplus".to_string()),
+            Command::SetClipboard("unnamed".to_string()),
+            Command::SetClipboard(String::new()),
             Command::SplitPane {
                 axis: SplitAxis::Horizontal,
                 path: Some(PathBuf::from("test.rs")),
@@ -1973,8 +2020,12 @@ mod help_tests {
             Command::GlobalSearchHistoryNext,
             Command::GlobalSearchMoveUp,
             Command::GlobalSearchMoveDown,
+            Command::GlobalSearchMoveTop,
+            Command::GlobalSearchMoveBottom,
             Command::GlobalSearchPageUp,
             Command::GlobalSearchPageDown,
+            Command::GlobalSearchSetNavMode(true),
+            Command::GlobalSearchSetNavMode(false),
             Command::GlobalSearchCycleFilter { reverse: false },
             Command::GlobalSearchCycleFilter { reverse: true },
             Command::GlobalSearchCycleCase,

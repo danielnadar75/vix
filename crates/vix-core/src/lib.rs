@@ -40,7 +40,10 @@ pub use command::{
     SubstituteRange, TablineFilter, TextObjectKind, TextObjectScope, ViewportAlign,
     parse_ex_command,
 };
-pub use config::{Config, ConfigError, VALID_ICON_STYLES, is_valid_icon_style};
+pub use config::{
+    Config, ConfigError, VALID_CLIPBOARD_MODES, VALID_ICON_STYLES, is_valid_clipboard,
+    is_valid_icon_style,
+};
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
 pub use key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers, MouseButton, MouseEvent, MouseKind};

@@ -440,6 +440,92 @@ impl KeyMapper {
         }
     }
 
+    pub fn map_global_search_nav(&mut self, event: KeyEvent) -> Option<crate::command::Command> {
+        use crate::command::Command;
+
+        self.clear_pending();
+        let ctrl_only = event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.super_key;
+        let alt_only = event.modifiers.alt && !event.modifiers.ctrl && !event.modifiers.super_key;
+        let plain_or_shift = !event.modifiers.has_non_shift();
+
+        match event.code {
+            KeyCode::Esc => Some(Command::CloseGlobalSearch),
+            KeyCode::Char('c' | 'C') if ctrl_only => Some(Command::CloseGlobalSearch),
+            KeyCode::Char('q') if plain_or_shift && !event.modifiers.shift => {
+                Some(Command::CloseGlobalSearch)
+            }
+            KeyCode::Char('i' | 'a' | '/') if plain_or_shift => {
+                Some(Command::GlobalSearchSetNavMode(false))
+            }
+            KeyCode::Char('j') if (plain_or_shift && !event.modifiers.shift) || ctrl_only => {
+                Some(Command::GlobalSearchMoveDown)
+            }
+            KeyCode::Char('J') if ctrl_only => Some(Command::GlobalSearchMoveDown),
+            KeyCode::Down if !alt_only => Some(Command::GlobalSearchMoveDown),
+            KeyCode::Char('n' | 'N') if ctrl_only => Some(Command::GlobalSearchMoveDown),
+            KeyCode::Char('k') if (plain_or_shift && !event.modifiers.shift) || ctrl_only => {
+                Some(Command::GlobalSearchMoveUp)
+            }
+            KeyCode::Char('K') if ctrl_only => Some(Command::GlobalSearchMoveUp),
+            KeyCode::Up if !alt_only => Some(Command::GlobalSearchMoveUp),
+            KeyCode::Char('p' | 'P') if ctrl_only => Some(Command::GlobalSearchMoveUp),
+            KeyCode::PageDown => Some(Command::GlobalSearchPageDown),
+            KeyCode::Char('d' | 'D') if ctrl_only => Some(Command::GlobalSearchPageDown),
+            KeyCode::PageUp => Some(Command::GlobalSearchPageUp),
+            KeyCode::Char('u' | 'U') if ctrl_only => Some(Command::GlobalSearchPageUp),
+            KeyCode::Char('g') if plain_or_shift && !event.modifiers.shift => {
+                Some(Command::GlobalSearchMoveTop)
+            }
+            KeyCode::Home if plain_or_shift => Some(Command::GlobalSearchMoveTop),
+            KeyCode::Char('G') if plain_or_shift => Some(Command::GlobalSearchMoveBottom),
+            KeyCode::Char('g') if plain_or_shift && event.modifiers.shift => {
+                Some(Command::GlobalSearchMoveBottom)
+            }
+            KeyCode::End if plain_or_shift => Some(Command::GlobalSearchMoveBottom),
+            KeyCode::Enter if plain_or_shift => Some(Command::GlobalSearchSelect { split: None }),
+            KeyCode::Char('v') if (plain_or_shift && !event.modifiers.shift) || ctrl_only => {
+                Some(Command::GlobalSearchSelect {
+                    split: Some(crate::layout_tree::SplitAxis::Vertical),
+                })
+            }
+            KeyCode::Char('V') if ctrl_only => Some(Command::GlobalSearchSelect {
+                split: Some(crate::layout_tree::SplitAxis::Vertical),
+            }),
+            KeyCode::Char('s' | 'x') if (plain_or_shift && !event.modifiers.shift) || ctrl_only => {
+                Some(Command::GlobalSearchSelect {
+                    split: Some(crate::layout_tree::SplitAxis::Horizontal),
+                })
+            }
+            KeyCode::Char('S' | 'X') if ctrl_only => Some(Command::GlobalSearchSelect {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal),
+            }),
+            KeyCode::Tab if plain_or_shift => Some(Command::GlobalSearchCycleFilter {
+                reverse: event.modifiers.shift,
+            }),
+            KeyCode::BackTab => Some(Command::GlobalSearchCycleFilter { reverse: true }),
+            KeyCode::Char('c') if plain_or_shift && !event.modifiers.shift => {
+                Some(Command::GlobalSearchCycleCase)
+            }
+            KeyCode::Char('c' | 'C') if alt_only => Some(Command::GlobalSearchCycleCase),
+            KeyCode::Char('t' | 'T' | 'i' | 'I') if ctrl_only => {
+                Some(Command::GlobalSearchCycleCase)
+            }
+            KeyCode::Char('r') if plain_or_shift && !event.modifiers.shift => {
+                Some(Command::GlobalSearchToggleRegex)
+            }
+            KeyCode::Char('r' | 'R') if alt_only || ctrl_only => {
+                Some(Command::GlobalSearchToggleRegex)
+            }
+            KeyCode::Char('h') if plain_or_shift && !event.modifiers.shift => {
+                Some(Command::GlobalSearchToggleHidden)
+            }
+            KeyCode::Char('h' | 'H') if alt_only || ctrl_only => {
+                Some(Command::GlobalSearchToggleHidden)
+            }
+            _ => None,
+        }
+    }
+
     pub fn map(&mut self, mode: Mode, event: KeyEvent) -> Option<crate::command::Command> {
         use crate::command::{
             CharFindKind, Command, Direction, InsertPosition, Motion, Operator, OperatorTarget,
@@ -1163,7 +1249,7 @@ impl KeyMapper {
                 let alt_only =
                     event.modifiers.alt && !event.modifiers.ctrl && !event.modifiers.super_key;
                 match event.code {
-                    KeyCode::Esc => Some(Command::CloseGlobalSearch),
+                    KeyCode::Esc => Some(Command::GlobalSearchSetNavMode(true)),
                     KeyCode::Char('c' | 'C') if ctrl_only => Some(Command::CloseGlobalSearch),
                     KeyCode::Enter if !event.modifiers.has_non_shift() => {
                         Some(Command::GlobalSearchSelect { split: None })
@@ -1179,9 +1265,13 @@ impl KeyMapper {
                     KeyCode::Up if alt_only => Some(Command::GlobalSearchHistoryPrev),
                     KeyCode::Down if alt_only => Some(Command::GlobalSearchHistoryNext),
                     KeyCode::Up => Some(Command::GlobalSearchMoveUp),
-                    KeyCode::Char('p' | 'P') if ctrl_only => Some(Command::GlobalSearchMoveUp),
+                    KeyCode::Char('p' | 'P' | 'k' | 'K') if ctrl_only => {
+                        Some(Command::GlobalSearchMoveUp)
+                    }
                     KeyCode::Down => Some(Command::GlobalSearchMoveDown),
-                    KeyCode::Char('n' | 'N') if ctrl_only => Some(Command::GlobalSearchMoveDown),
+                    KeyCode::Char('n' | 'N' | 'j' | 'J') if ctrl_only => {
+                        Some(Command::GlobalSearchMoveDown)
+                    }
                     KeyCode::PageUp => Some(Command::GlobalSearchPageUp),
                     KeyCode::Char('u' | 'U') if ctrl_only => Some(Command::GlobalSearchPageUp),
                     KeyCode::PageDown => Some(Command::GlobalSearchPageDown),
@@ -1193,11 +1283,15 @@ impl KeyMapper {
                     }
                     KeyCode::BackTab => Some(Command::GlobalSearchCycleFilter { reverse: true }),
                     KeyCode::Char('c' | 'C') if alt_only => Some(Command::GlobalSearchCycleCase),
-                    KeyCode::Char('t' | 'T') if ctrl_only => Some(Command::GlobalSearchCycleCase),
+                    KeyCode::Char('t' | 'T' | 'i' | 'I') if ctrl_only => {
+                        Some(Command::GlobalSearchCycleCase)
+                    }
                     KeyCode::Char('r' | 'R') if alt_only || ctrl_only => {
                         Some(Command::GlobalSearchToggleRegex)
                     }
-                    KeyCode::Char('h' | 'H') if alt_only => Some(Command::GlobalSearchToggleHidden),
+                    KeyCode::Char('h' | 'H') if alt_only || ctrl_only => {
+                        Some(Command::GlobalSearchToggleHidden)
+                    }
                     KeyCode::Left if !event.modifiers.has_non_shift() => {
                         Some(Command::GlobalSearchCursorLeft)
                     }
@@ -4906,10 +5000,10 @@ mod new_tests {
             })
         );
 
-        // Modal close & select
+        // Modal 2-step Esc (typing -> nav mode) & select
         assert_eq!(
             km.map(Mode::GlobalSearch, KeyEvent::plain(KeyCode::Esc)),
-            Some(Command::CloseGlobalSearch)
+            Some(Command::GlobalSearchSetNavMode(true))
         );
         assert_eq!(
             km.map(Mode::GlobalSearch, ctrl('c')),
@@ -5051,6 +5145,151 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::GlobalSearch, plain('z')),
             Some(Command::GlobalSearchPushChar('z'))
+        );
+        assert_eq!(
+            km.map(Mode::GlobalSearch, ctrl('j')),
+            Some(Command::GlobalSearchMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::GlobalSearch, ctrl('k')),
+            Some(Command::GlobalSearchMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::GlobalSearch, ctrl('i')),
+            Some(Command::GlobalSearchCycleCase)
+        );
+        assert_eq!(
+            km.map(Mode::GlobalSearch, ctrl('h')),
+            Some(Command::GlobalSearchToggleHidden)
+        );
+    }
+
+    #[test]
+    fn global_search_nav_mode_key_mappings() {
+        let mut km = KeyMapper::default();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), Modifiers::CTRL);
+        let plain = |c| KeyEvent::plain(KeyCode::Char(c));
+
+        // Navigation
+        assert_eq!(
+            km.map_global_search_nav(plain('j')),
+            Some(Command::GlobalSearchMoveDown)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Down)),
+            Some(Command::GlobalSearchMoveDown)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('k')),
+            Some(Command::GlobalSearchMoveUp)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Up)),
+            Some(Command::GlobalSearchMoveUp)
+        );
+        assert_eq!(
+            km.map_global_search_nav(ctrl('d')),
+            Some(Command::GlobalSearchPageDown)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::PageDown)),
+            Some(Command::GlobalSearchPageDown)
+        );
+        assert_eq!(
+            km.map_global_search_nav(ctrl('u')),
+            Some(Command::GlobalSearchPageUp)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::PageUp)),
+            Some(Command::GlobalSearchPageUp)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('g')),
+            Some(Command::GlobalSearchMoveTop)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Home)),
+            Some(Command::GlobalSearchMoveTop)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('G')),
+            Some(Command::GlobalSearchMoveBottom)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::new(KeyCode::Char('G'), Modifiers::SHIFT)),
+            Some(Command::GlobalSearchMoveBottom)
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::End)),
+            Some(Command::GlobalSearchMoveBottom)
+        );
+
+        // Open / splits
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Enter)),
+            Some(Command::GlobalSearchSelect { split: None })
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('v')),
+            Some(Command::GlobalSearchSelect {
+                split: Some(crate::layout_tree::SplitAxis::Vertical),
+            })
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('s')),
+            Some(Command::GlobalSearchSelect {
+                split: Some(crate::layout_tree::SplitAxis::Horizontal),
+            })
+        );
+
+        // Filters & toggles
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Tab)),
+            Some(Command::GlobalSearchCycleFilter { reverse: false })
+        );
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::BackTab)),
+            Some(Command::GlobalSearchCycleFilter { reverse: true })
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('c')),
+            Some(Command::GlobalSearchCycleCase)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('r')),
+            Some(Command::GlobalSearchToggleRegex)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('h')),
+            Some(Command::GlobalSearchToggleHidden)
+        );
+
+        // Return to typing mode
+        assert_eq!(
+            km.map_global_search_nav(plain('i')),
+            Some(Command::GlobalSearchSetNavMode(false))
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('a')),
+            Some(Command::GlobalSearchSetNavMode(false))
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('/')),
+            Some(Command::GlobalSearchSetNavMode(false))
+        );
+
+        // Close modal
+        assert_eq!(
+            km.map_global_search_nav(KeyEvent::plain(KeyCode::Esc)),
+            Some(Command::CloseGlobalSearch)
+        );
+        assert_eq!(
+            km.map_global_search_nav(plain('q')),
+            Some(Command::CloseGlobalSearch)
+        );
+        assert_eq!(
+            km.map_global_search_nav(ctrl('c')),
+            Some(Command::CloseGlobalSearch)
         );
     }
 }

@@ -227,7 +227,9 @@ pub fn run_with_log(
             let t0 = Instant::now();
             state.ensure_syntax_ready();
             let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
-            guard.draw_sync(state.mode, |frame| render(frame, &state, &theme))?;
+            guard.draw_sync_with_style(terminal::cursor_style_for_state(&state), |frame| {
+                render(frame, &state, &theme)
+            })?;
             let render_us = t0.elapsed().as_micros() as u64;
             state.record_render_us(render_us);
             if let Some(r) = &recorder {

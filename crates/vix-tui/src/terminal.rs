@@ -54,9 +54,16 @@ pub(crate) fn cursor_style_for_mode(mode: Mode) -> SetCursorStyle {
     }
 }
 
+pub(crate) fn cursor_style_for_state(state: &AppState) -> SetCursorStyle {
+    if state.mode == Mode::GlobalSearch && state.global_search().is_some_and(|gs| gs.nav_mode) {
+        return SetCursorStyle::SteadyBlock;
+    }
+    cursor_style_for_mode(state.mode)
+}
+
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Stdout>>,
-    last_mode: Option<Mode>,
+    last_cursor_style: Option<SetCursorStyle>,
     kitty_enabled: bool,
 }
 
@@ -97,7 +104,7 @@ impl TerminalGuard {
 
         Ok(Self {
             terminal,
-            last_mode: None,
+            last_cursor_style: None,
             kitty_enabled,
         })
     }
@@ -114,10 +121,16 @@ impl TerminalGuard {
     where
         F: FnOnce(&mut ratatui::Frame),
     {
-        if self.last_mode != Some(mode) {
-            let style = cursor_style_for_mode(mode);
+        self.draw_sync_with_style(cursor_style_for_mode(mode), f)
+    }
+
+    pub fn draw_sync_with_style<F>(&mut self, style: SetCursorStyle, f: F) -> io::Result<()>
+    where
+        F: FnOnce(&mut ratatui::Frame),
+    {
+        if self.last_cursor_style != Some(style) {
             queue!(self.terminal.backend_mut(), style)?;
-            self.last_mode = Some(mode);
+            self.last_cursor_style = Some(style);
         }
 
         execute!(io::stdout(), BeginSynchronizedUpdate)?;
@@ -303,5 +316,15 @@ mod tests {
             cursor_style_for_mode(Mode::Normal),
             SetCursorStyle::SteadyBlock
         );
+
+        let mut state = AppState::new(Buffer::empty(), &Config::default());
+        state.dispatch(Command::OpenGlobalSearch {
+            initial_query: None,
+        });
+        assert_eq!(cursor_style_for_state(&state), SetCursorStyle::SteadyBar);
+        state.dispatch(Command::GlobalSearchSetNavMode(true));
+        assert_eq!(cursor_style_for_state(&state), SetCursorStyle::SteadyBlock);
+        state.dispatch(Command::GlobalSearchSetNavMode(false));
+        assert_eq!(cursor_style_for_state(&state), SetCursorStyle::SteadyBar);
     }
 }
