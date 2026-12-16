@@ -7,6 +7,8 @@ mod hook_cli;
 mod review_cli;
 mod update;
 
+const SKILL_MD: &str = include_str!("../../../skills/vix/SKILL.md");
+
 fn print_help() {
     println!(
         "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
@@ -17,6 +19,7 @@ USAGE:
 OPTIONS:
     -h, --help       Print help information
     -V, --version    Print version information
+    --skill          Print bundled AI agent skill (skills/vix/SKILL.md) to stdout
     --log <PATH>     Enable JSONL telemetry logging to PATH (or VIX_LOG)
 
 ESSENTIAL KEYS:
@@ -77,7 +80,11 @@ MANUAL:
 fn print_usage() {
     eprintln!("Usage: vix [OPTIONS] [<path> ...]");
     eprintln!("Options:");
-    eprintln!("  --log <PATH>   Write JSONL telemetry to PATH");
+    eprintln!("  -h, --help      Print help information");
+    eprintln!("  -V, --version   Print version information");
+    eprintln!("  --skill         Print bundled AI agent skill (SKILL.md)");
+    eprintln!("  --update [VER]  Update vix to a specific version or latest");
+    eprintln!("  --log <PATH>    Write JSONL telemetry to PATH");
 }
 
 fn build_startup_state(file_args: &[String], config: &Config) -> Result<AppState, String> {
@@ -156,6 +163,13 @@ fn main() {
             process::exit(0);
         } else if arg == "-V" || arg == "--version" {
             println!("vix {}", env!("CARGO_PKG_VERSION"));
+            process::exit(0);
+        } else if arg == "--skill" {
+            if !file_args.is_empty() || args.peek().is_some() {
+                print_usage();
+                process::exit(2);
+            }
+            print!("{}", SKILL_MD);
             process::exit(0);
         } else if arg.starts_with("--update=") {
             let v = arg.trim_start_matches("--update=");

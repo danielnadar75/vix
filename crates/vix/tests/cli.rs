@@ -25,6 +25,7 @@ fn cli_help_and_version_exit_zero() {
     assert!(stdout.contains("VIX_LOG"));
     assert!(stdout.contains(":perf"));
     assert!(stdout.contains("--update"));
+    assert!(stdout.contains("--skill"));
     assert!(stdout.contains("<leader>e"));
     assert!(stdout.contains("review"));
     assert!(stdout.contains("hook"));
@@ -67,6 +68,71 @@ fn cli_log_missing_value_exits_2() {
 #[test]
 fn cli_update_empty_value_exits_2() {
     let output = get_bin().arg("--update=").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Usage:"));
+}
+
+#[test]
+fn cli_skill_prints_valid_concise_skill_md() {
+    let output = get_bin().arg("--skill").output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected = include_str!("../../../skills/vix/SKILL.md");
+    assert_eq!(stdout, expected);
+
+    // Valid YAML frontmatter with name: vix and description
+    assert!(stdout.starts_with("---\n"));
+    let frontmatter = stdout
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(fm, _)| fm)
+        .expect("SKILL.md must start with valid YAML frontmatter delimited by ---");
+    assert!(frontmatter.lines().any(|line| line.trim() == "name: vix"));
+    assert!(
+        frontmatter
+            .lines()
+            .any(|line| line.trim_start().starts_with("description:"))
+    );
+
+    // Core topics documented
+    assert!(stdout.contains("VIX_TERMINAL=1"));
+    assert!(stdout.contains("vix review"));
+    assert!(stdout.contains("vix hook"));
+    assert!(stdout.contains("OSC 7501"));
+    assert!(stdout.contains("OSC 7577"));
+    assert!(stdout.contains("OSC7577_TOKEN"));
+    assert!(stdout.contains("/dev/tty"));
+    assert!(stdout.contains("~/.vixrc"));
+
+    // Context-budget guardrails so the skill never bloats agent context
+    let line_count = stdout.lines().count();
+    assert!(
+        line_count <= 80,
+        "SKILL.md too long: {} lines (limit 80)",
+        line_count
+    );
+    assert!(
+        stdout.len() <= 3500,
+        "SKILL.md too large: {} bytes (limit 3500)",
+        stdout.len()
+    );
+}
+
+#[test]
+fn cli_skill_rejects_extra_args_with_exit_2() {
+    let output = get_bin().args(["--skill", "extra.md"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Usage:"));
+
+    let output = get_bin().args(["foo.rs", "--skill"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("Usage:"));

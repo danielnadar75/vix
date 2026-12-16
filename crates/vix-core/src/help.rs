@@ -16,6 +16,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "relativenumber",
     "rnu",
     "search",
+    "skill",
     "splits",
     "substitute",
     "syntax",
@@ -350,6 +351,12 @@ Agent Hook Helper CLI (`vix hook`):
                         Emit a generic OSC 7501 agent status sequence
     vix hook print-config <claude|codex>
                         Print copy-paste JSON (claude) or TOML (codex) hook config
+
+*skill*
+Bundled AI Agent Skill (`skills/vix/SKILL.md`):
+    vix --skill         Print the concise built-in AI agent skill (SKILL.md) to stdout
+                        (e.g. `vix --skill > ~/.claude/skills/vix/SKILL.md`) covering
+                        VIX_TERMINAL=1 checks, `vix review`, `vix hook`, and OSC 7501/7577.
 "#;
 
 pub fn find_help_topic_line(topic: &str) -> Option<usize> {
@@ -413,7 +420,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 27);
+        assert_eq!(HELP_TOPICS.len(), 28);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -496,6 +503,7 @@ mod tests {
         assert!(find_help_topic_line("wrap").is_some());
         assert!(find_help_topic_line("colorscheme").is_some());
         assert!(find_help_topic_line("theme").is_some());
+        assert!(find_help_topic_line("skill").is_some());
         assert_eq!(find_help_topic_line(""), Some(0));
         assert_eq!(find_help_topic_line("zzz_nonexistent_topic"), None);
     }
