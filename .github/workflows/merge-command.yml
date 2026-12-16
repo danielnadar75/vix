@@ -188,19 +188,127 @@ jobs:
                     merge_method: 'rebase',
                   };
 
+            const asyncApiHeaders = {
+              'X-GitHub-Api-Version': '2026-03-10',
+            };
+
+            const mergeViaAsyncApi = async () => {
+              const asyncBody = {
+                sha: mergeParams.sha,
+                merge_method: mergeParams.merge_method,
+              };
+              if (mergeParams.commit_title) {
+                asyncBody.commit_title = mergeParams.commit_title;
+              }
+              const initRes = await github.request(
+                'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge-async',
+                {
+                  owner,
+                  repo,
+                  pull_number,
+                  headers: asyncApiHeaders,
+                  ...asyncBody,
+                }
+              );
+              let state = initRes.data && initRes.data.status;
+              if (state === 'merged') {
+                return 'merged';
+              }
+              if (state === 'enqueued') {
+                return 'enqueued';
+              }
+              if (state === 'failed') {
+                const msg =
+                  (initRes.data && initRes.data.details && initRes.data.details.message) ||
+                  'asynchronous merge failed';
+                throw new Error(msg);
+              }
+              const uuid =
+                (initRes.data && initRes.data.uuid) ||
+                (initRes.data && initRes.data.details && initRes.data.details.uuid);
+              if (!uuid) {
+                throw new Error(
+                  `asynchronous merge returned status '${state || 'unknown'}' without a tracking UUID`
+                );
+              }
+              for (let attempt = 0; attempt < 30; attempt++) {
+                await new Promise((r) => setTimeout(r, 2000));
+                const pollRes = await github.request(
+                  'GET /repos/{owner}/{repo}/pulls/{pull_number}/merge-async/{uuid}',
+                  {
+                    owner,
+                    repo,
+                    pull_number,
+                    uuid,
+                    headers: asyncApiHeaders,
+                  }
+                );
+                state = pollRes.data && pollRes.data.status;
+                if (state === 'merged') {
+                  return 'merged';
+                }
+                if (state === 'enqueued') {
+                  return 'enqueued';
+                }
+                if (state === 'failed') {
+                  const msg =
+                    (pollRes.data && pollRes.data.details && pollRes.data.details.message) ||
+                    'asynchronous merge failed';
+                  throw new Error(msg);
+                }
+              }
+              throw new Error('asynchronous merge timed out after 60s while still pending');
+            };
+
+            let mergeOutcome = 'merged';
             try {
               await github.rest.pulls.merge(mergeParams);
             } catch (err) {
               const detail = err && err.message ? err.message : String(err);
-              return await fail(
-                `GitHub rejected \`${mergeParams.merge_method}\` merge on \`${pr.head.sha.slice(0, 7)}\`: ${detail}`
-              );
+              const status = err && err.status;
+              if (
+                (status === 405 || status === 422) &&
+                /asynchronous merge|stacked/i.test(detail)
+              ) {
+                core.info(
+                  `Standard merge endpoint declined stacked PR #${pull_number}; falling back to merge-async.`
+                );
+                try {
+                  mergeOutcome = await mergeViaAsyncApi();
+                } catch (asyncErr) {
+                  const asyncDetail =
+                    asyncErr && asyncErr.message ? asyncErr.message : String(asyncErr);
+                  return await fail(
+                    `GitHub rejected async \`${mergeParams.merge_method}\` merge on \`${pr.head.sha.slice(0, 7)}\`: ${asyncDetail}`
+                  );
+                }
+              } else {
+                return await fail(
+                  `GitHub rejected \`${mergeParams.merge_method}\` merge on \`${pr.head.sha.slice(0, 7)}\`: ${detail}`
+                );
+              }
             }
 
-            // Auto-delete head branch when it lives in this repository (never delete base/main)
-            // and still points to the merged SHA so newly pushed commits are never lost
-            // (best-effort: GitHub's deleteRef API does not accept an expected-SHA precondition).
+            if (mergeOutcome === 'enqueued') {
+              core.info(`PR #${pull_number} was added to the merge queue; skipping branch deletion.`);
+              try {
+                await github.rest.reactions.createForIssueComment({
+                  owner,
+                  repo,
+                  comment_id,
+                  content: 'rocket',
+                });
+              } catch (err) {
+                core.warning(`Enqueued successfully, but failed to add rocket reaction: ${err.message}`);
+              }
+              return;
+            }
+
+            // Before deleting the merged head branch, explicitly retarget any open stacked child
+            // PRs from `pr.head.ref` onto `pr.base.ref` (`main`) so deleting the base branch can
+            // never accidentally auto-close a stacked PR.
             let branchDeleted = false;
+            const retargetedPrs = [];
             if (
               pr.head.repo &&
               pr.base.repo &&
@@ -208,26 +316,98 @@ jobs:
               pr.head.ref !== pr.base.ref &&
               pr.head.ref !== 'main'
             ) {
+              let safeToDelete = true;
               try {
-                const { data: refData } = await github.rest.git.getRef({
+                const dependentPrs = await github.paginate(github.rest.pulls.list, {
                   owner,
                   repo,
-                  ref: `heads/${pr.head.ref}`,
+                  state: 'open',
+                  base: pr.head.ref,
+                  per_page: 100,
                 });
-                if (refData.object && refData.object.sha === pr.head.sha) {
-                  await github.rest.git.deleteRef({
+                for (const child of dependentPrs) {
+                  if (child.number === pull_number) continue;
+                  try {
+                    await github.rest.pulls.update({
+                      owner,
+                      repo,
+                      pull_number: child.number,
+                      base: pr.base.ref,
+                    });
+                    retargetedPrs.push(`#${child.number}`);
+                    core.info(
+                      `Retargeted stacked PR #${child.number} from ${pr.head.ref} to ${pr.base.ref}.`
+                    );
+                  } catch (retargetErr) {
+                    // GitHub may have concurrently auto-retargeted the child PR; verify before preserving branch.
+                    let stillTargetsOldBase = true;
+                    try {
+                      const { data: latestChild } = await github.rest.pulls.get({
+                        owner,
+                        repo,
+                        pull_number: child.number,
+                      });
+                      if (latestChild.state !== 'open' || latestChild.base.ref !== pr.head.ref) {
+                        stillTargetsOldBase = false;
+                      }
+                    } catch (_) {
+                      stillTargetsOldBase = true;
+                    }
+                    if (stillTargetsOldBase) {
+                      safeToDelete = false;
+                      core.warning(
+                        `Failed to retarget stacked PR #${child.number} off ${pr.head.ref}; preserving branch to avoid closing it: ${retargetErr.message}`
+                      );
+                    }
+                  }
+                }
+                if (safeToDelete) {
+                  const { data: remaining } = await github.rest.pulls.list({
+                    owner,
+                    repo,
+                    state: 'open',
+                    base: pr.head.ref,
+                    per_page: 1,
+                  });
+                  if (remaining.some((p) => p.number !== pull_number)) {
+                    safeToDelete = false;
+                    core.warning(
+                      `Open stacked PR(s) still target ${pr.head.ref}; preserving branch to avoid closing them.`
+                    );
+                  }
+                }
+              } catch (listErr) {
+                safeToDelete = false;
+                core.warning(
+                  `Could not verify stacked child PRs targeting ${pr.head.ref}; preserving branch for safety: ${listErr.message}`
+                );
+              }
+
+              // Auto-delete head branch only when zero open PRs target it and it still points to
+              // the merged SHA so newly pushed commits are never lost (best-effort: GitHub's
+              // deleteRef API does not accept an expected-SHA precondition).
+              if (safeToDelete) {
+                try {
+                  const { data: refData } = await github.rest.git.getRef({
                     owner,
                     repo,
                     ref: `heads/${pr.head.ref}`,
                   });
-                  branchDeleted = true;
-                } else {
-                  core.info(
-                    `Branch cleanup skipped: ${pr.head.ref} now points to ${refData.object ? refData.object.sha : 'unknown'} (merged ${pr.head.sha}).`
-                  );
+                  if (refData.object && refData.object.sha === pr.head.sha) {
+                    await github.rest.git.deleteRef({
+                      owner,
+                      repo,
+                      ref: `heads/${pr.head.ref}`,
+                    });
+                    branchDeleted = true;
+                  } else {
+                    core.info(
+                      `Branch cleanup skipped: ${pr.head.ref} now points to ${refData.object ? refData.object.sha : 'unknown'} (merged ${pr.head.sha}).`
+                    );
+                  }
+                } catch (err) {
+                  core.info(`Branch cleanup skipped (may already be deleted): ${err.message}`);
                 }
-              } catch (err) {
-                core.info(`Branch cleanup skipped (may already be deleted): ${err.message}`);
               }
             }
 
@@ -243,5 +423,6 @@ jobs:
             }
             core.info(
               `Merged PR #${pull_number} via ${mergeParams.merge_method}` +
+                (retargetedPrs.length > 0 ? ` (retargeted ${retargetedPrs.join(', ')} -> ${pr.base.ref})` : '') +
                 (branchDeleted ? ` and deleted branch ${pr.head.ref}` : '')
             );
