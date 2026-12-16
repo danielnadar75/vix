@@ -634,3 +634,112 @@ fn test_hook_real_pty_writes_to_dev_tty_and_preserves_resume_on_session_end() {
     assert_eq!(resume.app.as_deref(), Some("claude"));
     assert_eq!(resume.session_id.as_deref(), Some("pty-sess-1"));
 }
+
+#[test]
+fn test_review_cli_terminal_kind_and_session_filters_e2e() {
+    let temp_dir = std::env::temp_dir().join(format!("vix-e2e-term-review-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    Command::new("git")
+        .arg("init")
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+
+    // Seed store with 1 file comment + 2 terminal comments across different sessions
+    let store_path = vix_core::resolve_review_store_path(&temp_dir).unwrap();
+    let mut store = vix_core::ReviewStore::default();
+    store.add(
+        "src/lib.rs".to_string(),
+        12,
+        vix_core::ReviewSide::New,
+        "pub fn foo() {}".to_string(),
+        "human".to_string(),
+        "file comment".to_string(),
+    );
+    let claude_id = store
+        .add_terminal_comment(
+            "claude".to_string(),
+            5,
+            "error[E0382]: borrow of moved value".to_string(),
+            "clone here instead".to_string(),
+            "human".to_string(),
+        )
+        .id;
+    store.set_delivered(claude_id, true);
+    store.add_terminal_comment(
+        "codex".to_string(),
+        9,
+        "test failed".to_string(),
+        "rerun with --nocapture".to_string(),
+        "human".to_string(),
+    );
+    store.save(&store_path).unwrap();
+
+    let vix = env!("CARGO_BIN_EXE_vix");
+
+    // --kind terminal returns both terminal comments and excludes file comment
+    let out = Command::new(vix)
+        .args(["review", "list", "--kind", "terminal"])
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("clone here instead") && stdout.contains("[sent]"));
+    assert!(stdout.contains("rerun with --nocapture"));
+    assert!(!stdout.contains("file comment"));
+
+    // --kind terminal --session claude --json returns only claude's terminal comment
+    let out = Command::new(vix)
+        .args([
+            "review",
+            "list",
+            "--kind",
+            "terminal",
+            "--session",
+            "claude",
+            "--json",
+        ])
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json_out = String::from_utf8(out.stdout).unwrap();
+    assert!(json_out.contains("\"kind\": \"terminal\""));
+    assert!(json_out.contains("\"session_title\": \"claude\""));
+    assert!(json_out.contains("\"delivered\": true"));
+    assert!(json_out.contains("clone here instead"));
+    assert!(!json_out.contains("codex"));
+    assert!(!json_out.contains("file comment"));
+
+    // --kind file returns only file comment
+    let out = Command::new(vix)
+        .args(["review", "list", "--kind=file"])
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("file comment"));
+    assert!(!stdout.contains("clone here instead"));
+
+    // Resolve terminal comment by ID works identically to file comments
+    let out = Command::new(vix)
+        .args(["review", "resolve", &format!("#{claude_id}")])
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // Invalid --kind exits 2
+    let out = Command::new(vix)
+        .args(["review", "list", "--kind", "invalid"])
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

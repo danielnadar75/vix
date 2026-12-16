@@ -1751,6 +1751,7 @@ impl KeyMapper {
                         self.clear_pending();
                         match c {
                             'c' => return Some(Command::JumpPromptZone { next: false }),
+                            'm' => return Some(Command::TermCommentJump { forward: false }),
                             _ => return None,
                         }
                     }
@@ -1758,6 +1759,7 @@ impl KeyMapper {
                         self.clear_pending();
                         match c {
                             'c' => return Some(Command::JumpPromptZone { next: true }),
+                            'm' => return Some(Command::TermCommentJump { forward: true }),
                             _ => return None,
                         }
                     }
@@ -4829,6 +4831,20 @@ mod new_tests {
         assert_eq!(
             km.map(Mode::Normal, plain('c')),
             Some(Command::JumpPromptZone { next: false })
+        );
+
+        // Mode::Normal terminal comment navigation ]m / [m
+        assert_eq!(km.map(Mode::Normal, plain(']')), None);
+        assert_eq!(km.pending_keys(), Some("]"));
+        assert_eq!(
+            km.map(Mode::Normal, plain('m')),
+            Some(Command::TermCommentJump { forward: true })
+        );
+        assert_eq!(km.map(Mode::Normal, plain('[')), None);
+        assert_eq!(km.pending_keys(), Some("["));
+        assert_eq!(
+            km.map(Mode::Normal, plain('m')),
+            Some(Command::TermCommentJump { forward: false })
         );
 
         // Pending operator + '[' or ']' cancels cleanly instead of entering bracket mode

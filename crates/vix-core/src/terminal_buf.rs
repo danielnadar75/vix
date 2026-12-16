@@ -271,6 +271,21 @@ pub enum ViMotionOutcome {
     AltScreenVisualBoundary,
 }
 
+/// Eviction-safe scrollback anchor for an inline review comment on a terminal/agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalCommentAnchor {
+    pub comment_id: u64,
+    pub monotonic_row: u64,
+    pub end_monotonic_row: u64,
+    pub detached: bool,
+    pub in_alt_screen: bool,
+    pub line_text: String,
+    pub body: String,
+    pub resolved: bool,
+    pub delivered: bool,
+    pub author: String,
+}
+
 /// Outcome returned by `feed_bytes` / `poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PollOutcome {
@@ -391,6 +406,7 @@ enum VtBoundaryAction {
     FlushBefore,
     FlushAfter {
         is_clear_viewport: bool,
+        is_clear_scrollback: bool,
         is_alt_screen_mode: bool,
         is_ris: bool,
     },
@@ -472,6 +488,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_clear_scrollback: false,
                         is_alt_screen_mode: false,
                         is_ris: true,
                     }
@@ -568,6 +585,7 @@ impl VtSliceScanner {
                         && !self.has_other_prefix
                         && !self.saw_intermediate;
                     let is_clear_viewport = clean_csi && b == b'J' && self.first_param == 2;
+                    let is_clear_scrollback = clean_csi && b == b'J' && self.first_param == 3;
                     let is_ed = !self.csi_invalid && within_vte_params && b == b'J';
                     let final_is_alt =
                         !self.in_subparam && matches!(self.cur_param, 47 | 1047 | 1049);
@@ -583,6 +601,7 @@ impl VtSliceScanner {
                     if is_ed || is_alt_screen_mode || is_cursor_move {
                         VtBoundaryAction::FlushAfter {
                             is_clear_viewport,
+                            is_clear_scrollback,
                             is_alt_screen_mode,
                             is_ris: false,
                         }
@@ -597,6 +616,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_clear_scrollback: false,
                         is_alt_screen_mode: false,
                         is_ris: false,
                     }
@@ -612,6 +632,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_clear_scrollback: false,
                         is_alt_screen_mode: false,
                         is_ris: false,
                     }
@@ -620,6 +641,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_clear_scrollback: false,
                         is_alt_screen_mode: false,
                         is_ris: true,
                     }
@@ -668,6 +690,7 @@ impl VtSliceScanner {
                     self.state = VtScanState::Ground;
                     VtBoundaryAction::FlushAfter {
                         is_clear_viewport: false,
+                        is_clear_scrollback: false,
                         is_alt_screen_mode: false,
                         is_ris: true,
                     }
@@ -715,6 +738,9 @@ pub struct TerminalSession {
     prompt_phys_rows: Vec<usize>,
     primary_logical_prompts: Vec<usize>,
     primary_prompts_need_remap: bool,
+    comment_anchors: Vec<TerminalCommentAnchor>,
+    primary_comment_logical_rows: Vec<(u64, Option<usize>, Option<usize>)>,
+    primary_comments_need_remap: bool,
     search_query: Option<String>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer_tx: Option<SyncSender<Vec<u8>>>,
@@ -877,6 +903,9 @@ impl TerminalSession {
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
             primary_prompts_need_remap: false,
+            comment_anchors: Vec::new(),
+            primary_comment_logical_rows: Vec::new(),
+            primary_comments_need_remap: false,
             search_query: None,
             master: Some(pair.master),
             writer_tx: Some(writer_tx),
@@ -984,6 +1013,9 @@ impl TerminalSession {
             prompt_phys_rows: Vec::new(),
             primary_logical_prompts: Vec::new(),
             primary_prompts_need_remap: false,
+            comment_anchors: Vec::new(),
+            primary_comment_logical_rows: Vec::new(),
+            primary_comments_need_remap: false,
             search_query: None,
             master: None,
             writer_tx: None,
@@ -1883,6 +1915,245 @@ impl TerminalSession {
         true
     }
 
+    /// All review comment anchors attached to this terminal/agent session (including detached ones).
+    pub fn comments(&self) -> &[TerminalCommentAnchor] {
+        &self.comment_anchors
+    }
+
+    /// Look up a terminal comment anchor by its `comment_id`.
+    pub fn comment_by_id(&self, comment_id: u64) -> Option<&TerminalCommentAnchor> {
+        self.comment_anchors
+            .iter()
+            .find(|a| a.comment_id == comment_id)
+    }
+
+    /// Resolve a comment anchor to its live 0-based physical row (`0..total_lines`), or `None` if
+    /// detached, evicted, or belonging to the inactive screen buffer (primary vs alt-screen).
+    pub fn comment_anchor_abs_row(&self, anchor: &TerminalCommentAnchor) -> Option<usize> {
+        if anchor.detached || anchor.in_alt_screen != self.is_alt_screen() {
+            return None;
+        }
+        let total_lines = self.term.grid().total_lines();
+        let abs_row = anchor.monotonic_row.checked_sub(self.evicted_rows as u64)? as usize;
+        (abs_row < total_lines).then_some(abs_row)
+    }
+
+    /// Return the anchored comment at physical row `abs_row` (preferring an exact start-row match,
+    /// falling back to a multi-row Visual-range comment covering `abs_row`).
+    pub fn comment_at_abs_row(&self, abs_row: usize) -> Option<&TerminalCommentAnchor> {
+        let total_lines = self.term.grid().total_lines();
+        let in_alt = self.is_alt_screen();
+        let evicted = self.evicted_rows as u64;
+
+        if let Some(exact) = self.comment_anchors.iter().find(|a| {
+            !a.detached
+                && a.in_alt_screen == in_alt
+                && a.monotonic_row
+                    .checked_sub(evicted)
+                    .is_some_and(|r| (r as usize) < total_lines && r as usize == abs_row)
+        }) {
+            return Some(exact);
+        }
+
+        self.comment_anchors.iter().find(|a| {
+            if a.detached || a.in_alt_screen != in_alt {
+                return false;
+            }
+            let Some(start) = a.monotonic_row.checked_sub(evicted).map(|r| r as usize) else {
+                return false;
+            };
+            let end = a
+                .end_monotonic_row
+                .checked_sub(evicted)
+                .map(|r| r as usize)
+                .unwrap_or(start)
+                .min(total_lines.saturating_sub(1));
+            start < total_lines && start <= abs_row && abs_row <= end
+        })
+    }
+
+    /// Map currently visible screen rows (`0..rows`) to their anchored comments, sorted by
+    /// `(visible_row, comment_id)`.
+    pub fn visible_comments_for_snapshot(&self) -> Vec<(usize, &TerminalCommentAnchor)> {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        if rows == 0 || self.comment_anchors.is_empty() {
+            return Vec::new();
+        }
+        let history_size = grid.history_size() as i32;
+        let display_offset = grid.display_offset() as i32;
+
+        let mut out = Vec::new();
+        for anchor in &self.comment_anchors {
+            if let Some(abs_row) = self.comment_anchor_abs_row(anchor) {
+                let vis_row = abs_row as i32 - history_size + display_offset;
+                if vis_row >= 0 && (vis_row as usize) < rows {
+                    out.push((vis_row as usize, anchor));
+                }
+            }
+        }
+        out.sort_by_key(|&(vis_row, a)| (vis_row, a.comment_id));
+        out
+    }
+
+    /// Number of comments whose scrollback row was evicted or cleared (`detached == true`).
+    pub fn detached_comment_count(&self) -> usize {
+        self.comment_anchors.iter().filter(|a| a.detached).count()
+    }
+
+    /// Jump Vi cursor and viewport to the next (`forward == true`) or previous (`forward == false`)
+    /// non-detached comment anchor on the current screen buffer (wrapping around).
+    pub fn vi_jump_comment(&mut self, forward: bool) -> bool {
+        self.ensure_vi_mode();
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let cur_phys = (self.term.vi_mode_cursor.point.line.0 - top).max(0) as usize;
+
+        let mut anchored_rows: Vec<usize> = self
+            .comment_anchors
+            .iter()
+            .filter_map(|a| self.comment_anchor_abs_row(a))
+            .collect();
+        if anchored_rows.is_empty() {
+            return false;
+        }
+        anchored_rows.sort_unstable();
+        anchored_rows.dedup();
+
+        let target_phys = if forward {
+            anchored_rows
+                .iter()
+                .copied()
+                .find(|&p| p > cur_phys)
+                .unwrap_or(anchored_rows[0])
+        } else {
+            anchored_rows
+                .iter()
+                .copied()
+                .rev()
+                .find(|&p| p < cur_phys)
+                .unwrap_or(*anchored_rows.last().unwrap())
+        };
+
+        if target_phys == cur_phys {
+            return false;
+        }
+        let target_line = Line((top + target_phys as i32).clamp(top, bottom));
+        self.term.vi_goto_point(Point::new(target_line, Column(0)));
+        true
+    }
+
+    /// Attach a new review comment anchor to this terminal/agent session.
+    pub fn add_comment_anchor(&mut self, anchor: TerminalCommentAnchor) {
+        self.comment_anchors.push(anchor);
+    }
+
+    /// Update the body text of an existing comment anchor.
+    pub fn update_comment_anchor_body(&mut self, comment_id: u64, body: String) {
+        if let Some(a) = self
+            .comment_anchors
+            .iter_mut()
+            .find(|a| a.comment_id == comment_id)
+        {
+            a.body = body;
+        }
+    }
+
+    /// Set or toggle the `resolved` flag of an existing comment anchor, returning the new value.
+    pub fn set_comment_anchor_resolved(&mut self, comment_id: u64, resolved: bool) -> Option<bool> {
+        let anchor = self
+            .comment_anchors
+            .iter_mut()
+            .find(|a| a.comment_id == comment_id)?;
+        anchor.resolved = resolved;
+        Some(anchor.resolved)
+    }
+
+    /// Mark whether a comment anchor was delivered/pasted to the live PTY.
+    pub fn set_comment_anchor_delivered(&mut self, comment_id: u64, delivered: bool) {
+        if let Some(a) = self
+            .comment_anchors
+            .iter_mut()
+            .find(|a| a.comment_id == comment_id)
+        {
+            a.delivered = delivered;
+        }
+    }
+
+    /// Delete a comment anchor by ID. Returns `true` if removed.
+    pub fn remove_comment_anchor(&mut self, comment_id: u64) -> bool {
+        let before = self.comment_anchors.len();
+        self.comment_anchors.retain(|a| a.comment_id != comment_id);
+        self.comment_anchors.len() != before
+    }
+
+    /// Extract the trimmed logical line text containing physical row `abs_row` (`0..total_lines`).
+    pub fn vi_line_text_at_abs_row(&self, abs_row: usize) -> String {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let total_lines = grid.total_lines();
+        if cols == 0 || total_lines == 0 {
+            return String::new();
+        }
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.screen_lines() as i32 - 1;
+        let clamped_abs = abs_row.min(total_lines.saturating_sub(1));
+        let cur_line = (topmost + clamped_abs as i32).clamp(topmost, bottommost);
+
+        let mut start_line = cur_line;
+        while start_line > topmost && row_wraps(grid, Line(start_line - 1), cols) {
+            start_line -= 1;
+        }
+        let mut end_line = cur_line;
+        while end_line < bottommost && row_wraps(grid, Line(end_line), cols) {
+            end_line += 1;
+        }
+
+        let mut out = String::new();
+        for line_idx in start_line..=end_line {
+            let row = &grid[Line(line_idx)];
+            for col_idx in 0..cols {
+                let cell = &row[Column(col_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                out.push(ch);
+                if let Some(zw) = cell.zerowidth() {
+                    for &extra in zw {
+                        out.push(extra);
+                    }
+                }
+            }
+        }
+        out.trim_end_matches(' ').to_string()
+    }
+
+    /// If a Vi Visual selection is active, return `(start_abs_row, end_abs_row, selected_text)`.
+    pub fn vi_selection_abs_row_range(&self) -> Option<(usize, usize, String)> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        let grid = self.term.grid();
+        let history_size = grid.history_size() as i32;
+        let total_lines = grid.total_lines();
+        if total_lines == 0 {
+            return None;
+        }
+        let a = (history_size + range.start.line.0).max(0) as usize;
+        let b = (history_size + range.end.line.0).max(0) as usize;
+        let start_abs = a.min(b).min(total_lines.saturating_sub(1));
+        let end_abs = a.max(b).min(total_lines.saturating_sub(1));
+        let text = self
+            .term
+            .selection_to_string()
+            .unwrap_or_default()
+            .trim_end_matches('\n')
+            .to_string();
+        Some((start_abs, end_abs, text))
+    }
+
     /// Drain any VT query replies captured in headless mode (e.g. `CSI 6n` DSR / DA responses).
     pub fn drain_captured_pty_writes(&self) -> Vec<Vec<u8>> {
         self.captured_pty_writes
@@ -1963,6 +2234,7 @@ impl TerminalSession {
                             false,
                             false,
                             false,
+                            false,
                             now_epoch_secs,
                             &mut outcome,
                         );
@@ -1971,12 +2243,14 @@ impl TerminalSession {
                 }
                 VtBoundaryAction::FlushAfter {
                     is_clear_viewport,
+                    is_clear_scrollback,
                     is_alt_screen_mode,
                     is_ris,
                 } => {
                     self.feed_slice(
                         &bytes[start..=idx],
                         is_clear_viewport,
+                        is_clear_scrollback,
                         is_alt_screen_mode,
                         is_ris,
                         now_epoch_secs,
@@ -1992,6 +2266,7 @@ impl TerminalSession {
                 false,
                 false,
                 false,
+                false,
                 now_epoch_secs,
                 &mut outcome,
             );
@@ -2004,6 +2279,7 @@ impl TerminalSession {
         &mut self,
         slice: &[u8],
         is_clear_viewport: bool,
+        is_clear_scrollback: bool,
         is_alt_screen_mode: bool,
         is_ris: bool,
         now_epoch_secs: u64,
@@ -2015,10 +2291,15 @@ impl TerminalSession {
         let cursor_line_before = self.term.grid().cursor.point.line.0.max(0) as usize;
         let screen_lines = self.term.grid().screen_lines();
 
-        if !in_alt_before && is_alt_screen_mode && !self.prompt_phys_rows.is_empty() {
-            // Refresh primary logical prompt indices only before an alt-screen mode switch
-            // (47/1047/1049), skipping unrelated private modes like `CSI ?25h`.
-            self.sync_primary_prompt_lines();
+        if !in_alt_before && is_alt_screen_mode {
+            if !self.prompt_phys_rows.is_empty() {
+                // Refresh primary logical prompt indices only before an alt-screen mode switch
+                // (47/1047/1049), skipping unrelated private modes like `CSI ?25h`.
+                self.sync_primary_prompt_lines();
+            }
+            if !self.comment_anchors.is_empty() {
+                self.sync_primary_comment_logical_rows();
+            }
         }
 
         let clear_viewport_scroll = if !in_alt_before
@@ -2071,14 +2352,30 @@ impl TerminalSession {
             self.primary_logical_prompts.clear();
             self.meta.prompt_lines.clear();
             self.primary_prompts_need_remap = false;
+            for anchor in &mut self.comment_anchors {
+                anchor.detached = true;
+            }
+            self.primary_comment_logical_rows.clear();
+            self.primary_comments_need_remap = false;
         } else if in_alt_before && !in_alt_after {
-            // Returning to primary screen: remap primary prompt markers if resized in alt-screen.
+            // Alt-screen buffer is discarded on exit: detach alt-screen comment anchors.
+            for anchor in &mut self.comment_anchors {
+                if anchor.in_alt_screen {
+                    anchor.detached = true;
+                }
+            }
+            // Returning to primary screen: remap primary prompt markers & comment anchors if resized in alt-screen.
             if self.primary_prompts_need_remap {
                 let logical = self.primary_logical_prompts.clone();
                 self.remap_prompt_rows_from_logical(&logical);
                 self.primary_prompts_need_remap = false;
             } else {
                 self.meta.prompt_lines = self.primary_logical_prompts.clone();
+            }
+            if self.primary_comments_need_remap {
+                let logical_comments = self.primary_comment_logical_rows.clone();
+                self.remap_comment_anchors_from_logical(&logical_comments);
+                self.primary_comments_need_remap = false;
             }
         }
 
@@ -2143,8 +2440,25 @@ impl TerminalSession {
                 0
             };
 
+            if is_clear_scrollback {
+                for anchor in &mut self.comment_anchors {
+                    if !anchor.in_alt_screen {
+                        anchor.detached = true;
+                    }
+                }
+            }
+
             if evicted > 0 {
                 self.evicted_rows = self.evicted_rows.saturating_add(evicted);
+                let evicted_u64 = self.evicted_rows as u64;
+                for anchor in &mut self.comment_anchors {
+                    if !anchor.in_alt_screen
+                        && !anchor.detached
+                        && anchor.monotonic_row < evicted_u64
+                    {
+                        anchor.detached = true;
+                    }
+                }
                 if !self.prompt_phys_rows.is_empty() {
                     self.prompt_phys_rows.retain_mut(|row| {
                         if *row < evicted {
@@ -2378,21 +2692,39 @@ impl TerminalSession {
         } else {
             None
         };
+        let logical_comments_before = if !in_alt && !self.comment_anchors.is_empty() {
+            Some(self.compute_logical_comment_rows())
+        } else {
+            None
+        };
         self.cols = cols;
         self.rows = rows;
         let dims = TerminalDimensions::new(cols as usize, rows as usize);
         self.term.resize(dims);
         self.output_rev = self.output_rev.wrapping_add(1);
         if in_alt {
-            // Do not read alt-screen grid dimensions into primary prompt tracking;
+            // Do not read alt-screen grid dimensions into primary prompt/comment tracking;
             // alacritty_terminal reflowed the hidden primary grid, so defer remapping
             // until we return to the primary screen.
             if !self.primary_logical_prompts.is_empty() || !self.prompt_phys_rows.is_empty() {
                 self.primary_prompts_need_remap = true;
             }
-        } else if let Some(logical_prompts) = logical_prompts_before {
-            self.remap_prompt_rows_from_logical(&logical_prompts);
-            self.primary_prompts_need_remap = false;
+            if self
+                .comment_anchors
+                .iter()
+                .any(|a| !a.detached && !a.in_alt_screen)
+            {
+                self.primary_comments_need_remap = true;
+            }
+        } else {
+            if let Some(logical_prompts) = logical_prompts_before {
+                self.remap_prompt_rows_from_logical(&logical_prompts);
+                self.primary_prompts_need_remap = false;
+            }
+            if let Some(logical_comments) = logical_comments_before {
+                self.remap_comment_anchors_from_logical(&logical_comments);
+                self.primary_comments_need_remap = false;
+            }
         }
         if let Some(master) = self.master.as_ref() {
             let _ = master.resize(PtySize {
@@ -2650,6 +2982,106 @@ impl TerminalSession {
         prompt_lines.sort_unstable();
         prompt_lines.dedup();
         prompt_lines
+    }
+
+    fn sync_primary_comment_logical_rows(&mut self) {
+        self.primary_comment_logical_rows = self.compute_logical_comment_rows();
+    }
+
+    fn compute_logical_comment_rows(&self) -> Vec<(u64, Option<usize>, Option<usize>)> {
+        let has_primary = self
+            .comment_anchors
+            .iter()
+            .any(|a| !a.detached && !a.in_alt_screen);
+        if !has_primary {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let phys_count = (bottom - top + 1).max(0) as usize;
+        let mut phys_to_logical = Vec::with_capacity(phys_count);
+        let mut logical_idx = 0usize;
+        for line_idx in top..=bottom {
+            phys_to_logical.push(logical_idx);
+            let row = &grid[Line(line_idx)];
+            let wraps = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if !wraps {
+                logical_idx += 1;
+            }
+        }
+        let evicted = self.evicted_rows as u64;
+        self.comment_anchors
+            .iter()
+            .filter(|a| !a.detached && !a.in_alt_screen)
+            .map(|a| {
+                let start_lp = a
+                    .monotonic_row
+                    .checked_sub(evicted)
+                    .and_then(|p| phys_to_logical.get(p as usize).copied());
+                let end_lp = a
+                    .end_monotonic_row
+                    .checked_sub(evicted)
+                    .and_then(|p| phys_to_logical.get(p as usize).copied())
+                    .or(start_lp);
+                (a.comment_id, start_lp, end_lp)
+            })
+            .collect()
+    }
+
+    fn remap_comment_anchors_from_logical(
+        &mut self,
+        logical_comments: &[(u64, Option<usize>, Option<usize>)],
+    ) {
+        if logical_comments.is_empty() {
+            return;
+        }
+        let grid = self.term.grid();
+        let g_cols = grid.columns();
+        let top = grid.topmost_line().0;
+        let bottom = grid.screen_lines() as i32 - 1;
+        let mut logical_to_first_phys = Vec::new();
+        let mut logical_to_last_phys = Vec::new();
+        let mut at_logical_start = true;
+        for (phys_idx, line_idx) in (top..=bottom).enumerate() {
+            if at_logical_start {
+                logical_to_first_phys.push(phys_idx);
+                logical_to_last_phys.push(phys_idx);
+            } else if let Some(last) = logical_to_last_phys.last_mut() {
+                *last = phys_idx;
+            }
+            let row = &grid[Line(line_idx)];
+            let wraps = g_cols > 0 && row[Column(g_cols - 1)].flags.contains(Flags::WRAPLINE);
+            at_logical_start = !wraps;
+        }
+
+        let evicted = self.evicted_rows as u64;
+        for &(comment_id, start_lp, end_lp) in logical_comments {
+            let Some(anchor) = self
+                .comment_anchors
+                .iter_mut()
+                .find(|a| a.comment_id == comment_id && !a.detached && !a.in_alt_screen)
+            else {
+                continue;
+            };
+            if let Some(&new_start_phys) = start_lp.and_then(|lp| logical_to_first_phys.get(lp)) {
+                anchor.monotonic_row = evicted.saturating_add(new_start_phys as u64);
+                if end_lp == start_lp {
+                    anchor.end_monotonic_row = anchor.monotonic_row;
+                } else if let Some(&new_end_phys) =
+                    end_lp.and_then(|lp| logical_to_last_phys.get(lp))
+                {
+                    anchor.end_monotonic_row =
+                        evicted.saturating_add(new_end_phys.max(new_start_phys) as u64);
+                } else {
+                    anchor.end_monotonic_row = anchor.monotonic_row;
+                }
+            } else {
+                anchor.detached = true;
+            }
+        }
+        self.sync_primary_comment_logical_rows();
     }
 
     /// Export full scrollback + visible screen as logical lines for Vim Normal mode navigation.
@@ -5426,5 +5858,138 @@ mod tests {
             "resume must exec argv directly without shell parsing, got: {resumed_text:?}"
         );
         session.kill();
+    }
+
+    #[test]
+    fn comment_anchors_scrollback_eviction_csi3j_ris_resize_and_jump() {
+        // Small scrollback limit (6) so eviction is deterministic
+        let mut session =
+            TerminalSession::new_headless_with_scrollback(20, 4, 6, "claude", BufferKind::Agent);
+        for i in 0..8 {
+            session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        assert_eq!(session.evicted_rows(), 0);
+        // Line 0 is in scrollback at abs_row = 0; line 5 is at abs_row = 5
+        assert_eq!(session.vi_line_text_at_abs_row(0), "line_00");
+        assert_eq!(session.vi_line_text_at_abs_row(5), "line_05");
+
+        session.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 1,
+            monotonic_row: 0,
+            end_monotonic_row: 0,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "line_00".to_string(),
+            body: "first comment".to_string(),
+            resolved: false,
+            delivered: false,
+            author: "human".to_string(),
+        });
+        session.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 2,
+            monotonic_row: 5,
+            end_monotonic_row: 5,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "line_05".to_string(),
+            body: "second comment".to_string(),
+            resolved: false,
+            delivered: false,
+            author: "human".to_string(),
+        });
+
+        assert_eq!(session.comment_at_abs_row(0).unwrap().comment_id, 1);
+        assert_eq!(session.comment_at_abs_row(5).unwrap().comment_id, 2);
+        assert_eq!(session.detached_comment_count(), 0);
+
+        // Visible comments at bottom vs scrolled to top
+        session.enter_vi_mode();
+        session.scroll_top();
+        let vis_top = session.visible_comments_for_snapshot();
+        assert_eq!(vis_top.len(), 1);
+        assert_eq!(vis_top[0].0, 0);
+        assert_eq!(vis_top[0].1.comment_id, 1);
+
+        // Jump forward & backward across anchored rows
+        session.vi_goto_abs_pos(0, 0, None);
+        assert!(session.vi_jump_comment(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, 5);
+        // Forward wraps back to 0
+        assert!(session.vi_jump_comment(true));
+        assert_eq!(session.vi_cursor_abs_pos().0, 0);
+        // Backward wraps to 5
+        assert!(session.vi_jump_comment(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 5);
+        assert!(session.vi_jump_comment(false));
+        assert_eq!(session.vi_cursor_abs_pos().0, 0);
+
+        // Push past scrollback_limit (6): evicts line_00 (monotonic_row = 0), keeps line_05 (monotonic_row = 5)
+        for i in 8..11 {
+            session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        assert!(session.evicted_rows() >= 2);
+        assert_eq!(
+            session.comments().len(),
+            2,
+            "eviction must never delete comments"
+        );
+        assert!(session.comment_by_id(1).unwrap().detached);
+        assert!(!session.comment_by_id(2).unwrap().detached);
+        assert_eq!(session.detached_comment_count(), 1);
+        let live_row_2 = session
+            .comment_anchor_abs_row(session.comment_by_id(2).unwrap())
+            .unwrap();
+        assert_eq!(session.vi_line_text_at_abs_row(live_row_2), "line_05");
+
+        // CSI 3 J detaches remaining primary comment without deleting it
+        session.feed_bytes(b"\x1b[3J");
+        assert_eq!(session.comments().len(), 2);
+        assert!(session.comment_by_id(2).unwrap().detached);
+        assert_eq!(session.detached_comment_count(), 2);
+        assert!(!session.vi_jump_comment(true));
+
+        // Resize logical-line remap (direct primary screen + deferred alt-screen resize)
+        let mut resizable = TerminalSession::new_headless(40, 6, "claude", BufferKind::Agent);
+        resizable.feed_bytes(b"0123456789abcdefghij0123456789\r\nTARGET_LINE\r\nAFTER_LINE\r\n");
+        let target_row = (0..6)
+            .find(|&r| resizable.vi_line_text_at_abs_row(r) == "TARGET_LINE")
+            .unwrap();
+        assert_eq!(target_row, 1);
+        resizable.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 10,
+            monotonic_row: target_row as u64,
+            end_monotonic_row: target_row as u64,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "TARGET_LINE".to_string(),
+            body: "tracks across reflow".to_string(),
+            resolved: false,
+            delivered: false,
+            author: "human".to_string(),
+        });
+        // Narrow to 10 cols: logical line 0 (30 chars) wraps into 3 physical rows -> TARGET_LINE moves to row 3
+        resizable.resize(10, 6);
+        let remapped = resizable
+            .comment_anchor_abs_row(resizable.comment_by_id(10).unwrap())
+            .expect("comment should stay attached after width resize");
+        assert_eq!(remapped, 3);
+        assert_eq!(resizable.vi_line_text_at_abs_row(remapped), "TARGET_LINE");
+
+        // Enter alt-screen, widen back to 40 cols, exit alt-screen -> deferred remap moves back to row 1
+        resizable.feed_bytes(b"\x1b[?1049h");
+        assert!(resizable.is_alt_screen());
+        resizable.resize(40, 6);
+        resizable.feed_bytes(b"\x1b[?1049l");
+        assert!(!resizable.is_alt_screen());
+        let restored = resizable
+            .comment_anchor_abs_row(resizable.comment_by_id(10).unwrap())
+            .expect("comment should remap upon returning from alt-screen");
+        assert_eq!(restored, 1);
+        assert_eq!(resizable.vi_line_text_at_abs_row(restored), "TARGET_LINE");
+
+        // RIS (`ESC c`) detaches without deleting
+        resizable.feed_bytes(b"\x1bc");
+        assert_eq!(resizable.comments().len(), 1);
+        assert!(resizable.comment_by_id(10).unwrap().detached);
     }
 }

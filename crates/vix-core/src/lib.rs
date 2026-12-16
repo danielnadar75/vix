@@ -4,7 +4,8 @@
 )]
 pub mod review;
 pub use review::{
-    ReviewComment, ReviewSide, ReviewStore, comments_to_json_pretty, resolve_review_store_path,
+    ReviewComment, ReviewSide, ReviewStore, ReviewTargetKind, comments_to_json_pretty,
+    resolve_review_store_path,
 };
 pub mod agents_panel;
 pub mod app;
@@ -32,7 +33,7 @@ pub use agents_panel::{
 };
 pub use app::{
     AppState, AttentionToast, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage,
-    Viewport,
+    TermCommentPrompt, TermCommentPromptKind, Viewport,
 };
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
@@ -85,7 +86,7 @@ pub use global_search::{
 };
 pub use terminal_buf::{
     BufferKind, PollOutcome, ResumeMetadata, TermCell, TermColor, TermLogicalLine, TermRowSegment,
-    TermSnapshot, TerminalDimensions, TerminalMeta, TerminalSearchSnapshot, TerminalSession,
-    ViMotionOutcome, encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty,
-    encode_paste_for_pty,
+    TermSnapshot, TerminalCommentAnchor, TerminalDimensions, TerminalMeta, TerminalSearchSnapshot,
+    TerminalSession, ViMotionOutcome, encode_key_for_pty, encode_key_for_pty_with_mode,
+    encode_mouse_for_pty, encode_paste_for_pty,
 };
