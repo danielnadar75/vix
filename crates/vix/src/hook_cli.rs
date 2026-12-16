@@ -5,9 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use vix_core::{
-    AgentState, AttentionKind, Osc7501Status, encode_osc7501, encode_osc7577, encode_osc7577_clear,
-};
+use vix_core::{AgentState, AttentionKind, Osc7501Status, encode_osc7501, encode_osc7577};
 
 /// Cap hook stdin reads to 1 MiB so unexpected inputs cannot exhaust memory.
 const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
@@ -94,16 +92,6 @@ const CLAUDE_CONFIG_JSON: &str = r#"{
       }
     ],
     "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "vix hook claude"
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
       {
         "hooks": [
           {
@@ -434,6 +422,11 @@ fn build_claude_osc(stdin: &str, env: &HookEnv<'_>) -> String {
     };
 
     let event = payload.hook_event_name.as_deref();
+    if event == Some("SubagentStop") {
+        // Ignore SubagentStop so a finishing subagent never prematurely marks
+        // the whole Claude pane as Done or overwrites pane resume metadata.
+        return String::new();
+    }
     let status = match event {
         Some("UserPromptSubmit" | "PreToolUse" | "PostToolUse") => Some(Osc7501Status {
             state: Some(AgentState::Working),
@@ -465,7 +458,7 @@ fn build_claude_osc(stdin: &str, env: &HookEnv<'_>) -> String {
                 })
             }
         }
-        Some("Stop" | "SubagentStop") => Some(Osc7501Status {
+        Some("Stop") => Some(Osc7501Status {
             state: Some(AgentState::Done),
             app: Some("claude".to_string()),
             ..Default::default()
@@ -483,22 +476,23 @@ fn build_claude_osc(stdin: &str, env: &HookEnv<'_>) -> String {
         out.push_str(&encode_osc7501(&status));
     }
 
-    if let Some(token) = env.osc7577_token.filter(|t| !t.is_empty()) {
-        if event == Some("SessionEnd") {
-            out.push_str(&encode_osc7577_clear(env.pid, env.now_secs, token));
-        } else if let Some(session_id) = payload.session_id.as_deref() {
-            let argv = ["claude", "--resume", session_id];
-            let cwd = payload.cwd.as_deref().map(Path::new);
-            out.push_str(&encode_osc7577(
-                env.pid,
-                env.now_secs,
-                &argv,
-                cwd,
-                Some("claude"),
-                Some(session_id),
-                token,
-            ));
-        }
+    // Never emit OSC 7577 clear on SessionEnd: exiting Claude must preserve
+    // meta.resume so pressing `R` afterward resumes the conversation that ended.
+    if event != Some("SessionEnd")
+        && let Some(token) = env.osc7577_token.filter(|t| !t.is_empty())
+        && let Some(session_id) = payload.session_id.as_deref()
+    {
+        let argv = ["claude", "--resume", session_id];
+        let cwd = payload.cwd.as_deref().map(Path::new);
+        out.push_str(&encode_osc7577(
+            env.pid,
+            env.now_secs,
+            &argv,
+            cwd,
+            Some("claude"),
+            Some(session_id),
+            token,
+        ));
     }
 
     out
@@ -552,22 +546,23 @@ fn build_codex_osc(stdin: &str, env: &HookEnv<'_>) -> String {
         .as_deref()
         .or(payload.thread_id.as_deref());
 
-    if let Some(token) = env.osc7577_token.filter(|t| !t.is_empty()) {
-        if event == Some("SessionEnd") {
-            out.push_str(&encode_osc7577_clear(env.pid, env.now_secs, token));
-        } else if let Some(session_id) = session_id {
-            let argv = ["codex", "resume", session_id];
-            let cwd = payload.cwd.as_deref().map(Path::new);
-            out.push_str(&encode_osc7577(
-                env.pid,
-                env.now_secs,
-                &argv,
-                cwd,
-                Some("codex"),
-                Some(session_id),
-                token,
-            ));
-        }
+    // Never emit OSC 7577 clear on SessionEnd: exiting Codex must preserve
+    // meta.resume so pressing `R` afterward resumes the conversation that ended.
+    if event != Some("SessionEnd")
+        && let Some(token) = env.osc7577_token.filter(|t| !t.is_empty())
+        && let Some(session_id) = session_id
+    {
+        let argv = ["codex", "resume", session_id];
+        let cwd = payload.cwd.as_deref().map(Path::new);
+        out.push_str(&encode_osc7577(
+            env.pid,
+            env.now_secs,
+            &argv,
+            cwd,
+            Some("codex"),
+            Some(session_id),
+            token,
+        ));
     }
 
     out
@@ -779,45 +774,45 @@ mod tests {
             })
         );
 
-        // Stop & SubagentStop -> Done
-        for ev in ["Stop", "SubagentStop"] {
-            let wire = build_claude_osc(&format!(r#"{{"hook_event_name":"{ev}"}}"#), &env);
+        // Stop -> Done
+        let wire = build_claude_osc(r#"{"hook_event_name":"Stop"}"#, &env);
+        let events = osc.feed(wire.as_bytes());
+        assert_eq!(
+            events,
+            vec![OscEvent::AgentStatus(Osc7501Status {
+                state: Some(AgentState::Done),
+                app: Some("claude".to_string()),
+                ..Default::default()
+            })]
+        );
+
+        // SubagentStop -> ignored (must NOT mark main pane Done or clobber resume)
+        for raw in [
+            r#"{"hook_event_name":"SubagentStop"}"#,
+            r#"{"hook_event_name":"SubagentStop","session_id":"sess-sub","cwd":"/tmp/sub"}"#,
+        ] {
+            let wire = build_claude_osc(raw, &env);
             let events = osc.feed(wire.as_bytes());
-            assert_eq!(
-                events,
-                vec![OscEvent::AgentStatus(Osc7501Status {
-                    state: Some(AgentState::Done),
-                    app: Some("claude".to_string()),
-                    ..Default::default()
-                })]
+            assert!(
+                events.is_empty(),
+                "SubagentStop must not emit state=done or resume metadata, got {events:?}"
             );
         }
 
-        // SessionEnd -> Clear + signed OSC 7577 clear (never resume argv)
+        // SessionEnd -> ONLY OSC 7501 clear (must NOT emit OSC 7577 clear so resume is preserved)
         let wire = build_claude_osc(
             r#"{"hook_event_name":"SessionEnd","session_id":"sess-abc"}"#,
             &env,
         );
         let events = osc.feed(wire.as_bytes());
-        assert_eq!(events.len(), 2);
         assert_eq!(
-            events[0],
-            OscEvent::AgentStatus(Osc7501Status {
+            events,
+            vec![OscEvent::AgentStatus(Osc7501Status {
                 clear: true,
                 app: Some("claude".to_string()),
                 ..Default::default()
-            })
+            })]
         );
-        let OscEvent::Resume(clear_payload) = &events[1] else {
-            panic!("expected clear Resume event, got {:?}", events[1]);
-        };
-        assert!(clear_payload.clear);
-        assert!(clear_payload.argv.is_empty());
-        assert!(verify_osc7577_mac(
-            &clear_payload.raw_body,
-            &clear_payload.mac,
-            token
-        ));
     }
 
     #[test]
@@ -904,27 +899,20 @@ mod tests {
             })]
         );
 
-        // SessionEnd -> Clear + signed OSC 7577 clear
-        let wire = build_codex_osc(r#"{"hook_event_name":"SessionEnd"}"#, &env);
+        // SessionEnd -> ONLY OSC 7501 clear (must NOT emit OSC 7577 clear so resume is preserved)
+        let wire = build_codex_osc(
+            r#"{"hook_event_name":"SessionEnd","session_id":"sess-1","thread_id":"thr-99"}"#,
+            &env,
+        );
         let events = osc.feed(wire.as_bytes());
-        assert_eq!(events.len(), 2);
         assert_eq!(
-            events[0],
-            OscEvent::AgentStatus(Osc7501Status {
+            events,
+            vec![OscEvent::AgentStatus(Osc7501Status {
                 clear: true,
                 app: Some("codex".to_string()),
                 ..Default::default()
-            })
+            })]
         );
-        let OscEvent::Resume(clear_payload) = &events[1] else {
-            panic!("expected clear Resume event");
-        };
-        assert!(clear_payload.clear);
-        assert!(verify_osc7577_mac(
-            &clear_payload.raw_body,
-            &clear_payload.mac,
-            token
-        ));
     }
 
     #[test]
@@ -1055,11 +1043,14 @@ mod tests {
             "PermissionRequest",
             "Notification",
             "Stop",
-            "SubagentStop",
             "SessionEnd",
         ] {
             assert!(hooks.contains_key(ev), "missing Claude hook event {ev}");
         }
+        assert!(
+            !hooks.contains_key("SubagentStop"),
+            "print-config claude must not include SubagentStop"
+        );
 
         let codex_val: toml::Value =
             toml::from_str(CODEX_CONFIG_TOML).expect("codex snippet must be valid TOML");
