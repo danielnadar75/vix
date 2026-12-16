@@ -326,7 +326,8 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a live terminal buffer in a vertical / horizontal split |
 | `:agent [cmd]` | Launch an AI agent buffer (`claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
 | `Ctrl+Space` or `Ctrl+\ Ctrl+n` | Toggle between live `Mode::Terminal` and colored grid-native **Terminal Vi Copy Mode** (`[COPY · i:live]`, full ANSI/RGB colors preserved) |
-| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `{`/`}`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `Ctrl+b`/`Ctrl+f`, `PageUp`/`PageDown`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump) |
+| Vi Copy Mode keys | `hjkl`, `w`/`b`/`e`, `{`/`}`, `0`/`$`/`^`, `gg`/`G`, `Ctrl+d`/`Ctrl+u`, `Ctrl+b`/`Ctrl+f`, `PageUp`/`PageDown`, `/` & `?` search (`n`/`N`, `:noh`), `v`/`V`/`Ctrl+v` visual selection + `y`/`"+y` yank, `]c`/`[c` (`OSC 133;A` prompt jump), `c` (inline review comment), `]m`/`[m` (jump terminal comments) |
+| Terminal Comment Popup (`c` in Copy Mode / Visual) | `Enter` saves to `.git/vix-review.json` (in-memory outside git repos); `Ctrl+s` saves & pastes formatted quote+body into the live PTY via bracketed paste (without Enter so you can review/append); `Ctrl+r` toggles resolved; `Ctrl+d` deletes; `Esc` cancels |
 | `Ctrl+Space` / `i` / `Enter` (in Vi Copy Mode) | Snap back to bottom and return to live `Mode::Terminal` |
 | `R` / `:TermRestart` / `:TermResume` | Resume an exited terminal/agent in-place via signed `OSC 7577` metadata (or restart fresh), preserving tab slot & custom name (`:TermRestart!` forces a fresh restart) |
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
@@ -370,7 +371,7 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 ### `vix review` CLI for AI Agents
 
 `vix review` provides a headless command-line interface allowing AI agents, scripts, and CI tools to query and manipulate `.git/vix-review.json`:
-- `vix review list [--json] [--all] [--file <path>]`: List comments (defaults to open comments; `--json` outputs machine-readable JSON array, `--all` includes resolved comments).
+- `vix review list [--json] [--all] [--file <path>] [--kind <file|terminal>] [--session <name>]`: List file and/or terminal review comments (defaults to open comments; `--json` outputs machine-readable JSON array, `--all` includes resolved comments, `--kind` filters `file` vs `terminal`, `--session` filters by terminal/agent session title).
 - `vix review add <file>:<line> <message...> [--side new|old] [--author <name>]`: Attach a review comment to a line (defaults to `--side new`, `--author agent`).
 - `vix review resolve <id>`: Mark comment `#<id>` as resolved.
 - `vix review reopen <id>`: Reopen comment `#<id>`.

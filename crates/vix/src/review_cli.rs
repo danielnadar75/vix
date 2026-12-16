@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use vix_core::review::{
-    ReviewSide, ReviewStore, comments_to_json_pretty, resolve_review_store_path,
+    ReviewSide, ReviewStore, ReviewTargetKind, comments_to_json_pretty, resolve_review_store_path,
 };
 
 pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, String)> {
@@ -17,6 +17,19 @@ pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, Strin
             let mut is_json = false;
             let mut all = false;
             let mut filter_file = None;
+            let mut filter_kind: Option<ReviewTargetKind> = None;
+            let mut filter_session: Option<String> = None;
+
+            let parse_kind = |val: &str| -> Result<ReviewTargetKind, (i32, String)> {
+                match val {
+                    "file" => Ok(ReviewTargetKind::File),
+                    "terminal" => Ok(ReviewTargetKind::Terminal),
+                    _ => Err((
+                        2,
+                        format!("Invalid --kind `{val}` (expected `file` or `terminal`)"),
+                    )),
+                }
+            };
 
             while let Some(arg) = iter_args.next() {
                 if arg == "--json" {
@@ -30,6 +43,22 @@ pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, Strin
                         filter_file = Some(f.to_string());
                     } else {
                         return Err((2, "Missing file path after --file".to_string()));
+                    }
+                } else if let Some(val) = arg.strip_prefix("--kind=") {
+                    filter_kind = Some(parse_kind(val)?);
+                } else if arg == "--kind" {
+                    if let Some(val) = iter_args.next() {
+                        filter_kind = Some(parse_kind(val)?);
+                    } else {
+                        return Err((2, "Missing value after --kind".to_string()));
+                    }
+                } else if let Some(val) = arg.strip_prefix("--session=") {
+                    filter_session = Some(val.to_string());
+                } else if arg == "--session" {
+                    if let Some(val) = iter_args.next() {
+                        filter_session = Some(val.to_string());
+                    } else {
+                        return Err((2, "Missing session name after --session".to_string()));
                     }
                 } else {
                     return Err((2, format!("Unknown list option: {}", arg)));
@@ -47,6 +76,12 @@ pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, Strin
                     norm = norm[2..].to_string();
                 }
                 comments.retain(|c| c.file == norm);
+            }
+            if let Some(kind) = filter_kind {
+                comments.retain(|c| c.effective_kind() == kind);
+            }
+            if let Some(session) = &filter_session {
+                comments.retain(|c| c.session_title.as_deref() == Some(session.as_str()));
             }
 
             if is_json {
@@ -68,9 +103,14 @@ pub fn run_review_cli(args: &[String], cwd: &Path) -> Result<String, (i32, Strin
                     ReviewSide::New => "new",
                     ReviewSide::Old => "old",
                 };
+                let sent_tag = if c.delivered == Some(true) {
+                    " [sent]"
+                } else {
+                    ""
+                };
                 let line = format!(
-                    "#{} [{}] {}:{} ({}) [{}] — {}\n",
-                    c.id, status, c.file, c.line, side, c.author, c.body
+                    "#{} [{}] {}:{} ({}) [{}]{} — {}\n",
+                    c.id, status, c.file, c.line, side, c.author, sent_tag, c.body
                 );
                 out.push_str(&line);
             }
@@ -217,7 +257,7 @@ USAGE:
     vix review [SUBCOMMAND]
 
 SUBCOMMANDS:
-    list [--json] [--all] [--file <path>]
+    list [--json] [--all] [--file <path>] [--kind <file|terminal>] [--session <name>]
     add <file>:<line> <message...> [--side new|old] [--author <name>]
     resolve <id>
     reopen <id>

@@ -608,106 +608,295 @@ fn map_term_color(c: vix_core::TermColor) -> ratatui::style::Color {
 fn render_terminal_snapshot(
     frame: &mut Frame<'_>,
     inner: Rect,
+    session: &vix_core::TerminalSession,
     snap: &vix_core::TermSnapshot,
+    state: &AppState,
     theme: &Theme,
-    mode: Mode,
     is_active: bool,
 ) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let buf = frame.buffer_mut();
+    let mode = state.mode;
     let show_vi_cursor = is_active && mode != Mode::Terminal;
+    let viewport_h = inner.height as usize;
+    let max_w = inner.width as usize;
 
-    for row_idx in 0..inner.height as usize {
-        let Some(row_cells) = snap.cells.get(row_idx) else {
-            break;
-        };
-        let y = inner.y + row_idx as u16;
-        for col_idx in 0..inner.width as usize {
-            let Some(tcell) = row_cells.get(col_idx) else {
-                break;
-            };
-            if tcell.wide_spacer {
+    let visible_comments = if mode != Mode::Terminal {
+        session.visible_comments_for_snapshot()
+    } else {
+        Vec::new()
+    };
+
+    let strips_by_row: Vec<Vec<(Style, Vec<String>)>> = if visible_comments.is_empty() {
+        Vec::new()
+    } else {
+        let is_nerd = state.icon_style == "nerd";
+        let mut by_row = vec![Vec::new(); snap.cells.len()];
+        for &(vis_row, anchor) in &visible_comments {
+            if vis_row >= by_row.len() {
                 continue;
             }
-            let mut combined_sym = None;
-            let sym_width = if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
-                let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
-                sym.push(tcell.ch);
-                for &extra in zw {
-                    sym.push(extra);
-                }
-                let w = unicode_width::UnicodeWidthStr::width(sym.as_str());
-                combined_sym = Some(sym);
-                w
+            let (bg, fg) = if anchor.resolved {
+                (theme.comment_resolved_bg, theme.comment_resolved_fg)
             } else {
-                unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1)
+                (theme.comment_open_bg, theme.comment_open_fg)
             };
-            let clip_wide = sym_width > 1 && col_idx + sym_width > inner.width as usize;
-
-            let mut style = Style::default()
-                .fg(map_term_color(tcell.fg))
-                .bg(map_term_color(tcell.bg));
-            if tcell.bold {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            if tcell.italic {
-                style = style.add_modifier(Modifier::ITALIC);
-            }
-            if tcell.underline {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            if tcell.dim {
-                style = style.add_modifier(Modifier::DIM);
-            }
-            if tcell.inverse {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-            if tcell.selected {
-                style = style.bg(theme.selection_bg);
-            } else if tcell.search_match {
-                style = style
-                    .bg(theme.search_current_bg)
-                    .fg(theme.search_current_fg);
-            }
-            if show_vi_cursor && snap.vi_cursor == Some((row_idx, col_idx)) {
-                style = style.add_modifier(Modifier::REVERSED);
-            }
-
-            let x = inner.x + col_idx as u16;
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                if clip_wide {
-                    cell.set_symbol(" ");
-                } else if let Some(sym) = combined_sym.as_deref() {
-                    cell.set_symbol(sym);
+            let sent_tag = if anchor.delivered { " [sent]" } else { "" };
+            let (first_prefix, cont_prefix) = if is_nerd {
+                if anchor.resolved {
+                    (
+                        format!(" ▎ ✓ #{} [resolved]{} ", anchor.comment_id, sent_tag),
+                        " ▎   ",
+                    )
                 } else {
-                    let mut utf8 = [0u8; 4];
-                    cell.set_symbol(tcell.ch.encode_utf8(&mut utf8));
+                    (
+                        format!(
+                            " ▎ 💬 #{} [{}]{} ",
+                            anchor.comment_id, anchor.author, sent_tag
+                        ),
+                        " ▎   ",
+                    )
                 }
-                cell.set_style(style);
+            } else if anchor.resolved {
+                (
+                    format!(" | #{} [resolved]{} ", anchor.comment_id, sent_tag),
+                    " |   ",
+                )
+            } else {
+                (
+                    format!(" | #{} [{}]{} ", anchor.comment_id, anchor.author, sent_tag),
+                    " |   ",
+                )
+            };
+            let lines = wrap_comment_visual_lines(&first_prefix, cont_prefix, &anchor.body, max_w);
+            if !lines.is_empty() {
+                by_row[vis_row].push((Style::default().bg(bg).fg(fg), lines));
+            }
+        }
+        by_row
+    };
+
+    let mut start_snap_row = 0usize;
+    if !strips_by_row.is_empty()
+        && show_vi_cursor
+        && let Some((vi_row, _)) = snap.vi_cursor
+        && vi_row < snap.cells.len()
+    {
+        let row_total_h = |r: usize| -> usize {
+            1 + strips_by_row
+                .get(r)
+                .map_or(0, |v| v.iter().map(|(_, ls)| ls.len()).sum::<usize>())
+        };
+        let mut needed: usize = (start_snap_row..vi_row).map(&row_total_h).sum::<usize>() + 1;
+        while needed > viewport_h && start_snap_row < vi_row {
+            needed = needed.saturating_sub(row_total_h(start_snap_row));
+            start_snap_row += 1;
+        }
+    }
+
+    let mut screen_y = 0usize;
+    let mut vi_cursor_screen_row: Option<usize> = None;
+
+    for row_idx in start_snap_row..snap.cells.len() {
+        if screen_y >= viewport_h {
+            break;
+        }
+        let row_cells = &snap.cells[row_idx];
+        let y = inner.y + screen_y as u16;
+        if show_vi_cursor && snap.vi_cursor.is_some_and(|(r, _)| r == row_idx) {
+            vi_cursor_screen_row = Some(screen_y);
+        }
+
+        {
+            let buf = frame.buffer_mut();
+            for col_idx in 0..max_w {
+                let Some(tcell) = row_cells.get(col_idx) else {
+                    break;
+                };
+                if tcell.wide_spacer {
+                    continue;
+                }
+                let mut combined_sym = None;
+                let sym_width =
+                    if let Some(zw) = tcell.zerowidth.as_deref().filter(|z| !z.is_empty()) {
+                        let mut sym = String::with_capacity(tcell.ch.len_utf8() + zw.len() * 4);
+                        sym.push(tcell.ch);
+                        for &extra in zw {
+                            sym.push(extra);
+                        }
+                        let w = unicode_width::UnicodeWidthStr::width(sym.as_str());
+                        combined_sym = Some(sym);
+                        w
+                    } else {
+                        unicode_width::UnicodeWidthChar::width(tcell.ch).unwrap_or(1)
+                    };
+                let clip_wide = sym_width > 1 && col_idx + sym_width > max_w;
+
+                let mut style = Style::default()
+                    .fg(map_term_color(tcell.fg))
+                    .bg(map_term_color(tcell.bg));
+                if tcell.bold {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                if tcell.italic {
+                    style = style.add_modifier(Modifier::ITALIC);
+                }
+                if tcell.underline {
+                    style = style.add_modifier(Modifier::UNDERLINED);
+                }
+                if tcell.dim {
+                    style = style.add_modifier(Modifier::DIM);
+                }
+                if tcell.inverse {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+                if tcell.selected {
+                    style = style.bg(theme.selection_bg);
+                } else if tcell.search_match {
+                    style = style
+                        .bg(theme.search_current_bg)
+                        .fg(theme.search_current_fg);
+                }
+                if show_vi_cursor && snap.vi_cursor == Some((row_idx, col_idx)) {
+                    style = style.add_modifier(Modifier::REVERSED);
+                }
+
+                let x = inner.x + col_idx as u16;
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    if clip_wide {
+                        cell.set_symbol(" ");
+                    } else if let Some(sym) = combined_sym.as_deref() {
+                        cell.set_symbol(sym);
+                    } else {
+                        let mut utf8 = [0u8; 4];
+                        cell.set_symbol(tcell.ch.encode_utf8(&mut utf8));
+                    }
+                    cell.set_style(style);
+                }
+            }
+        }
+        screen_y += 1;
+
+        if let Some(row_strips) = strips_by_row.get(row_idx) {
+            for (strip_style, wrapped_lines) in row_strips {
+                for line_text in wrapped_lines {
+                    if screen_y >= viewport_h {
+                        break;
+                    }
+                    let strip_rect = Rect::new(inner.x, inner.y + screen_y as u16, inner.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(line_text.as_str(), *strip_style)),
+                        strip_rect,
+                    );
+                    screen_y += 1;
+                }
             }
         }
     }
 
-    if is_active {
+    if is_active && state.term_comment_prompt.is_none() {
         if mode == Mode::Terminal {
             if snap.cursor_visible {
                 let (cur_row, cur_col) = snap.cursor;
-                if cur_row < inner.height as usize && cur_col < inner.width as usize {
+                if cur_row < viewport_h && cur_col < max_w {
                     frame.set_cursor_position((inner.x + cur_col as u16, inner.y + cur_row as u16));
                 }
             }
         } else if matches!(
             mode,
             Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
-        ) && let Some((vi_row, vi_col)) = snap.vi_cursor
-            && vi_row < inner.height as usize
-            && vi_col < inner.width as usize
+        ) && let Some((_, vi_col)) = snap.vi_cursor
+            && let Some(cur_screen_row) = vi_cursor_screen_row
+            && cur_screen_row < viewport_h
+            && vi_col < max_w
         {
-            frame.set_cursor_position((inner.x + vi_col as u16, inner.y + vi_row as u16));
+            frame.set_cursor_position((inner.x + vi_col as u16, inner.y + cur_screen_row as u16));
         }
+    }
+}
+
+fn render_term_comment_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(ref prompt) = state.term_comment_prompt else {
+        return;
+    };
+    if area.width < 10 || area.height < 5 {
+        return;
+    }
+    use vix_core::TermCommentPromptKind;
+
+    let popup_width = 76u16.min(area.width.saturating_sub(4));
+    let popup_height = 8u16.min(area.height.saturating_sub(2));
+    if popup_width < 4 || popup_height < 3 {
+        return;
+    }
+    let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+    let inner_rect = Rect::new(
+        popup_rect.x + 1,
+        popup_rect.y + 1,
+        popup_rect.width.saturating_sub(2),
+        popup_rect.height.saturating_sub(2),
+    );
+
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+
+    let max_title_w = popup_rect.width.saturating_sub(2) as usize;
+    let title = match &prompt.kind {
+        TermCommentPromptKind::Add { .. } => truncate_to_width(
+            &format!(" Add Terminal Comment ({}) ", prompt.session_title),
+            max_title_w,
+        ),
+        TermCommentPromptKind::Edit { comment_id } => truncate_to_width(
+            &format!(
+                " Edit Terminal Comment #{} ({}) ",
+                comment_id, prompt.session_title
+            ),
+            max_title_w,
+        ),
+    };
+    let footer_raw = match &prompt.kind {
+        TermCommentPromptKind::Add { .. } => " Enter:save  Ctrl+s:paste to PTY  Esc:cancel ",
+        TermCommentPromptKind::Edit { .. } => {
+            " Enter:save  Ctrl+s:paste to PTY  Ctrl+r:resolve  Ctrl+d:del  Esc:cancel "
+        }
+    };
+    let footer = truncate_to_width(footer_raw, max_title_w);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(Mode::Terminal))
+        .title(title)
+        .title_bottom(Line::from(footer).style(Style::default().fg(theme.gutter_fg)));
+    frame.render_widget(block, popup_rect);
+
+    if inner_rect.width > 0 && inner_rect.height > 0 {
+        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
+            prompt.prompt.input(),
+            prompt.prompt.cursor_display_width(),
+            inner_rect.width as usize,
+        );
+        let vis_rows = inner_rect.height as usize;
+        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
+        let display_lines: Vec<Line> = wrapped_lines
+            .iter()
+            .skip(scroll_y)
+            .take(vis_rows)
+            .map(|s| {
+                Line::from(Span::styled(
+                    s.as_str(),
+                    Style::default().fg(theme.command_accent),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(display_lines), inner_rect);
+        frame.set_cursor_position(ratatui::layout::Position {
+            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
+            y: inner_rect.y + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
+        });
     }
 }
 
@@ -2185,37 +2374,62 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             if let Some(session) = view.terminal {
                 let snap = session.snapshot();
                 let base_title = session.meta.display_title();
+                let comment_count = session.comments().len();
+                let detached_count = session.detached_comment_count();
+                let comment_badge = if comment_count == 0 {
+                    String::new()
+                } else if comment_count == 1 {
+                    " [1 comment]".to_string()
+                } else {
+                    format!(" [{comment_count} comments]")
+                };
+                let detached_badge = if detached_count > 0 {
+                    format!(" [{detached_count} detached]")
+                } else {
+                    String::new()
+                };
                 let raw_title = if view.is_active && state.mode == Mode::Terminal {
                     if snap.display_offset > 0 {
-                        format!(" {base_title} [scrolled -{}] ", snap.display_offset)
+                        format!(
+                            " {base_title} [scrolled -{}]{comment_badge} ",
+                            snap.display_offset
+                        )
                     } else {
-                        format!(" {base_title} ")
+                        format!(" {base_title}{comment_badge} ")
                     }
                 } else if view.is_active {
                     if let Some(code) = session.meta.exited {
                         if session.meta.resume.is_some() {
-                            format!(" {base_title} [EXITED {code} · R:resume] ")
+                            format!(
+                                " {base_title} [EXITED {code} · R:resume]{comment_badge}{detached_badge} "
+                            )
                         } else {
-                            format!(" {base_title} [EXITED {code} · R:restart] ")
+                            format!(
+                                " {base_title} [EXITED {code} · R:restart]{comment_badge}{detached_badge} "
+                            )
                         }
                     } else if snap.in_alt_screen {
-                        format!(" {base_title} [COPY · ALT SCREEN · i:live] ")
+                        format!(
+                            " {base_title} [COPY · ALT SCREEN · i:live]{comment_badge}{detached_badge} "
+                        )
                     } else if snap.display_offset > 0 {
                         format!(
-                            " {base_title} [SCROLLBACK · -{}/{} · i:live] ",
+                            " {base_title} [SCROLLBACK · -{}/{} · i:live]{comment_badge}{detached_badge} ",
                             snap.display_offset, snap.history_size
                         )
                     } else {
-                        format!(" {base_title} [SCROLLBACK · i:live] ")
+                        format!(
+                            " {base_title} [SCROLLBACK · i:live]{comment_badge}{detached_badge} "
+                        )
                     }
                 } else if let Some(code) = session.meta.exited {
                     if session.meta.resume.is_some() {
-                        format!(" {base_title} [EXITED {code} · R:resume] ")
+                        format!(" {base_title} [EXITED {code} · R:resume]{comment_badge} ")
                     } else {
-                        format!(" {base_title} [EXITED {code} · R:restart] ")
+                        format!(" {base_title} [EXITED {code} · R:restart]{comment_badge} ")
                     }
-                } else if multi_pane {
-                    format!(" {base_title} ")
+                } else if multi_pane || comment_count > 0 {
+                    format!(" {base_title}{comment_badge} ")
                 } else {
                     String::new()
                 };
@@ -2230,9 +2444,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 render_terminal_snapshot(
                     frame,
                     term_inner,
+                    session,
                     &snap,
+                    state,
                     theme,
-                    state.mode,
                     view.is_active,
                 );
                 continue;
@@ -3334,6 +3549,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     }
 
     render_agents_prompt(frame, area, state, theme);
+    render_term_comment_popup(frame, area, state, theme);
 
     #[allow(clippy::collapsible_if)]
     if state.mode == Mode::Picker {
@@ -7192,5 +7408,154 @@ mod tests {
                 let _ = render_to_buffer_and_cursor(&mut state, w, h);
             }
         }
+    }
+
+    #[test]
+    fn renders_terminal_inline_comments_live_badge_cursor_offset_popup_and_tiny_safety() {
+        use vix_core::{
+            BufferKind, KeyCode, KeyEvent, Modifiers, TerminalCommentAnchor, TerminalSession,
+        };
+
+        let non_git_dir =
+            std::env::temp_dir().join(format!("vix-render-term-comments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let config = Config::default();
+        let theme = Theme::default();
+        let mut state = AppState::new(VixBuffer::empty(), &config);
+        let mut session = TerminalSession::new_headless(78, 12, "claude", BufferKind::Agent);
+        session.meta.cwd = Some(non_git_dir.clone());
+        session.feed_bytes(b"ROW_ZERO\r\nROW_ONE\r\nROW_TWO\r\nROW_THREE\r\n");
+
+        // Attach an open delivered comment on ROW_ZERO (long enough to soft-wrap at 40 cols)
+        // and a detached comment so we verify both [N comments] and [N detached] badges!
+        session.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 1,
+            monotonic_row: 0,
+            end_monotonic_row: 0,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "ROW_ZERO".to_string(),
+            body: "this is a soft wrapped review comment that should wrap onto a second line"
+                .to_string(),
+            resolved: false,
+            delivered: true,
+            author: "human".to_string(),
+        });
+        session.add_comment_anchor(TerminalCommentAnchor {
+            comment_id: 2,
+            monotonic_row: 0,
+            end_monotonic_row: 0,
+            detached: true,
+            in_alt_screen: false,
+            line_text: "EVICTED".to_string(),
+            body: "detached note".to_string(),
+            resolved: true,
+            delivered: false,
+            author: "human".to_string(),
+        });
+
+        state.attach_terminal_session(session, None);
+        assert_eq!(state.mode, Mode::Terminal);
+
+        // 1. Live Mode::Terminal: 1:1 grid untouched (no inline comment strip) + [2 comments] badge
+        let (buf_live, _) = render_to_buffer_and_cursor(&mut state, 80, 16);
+        let live_border = get_line(&buf_live, 0);
+        assert!(
+            live_border.contains("[2 comments]"),
+            "expected [2 comments] badge in live terminal title, got: {live_border:?}"
+        );
+        // ROW_ZERO at y=1, ROW_ONE immediately below at y=2 (1:1 untouched!)
+        assert!(get_line(&buf_live, 1).contains("ROW_ZERO"));
+        assert!(get_line(&buf_live, 2).contains("ROW_ONE"));
+
+        // 2. Vi Copy Mode: inline soft-wrapped comment strip + [sent] + [1 detached] badge + cursor offset!
+        state.dispatch(Command::ExitTerminalMode);
+        assert_eq!(state.mode, Mode::Normal);
+        // Move Vi cursor to ROW_ONE (row 1)
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('j')));
+        assert_eq!(state.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 1);
+
+        // Render at width 50 so the comment strip on ROW_ZERO soft-wraps across >= 2 rows!
+        let (buf_copy, cursor_copy) = render_to_buffer_and_cursor(&mut state, 50, 16);
+        let copy_border = get_line(&buf_copy, 0);
+        assert!(
+            copy_border.contains("[2 comments]") || copy_border.contains("[1 detached]"),
+            "expected comment/detached badges in copy mode title, got: {copy_border:?}"
+        );
+        assert!(get_line(&buf_copy, 1).contains("ROW_ZERO"));
+        let strip_line1 = get_line(&buf_copy, 2);
+        assert!(
+            strip_line1.contains("#1") && strip_line1.contains("[sent]"),
+            "expected comment #1 [sent] strip beneath ROW_ZERO, got: {strip_line1:?}"
+        );
+        assert_eq!(
+            buf_copy.cell((2, 2)).unwrap().bg,
+            theme.comment_open_bg,
+            "comment strip should use theme.comment_open_bg"
+        );
+        // Find where ROW_ONE landed (pushed down by wrapped strip lines) and confirm Vi cursor lands on it!
+        let row_one_y = (1..14u16)
+            .find(|&y| get_line(&buf_copy, y).contains("ROW_ONE"))
+            .expect("ROW_ONE must be rendered below wrapped comment strip");
+        assert!(
+            row_one_y >= 4,
+            "expected soft-wrapped comment (>=2 rows) to push ROW_ONE to y>=4, got y={row_one_y}"
+        );
+        assert_eq!(
+            cursor_copy,
+            Some((1, row_one_y)),
+            "Vi cursor must be offset by inline comment strips above it"
+        );
+
+        // Wide title check for [1 detached]
+        let (buf_wide, _) = render_to_buffer_and_cursor(&mut state, 100, 16);
+        let wide_border = get_line(&buf_wide, 0);
+        assert!(
+            wide_border.contains("[2 comments]") && wide_border.contains("[1 detached]"),
+            "expected both [2 comments] and [1 detached] badges, got: {wide_border:?}"
+        );
+
+        // 3. Floating Add/Edit Terminal Comment popup + footer hints
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('c')));
+        assert!(state.term_comment_prompt.is_some());
+        let (buf_popup, cursor_popup) = render_to_buffer_and_cursor(&mut state, 90, 20);
+        let full_popup: String = (0..20)
+            .map(|y| get_line(&buf_popup, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full_popup.contains("Edit Terminal Comment #1"),
+            "expected Edit Terminal Comment popup title:\n{full_popup}"
+        );
+        assert!(
+            full_popup.contains("Ctrl+s:paste to PTY")
+                && full_popup.contains("Ctrl+r:resolve")
+                && full_popup.contains("Ctrl+d:del"),
+            "expected Edit popup footer hints:\n{full_popup}"
+        );
+        assert!(
+            cursor_popup.is_some(),
+            "popup must position cursor inside input"
+        );
+
+        // 4. Tiny terminal & wide CJK/ZWJ emoji safety (must never panic!)
+        state.handle_key(KeyEvent::new(KeyCode::Char('界'), Modifiers::NONE));
+        for &(w, h) in &[(0, 0), (1, 1), (4, 3), (8, 3), (12, 5)] {
+            let mut backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, &state, &theme))
+                .unwrap();
+            backend = terminal.backend().clone();
+            let _ = backend.buffer();
+        }
+
+        let _ = std::fs::remove_dir_all(&non_git_dir);
     }
 }

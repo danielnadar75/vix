@@ -254,8 +254,8 @@ Inline Review Comments (Continuous Diff — Changes & Commits views):
 
 Review CLI (`vix review`):
     vix review [subcommand] operates on `.git/vix-review.json` for AI agents.
-    list [--json] [--all] [--file <path>]
-                  List open (or all) review comments.
+    list [--json] [--all] [--file <path>] [--kind <file|terminal>] [--session <name>]
+                  List open (or all) file or terminal review comments.
     add <file>:<line> <msg...> [--side new|old] [--author <name>]
                   Add review comment at line.
     resolve <id>  Mark comment #<id> as resolved.
@@ -290,6 +290,11 @@ Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     Ctrl+\ Ctrl+n       Standard Vim terminal-normal escape into colored Vi Copy Mode
     i / Enter           Snap to live bottom and return from Vi Copy Mode to Mode::Terminal
     ]c / [c             Jump to next / previous shell prompt zone (OSC 133;A)
+    c (in Vi Copy Mode / Visual)
+                        Add or edit inline review comment on terminal/agent scrollback
+                        (Enter: save to .git/vix-review.json; Ctrl+s: save & bracketed-paste
+                        quote+body into live PTY without Enter; Ctrl+r: resolve; Ctrl+d: delete)
+    ]m / [m             Jump to next / previous anchored terminal review comment
     PageUp / PageDown   Forwarded to live PTY; Shift+PageUp / Shift+PageDown scrolls local
                         primary-screen scrollback without leaving Mode::Terminal
     Mouse Wheel / Click Forwards SGR 1006 mouse wheel & clicks to alt-screen agents (π, claude,

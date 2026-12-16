@@ -11,6 +11,14 @@ pub enum ReviewSide {
     Old,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewTargetKind {
+    #[default]
+    File,
+    Terminal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewComment {
     pub id: u64,
@@ -22,6 +30,18 @@ pub struct ReviewComment {
     pub body: String,
     pub resolved: bool,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ReviewTargetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
+}
+
+impl ReviewComment {
+    pub fn effective_kind(&self) -> ReviewTargetKind {
+        self.kind.unwrap_or(ReviewTargetKind::File)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,10 +120,55 @@ impl ReviewStore {
             body,
             resolved: false,
             created_at,
+            kind: None,
+            session_title: None,
+            delivered: None,
         };
 
         self.comments.push(comment);
         self.comments.last().unwrap()
+    }
+
+    pub fn add_terminal_comment(
+        &mut self,
+        session_title: String,
+        line: usize,
+        line_text: String,
+        body: String,
+        author: String,
+    ) -> &ReviewComment {
+        let id = self.next_id;
+        self.next_id += 1;
+
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let file = format!("terminal:{session_title}");
+        let comment = ReviewComment {
+            id,
+            file,
+            line,
+            side: ReviewSide::New,
+            line_text,
+            author,
+            body,
+            resolved: false,
+            created_at,
+            kind: Some(ReviewTargetKind::Terminal),
+            session_title: Some(session_title),
+            delivered: Some(false),
+        };
+
+        self.comments.push(comment);
+        self.comments.last().unwrap()
+    }
+
+    pub fn set_delivered(&mut self, id: u64, delivered: bool) {
+        if let Some(c) = self.comments.iter_mut().find(|c| c.id == id) {
+            c.delivered = Some(delivered);
+        }
     }
 
     pub fn edit_body(&mut self, id: u64, body: String) {
@@ -267,5 +332,76 @@ mod tests {
         assert!(path.ends_with(".git/vix-review.json") || path.ends_with(".git\\vix-review.json"));
 
         fs::remove_dir_all(&temp_dir).unwrap();
+    }
+
+    #[test]
+    fn test_backward_compat_deserialization_and_terminal_comment_roundtrip() {
+        let legacy_json = r#"{
+  "version": 1,
+  "next_id": 2,
+  "comments": [
+    {
+      "id": 1,
+      "file": "src/main.rs",
+      "line": 42,
+      "side": "new",
+      "line_text": "let x = 1;",
+      "author": "human",
+      "body": "legacy file comment",
+      "resolved": false,
+      "created_at": 1700000000
+    }
+  ]
+}"#;
+
+        let mut store: ReviewStore = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(store.version, 1);
+        assert_eq!(store.comments.len(), 1);
+        let file_c = &store.comments[0];
+        assert_eq!(file_c.effective_kind(), ReviewTargetKind::File);
+        assert_eq!(file_c.kind, None);
+        assert_eq!(file_c.session_title, None);
+        assert_eq!(file_c.delivered, None);
+
+        // Re-serializing legacy file comment omits optional terminal fields
+        let file_json = serde_json::to_string(file_c).unwrap();
+        assert!(!file_json.contains("\"kind\""));
+        assert!(!file_json.contains("\"session_title\""));
+        assert!(!file_json.contains("\"delivered\""));
+
+        // Add terminal comment and verify fields + JSON round-trip
+        let added_id = store
+            .add_terminal_comment(
+                "claude".to_string(),
+                17,
+                "error: borrow checker".to_string(),
+                "Please fix lifetime here".to_string(),
+                "human".to_string(),
+            )
+            .id;
+        assert_eq!(added_id, 2);
+        let term_c = store.get(added_id).unwrap();
+        assert_eq!(term_c.file, "terminal:claude");
+        assert_eq!(term_c.line, 17);
+        assert_eq!(term_c.side, ReviewSide::New);
+        assert_eq!(term_c.effective_kind(), ReviewTargetKind::Terminal);
+        assert_eq!(term_c.kind, Some(ReviewTargetKind::Terminal));
+        assert_eq!(term_c.session_title.as_deref(), Some("claude"));
+        assert_eq!(term_c.delivered, Some(false));
+
+        store.set_delivered(added_id, true);
+        let serialized = serde_json::to_string_pretty(&store).unwrap();
+        let loaded: ReviewStore = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.comments.len(), 2);
+        assert_eq!(
+            loaded.get(1).unwrap().effective_kind(),
+            ReviewTargetKind::File
+        );
+        let loaded_term = loaded.get(2).unwrap();
+        assert_eq!(loaded_term.effective_kind(), ReviewTargetKind::Terminal);
+        assert_eq!(loaded_term.session_title.as_deref(), Some("claude"));
+        assert_eq!(loaded_term.delivered, Some(true));
+        assert_eq!(loaded_term.body, "Please fix lifetime here");
     }
 }

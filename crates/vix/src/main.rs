@@ -40,7 +40,7 @@ BUFFERS, SPLITS & PICKER:
                      Open file explorer
     <leader>g, :Git  Open Git Paired Workbench
     <leader>t, :term / :vterm / :sterm / :agent
-                     Open PTY terminal or AI agent buffer (Ctrl+Space: scrollback)
+                     Open PTY terminal or AI agent buffer (Ctrl+Space: copy mode, c: comment)
     <leader>a, :Agents
                      Toggle unified Agents & Terminals sidebar
     :tabs all|files|agents|terms
@@ -59,7 +59,7 @@ OPTIONS & HELP:
     :h [topic]       Alias for :help
     :perf            Open performance telemetry buffer
     --update [VER]   Update vix to a specific version or latest
-    review ...       Manage code review comments (run `vix review help`)
+    review ...       Manage file & terminal review comments (run `vix review help`)
     hook ...         Emit OSC 7501/7577 agent hooks (run `vix hook --help`)
 
 CONFIGURATION (~/.vixrc):
