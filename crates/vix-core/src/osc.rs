@@ -16,6 +16,9 @@ pub const MAX_PENDING_OSC99: usize = 16;
 /// Maximum buffered bytes (title + body combined) retained per Kitty `OSC 99` notification.
 pub const MAX_OSC99_BYTES: usize = 4096;
 
+/// Maximum byte length accepted for an `OSC 7577` program resume payload before parsing/MAC check.
+pub const MAX_OSC7577_BYTES: usize = 8192;
+
 /// Maximum byte length retained for a Kitty `OSC 99` notification ID (`i=<id>`).
 const MAX_OSC99_ID_BYTES: usize = 128;
 
@@ -624,6 +627,9 @@ pub fn encode_osc7501(status: &Osc7501Status) -> String {
 }
 
 fn parse_osc7577(payload: &str) -> Option<Osc7577Payload> {
+    if payload.len() > MAX_OSC7577_BYTES {
+        return None;
+    }
     let (raw_body, mac) = payload.rsplit_once(":mac=")?;
     if raw_body.is_empty()
         || mac.len() != 64
@@ -737,14 +743,16 @@ pub fn encode_osc7577(
     let encoded_argv: Vec<String> = argv.iter().map(|a| encode_base64(a.as_bytes())).collect();
     parts.push(format!("argv={}", encoded_argv.join(",")));
 
-    if let Some(dir_path) = cwd
-        && let Some(dir) = dir_path.to_str()
-        && !dir.is_empty()
-    {
-        if dir.chars().any(char::is_control) {
+    if let Some(dir_path) = cwd {
+        let Some(dir) = dir_path.to_str() else {
             return String::new();
+        };
+        if !dir.is_empty() {
+            if dir.chars().any(char::is_control) {
+                return String::new();
+            }
+            parts.push(format!("cwd={}", encode_base64(dir.as_bytes())));
         }
-        parts.push(format!("cwd={}", encode_base64(dir.as_bytes())));
     }
     if let Some(app_name) = app.map(sanitize_osc_token_value).filter(|s| !s.is_empty()) {
         parts.push(format!("app={app_name}"));
@@ -757,6 +765,9 @@ pub fn encode_osc7577(
     }
 
     let raw_body = parts.join(":");
+    if raw_body.len().saturating_add(5 + 64) > MAX_OSC7577_BYTES {
+        return String::new();
+    }
     let mac = compute_osc7577_mac(&raw_body, token);
     format!("\x1b]7577;{raw_body}:mac={mac}\x1b\\")
 }
@@ -1211,9 +1222,15 @@ impl vte::Perform for OscCollector<'_> {
                 }
             }
             b"7577" if params.len() >= 2 => {
-                let payload = join_params(&params[1..]);
-                if let Some(resume) = parse_osc7577(&payload) {
-                    self.events.push(OscEvent::Resume(resume));
+                let raw_len: usize = params[1..]
+                    .iter()
+                    .map(|p| p.len())
+                    .fold(params.len().saturating_sub(2), usize::saturating_add);
+                if raw_len <= MAX_OSC7577_BYTES {
+                    let payload = join_params(&params[1..]);
+                    if let Some(resume) = parse_osc7577(&payload) {
+                        self.events.push(OscEvent::Resume(resume));
+                    }
                 }
             }
             _ => {}
@@ -1963,5 +1980,28 @@ mod tests {
             )
             .is_empty()
         );
+
+        // Oversized OSC 7577 payloads (> MAX_OSC7577_BYTES) are rejected before parsing/MAC
+        let huge_arg = "A".repeat(MAX_OSC7577_BYTES + 128);
+        assert!(
+            osc.feed(format!("\x1b]7577;time=100:argv={huge_arg}:mac={fake_mac}\x1b\\").as_bytes())
+                .is_empty()
+        );
+        assert!(
+            encode_osc7577(1, 100, &[&huge_arg], None, None, None, token).is_empty(),
+            "encoder must reject payloads exceeding MAX_OSC7577_BYTES"
+        );
+
+        // Non-UTF-8 cwd is rejected explicitly rather than silently omitted
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new(OsStr::from_bytes(b"/tmp/\xff\xfe/proj"));
+            assert!(
+                encode_osc7577(1, 100, &["claude"], Some(non_utf8), None, None, token).is_empty(),
+                "non-UTF-8 cwd must be rejected rather than silently dropped"
+            );
+        }
     }
 }
