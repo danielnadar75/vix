@@ -717,6 +717,7 @@ fn build_matcher(
     let mut builder = RegexMatcherBuilder::new();
     builder
         .fixed_strings(!regex_mode)
+        .multi_line(true)
         .crlf(true)
         .line_terminator(None);
     match case_mode {
