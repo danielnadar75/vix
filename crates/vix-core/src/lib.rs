@@ -32,8 +32,8 @@ pub use agents_panel::{
     AgentsPanelPrompt, AgentsPanelPromptKind, AgentsPanelState, SessionEntry, SessionFilter,
 };
 pub use app::{
-    AppState, AttentionToast, Cursor, DispatchOutcome, MessageKind, SidebarKind, StatusMessage,
-    TermCommentPrompt, TermCommentPromptKind, Viewport,
+    AppState, AttentionToast, Cursor, DispatchOutcome, JumpEntry, MessageKind, SidebarKind,
+    StatusMessage, TermCommentPrompt, TermCommentPromptKind, Viewport,
 };
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
@@ -42,8 +42,8 @@ pub use command::{
     parse_ex_command,
 };
 pub use config::{
-    Config, ConfigError, VALID_CLIPBOARD_MODES, VALID_ICON_STYLES, is_valid_clipboard,
-    is_valid_icon_style,
+    Config, ConfigError, FormatterSetting, LspConfig, LspLanguageConfig, VALID_CLIPBOARD_MODES,
+    VALID_ICON_STYLES, is_valid_clipboard, is_valid_icon_style,
 };
 pub use help::{HELP_TEXT, HELP_TOPICS, find_help_topic_line};
 pub use history::{EditOp, History, Transaction};
@@ -79,6 +79,12 @@ pub use osc::{
     ProgressState, PromptZone, decode_base64, encode_base64, encode_osc7501, encode_osc7577,
     encode_osc7577_clear, sha256, sha256_hex, verify_osc7577_mac,
 };
+pub mod lsp;
+pub use lsp::position::*;
+pub use lsp::presets::*;
+pub use lsp::protocol::*;
+pub use lsp::transport::*;
+pub use lsp::uri::*;
 pub mod terminal_buf;
 pub use global_search::{
     GlobalSearchFilter, GlobalSearchHit, GlobalSearchState, OpenBufferInput, PreviewLine,
