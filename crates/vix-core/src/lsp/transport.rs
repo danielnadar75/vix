@@ -34,15 +34,18 @@ impl LspTransport {
         let (event_tx, event_rx) = mpsc::sync_channel::<TransportEvent>(256);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let qb_writer = queued_bytes.clone();
+        let writer_event_tx = event_tx.clone();
 
         // Writer thread
         thread::spawn(move || {
             for msg in rx {
                 qb_writer.fetch_sub(msg.len(), Ordering::SeqCst);
-                if writer.write_all(&msg).is_err() {
+                if let Err(e) = writer.write_all(&msg) {
+                    let _ = writer_event_tx.try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
-                if writer.flush().is_err() {
+                if let Err(e) = writer.flush() {
+                    let _ = writer_event_tx.try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
             }
