@@ -1,3 +1,5 @@
+use crate::syntax::LanguageId;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +13,60 @@ pub struct Config {
     pub icons: String,
     pub tabline: bool,
     pub clipboard: String,
+    pub lsp: LspConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatterSetting {
+    InheritPreset,
+    Disabled,
+    Custom(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLanguageConfig {
+    pub enabled: bool,
+    pub cmd: Option<Vec<String>>,
+    pub root_markers: Option<Vec<String>>,
+    pub formatter: FormatterSetting,
+    pub format_on_save: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspConfig {
+    pub format_on_save: bool,
+    pub diagnostics: bool,
+    pub format_timeout_ms: u64,
+    pub languages: HashMap<LanguageId, LspLanguageConfig>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self {
+            format_on_save: false,
+            diagnostics: true,
+            format_timeout_ms: 3000,
+            languages: HashMap::new(),
+        }
+    }
+}
+
+impl LspConfig {
+    pub fn language_config(&self, lang: LanguageId) -> Option<&LspLanguageConfig> {
+        self.languages.get(&lang)
+    }
+    pub fn is_enabled(&self, lang: LanguageId) -> bool {
+        self.languages
+            .get(&lang)
+            .map(|c| c.enabled)
+            .unwrap_or(false)
+    }
+    pub fn effective_format_on_save(&self, lang: LanguageId) -> bool {
+        self.languages
+            .get(&lang)
+            .and_then(|c| c.format_on_save)
+            .unwrap_or(self.format_on_save)
+    }
 }
 
 pub const VALID_CLIPBOARD_MODES: &[&str] = &["", "unnamed", "unnamedplus"];
@@ -60,6 +116,7 @@ impl Default for Config {
             icons: "nerd".to_string(),
             tabline: false,
             clipboard: String::new(),
+            lsp: LspConfig::default(),
         }
     }
 }
@@ -75,6 +132,7 @@ struct RawConfig {
     icons: Option<String>,
     tabline: Option<bool>,
     clipboard: Option<String>,
+    lsp: Option<toml::Table>,
 }
 
 #[derive(Debug)]
@@ -85,6 +143,7 @@ pub enum ConfigError {
     InvalidTheme(String),
     InvalidIconStyle(String),
     InvalidClipboard(String),
+    InvalidLsp(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -100,6 +159,7 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "invalid theme '{theme}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
             ),
+            ConfigError::InvalidLsp(msg) => write!(f, "invalid lsp config: {msg}"),
             ConfigError::InvalidClipboard(mode) => write!(
                 f,
                 "invalid clipboard '{mode}' (available: \"\", \"unnamed\", \"unnamedplus\")"
@@ -159,6 +219,7 @@ pub fn upsert_toml_string_key(content: &str, key: &str, value: &str) -> String {
     let assignment = format!("{key} = \"{escaped}\"");
     let mut out = String::with_capacity(content.len() + assignment.len() + 2);
     let mut replaced = false;
+    let mut table_header_found = false;
 
     for raw_line in content.split_inclusive('\n') {
         let (line, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
@@ -169,7 +230,19 @@ pub fn upsert_toml_string_key(content: &str, key: &str, value: &str) -> String {
             (raw_line, "")
         };
 
-        if !replaced && is_toml_key_assignment(line, key) {
+        if !table_header_found && line.trim_start().starts_with('[') {
+            table_header_found = true;
+            if !replaced {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&assignment);
+                out.push('\n');
+                replaced = true;
+            }
+        }
+
+        if !table_header_found && !replaced && is_toml_key_assignment(line, key) {
             out.push_str(&assignment);
             out.push_str(ending);
             replaced = true;
@@ -194,6 +267,143 @@ impl Config {
     ///
     /// Accepts a single character (e.g. `leader = ","`), named space (case-insensitive `"<space>"`),
     /// or empty input which defaults to `' '`.
+    fn parse_lsp_config(table: Option<toml::Table>) -> Result<LspConfig, ConfigError> {
+        let mut config = LspConfig::default();
+        let Some(table) = table else {
+            return Ok(config);
+        };
+
+        if let Some(val) = table.get("format_on_save")
+            && let Some(b) = val.as_bool()
+        {
+            config.format_on_save = b;
+        }
+        if let Some(val) = table.get("diagnostics")
+            && let Some(b) = val.as_bool()
+        {
+            config.diagnostics = b;
+        }
+        if let Some(val) = table.get("format_timeout_ms")
+            && let Some(i) = val.as_integer()
+        {
+            config.format_timeout_ms = i.clamp(100, 30_000) as u64;
+        }
+
+        for (k, v) in &table {
+            if k == "format_on_save" || k == "diagnostics" || k == "format_timeout_ms" {
+                continue;
+            }
+
+            let lang_name = k.to_lowercase();
+            let lang = match lang_name.as_str() {
+                "rust" | "rs" => LanguageId::Rust,
+                "typescript" | "ts" => LanguageId::TypeScript,
+                "tsx" => LanguageId::Tsx,
+                "javascript" | "js" => LanguageId::JavaScript,
+                "go" => LanguageId::Go,
+                "json" => LanguageId::Json,
+                "markdown" | "md" => LanguageId::Markdown,
+                "yaml" | "yml" => LanguageId::Yaml,
+                "toml" => LanguageId::Toml,
+                "bash" | "sh" => LanguageId::Bash,
+                "c" => LanguageId::C,
+                "python" | "py" => LanguageId::Python,
+                _ => return Err(ConfigError::InvalidLsp(format!("unknown language: {}", k))),
+            };
+
+            let mut lang_cfg = LspLanguageConfig {
+                enabled: false,
+                cmd: None,
+                root_markers: None,
+                formatter: FormatterSetting::InheritPreset,
+                format_on_save: None,
+            };
+
+            if let Some(b) = v.as_bool() {
+                lang_cfg.enabled = b;
+            } else if let Some(t) = v.as_table() {
+                if let Some(b) = t.get("enabled").and_then(|v| v.as_bool()) {
+                    lang_cfg.enabled = b;
+                } else {
+                    lang_cfg.enabled = true;
+                }
+
+                if let Some(cmd_val) = t.get("cmd")
+                    && let Some(arr) = cmd_val.as_array()
+                {
+                    let mut cmd = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            cmd.push(s.to_string());
+                        }
+                    }
+                    if cmd.is_empty() {
+                        return Err(ConfigError::InvalidLsp(format!(
+                            "empty cmd for language: {}",
+                            k
+                        )));
+                    }
+                    lang_cfg.cmd = Some(cmd);
+                }
+
+                if let Some(rm_val) = t.get("root_markers")
+                    && let Some(arr) = rm_val.as_array()
+                {
+                    let mut rm = Vec::new();
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            rm.push(s.to_string());
+                        }
+                    }
+                    lang_cfg.root_markers = Some(rm);
+                }
+
+                if let Some(fmt_val) = t.get("formatter")
+                    && let Some(arr) = fmt_val.as_array()
+                {
+                    if arr.is_empty() {
+                        lang_cfg.formatter = FormatterSetting::Disabled;
+                    } else {
+                        let mut cmd = Vec::new();
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                cmd.push(s.to_string());
+                            }
+                        }
+                        lang_cfg.formatter = FormatterSetting::Custom(cmd);
+                    }
+                }
+
+                if let Some(fos_val) = t.get("format_on_save")
+                    && let Some(b) = fos_val.as_bool()
+                {
+                    lang_cfg.format_on_save = Some(b);
+                }
+            } else {
+                return Err(ConfigError::InvalidLsp(format!(
+                    "invalid value for language: {}",
+                    k
+                )));
+            }
+
+            config.languages.insert(lang, lang_cfg.clone());
+        }
+
+        // Alias propagation
+        if let Some(ts_cfg) = config.languages.get(&LanguageId::TypeScript).cloned() {
+            config
+                .languages
+                .entry(LanguageId::Tsx)
+                .or_insert_with(|| ts_cfg.clone());
+            config
+                .languages
+                .entry(LanguageId::JavaScript)
+                .or_insert_with(|| ts_cfg.clone());
+        }
+
+        Ok(config)
+    }
+
     pub fn parse_toml(input: &str) -> Result<Self, ConfigError> {
         let raw: RawConfig =
             toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;
@@ -245,6 +455,8 @@ impl Config {
             }
         });
 
+        let lsp = Self::parse_lsp_config(raw.lsp)?;
+
         Ok(Config {
             leader,
             relative_number,
@@ -255,6 +467,7 @@ impl Config {
             icons: icons_normalized,
             tabline,
             clipboard: clipboard_normalized,
+            lsp,
         })
     }
 
@@ -333,6 +546,78 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn upsert_toml_string_key_inserts_before_first_table_header() {
+        let src = "[lsp]\nrust = true\n";
+        let updated = upsert_toml_string_key(src, "theme", "tokyo-night");
+        assert_eq!(updated, "theme = \"tokyo-night\"\n[lsp]\nrust = true\n");
+
+        let cfg = Config::parse_toml(&updated).unwrap();
+        assert_eq!(cfg.theme, "tokyo-night");
+        assert!(cfg.lsp.is_enabled(crate::syntax::LanguageId::Rust));
+    }
+
+    #[test]
+    fn upsert_toml_string_key_ignores_keys_inside_tables() {
+        let src = "[lsp.rust]\ntheme = \"inner\"\n";
+        let updated = upsert_toml_string_key(src, "theme", "gruvbox");
+        assert_eq!(
+            updated,
+            "theme = \"gruvbox\"\n[lsp.rust]\ntheme = \"inner\"\n"
+        );
+    }
+
+    #[test]
+    fn parse_lsp_shorthand_and_table_overrides() {
+        let src = r#"
+[lsp]
+format_on_save = false
+diagnostics = true
+rust = true
+
+[lsp.typescript]
+enabled = true
+formatter = ["prettier", "--stdin-filepath", "{file}"]
+
+[lsp.json]
+enabled = false
+formatter = []
+"#;
+        let cfg = Config::parse_toml(src).unwrap();
+        assert!(cfg.lsp.is_enabled(crate::syntax::LanguageId::Rust));
+        assert!(!cfg.lsp.is_enabled(crate::syntax::LanguageId::Go));
+        assert!(
+            matches!(cfg.lsp.language_config(crate::syntax::LanguageId::TypeScript).unwrap().formatter, FormatterSetting::Custom(ref cmds) if cmds.len() == 3)
+        );
+        assert!(matches!(
+            cfg.lsp
+                .language_config(crate::syntax::LanguageId::Json)
+                .unwrap()
+                .formatter,
+            FormatterSetting::Disabled
+        ));
+
+        let empty = Config::default();
+        assert!(!empty.lsp.format_on_save);
+        assert!(empty.lsp.diagnostics);
+        assert_eq!(empty.lsp.format_timeout_ms, 3000);
+    }
+
+    #[test]
+    fn rejects_invalid_lsp_language_or_empty_cmd() {
+        let src1 = "[lsp.rust]\ncmd = []\n";
+        assert!(matches!(
+            Config::parse_toml(src1),
+            Err(ConfigError::InvalidLsp(_))
+        ));
+
+        let src2 = "[lsp.cobol]\nenabled = true\n";
+        assert!(matches!(
+            Config::parse_toml(src2),
+            Err(ConfigError::InvalidLsp(_))
+        ));
+    }
+
     #[test]
     fn test_config_wrap_and_theme() {
         let cfg = Config::default();
@@ -488,6 +773,7 @@ relative_number = true"#,
                 icons: "nerd".to_string(),
                 tabline: false,
                 clipboard: String::new(),
+                lsp: LspConfig::default(),
             })
         );
     }

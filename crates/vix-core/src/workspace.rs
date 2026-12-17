@@ -18,6 +18,7 @@ pub struct Document {
     pub syntax: Option<SyntaxState>,
     pub language_override: Option<Option<LanguageId>>,
     pub terminal: Option<TerminalSession>,
+    pub lsp_attached_server: Option<String>,
 }
 
 impl Document {
@@ -32,6 +33,7 @@ impl Document {
             syntax: None,
             language_override: None,
             terminal: None,
+            lsp_attached_server: None,
         }
     }
 
