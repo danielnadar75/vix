@@ -80,6 +80,8 @@ pub use osc::{
     encode_osc7577_clear, sha256, sha256_hex, verify_osc7577_mac,
 };
 pub mod lsp;
+pub use lsp::client::{ClientEvent, LspClient, LspRequestKind, ResolvedLocation, ServerStatus};
+pub use lsp::manager::{LspManager, LspManagerEvent};
 pub use lsp::position::*;
 pub use lsp::presets::*;
 pub use lsp::protocol::*;

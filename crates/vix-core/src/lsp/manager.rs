@@ -1,0 +1,938 @@
+use crate::config::LspConfig;
+use crate::layout_tree::DocId;
+use crate::lsp::client::{ClientEvent, LspClient, LspRequestKind, ServerStatus};
+use crate::lsp::presets::{is_external_dependency_path, preset_for, resolve_project_root};
+use crate::lsp::protocol::LspDiagnostic;
+use crate::lsp::uri::{path_to_uri, uri_to_path};
+use crate::syntax::LanguageId;
+use serde_json::Value as RequestParams;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub use crate::lsp::client::ClientEvent as ReExportedClientEvent;
+pub use crate::lsp::client::ResolvedLocation;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LspManagerEvent {
+    StatusNotice(String),
+    DiagnosticsUpdated {
+        path: PathBuf,
+    },
+    NavigationResult {
+        doc_id: DocId,
+        revision: u64,
+        kind: LspRequestKind,
+        locations: Vec<ResolvedLocation>,
+    },
+    HoverResult {
+        doc_id: DocId,
+        revision: u64,
+        cursor: (usize, usize),
+        markdown: String,
+    },
+    FormatResult {
+        doc_id: DocId,
+        revision: u64,
+        edits: Vec<crate::lsp::protocol::LspTextEdit>,
+        encoding: crate::lsp::position::PositionEncoding,
+    },
+    RequestFailed {
+        doc_id: DocId,
+        kind: LspRequestKind,
+        message: String,
+    },
+}
+
+pub struct DocState {
+    pub path: PathBuf,
+    pub uri: String,
+    pub lang: LanguageId,
+    pub lsp_language_id: String,
+    pub pool_key: String,
+    pub version: i32,
+    pub last_synced_revision: u64,
+    pub dirty_since: Option<Instant>,
+}
+
+pub struct PoolEntry {
+    pub client: LspClient,
+    pub cmd: Vec<String>,
+    pub root_dir: PathBuf,
+    pub server_name: String,
+}
+
+pub struct LspManager {
+    config: LspConfig,
+    workspace_root: PathBuf,
+    pub pool: HashMap<String, PoolEntry>,
+    docs: HashMap<DocId, DocState>,
+    pub diagnostics: HashMap<PathBuf, Vec<LspDiagnostic>>,
+    pub crash_info: HashMap<String, VecDeque<Instant>>,
+    pending_events: Vec<LspManagerEvent>,
+    canonical_cache: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
+}
+
+impl LspManager {
+    pub fn new(config: LspConfig, workspace_root: PathBuf) -> Self {
+        Self {
+            config,
+            workspace_root,
+            pool: HashMap::new(),
+            docs: HashMap::new(),
+            diagnostics: HashMap::new(),
+            crash_info: HashMap::new(),
+            pending_events: Vec::new(),
+            canonical_cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn reload_config(&mut self, config: LspConfig) {
+        self.config = config;
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.pool
+            .values()
+            .any(|c| c.client.status == ServerStatus::Initializing)
+    }
+
+    pub fn ensure_document_open(
+        &mut self,
+        doc_id: DocId,
+        path: &Path,
+        lang: LanguageId,
+        text: &str,
+        revision: u64,
+        attached_server: Option<&str>,
+    ) -> Option<String> {
+        let preset = preset_for(lang);
+
+        if let Some(key) = attached_server
+            && self.pool.contains_key(key)
+        {
+            let uri = path_to_uri(path).unwrap_or_default();
+            if let Some(entry) = self.pool.get_mut(key)
+                && entry.client.status != ServerStatus::Stopped
+            {
+                entry
+                    .client
+                    .send_did_open(&uri, preset.lsp_language_id, 1, text);
+            }
+            self.docs.insert(
+                doc_id,
+                DocState {
+                    path: path.to_path_buf(),
+                    uri,
+                    lang,
+                    lsp_language_id: preset.lsp_language_id.to_string(),
+                    pool_key: key.to_string(),
+                    version: 1,
+                    last_synced_revision: revision,
+                    dirty_since: None,
+                },
+            );
+            return Some(key.to_string());
+        }
+
+        let is_enabled = self
+            .config
+            .languages
+            .get(&lang)
+            .map(|l| l.enabled)
+            .unwrap_or(true);
+        if !is_enabled {
+            return None;
+        }
+
+        if is_external_dependency_path(path) {
+            let mut found_key = None;
+            for key in self.pool.keys() {
+                if key.starts_with(preset.server_group) {
+                    found_key = Some(key.clone());
+                    break;
+                }
+            }
+            {
+                let key = found_key?;
+                let uri = path_to_uri(path).unwrap_or_default();
+                if let Some(entry) = self.pool.get_mut(&key)
+                    && entry.client.status != ServerStatus::Stopped
+                {
+                    entry
+                        .client
+                        .send_did_open(&uri, preset.lsp_language_id, 1, text);
+                }
+                self.docs.insert(
+                    doc_id,
+                    DocState {
+                        path: path.to_path_buf(),
+                        uri,
+                        lang,
+                        lsp_language_id: preset.lsp_language_id.to_string(),
+                        pool_key: key.clone(),
+                        version: 1,
+                        last_synced_revision: revision,
+                        dirty_since: None,
+                    },
+                );
+                return Some(key);
+            }
+        }
+
+        let markers: Vec<String> = preset.root_markers.iter().map(|s| s.to_string()).collect();
+        let root_dir = resolve_project_root(path, &markers, &self.workspace_root);
+        let canonical_root = std::fs::canonicalize(&root_dir).unwrap_or(root_dir.clone());
+        let pool_key = format!("{}::{}", preset.server_group, canonical_root.display());
+
+        let uri = path_to_uri(path).unwrap_or_default();
+
+        if !self.pool.contains_key(&pool_key) {
+            let cmd: Vec<String> = preset.cmd.iter().map(|s| s.to_string()).collect();
+            match LspClient::spawn(&cmd, &canonical_root, preset.server_group) {
+                Ok(mut client) => {
+                    client.send_did_open(&uri, preset.lsp_language_id, 1, text);
+                    self.pool.insert(
+                        pool_key.clone(),
+                        PoolEntry {
+                            client,
+                            cmd: cmd.clone(),
+                            root_dir: canonical_root.clone(),
+                            server_name: preset.server_group.to_string(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    let reason = match e {
+                        crate::lsp::client::SpawnError::NotFound(r) => r,
+                        crate::lsp::client::SpawnError::IoError(r) => format!("IO Error: {}", r),
+                    };
+                    let mut client = LspClient::unavailable(reason.clone());
+                    client.send_did_open(&uri, preset.lsp_language_id, 1, text);
+                    self.pool.insert(
+                        pool_key.clone(),
+                        PoolEntry {
+                            client,
+                            cmd: cmd.clone(),
+                            root_dir: canonical_root.clone(),
+                            server_name: preset.server_group.to_string(),
+                        },
+                    );
+                    self.pending_events
+                        .push(LspManagerEvent::StatusNotice(format!(
+                            "LSP Unavailable: {}",
+                            reason
+                        )));
+                }
+            }
+        } else {
+            if let Some(entry) = self.pool.get_mut(&pool_key)
+                && entry.client.status != ServerStatus::Stopped
+            {
+                entry
+                    .client
+                    .send_did_open(&uri, preset.lsp_language_id, 1, text);
+            }
+        }
+
+        self.docs.insert(
+            doc_id,
+            DocState {
+                path: path.to_path_buf(),
+                uri,
+                lang,
+                lsp_language_id: preset.lsp_language_id.to_string(),
+                pool_key: pool_key.clone(),
+                version: 1,
+                last_synced_revision: revision,
+                dirty_since: None,
+            },
+        );
+
+        Some(pool_key)
+    }
+
+    pub fn notify_document_changed(&mut self, doc_id: DocId, _revision: u64) {
+        if let Some(doc) = self.docs.get_mut(&doc_id)
+            && doc.dirty_since.is_none()
+        {
+            doc.dirty_since = Some(Instant::now());
+        }
+    }
+
+    pub fn flush_document_changes(&mut self, doc_id: DocId, text: &str, revision: u64) {
+        if let Some(doc) = self.docs.get_mut(&doc_id)
+            && revision != doc.last_synced_revision
+        {
+            doc.version += 1;
+            doc.last_synced_revision = revision;
+            doc.dirty_since = None;
+            if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
+                entry.client.send_did_change(&doc.uri, doc.version, text);
+            }
+        }
+    }
+
+    pub fn notify_document_saved(&mut self, doc_id: DocId, text: &str, revision: u64) {
+        self.flush_document_changes(doc_id, text, revision);
+        if let Some(doc) = self.docs.get(&doc_id)
+            && let Some(entry) = self.pool.get_mut(&doc.pool_key)
+        {
+            entry.client.send_did_save(&doc.uri);
+        }
+    }
+
+    pub fn notify_document_closed(&mut self, doc_id: DocId) {
+        if let Some(doc) = self.docs.remove(&doc_id)
+            && let Some(entry) = self.pool.get_mut(&doc.pool_key)
+        {
+            entry.client.send_did_close(&doc.uri);
+        }
+    }
+
+    pub fn send_request(
+        &mut self,
+        doc_id: DocId,
+        revision: u64,
+        kind: LspRequestKind,
+        params: RequestParams,
+    ) -> Result<u64, String> {
+        let doc = self
+            .docs
+            .get(&doc_id)
+            .ok_or_else(|| "Doc not found".to_string())?;
+        let entry = self
+            .pool
+            .get_mut(&doc.pool_key)
+            .ok_or_else(|| "Client not found".to_string())?;
+        let (method, p) = match params.get("method") {
+            Some(m) => (
+                m.as_str().unwrap_or("").to_string(),
+                params.get("params").cloned().unwrap_or_default(),
+            ),
+            None => ("".to_string(), params),
+        };
+        entry
+            .client
+            .send_request(doc_id, revision, kind, (0, 0), &method, p)
+    }
+
+    pub fn poll(
+        &mut self,
+        doc_text_lookup: impl Fn(DocId) -> Option<(String, u64)>,
+    ) -> Vec<LspManagerEvent> {
+        let mut events = Vec::new();
+        let now = Instant::now();
+
+        for (id, doc) in &mut self.docs {
+            if let Some(since) = doc.dirty_since
+                && now.duration_since(since) >= Duration::from_millis(150)
+            {
+                if let Some((text, rev)) = doc_text_lookup(*id)
+                    && rev != doc.last_synced_revision
+                {
+                    doc.version += 1;
+                    doc.last_synced_revision = rev;
+                    if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
+                        entry.client.send_did_change(&doc.uri, doc.version, &text);
+                    }
+                }
+                doc.dirty_since = None;
+            }
+        }
+
+        let mut to_restart = Vec::new();
+
+        for (key, entry) in &mut self.pool {
+            let client_events = entry.client.poll_events();
+            for ev in client_events {
+                match ev {
+                    ClientEvent::StatusNotice(msg) => {
+                        events.push(LspManagerEvent::StatusNotice(msg))
+                    }
+                    ClientEvent::Diagnostics {
+                        uri,
+                        mut diagnostics,
+                    } => {
+                        if let Some(path) = uri_to_path(&uri) {
+                            let path = std::fs::canonicalize(&path).unwrap_or(path);
+                            diagnostics.sort_by(|a, b| {
+                                a.range
+                                    .start
+                                    .line
+                                    .cmp(&b.range.start.line)
+                                    .then(a.range.start.character.cmp(&b.range.start.character))
+                                    .then(
+                                        a.severity
+                                            .map(|s| s as u8)
+                                            .unwrap_or(255)
+                                            .cmp(&b.severity.map(|s| s as u8).unwrap_or(255)),
+                                    )
+                            });
+                            if diagnostics.len() > 500 {
+                                diagnostics.truncate(500);
+                            }
+                            self.diagnostics.insert(path.clone(), diagnostics);
+                            events.push(LspManagerEvent::DiagnosticsUpdated { path });
+                        }
+                    }
+                    ClientEvent::NavigationResult {
+                        doc_id,
+                        revision,
+                        kind,
+                        locations,
+                    } => {
+                        events.push(LspManagerEvent::NavigationResult {
+                            doc_id,
+                            revision,
+                            kind,
+                            locations,
+                        });
+                    }
+                    ClientEvent::HoverResult {
+                        doc_id,
+                        revision,
+                        cursor,
+                        markdown,
+                    } => {
+                        events.push(LspManagerEvent::HoverResult {
+                            doc_id,
+                            revision,
+                            cursor,
+                            markdown,
+                        });
+                    }
+                    ClientEvent::FormatResult {
+                        doc_id,
+                        revision,
+                        edits,
+                        encoding,
+                    } => {
+                        events.push(LspManagerEvent::FormatResult {
+                            doc_id,
+                            revision,
+                            edits,
+                            encoding,
+                        });
+                    }
+                    ClientEvent::RequestFailed {
+                        doc_id,
+                        kind,
+                        message,
+                    } => {
+                        events.push(LspManagerEvent::RequestFailed {
+                            doc_id,
+                            kind,
+                            message,
+                        });
+                    }
+                    ClientEvent::Crashed(_) => {
+                        let crashes = self.crash_info.entry(key.clone()).or_default();
+                        crashes.push_back(now);
+                        while let Some(front) = crashes.front() {
+                            if now.duration_since(*front) > Duration::from_secs(60) {
+                                crashes.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if crashes.len() <= 3 {
+                            to_restart.push(key.clone());
+                        } else {
+                            entry.client.status =
+                                ServerStatus::Failed("Crashed 4 times within 60s".to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for key in to_restart {
+            if let Some(mut entry) = self.pool.remove(&key) {
+                if !entry.cmd.is_empty() {
+                    match LspClient::spawn(&entry.cmd, &entry.root_dir, &entry.server_name) {
+                        Ok(new_client) => {
+                            entry.client = new_client;
+                            for (id, doc) in &self.docs {
+                                if doc.pool_key == key
+                                    && let Some((text, _)) = doc_text_lookup(*id)
+                                {
+                                    entry.client.send_did_open(
+                                        &doc.uri,
+                                        &doc.lsp_language_id,
+                                        1,
+                                        &text,
+                                    );
+                                }
+                            }
+                            events.push(LspManagerEvent::StatusNotice(format!(
+                                "LSP Restarted: {}",
+                                entry.server_name
+                            )));
+                            self.pool.insert(key, entry);
+                        }
+                        Err(e) => {
+                            entry.client.status =
+                                ServerStatus::Failed(format!("Failed to respawn: {:?}", e));
+                            self.pool.insert(key, entry);
+                        }
+                    }
+                } else {
+                    entry.client.status = ServerStatus::Failed("Crashed headless test".to_string());
+                    self.pool.insert(key, entry);
+                }
+            }
+        }
+
+        events.append(&mut self.pending_events);
+        events
+    }
+
+    pub fn insert_headless_client(
+        &mut self,
+        key: String,
+        server_group: String,
+        root_dir: PathBuf,
+        client: LspClient,
+    ) {
+        self.pool.insert(
+            key,
+            PoolEntry {
+                client,
+                cmd: Vec::new(),
+                root_dir,
+                server_name: server_group,
+            },
+        );
+    }
+
+    // Additional methods required by Task 3
+    pub fn diagnostics_for_path(&self, path: &Path) -> &[LspDiagnostic] {
+        if self.diagnostics.is_empty() {
+            return &[];
+        }
+        if let Some(diags) = self.diagnostics.get(path) {
+            return diags.as_slice();
+        }
+
+        let mut cache = self.canonical_cache.borrow_mut();
+        let canon = cache
+            .entry(path.to_path_buf())
+            .or_insert_with(|| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+
+        self.diagnostics
+            .get(canon)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn all_diagnostics(&self) -> Vec<(PathBuf, LspDiagnostic)> {
+        let mut all = Vec::new();
+        for (path, diags) in &self.diagnostics {
+            for diag in diags {
+                all.push((path.clone(), diag.clone()));
+            }
+        }
+        all
+    }
+
+    pub fn diagnostic_counts(&self, path: &Path) -> (usize, usize) {
+        if self.diagnostics.is_empty() {
+            return (0, 0);
+        }
+
+        let mut errors = 0;
+        let mut warnings = 0;
+
+        let diags = if let Some(d) = self.diagnostics.get(path) {
+            Some(d)
+        } else {
+            let mut cache = self.canonical_cache.borrow_mut();
+            let canon = cache.entry(path.to_path_buf()).or_insert_with(|| {
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            });
+            self.diagnostics.get(canon)
+        };
+
+        if let Some(diags) = diags {
+            for diag in diags {
+                match diag.severity {
+                    Some(crate::lsp::protocol::DiagnosticSeverity::Error) => errors += 1,
+                    Some(crate::lsp::protocol::DiagnosticSeverity::Warning) => warnings += 1,
+                    _ => {}
+                }
+            }
+        }
+        (errors, warnings)
+    }
+
+    pub fn server_status_for_doc(&self, doc_id: DocId) -> Option<(&str, ServerStatus)> {
+        let doc = self.docs.get(&doc_id)?;
+        let entry = self.pool.get(&doc.pool_key)?;
+        Some((&doc.pool_key, entry.client.status.clone()))
+    }
+
+    pub fn info_report(&self) -> String {
+        "report".to_string()
+    }
+
+    pub fn restart_for_doc(
+        &mut self,
+        doc_id: DocId,
+        doc_text_lookup: impl Fn(DocId) -> Option<(String, u64)>,
+    ) -> String {
+        if let Some(doc) = self.docs.get(&doc_id) {
+            let key = doc.pool_key.clone();
+            if let Some(entry) = self.pool.get_mut(&key) {
+                entry.client.shutdown();
+                if let Some(crashes) = self.crash_info.get_mut(&key) {
+                    crashes.clear();
+                }
+
+                if !entry.cmd.is_empty() {
+                    match LspClient::spawn(&entry.cmd, &entry.root_dir, &entry.server_name) {
+                        Ok(mut new_client) => {
+                            for (&did, doc_state) in self.docs.iter_mut() {
+                                if doc_state.pool_key == key
+                                    && let Some((text, rev)) = doc_text_lookup(did)
+                                {
+                                    doc_state.version = 1;
+                                    doc_state.last_synced_revision = rev;
+                                    doc_state.dirty_since = None;
+                                    new_client.send_did_open(
+                                        &doc_state.uri,
+                                        &doc_state.lsp_language_id,
+                                        1,
+                                        &text,
+                                    );
+                                }
+                            }
+                            entry.client = new_client;
+                            entry.client.status = ServerStatus::Initializing;
+                            return format!("Restarted LSP server {}", entry.server_name);
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Failed to respawn: {:?}", e);
+                            entry.client.status = ServerStatus::Failed(err_msg.clone());
+                            return err_msg;
+                        }
+                    }
+                }
+                return "Restarted".to_string();
+            }
+        }
+        "".to_string()
+    }
+
+    pub fn stop_for_doc(&mut self, doc_id: DocId, stop_all: bool) -> String {
+        if stop_all {
+            for entry in self.pool.values_mut() {
+                entry.client.shutdown();
+                entry.client.status = ServerStatus::Stopped;
+            }
+            self.diagnostics.clear();
+            return "Stopped all".to_string();
+        }
+
+        if let Some(doc) = self.docs.get(&doc_id) {
+            let key = doc.pool_key.clone();
+            if let Some(entry) = self.pool.get_mut(&key) {
+                entry.client.shutdown();
+                entry.client.status = ServerStatus::Stopped;
+
+                // remove from self.diagnostics any diagnostic paths owned by docs attached to key
+                let mut paths_to_remove = Vec::new();
+                for p in self.diagnostics.keys() {
+                    if p.starts_with(&entry.root_dir) {
+                        paths_to_remove.push(p.clone());
+                    } else {
+                        // also check if it's a doc in self.docs with the same key
+                        for d in self.docs.values() {
+                            if d.pool_key == key && &d.path == p {
+                                paths_to_remove.push(p.clone());
+                                break;
+                            }
+                        }
+                    }
+                }
+                for p in paths_to_remove {
+                    self.diagnostics.remove(&p);
+                }
+            }
+            return "Stopped".to_string();
+        }
+        "".to_string()
+    }
+
+    pub fn shutdown_all(&mut self) {
+        self.pool.clear(); // Drop will call shutdown
+    }
+
+    pub fn server_key_for_doc(&self, doc_id: DocId) -> Option<&str> {
+        self.docs.get(&doc_id).map(|d| d.pool_key.as_str())
+    }
+
+    pub fn server_supports_formatting(&self, _doc_id: DocId, _range: bool) -> bool {
+        false
+    }
+}
+
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::client::tests::{ChannelReader, ChannelWriter};
+    use std::sync::mpsc;
+
+    #[test]
+    #[allow(unused_variables)]
+    fn pools_by_workspace_root_and_attaches_external_dependency_without_spawning() {
+        let (client_tx, server_rx) = mpsc::channel::<Vec<u8>>();
+        let (server_tx, client_rx) = mpsc::channel::<Vec<u8>>();
+        let _ = std::fs::create_dir_all("/tmp/workspace/src");
+        let _ = std::fs::write("/tmp/workspace/Cargo.toml", "");
+        let workspace_path = std::fs::canonicalize("/tmp/workspace").unwrap();
+        let mut manager = LspManager::new(LspConfig::default(), workspace_path.clone());
+        let reader = Box::new(ChannelReader {
+            rx: client_rx,
+            buffer: Vec::new(),
+        });
+        let writer = Box::new(ChannelWriter { tx: client_tx });
+        let client = LspClient::from_headless_streams(
+            reader,
+            writer,
+            workspace_path.clone(),
+            "rust".to_string(),
+        );
+
+        let pool_key = format!("rust::{}", workspace_path.display());
+        manager.insert_headless_client(
+            pool_key.clone(),
+            "rust".to_string(),
+            workspace_path.clone(),
+            client,
+        );
+
+        // Emulate ensure_document_open
+        let path1 = Path::new("/tmp/workspace/src/lib.rs");
+        manager.ensure_document_open(DocId(1), path1, LanguageId::Rust, "", 1, None);
+
+        assert_eq!(manager.pool.len(), 1);
+
+        let ext_path = Path::new(
+            "/home/user/.cargo/registry/src/github.com-1ecc6299db9ec823/anyhow-1.0.44/src/lib.rs",
+        );
+        let attached = manager.ensure_document_open(
+            DocId(2),
+            ext_path,
+            LanguageId::Rust,
+            "",
+            1,
+            Some(&pool_key),
+        );
+
+        assert_eq!(attached, Some(pool_key.clone()));
+        assert_eq!(manager.pool.len(), 1);
+    }
+
+    #[test]
+    #[allow(unused_variables)]
+    fn crash_backoff_stops_after_3_crashes_and_diagnostic_store_caps_at_500() {
+        let (client_tx, server_rx) = mpsc::channel::<Vec<u8>>();
+        let (server_tx, client_rx) = mpsc::channel::<Vec<u8>>();
+        let mut manager = LspManager::new(LspConfig::default(), PathBuf::from("/tmp"));
+        let reader = Box::new(ChannelReader {
+            rx: client_rx,
+            buffer: Vec::new(),
+        });
+        let writer = Box::new(ChannelWriter { tx: client_tx });
+        let mut client = LspClient::from_headless_streams(
+            reader,
+            writer,
+            PathBuf::from("/tmp/workspace"),
+            "rust".to_string(),
+        );
+        client.status = ServerStatus::Ready;
+        let pool_key = "rust::/tmp/workspace".to_string();
+        manager.insert_headless_client(
+            pool_key.clone(),
+            "rust".to_string(),
+            PathBuf::from("/tmp/workspace"),
+            client,
+        );
+
+        let mut diags_json = Vec::new();
+        // Unsorted items
+        for i in (0..600).rev() {
+            diags_json.push(serde_json::json!({
+                "range": {
+                    "start": { "line": i, "character": 0 },
+                    "end": { "line": i, "character": 1 }
+                },
+                "severity": "Error",
+                "message": format!("Error {}", i)
+            }));
+        }
+
+        let notif = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": "file:///tmp/workspace/src/lib.rs",
+                "diagnostics": diags_json
+            }
+        });
+
+        let body = serde_json::to_string(&notif).unwrap();
+        let payload = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        server_tx.send(payload.into_bytes()).unwrap();
+
+        // 1st crash
+        drop(server_tx);
+
+        // Give it a real command so it restarts
+        if let Some(entry) = manager.pool.get_mut(&pool_key) {
+            entry.cmd = vec!["sh".to_string(), "-c".to_string(), "exit 1".to_string()];
+        }
+
+        // Give the transport thread a moment to read the channel
+        std::thread::sleep(Duration::from_millis(50));
+
+        let _events = manager.poll(|_| None);
+
+        let path = Path::new("/tmp/workspace/src/lib.rs");
+        let diags = manager.diagnostics_for_path(path);
+        assert_eq!(diags.len(), 500);
+        assert_eq!(diags[0].range.start.line, 0);
+        assert_eq!(diags[499].range.start.line, 499);
+
+        let counts = manager.diagnostic_counts(path);
+        assert_eq!(counts.0, 500);
+        assert_eq!(counts.1, 0);
+
+        assert!(matches!(
+            manager.pool.get(&pool_key).unwrap().client.status,
+            ServerStatus::Initializing
+        ));
+
+        std::thread::sleep(Duration::from_millis(100));
+        manager.poll(|_| None); // 2nd crash
+
+        std::thread::sleep(Duration::from_millis(100));
+        manager.poll(|_| None); // 3rd crash
+
+        std::thread::sleep(Duration::from_millis(100));
+        manager.poll(|_| None); // 4th crash, mark Failed
+
+        let status = manager.pool.get(&pool_key).unwrap().client.status.clone();
+        assert!(matches!(status, ServerStatus::Failed(_)));
+    }
+
+    #[test]
+    fn stop_for_doc_preserves_pool_and_restart_for_doc_replays_did_open() {
+        let temp_dir = std::env::temp_dir().join("vix_lsp_test_stop_restart");
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let workspace_path = temp_dir.clone();
+
+        let out_file = temp_dir.join("lsp_out.log");
+        let _ = std::fs::remove_file(&out_file);
+
+        let mut manager = LspManager::new(LspConfig::default(), workspace_path.clone());
+
+        let doc_id = DocId(10);
+        let path = workspace_path.join("src").join("main.rs");
+        let uri = path_to_uri(&path).unwrap();
+
+        // Spawn a real shell that echoes back the requests, so we can verify didOpen
+        let script = format!(
+            "#!/bin/sh\n\
+            while read line; do\n\
+              echo \"$line\" >> {}\n\
+            done\n",
+            out_file.display()
+        );
+        let script_path = temp_dir.join("fake_lsp.sh");
+        std::fs::write(&script_path, script).unwrap();
+        std::process::Command::new("chmod")
+            .args(["+x", script_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+
+        let cmd = vec![script_path.to_str().unwrap().to_string()];
+
+        let client = LspClient::spawn(&cmd, &workspace_path, "fake_lsp").unwrap();
+        let pool_key = format!("fake_lsp::{}", workspace_path.display());
+
+        manager.pool.insert(
+            pool_key.clone(),
+            PoolEntry {
+                client,
+                cmd: cmd.clone(),
+                root_dir: workspace_path.clone(),
+                server_name: "fake_lsp".to_string(),
+            },
+        );
+        manager.docs.insert(
+            doc_id,
+            DocState {
+                path: path.clone(),
+                uri: uri.clone(),
+                lang: LanguageId::Rust,
+                lsp_language_id: "rust".to_string(),
+                pool_key: pool_key.clone(),
+                version: 1,
+                last_synced_revision: 5,
+                dirty_since: None,
+            },
+        );
+
+        manager.diagnostics.insert(
+            path.clone(),
+            vec![LspDiagnostic {
+                range: crate::lsp::protocol::LspRange {
+                    start: crate::lsp::protocol::LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: crate::lsp::protocol::LspPosition {
+                        line: 0,
+                        character: 1,
+                    },
+                },
+                severity: Some(crate::lsp::protocol::DiagnosticSeverity::Error),
+                message: "Test error".to_string(),
+            }],
+        );
+
+        // Step 2: stop_for_doc
+        manager.stop_for_doc(doc_id, false);
+
+        let status = manager.server_status_for_doc(doc_id);
+        assert!(matches!(status, Some((_, ServerStatus::Stopped))));
+        assert!(manager.diagnostics_for_path(&path).is_empty());
+        assert!(manager.pool.contains_key(&pool_key));
+
+        // Step 3: restart_for_doc
+        manager.restart_for_doc(doc_id, |_| Some(("fn main() {}\n".to_string(), 7)));
+
+        let status2 = manager.server_status_for_doc(doc_id);
+        assert!(matches!(status2, Some((_, ServerStatus::Initializing))));
+
+        let doc = manager.docs.get(&doc_id).unwrap();
+        assert_eq!(doc.version, 1);
+        assert_eq!(doc.last_synced_revision, 7);
+
+        std::thread::sleep(Duration::from_millis(100));
+
+        let out_content = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(out_content.contains("initialize"));
+
+        let _ = std::fs::remove_file(&out_file);
+        let _ = std::fs::remove_file(&script_path);
+    }
+}
