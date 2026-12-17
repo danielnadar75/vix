@@ -318,6 +318,11 @@ impl LspManager {
             .docs
             .get(&doc_id)
             .ok_or_else(|| "Doc not found".to_string())?;
+
+        if doc.dirty_since.is_some() || revision != doc.last_synced_revision {
+            return Err("Document has unsynced edits; flush changes before sending LSP request".to_string());
+        }
+
         let entry = self
             .pool
             .get_mut(&doc.pool_key)

@@ -297,22 +297,31 @@ impl LspClient {
                                 self.capabilities = caps;
                             }
 
-                            self.status = ServerStatus::Ready;
-
                             let initialized_req = json!({
                                 "jsonrpc": "2.0",
                                 "method": "initialized",
                                 "params": {}
                             });
+                            let mut send_err = None;
                             if let Some(t) = &self.transport {
-                                let _ = t.send_json(&initialized_req);
+                                if let Err(e) = t.send_json(&initialized_req) {
+                                    send_err = Some(e);
+                                } else {
+                                    let queued = std::mem::take(&mut self.queued_did_open);
+                                    for req in queued {
+                                        if let Err(e) = t.send_json(&req) {
+                                            send_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
 
-                            let queued = std::mem::take(&mut self.queued_did_open);
-                            if let Some(t) = &self.transport {
-                                for req in queued {
-                                    let _ = t.send_json(&req);
-                                }
+                            if let Some(crate::lsp::transport::TransportError::SendError(err_msg)) = send_err {
+                                self.status = ServerStatus::Failed(err_msg.clone());
+                                events.push(ClientEvent::Crashed(err_msg));
+                            } else {
+                                self.status = ServerStatus::Ready;
                             }
                         } else if let Some(error) = &msg.error {
                             self.status = ServerStatus::Failed(error.message.clone());
@@ -532,6 +541,16 @@ impl LspClient {
             events.push(ClientEvent::Crashed(
                 "Child exited unexpectedly".to_string(),
             ));
+        }
+
+        if matches!(self.status, ServerStatus::Failed(_)) {
+            for (_, pending) in self.pending.drain() {
+                events.push(ClientEvent::RequestFailed {
+                    doc_id: pending.doc_id,
+                    kind: pending.kind,
+                    message: "Server crashed".to_string(),
+                });
+            }
         }
 
         events
