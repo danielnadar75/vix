@@ -135,13 +135,17 @@ impl LspManager {
             return Some(key.to_string());
         }
 
-        let is_enabled = self
+        if !self.config.is_enabled(lang) {
+            return None;
+        }
+
+        let _disabled_is_enabled = self
             .config
             .languages
             .get(&lang)
             .map(|l| l.enabled)
             .unwrap_or(true);
-        if !is_enabled {
+        if !_disabled_is_enabled {
             return None;
         }
 
@@ -180,7 +184,10 @@ impl LspManager {
             }
         }
 
-        let markers: Vec<String> = preset.root_markers.iter().map(|s| s.to_string()).collect();
+        let lang_cfg = self.config.language_config(lang);
+        let markers: Vec<String> = lang_cfg
+            .and_then(|c| c.root_markers.clone())
+            .unwrap_or_else(|| preset.root_markers.iter().map(|s| s.to_string()).collect());
         let root_dir = resolve_project_root(path, &markers, &self.workspace_root);
         let canonical_root = std::fs::canonicalize(&root_dir).unwrap_or(root_dir.clone());
         let pool_key = format!("{}::{}", preset.server_group, canonical_root.display());
@@ -188,7 +195,9 @@ impl LspManager {
         let uri = path_to_uri(path).unwrap_or_default();
 
         if !self.pool.contains_key(&pool_key) {
-            let cmd: Vec<String> = preset.cmd.iter().map(|s| s.to_string()).collect();
+            let cmd: Vec<String> = lang_cfg
+                .and_then(|c| c.cmd.clone())
+                .unwrap_or_else(|| preset.cmd.iter().map(|s| s.to_string()).collect());
             match LspClient::spawn(&cmd, &canonical_root, preset.server_group) {
                 Ok(mut client) => {
                     client.send_did_open(&uri, preset.lsp_language_id, 1, text);
@@ -264,11 +273,19 @@ impl LspManager {
         if let Some(doc) = self.docs.get_mut(&doc_id)
             && revision != doc.last_synced_revision
         {
-            doc.version += 1;
-            doc.last_synced_revision = revision;
-            doc.dirty_since = None;
+            let mut sent = false;
             if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                entry.client.send_did_change(&doc.uri, doc.version, text);
+                if entry.client.status == ServerStatus::Ready {
+                    doc.version += 1;
+                    entry.client.send_did_change(&doc.uri, doc.version, text);
+                    sent = true;
+                }
+            } else {
+                sent = true;
+            }
+            if sent {
+                doc.last_synced_revision = revision;
+                doc.dirty_since = None;
             }
         }
     }
@@ -331,13 +348,23 @@ impl LspManager {
                 if let Some((text, rev)) = doc_text_lookup(*id)
                     && rev != doc.last_synced_revision
                 {
-                    doc.version += 1;
-                    doc.last_synced_revision = rev;
+                    let mut sent = false;
                     if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                        entry.client.send_did_change(&doc.uri, doc.version, &text);
+                        if entry.client.status == ServerStatus::Ready {
+                            doc.version += 1;
+                            entry.client.send_did_change(&doc.uri, doc.version, &text);
+                            sent = true;
+                        }
+                    } else {
+                        sent = true;
                     }
+                    if sent {
+                        doc.last_synced_revision = rev;
+                        doc.dirty_since = None;
+                    }
+                } else {
+                    doc.dirty_since = None;
                 }
-                doc.dirty_since = None;
             }
         }
 
@@ -437,7 +464,9 @@ impl LspManager {
                             }
                         }
                         if crashes.len() <= 3 {
-                            to_restart.push(key.clone());
+                            if !to_restart.contains(key) {
+                                to_restart.push(key.clone());
+                            }
                         } else {
                             entry.client.status =
                                 ServerStatus::Failed("Crashed 4 times within 60s".to_string());
@@ -774,7 +803,7 @@ mod tests {
                     "start": { "line": i, "character": 0 },
                     "end": { "line": i, "character": 1 }
                 },
-                "severity": "Error",
+                "severity": 1,
                 "message": format!("Error {}", i)
             }));
         }
@@ -934,5 +963,79 @@ mod tests {
 
         let _ = std::fs::remove_file(&out_file);
         let _ = std::fs::remove_file(&script_path);
+    }
+    #[test]
+    fn test_finding_1_and_2() {
+        let mut config = crate::config::LspConfig::default();
+        let mut manager = LspManager::new(config.clone(), PathBuf::from("/"));
+        assert!(
+            manager
+                .ensure_document_open(
+                    crate::layout_tree::DocId(1),
+                    Path::new("/a.rs"),
+                    crate::syntax::LanguageId::Rust,
+                    "",
+                    1,
+                    None
+                )
+                .is_none()
+        );
+
+        config.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                format_on_save: None,
+                cmd: Some(vec!["my-custom-rust-analyzer".to_string()]),
+                root_markers: Some(vec![".my-root".to_string()]),
+                formatter: crate::config::FormatterSetting::InheritPreset,
+            },
+        );
+        let mut manager2 = LspManager::new(config, PathBuf::from("/"));
+        let key = manager2
+            .ensure_document_open(
+                crate::layout_tree::DocId(1),
+                Path::new("/a.rs"),
+                crate::syntax::LanguageId::Rust,
+                "",
+                1,
+                None,
+            )
+            .unwrap();
+        let entry = manager2.pool.get(&key).unwrap();
+        assert_eq!(entry.cmd, vec!["my-custom-rust-analyzer".to_string()]);
+    }
+
+    #[test]
+    fn test_finding_4_startup_edits_not_lost() {
+        let mut config = crate::config::LspConfig::default();
+        config.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                format_on_save: None,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+            },
+        );
+        let mut manager = LspManager::new(config, PathBuf::from("/"));
+        manager.ensure_document_open(
+            crate::layout_tree::DocId(1),
+            Path::new("/a.rs"),
+            crate::syntax::LanguageId::Rust,
+            "",
+            1,
+            None,
+        );
+        manager.flush_document_changes(crate::layout_tree::DocId(1), "new text", 2);
+        assert_ne!(
+            manager
+                .docs
+                .get(&crate::layout_tree::DocId(1))
+                .unwrap()
+                .last_synced_revision,
+            2
+        );
     }
 }

@@ -36,13 +36,23 @@ pub fn lsp_pos_to_rope_char(
     let line = (pos.line as usize).min(rope.len_lines().saturating_sub(1));
     let line_slice = rope.line(line);
 
+    // Compute the slice excluding trailing \n or \r\n
+    let line_str = line_slice.as_str().unwrap_or("");
+    let clean_len_bytes = line_str
+        .strip_suffix("\r\n")
+        .map(|s| s.len())
+        .or_else(|| line_str.strip_suffix('\n').map(|s| s.len()))
+        .unwrap_or(line_str.len());
+    let clean_len_chars = line_slice.byte_to_char(clean_len_bytes);
+    let clean_len_utf16 = line_slice.char_to_utf16_cu(clean_len_chars);
+
     let char_col = match enc {
         PositionEncoding::Utf8 => {
-            let byte_idx = (pos.character as usize).min(line_slice.len_bytes());
+            let byte_idx = (pos.character as usize).min(clean_len_bytes);
             line_slice.byte_to_char(byte_idx)
         }
         PositionEncoding::Utf16 => {
-            let cu_idx = (pos.character as usize).min(line_slice.len_utf16_cu());
+            let cu_idx = (pos.character as usize).min(clean_len_utf16);
             line_slice.utf16_cu_to_char(cu_idx)
         }
     };
@@ -89,5 +99,52 @@ mod tests {
             PositionEncoding::Utf8,
         );
         assert_eq!(clamp_rope, (1, 0)); // "let s = \"👋界\";\r\n" -> line 0 is 13 chars, line 1 is empty. 
+
+        let rope2 = Rope::from_str("abc\nnext");
+        assert_eq!(
+            lsp_pos_to_rope_char(
+                &rope2,
+                LspPosition {
+                    line: 0,
+                    character: 999
+                },
+                PositionEncoding::Utf8
+            ),
+            (0, 3)
+        );
+        assert_eq!(
+            lsp_pos_to_char_idx(
+                &rope2,
+                LspPosition {
+                    line: 0,
+                    character: 999
+                },
+                PositionEncoding::Utf8
+            ),
+            3
+        );
+        let rope3 = Rope::from_str("abc\r\nnext");
+        assert_eq!(
+            lsp_pos_to_rope_char(
+                &rope3,
+                LspPosition {
+                    line: 0,
+                    character: 999
+                },
+                PositionEncoding::Utf8
+            ),
+            (0, 3)
+        );
+        assert_eq!(
+            lsp_pos_to_char_idx(
+                &rope3,
+                LspPosition {
+                    line: 0,
+                    character: 999
+                },
+                PositionEncoding::Utf8
+            ),
+            3
+        );
     }
 }

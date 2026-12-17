@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspPosition {
@@ -35,12 +36,46 @@ pub struct LspTextEdit {
     pub new_text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
     Error = 1,
     Warning = 2,
     Information = 3,
     Hint = 4,
+}
+
+impl Serialize for DiagnosticSeverity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiagnosticSeverity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = DiagnosticSeverity;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("an integer between 1 and 4")
+            }
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    1 => Ok(DiagnosticSeverity::Error),
+                    2 => Ok(DiagnosticSeverity::Warning),
+                    3 => Ok(DiagnosticSeverity::Information),
+                    4 => Ok(DiagnosticSeverity::Hint),
+                    _ => Err(E::custom(format!("invalid diagnostic severity: {}", value))),
+                }
+            }
+        }
+        deserializer.deserialize_u64(Visitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,4 +117,30 @@ pub struct RpcError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_diagnostic_severity_serde() {
+        assert_eq!(
+            serde_json::to_string(&DiagnosticSeverity::Error).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            serde_json::to_string(&DiagnosticSeverity::Hint).unwrap(),
+            "4"
+        );
+        assert_eq!(
+            serde_json::from_str::<DiagnosticSeverity>("1").unwrap(),
+            DiagnosticSeverity::Error
+        );
+        assert_eq!(
+            serde_json::from_str::<DiagnosticSeverity>("4").unwrap(),
+            DiagnosticSeverity::Hint
+        );
+        assert!(serde_json::from_str::<DiagnosticSeverity>("5").is_err());
+        assert!(serde_json::from_str::<DiagnosticSeverity>("\"Error\"").is_err());
+    }
 }
