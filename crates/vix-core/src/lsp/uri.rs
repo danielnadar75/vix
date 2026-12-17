@@ -23,7 +23,16 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     if !uri.starts_with("file://") {
         return None;
     }
-    let encoded = &uri["file://".len()..];
+    let rest = &uri["file://".len()..];
+    let encoded = if let Some(slash_idx) = rest.find('/') {
+        let host = &rest[..slash_idx];
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        &rest[slash_idx..]
+    } else {
+        rest
+    };
     let mut bytes = Vec::new();
     let mut chars = encoded.chars().peekable();
     while let Some(c) = chars.next() {
@@ -52,5 +61,10 @@ mod tests {
         let path = uri_to_path(&uri).unwrap();
         assert_eq!(original, path);
         assert_eq!(uri_to_path("https://example.com/a.rs"), None);
+        assert_eq!(
+            uri_to_path("file://localhost/tmp/a.rs").unwrap(),
+            Path::new("/tmp/a.rs")
+        );
+        assert_eq!(uri_to_path("file://remote-host/tmp/a.rs"), None);
     }
 }
