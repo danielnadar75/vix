@@ -8271,7 +8271,12 @@ mod tests {
             .diagnostics
             .insert(std::path::PathBuf::from("/usr/include/test.rs"), diags);
 
-        let mut client = vix_core::lsp::client::LspClient::unavailable("rust-analyzer".into());
+        let mut client = vix_core::lsp::client::LspClient::from_headless_streams(
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            std::path::PathBuf::from("/usr/include"),
+            "rust-analyzer".into(),
+        );
         client.status = vix_core::lsp::client::ServerStatus::Ready;
         let active_doc = state.active_doc;
         state.attach_mock_lsp_for_test(active_doc, "rust-analyzer", client);
