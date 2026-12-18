@@ -5,7 +5,7 @@ use crate::lsp::transport::{LspTransport, TransportEvent};
 use crate::lsp::uri::uri_to_path;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Receiver;
@@ -132,19 +132,41 @@ impl LspClient {
         let stderr_log = Arc::new(Mutex::new(VecDeque::new()));
         let stderr_log_clone = Arc::clone(&stderr_log);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for mut l in reader.lines().map_while(Result::ok) {
-                if l.len() > 512 {
-                    let mut end = 512;
-                    while !l.is_char_boundary(end) && end > 0 {
-                        end -= 1;
+            let mut reader = std::io::BufReader::new(stderr);
+            loop {
+                let mut line_bytes = Vec::new();
+                let mut drop_rest = false;
+                loop {
+                    let mut buf = [0u8; 1];
+                    match std::io::Read::read_exact(&mut reader, &mut buf) {
+                        Ok(_) => {
+                            if buf[0] == b'\n' {
+                                break;
+                            }
+                            if !drop_rest {
+                                line_bytes.push(buf[0]);
+                                if line_bytes.len() >= 512 {
+                                    drop_rest = true;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if line_bytes.is_empty() {
+                                return;
+                            }
+                            break;
+                        }
                     }
-                    l.truncate(end);
                 }
-                let mut lock = stderr_log_clone.lock().unwrap();
-                lock.push_back(l);
-                if lock.len() > 64 {
-                    lock.pop_front();
+                if let Ok(mut l) = String::from_utf8(line_bytes) {
+                    if l.ends_with('\r') {
+                        l.pop();
+                    }
+                    let mut lock = stderr_log_clone.lock().unwrap();
+                    lock.push_back(l);
+                    if lock.len() > 64 {
+                        lock.pop_front();
+                    }
                 }
             }
         });
@@ -684,6 +706,7 @@ impl LspClient {
     }
 
     pub fn shutdown(&mut self) {
+        self.pending.clear();
         if self.status == ServerStatus::Stopped {
             return;
         }
