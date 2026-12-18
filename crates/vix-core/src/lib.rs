@@ -87,6 +87,7 @@ pub use lsp::position::*;
 pub use lsp::presets::*;
 pub use lsp::protocol::*;
 pub use lsp::transport::*;
+pub use lsp::ui_state::*;
 pub use lsp::uri::*;
 pub mod terminal_buf;
 pub use global_search::{
