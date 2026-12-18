@@ -852,24 +852,27 @@ mod tests {
     fn crash_backoff_stops_after_3_crashes_and_diagnostic_store_caps_at_500() {
         let (client_tx, server_rx) = mpsc::channel::<Vec<u8>>();
         let (server_tx, client_rx) = mpsc::channel::<Vec<u8>>();
-        let mut manager = LspManager::new(LspConfig::default(), PathBuf::from("/tmp"));
+        let ws_dir =
+            std::env::temp_dir().join(format!("vix_lsp_crash_backoff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let file_path = ws_dir.join("src/lib.rs");
+        let file_uri = crate::lsp::uri::path_to_uri(&file_path).unwrap();
+
+        let mut manager = LspManager::new(LspConfig::default(), ws_dir.clone());
         let reader = Box::new(ChannelReader {
             rx: client_rx,
             buffer: Vec::new(),
         });
         let writer = Box::new(ChannelWriter { tx: client_tx });
-        let mut client = LspClient::from_headless_streams(
-            reader,
-            writer,
-            PathBuf::from("/tmp/workspace"),
-            "rust".to_string(),
-        );
+        let mut client =
+            LspClient::from_headless_streams(reader, writer, ws_dir.clone(), "rust".to_string());
         client.status = ServerStatus::Ready;
-        let pool_key = "rust::/tmp/workspace".to_string();
+        let pool_key = format!("rust::{}", ws_dir.display());
         manager.insert_headless_client(
             pool_key.clone(),
             "rust".to_string(),
-            PathBuf::from("/tmp/workspace"),
+            ws_dir.clone(),
             client,
         );
 
@@ -890,7 +893,7 @@ mod tests {
             "jsonrpc": "2.0",
             "method": "textDocument/publishDiagnostics",
             "params": {
-                "uri": "file:///tmp/workspace/src/lib.rs",
+                "uri": file_uri,
                 "diagnostics": diags_json
             }
         });
@@ -907,12 +910,21 @@ mod tests {
             entry.cmd = vec!["sh".to_string(), "-c".to_string(), "exit 1".to_string()];
         }
 
-        // Give the transport thread a moment to read the channel
-        std::thread::sleep(Duration::from_millis(50));
+        // Poll until the diagnostics notification AND 1st crash (EOF) are processed.
+        let path = file_path.as_path();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let _events = manager.poll(|_| None);
+            let restarted = manager
+                .pool
+                .get(&pool_key)
+                .is_some_and(|e| matches!(e.client.status, ServerStatus::Initializing));
+            if restarted && manager.diagnostics_for_path(path).len() == 500 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-        let _events = manager.poll(|_| None);
-
-        let path = Path::new("/tmp/workspace/src/lib.rs");
         let diags = manager.diagnostics_for_path(path);
         assert_eq!(diags.len(), 500);
         assert_eq!(diags[0].range.start.line, 0);
@@ -927,17 +939,22 @@ mod tests {
             ServerStatus::Initializing
         ));
 
-        std::thread::sleep(Duration::from_millis(100));
-        manager.poll(|_| None); // 2nd crash
-
-        std::thread::sleep(Duration::from_millis(100));
-        manager.poll(|_| None); // 3rd crash
-
-        std::thread::sleep(Duration::from_millis(100));
-        manager.poll(|_| None); // 4th crash, mark Failed
+        // Wait for the remaining crashes (2nd, 3rd, and 4th -> Failed) with a bounded deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            manager.poll(|_| None);
+            if matches!(
+                manager.pool.get(&pool_key).unwrap().client.status,
+                ServerStatus::Failed(_)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let status = manager.pool.get(&pool_key).unwrap().client.status.clone();
         assert!(matches!(status, ServerStatus::Failed(_)));
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 
     #[test]
