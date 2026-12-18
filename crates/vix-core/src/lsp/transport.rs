@@ -90,8 +90,8 @@ impl LspTransport {
 
                     header_count += 1;
                     if header_count > 64 {
-                        let _ = event_tx
-                            .send(TransportEvent::Error("Too many headers".to_string()));
+                        let _ =
+                            event_tx.send(TransportEvent::Error("Too many headers".to_string()));
                         return;
                     }
 
