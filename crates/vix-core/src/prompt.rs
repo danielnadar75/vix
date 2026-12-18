@@ -284,7 +284,7 @@ fn complete_from_list(input: &str, candidates: &[&str]) -> Vec<String> {
         .collect()
 }
 
-const EX_SEARCH_COMMANDS: &[&str] = &["Rg", "rg", "Grep", "grep"];
+const EX_SEARCH_COMMANDS: &[&str] = &["Rg", "rg", "Grep", "grep", "Format", "format", "Fmt", "fmt"];
 
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     if !input.is_empty() && !input.contains(' ') {

@@ -219,7 +219,10 @@ impl LspClient {
             stderr_log,
             next_id: 1,
             pending: HashMap::new(),
-            capabilities: ServerCapabilities {}, // We don't have the full type, assume {} parses ok or is simplified
+            capabilities: ServerCapabilities {
+                document_formatting_provider: None,
+                document_range_formatting_provider: None,
+            }, // We don't have the full type, assume {} parses ok or is simplified
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
         };
@@ -275,7 +278,10 @@ impl LspClient {
             stderr_log: Arc::new(Mutex::new(VecDeque::new())),
             next_id: 1,
             pending: HashMap::new(),
-            capabilities: ServerCapabilities {},
+            capabilities: ServerCapabilities {
+                document_formatting_provider: None,
+                document_range_formatting_provider: None,
+            },
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
         }
