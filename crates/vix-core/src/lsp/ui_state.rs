@@ -2,6 +2,57 @@ use crate::global_search::PreviewLine;
 use crate::lsp::protocol::DiagnosticSeverity;
 use std::path::PathBuf;
 
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub fn wrap_hover_lines(lines: &[String], max_w: usize) -> Vec<(String, bool)> {
+    let mut display_lines = Vec::new();
+    let mut in_code_block = false;
+
+    for line in lines {
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+            display_lines.push((line.clone(), in_code_block || line.starts_with("```")));
+            continue;
+        }
+
+        if max_w == 0 || line.is_empty() {
+            display_lines.push((line.clone(), in_code_block));
+            continue;
+        }
+
+        let mut current_line = String::new();
+        let mut current_width = 0;
+
+        for word in line.split_word_bounds() {
+            let w = word.width();
+            if current_width + w > max_w && !current_line.is_empty() {
+                display_lines.push((std::mem::take(&mut current_line), in_code_block));
+                current_width = 0;
+            }
+            if w > max_w {
+                // Word itself is too long, wrap by graphemes
+                for g in word.graphemes(true) {
+                    let gw = g.width();
+                    if current_width + gw > max_w && !current_line.is_empty() {
+                        display_lines.push((std::mem::take(&mut current_line), in_code_block));
+                        current_width = 0;
+                    }
+                    current_line.push_str(g);
+                    current_width += gw;
+                }
+            } else {
+                current_line.push_str(word);
+                current_width += w;
+            }
+        }
+        if !current_line.is_empty() || line.is_empty() {
+            display_lines.push((current_line, in_code_block));
+        }
+    }
+    display_lines
+}
+
 pub fn sanitize_lsp_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -61,6 +112,7 @@ pub fn sanitize_lsp_text(raw: &str) -> String {
 pub struct HoverPopupState {
     pub lines: Vec<String>,
     pub scroll: usize,
+    pub max_scroll: Option<usize>,
     pub focused: bool,
     pub anchor_line: usize,
     pub anchor_col: usize,
@@ -73,21 +125,22 @@ impl HoverPopupState {
         Self {
             lines,
             scroll: 0,
+            max_scroll: None,
             focused: false,
             anchor_line,
             anchor_col,
         }
     }
 
-    pub fn max_scroll(&self, viewport_h: usize) -> usize {
-        self.lines.len().saturating_sub(viewport_h)
+    pub fn max_scroll_limit(&self, fallback: usize) -> usize {
+        self.max_scroll.unwrap_or(fallback)
     }
 
-    pub fn scroll_down(&mut self, n: usize, viewport_h: usize) {
+    pub fn scroll_down(&mut self, n: usize) {
         self.scroll = self
             .scroll
             .saturating_add(n)
-            .min(self.max_scroll(viewport_h));
+            .min(self.max_scroll_limit(self.lines.len().saturating_sub(1)));
     }
 
     pub fn scroll_up(&mut self, n: usize) {
@@ -220,6 +273,17 @@ impl LspPickerState {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_wrap_hover_lines_long_markdown_paragraph() {
+        let text = "This is a very long markdown paragraph that exceeds the bounds of a normal display window and should be wrapped neatly at word boundaries so the user can scroll to read the whole thing without losing text past column 100.";
+        let lines = vec![text.to_string()];
+        let wrapped = wrap_hover_lines(&lines, 50);
+        assert!(wrapped.len() > 1, "Should wrap into multiple lines");
+        let full_reconstructed = wrapped.into_iter().map(|(s, _)| s).collect::<String>();
+        assert_eq!(full_reconstructed, text);
+    }
+
     use super::*;
     use std::io::Write;
 
@@ -235,15 +299,17 @@ mod tests {
         let mut hover = HoverPopupState {
             lines: vec!["1".into(), "2".into(), "3".into()],
             scroll: 0,
+            max_scroll: Some(1),
             focused: true,
             anchor_line: 0,
             anchor_col: 0,
         };
 
-        hover.scroll_down(5, 2);
+        hover.scroll_down(5);
         assert_eq!(hover.scroll, 1);
 
-        hover.scroll_down(5, 0);
+        hover.max_scroll = Some(3);
+        hover.scroll_down(5);
         assert_eq!(hover.scroll, 3);
 
         hover.scroll_up(10);
@@ -252,13 +318,12 @@ mod tests {
         let mut empty_hover = HoverPopupState {
             lines: vec![],
             scroll: 0,
+            max_scroll: None,
             focused: true,
             anchor_line: 0,
             anchor_col: 0,
         };
-        empty_hover.scroll_down(5, 10);
-        assert_eq!(empty_hover.scroll, 0);
-        empty_hover.scroll_down(5, 0);
+        empty_hover.scroll_down(5);
         assert_eq!(empty_hover.scroll, 0);
         empty_hover.scroll_up(5);
         assert_eq!(empty_hover.scroll, 0);

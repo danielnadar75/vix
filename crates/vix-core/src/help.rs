@@ -127,8 +127,9 @@ Formatting:
 Ex Commands:
   :Diagnostics          Open workspace Diagnostics picker
   :LspInfo              Show active LSP servers, status, and log path
-  :LspRestart           Restart all active LSP servers
-  :LspStop              Stop all active LSP servers
+  :LspRestart           Restart the current document's active LSP server
+  :LspStop              Stop the current document's active LSP server
+  :LspStop all          Stop every active LSP server
 
 Configuration (~/.vixrc):
   [lsp]
