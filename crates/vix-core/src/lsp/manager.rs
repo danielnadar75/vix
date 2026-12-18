@@ -348,17 +348,17 @@ impl LspManager {
                 (default_method.to_string(), params)
             }
         };
-        
+
         let mut cursor = (0, 0);
-        if let Some(pos) = p.get("position") {
-            if let (Some(l), Some(c)) = (
+        if let Some(pos) = p.get("position")
+            && let (Some(l), Some(c)) = (
                 pos.get("line").and_then(|v| v.as_u64()),
                 pos.get("character").and_then(|v| v.as_u64()),
-            ) {
-                cursor = (l as usize, c as usize);
-            }
+            )
+        {
+            cursor = (l as usize, c as usize);
         }
-        
+
         entry
             .client
             .send_request(doc_id, revision, kind, cursor, &method, p)

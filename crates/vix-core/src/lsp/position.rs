@@ -162,7 +162,7 @@ mod tests {
             PositionEncoding::Utf8,
         );
         assert_eq!(clamp_rope, (0, 2100));
-        
+
         let clamp_rope_oob = lsp_pos_to_rope_char(
             &rope,
             LspPosition {
