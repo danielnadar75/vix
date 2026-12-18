@@ -21,6 +21,7 @@ pub enum Mode {
     Explorer,
     AgentsSidebar,
     Terminal,
+    LspPicker,
 }
 
 /// Logical key codes independent of terminal encoding.
@@ -1250,6 +1251,27 @@ impl KeyMapper {
                 }
                 _ => None,
             },
+            Mode::LspPicker => match event.code {
+                KeyCode::Esc => Some(Command::LspPickerClose),
+                KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                    Some(Command::LspPickerClose)
+                }
+                KeyCode::Enter => Some(Command::LspPickerConfirm),
+                KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                    Some(Command::LspPickerToggleScope)
+                }
+                KeyCode::Up => Some(Command::LspPickerMoveUp),
+                KeyCode::Char('p') if event.modifiers.ctrl => Some(Command::LspPickerMoveUp),
+                KeyCode::Char('k') if !event.modifiers.has_non_shift() => {
+                    Some(Command::LspPickerMoveUp)
+                }
+                KeyCode::Down => Some(Command::LspPickerMoveDown),
+                KeyCode::Char('n') if event.modifiers.ctrl => Some(Command::LspPickerMoveDown),
+                KeyCode::Char('j') if !event.modifiers.has_non_shift() => {
+                    Some(Command::LspPickerMoveDown)
+                }
+                _ => None,
+            },
             Mode::GlobalSearch => {
                 let ctrl_only =
                     event.modifiers.ctrl && !event.modifiers.alt && !event.modifiers.super_key;
@@ -1527,6 +1549,10 @@ impl KeyMapper {
                             self.clear_pending();
                             return Some(Command::ToggleAgentsPanel);
                         }
+                        'd' => {
+                            self.clear_pending();
+                            return Some(Command::OpenDiagnostics);
+                        }
                         'e' => {
                             self.clear_pending();
                             return Some(Command::ToggleExplorer);
@@ -1717,6 +1743,26 @@ impl KeyMapper {
                                 move_cursor_after: true,
                             });
                         }
+                        'd' => {
+                            self.clear_pending();
+                            return Some(Command::LspGotoDefinition);
+                        }
+                        'D' => {
+                            self.clear_pending();
+                            return Some(Command::LspGotoDeclaration);
+                        }
+                        'i' => {
+                            self.clear_pending();
+                            return Some(Command::LspGotoImplementation);
+                        }
+                        'y' => {
+                            self.clear_pending();
+                            return Some(Command::LspGotoTypeDefinition);
+                        }
+                        'r' => {
+                            self.clear_pending();
+                            return Some(Command::LspReferences);
+                        }
                         '_' => {
                             return self.handle_action(
                                 mode,
@@ -1759,6 +1805,7 @@ impl KeyMapper {
                         match c {
                             'c' => return Some(Command::JumpPromptZone { next: false }),
                             'm' => return Some(Command::TermCommentJump { forward: false }),
+                            'd' => return Some(Command::LspPrevDiagnostic),
                             _ => return None,
                         }
                     }
@@ -1767,6 +1814,7 @@ impl KeyMapper {
                         match c {
                             'c' => return Some(Command::JumpPromptZone { next: true }),
                             'm' => return Some(Command::TermCommentJump { forward: true }),
+                            'd' => return Some(Command::LspNextDiagnostic),
                             _ => return None,
                         }
                     }
@@ -1784,6 +1832,10 @@ impl KeyMapper {
                 }
 
                 match c {
+                    'K' => {
+                        self.clear_pending();
+                        Some(Command::LspHover)
+                    }
                     '"' => {
                         self.pending_state = PendingState::AwaitingRegister;
                         self.refresh_display();
@@ -5376,6 +5428,99 @@ mod new_tests {
         assert_eq!(
             km.map_global_search_nav(ctrl('c')),
             Some(Command::CloseGlobalSearch)
+        );
+    }
+}
+
+#[cfg(test)]
+mod lsp_key_tests {
+    use super::*;
+
+    #[test]
+    fn maps_lsp_normal_and_picker_bindings() {
+        let mut km = KeyMapper::default();
+        let ch = |c| KeyEvent::plain(KeyCode::Char(c));
+        let key = |k| KeyEvent::plain(k);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), Modifiers::CTRL);
+
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('d')),
+            Some(Command::LspGotoDefinition)
+        );
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('D')),
+            Some(Command::LspGotoDeclaration)
+        );
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('i')),
+            Some(Command::LspGotoImplementation)
+        );
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('y')),
+            Some(Command::LspGotoTypeDefinition)
+        );
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(km.map(Mode::Normal, ch('r')), Some(Command::LspReferences));
+        assert_eq!(km.map(Mode::Normal, ch('K')), Some(Command::LspHover));
+        assert_eq!(km.map(Mode::Normal, ch('[')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('d')),
+            Some(Command::LspPrevDiagnostic)
+        );
+        assert_eq!(km.map(Mode::Normal, ch(']')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('d')),
+            Some(Command::LspNextDiagnostic)
+        );
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('d')),
+            Some(Command::OpenDiagnostics)
+        );
+
+        assert_eq!(
+            km.map(Mode::LspPicker, ch('j')),
+            Some(Command::LspPickerMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, key(KeyCode::Down)),
+            Some(Command::LspPickerMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, ctrl('n')),
+            Some(Command::LspPickerMoveDown)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, ch('k')),
+            Some(Command::LspPickerMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, key(KeyCode::Up)),
+            Some(Command::LspPickerMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, ctrl('p')),
+            Some(Command::LspPickerMoveUp)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, key(KeyCode::Tab)),
+            Some(Command::LspPickerToggleScope)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, key(KeyCode::Enter)),
+            Some(Command::LspPickerConfirm)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, key(KeyCode::Esc)),
+            Some(Command::LspPickerClose)
+        );
+        assert_eq!(
+            km.map(Mode::LspPicker, ch('q')),
+            Some(Command::LspPickerClose)
         );
     }
 }

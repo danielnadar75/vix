@@ -3016,6 +3016,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::GitDiff => " GIT DIFF ",
             Mode::AgentsSidebar => " AGENTS ",
             Mode::Terminal => " TERMINAL ",
+            Mode::LspPicker => " LSP PICKER ",
         };
         let file_name =
             if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
@@ -3537,7 +3538,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
             }
-            Mode::Picker | Mode::GlobalSearch => {}
+            Mode::Picker | Mode::GlobalSearch | Mode::LspPicker => {}
         }
     }
 
