@@ -55,10 +55,16 @@ pub fn apply_lsp_text_edits(
 
     let mut parsed_edits = Vec::with_capacity(edits.len());
     for edit in edits {
-        let mut start_char = lsp_pos_to_char_idx(buffer.rope(), edit.range.start.clone(), enc);
-        let mut end_char = lsp_pos_to_char_idx(buffer.rope(), edit.range.end.clone(), enc);
+        if edit.range.start.line > edit.range.end.line
+            || (edit.range.start.line == edit.range.end.line
+                && edit.range.start.character > edit.range.end.character)
+        {
+            return Err(FormatError::Io("Reversed LSP edit range".to_string()));
+        }
+        let start_char = lsp_pos_to_char_idx(buffer.rope(), edit.range.start.clone(), enc);
+        let end_char = lsp_pos_to_char_idx(buffer.rope(), edit.range.end.clone(), enc);
         if start_char > end_char {
-            std::mem::swap(&mut start_char, &mut end_char);
+            return Err(FormatError::Io("Reversed LSP edit range".to_string()));
         }
         parsed_edits.push((start_char, end_char, edit.new_text.clone()));
     }
@@ -201,6 +207,8 @@ pub fn format_range_brace_indent(
 
     let mut in_string = false;
     let mut in_backtick = false;
+    let mut in_raw_string: Option<usize> = None;
+    let mut block_comment_depth: usize = 0;
     let mut escape_next = false;
     let mut estimated_output_len = 0usize;
 
@@ -216,32 +224,46 @@ pub fn format_range_brace_indent(
             line_str.truncate(line_str.len() - 1);
         }
 
-        let started_in_string = in_string;
-        let started_in_backtick = in_backtick;
-        let _started_in_block_comment = false;
+        let started_in_literal = in_string || in_backtick || in_raw_string.is_some();
 
-        let trimmed = if started_in_string || started_in_backtick {
+        let trimmed = if started_in_literal {
             line_str.as_str()
         } else {
             line_str.trim_start()
         };
 
         let mut line_indent = current_indent;
-        if trimmed.starts_with('}') {
+        if !started_in_literal && block_comment_depth == 0 && trimmed.starts_with('}') {
             line_indent = current_indent.saturating_sub(1);
         }
 
         if line_idx >= start_line {
-            if started_in_string || started_in_backtick {
+            let separator_bytes = usize::from(!new_lines.is_empty());
+            if started_in_literal {
+                estimated_output_len = estimated_output_len
+                    .checked_add(line_str.len())
+                    .and_then(|x| x.checked_add(separator_bytes))
+                    .ok_or(FormatError::OutputTooLarge)?;
+                if estimated_output_len > MAX_BRACE_INDENT_BYTES {
+                    return Err(FormatError::OutputTooLarge);
+                }
                 new_lines.push(line_str.clone());
             } else if trimmed.is_empty() {
+                estimated_output_len = estimated_output_len
+                    .checked_add(separator_bytes)
+                    .ok_or(FormatError::OutputTooLarge)?;
+                if estimated_output_len > MAX_BRACE_INDENT_BYTES {
+                    return Err(FormatError::OutputTooLarge);
+                }
                 new_lines.push(String::new());
             } else {
-                let indent_spaces = line_indent * tab_width;
+                let indent_spaces = line_indent
+                    .checked_mul(tab_width)
+                    .ok_or(FormatError::OutputTooLarge)?;
                 estimated_output_len = estimated_output_len
                     .checked_add(indent_spaces)
                     .and_then(|x| x.checked_add(trimmed.len()))
-                    .and_then(|x| x.checked_add(1))
+                    .and_then(|x| x.checked_add(separator_bytes))
                     .ok_or(FormatError::OutputTooLarge)?;
                 if estimated_output_len > MAX_BRACE_INDENT_BYTES {
                     return Err(FormatError::OutputTooLarge);
@@ -250,16 +272,48 @@ pub fn format_range_brace_indent(
             }
         }
 
-        let mut in_comment = false;
         let chars: Vec<char> = trimmed.chars().collect();
-        for i in 0..chars.len() {
+        let mut i = 0;
+        while i < chars.len() {
             let c = chars[i];
 
-            if in_comment {
+            if block_comment_depth > 0 {
+                if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                    block_comment_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    block_comment_depth -= 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
                 continue;
             }
+
+            if let Some(hashes) = in_raw_string {
+                if c == '"' {
+                    let mut matched = 0;
+                    while matched < hashes
+                        && i + 1 + matched < chars.len()
+                        && chars[i + 1 + matched] == '#'
+                    {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        in_raw_string = None;
+                        i += 1 + hashes;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
             if escape_next {
                 escape_next = false;
+                i += 1;
                 continue;
             }
 
@@ -269,6 +323,7 @@ pub fn format_range_brace_indent(
                 } else if c == '`' {
                     in_backtick = false;
                 }
+                i += 1;
                 continue;
             }
             if in_string {
@@ -277,7 +332,26 @@ pub fn format_range_brace_indent(
                 } else if c == '"' {
                     in_string = false;
                 }
+                i += 1;
                 continue;
+            }
+
+            // Detect Rust raw strings: r"...", r#"..."#, br#"..."#
+            if c == 'r'
+                && (i == 0
+                    || (!chars[i - 1].is_alphanumeric() && chars[i - 1] != '_')
+                    || (chars[i - 1] == 'b'
+                        && (i == 1 || (!chars[i - 2].is_alphanumeric() && chars[i - 2] != '_'))))
+            {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] == '#' {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '"' {
+                    in_raw_string = Some(j - (i + 1));
+                    i = j + 1;
+                    continue;
+                }
             }
 
             if c == '"' {
@@ -285,12 +359,17 @@ pub fn format_range_brace_indent(
             } else if c == '`' {
                 in_backtick = true;
             } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-                in_comment = true;
+                break;
+            } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
             } else if c == '{' {
                 current_indent += 1;
             } else if c == '}' {
                 current_indent = current_indent.saturating_sub(1);
             }
+            i += 1;
         }
     }
 
@@ -302,15 +381,8 @@ pub fn format_range_brace_indent(
     };
 
     let old_text = rope.slice(start_char..end_char).to_string();
-    let mut new_text = new_lines.join(
-        "
-",
-    );
-    if old_text.ends_with(
-        "
-",
-    ) || old_text.ends_with('\n')
-    {
+    let mut new_text = new_lines.join("\n");
+    if old_text.ends_with('\n') {
         new_text.push('\n');
     }
 
@@ -520,6 +592,8 @@ pub(crate) fn run_cli_formatter_sync_internal(
             let received = stdout_rx.try_recv();
             if let Ok(res) = received {
                 if matches!(res, Err(FormatError::OutputTooLarge)) {
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(FormatError::OutputTooLarge);
@@ -566,9 +640,42 @@ pub(crate) fn run_cli_formatter_sync_internal(
         }
     };
 
-    let out = out?;
+    let out = match out {
+        Ok(s) => s,
+        Err(e) => {
+            if matches!(e, FormatError::OutputTooLarge) {
+                #[cfg(unix)]
+                kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(e);
+        }
+    };
 
-    // Reject if stdin write failed (e.g., BrokenPipe means the formatter didn't read all input).
+    let err_str = {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match stderr_rx.recv_timeout(remaining) {
+            Ok(s) => s,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                #[cfg(unix)]
+                kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FormatError::TimedOut(timeout.as_millis() as u64));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => String::new(),
+        }
+    };
+
+    if !status.success() {
+        return Err(FormatError::NonZeroExit {
+            exit_code: status.code(),
+            stderr: err_str,
+        });
+    }
+
+    // Reject exit-0 output if stdin write failed (e.g., BrokenPipe means the formatter didn't read all input).
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     match stdin_rx.recv_timeout(remaining) {
         Ok(Err(e)) => return Err(FormatError::Io(format!("stdin write failed: {}", e))),
@@ -583,18 +690,6 @@ pub(crate) fn run_cli_formatter_sync_internal(
             return Err(FormatError::Io("stdin thread disconnected".to_string()));
         }
         _ => {}
-    }
-
-    let err_str = {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        stderr_rx.recv_timeout(remaining).unwrap_or_default()
-    };
-
-    if !status.success() {
-        return Err(FormatError::NonZeroExit {
-            exit_code: status.code(),
-            stderr: err_str,
-        });
     }
 
     Ok(out)
@@ -652,6 +747,60 @@ mod tests {
             buffer.rope().to_string(),
             "function test() {\n    const a = `\n    hello\n  world`;\n}"
         );
+    }
+
+    #[test]
+    fn brace_indent_preserves_rust_raw_strings_and_ignores_block_comments() {
+        let raw_text = "fn f() {\n    let s = r#\"a\"\n  b\"#;\n}";
+        let mut buf = Buffer::from_text(raw_text, None);
+        let mut hist = History::new();
+        let mut cur = Cursor::default();
+        let _ = format_range_brace_indent(&mut buf, &mut hist, &mut cur, 2, 2, 4, Mode::Normal)
+            .unwrap();
+        assert_eq!(buf.rope().to_string(), raw_text);
+
+        let comment_text = "fn f() {\n/* { */\nlet x = 1;\n}";
+        let mut buf2 = Buffer::from_text(comment_text, None);
+        let mut hist2 = History::new();
+        let mut cur2 = Cursor::default();
+        let modified =
+            format_range_brace_indent(&mut buf2, &mut hist2, &mut cur2, 2, 2, 4, Mode::Normal)
+                .unwrap();
+        assert!(modified);
+        assert_eq!(
+            buf2.rope().to_string(),
+            "fn f() {\n/* { */\n    let x = 1;\n}"
+        );
+    }
+
+    #[test]
+    fn apply_lsp_edits_rejects_reversed_range_without_mutating() {
+        let mut buf = Buffer::from_text("abcdef\n", None);
+        let mut hist = History::new();
+        let mut cur = Cursor::default();
+        let edits = vec![LspTextEdit {
+            range: LspRange {
+                start: LspPosition {
+                    line: 0,
+                    character: 4,
+                },
+                end: LspPosition {
+                    line: 0,
+                    character: 1,
+                },
+            },
+            new_text: "X".to_string(),
+        }];
+        let res = apply_lsp_text_edits(
+            &mut buf,
+            &mut hist,
+            &mut cur,
+            &edits,
+            PositionEncoding::Utf16,
+            Mode::Normal,
+        );
+        assert!(res.is_err());
+        assert_eq!(buf.rope().to_string(), "abcdef\n");
     }
 
     #[test]
