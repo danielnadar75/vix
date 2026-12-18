@@ -317,7 +317,9 @@ impl LspClient {
                                 }
                             }
 
-                            if let Some(crate::lsp::transport::TransportError::SendError(err_msg)) = send_err {
+                            if let Some(crate::lsp::transport::TransportError::SendError(err_msg)) =
+                                send_err
+                            {
                                 self.status = ServerStatus::Failed(err_msg.clone());
                                 events.push(ClientEvent::Crashed(err_msg));
                             } else {

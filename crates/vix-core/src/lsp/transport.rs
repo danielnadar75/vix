@@ -41,11 +41,13 @@ impl LspTransport {
             for msg in rx {
                 qb_writer.fetch_sub(msg.len(), Ordering::SeqCst);
                 if let Err(e) = writer.write_all(&msg) {
-                    let _ = writer_event_tx.try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
+                    let _ = writer_event_tx
+                        .try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
                 if let Err(e) = writer.flush() {
-                    let _ = writer_event_tx.try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
+                    let _ = writer_event_tx
+                        .try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
             }
