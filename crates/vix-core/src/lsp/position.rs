@@ -37,13 +37,14 @@ pub fn lsp_pos_to_rope_char(
     let line_slice = rope.line(line);
 
     // Compute the slice excluding trailing \n or \r\n
-    let line_str = line_slice.as_str().unwrap_or("");
-    let clean_len_bytes = line_str
-        .strip_suffix("\r\n")
-        .map(|s| s.len())
-        .or_else(|| line_str.strip_suffix('\n').map(|s| s.len()))
-        .unwrap_or(line_str.len());
-    let clean_len_chars = line_slice.byte_to_char(clean_len_bytes);
+    let mut clean_len_chars = line_slice.len_chars();
+    if clean_len_chars > 0 && line_slice.char(clean_len_chars - 1) == '\n' {
+        clean_len_chars -= 1;
+        if clean_len_chars > 0 && line_slice.char(clean_len_chars - 1) == '\r' {
+            clean_len_chars -= 1;
+        }
+    }
+    let clean_len_bytes = line_slice.char_to_byte(clean_len_chars);
     let clean_len_utf16 = line_slice.char_to_utf16_cu(clean_len_chars);
 
     let char_col = match enc {
@@ -146,5 +147,30 @@ mod tests {
             ),
             3
         );
+    }
+
+    #[test]
+    fn test_large_line_position() {
+        let text = "a".repeat(3000) + "\n";
+        let rope = Rope::from_str(&text);
+        let clamp_rope = lsp_pos_to_rope_char(
+            &rope,
+            LspPosition {
+                line: 0,
+                character: 2100,
+            },
+            PositionEncoding::Utf8,
+        );
+        assert_eq!(clamp_rope, (0, 2100));
+        
+        let clamp_rope_oob = lsp_pos_to_rope_char(
+            &rope,
+            LspPosition {
+                line: 0,
+                character: 9999,
+            },
+            PositionEncoding::Utf8,
+        );
+        assert_eq!(clamp_rope_oob, (0, 3000));
     }
 }

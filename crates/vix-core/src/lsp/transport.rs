@@ -42,12 +42,12 @@ impl LspTransport {
                 qb_writer.fetch_sub(msg.len(), Ordering::SeqCst);
                 if let Err(e) = writer.write_all(&msg) {
                     let _ = writer_event_tx
-                        .try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
+                        .send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
                 if let Err(e) = writer.flush() {
                     let _ = writer_event_tx
-                        .try_send(TransportEvent::Error(format!("LSP write failed: {}", e)));
+                        .send(TransportEvent::Error(format!("LSP write failed: {}", e)));
                     break;
                 }
             }
@@ -68,7 +68,7 @@ impl LspTransport {
                             Ok(_) => {
                                 header_bytes.push(buf[0]);
                                 if header_bytes.len() > 8192 {
-                                    let _ = event_tx.try_send(TransportEvent::Error(
+                                    let _ = event_tx.send(TransportEvent::Error(
                                         "LSP header too large".to_string(),
                                     ));
                                     return;
@@ -78,7 +78,7 @@ impl LspTransport {
                                 }
                             }
                             Err(_) => {
-                                let _ = event_tx.try_send(TransportEvent::Eof);
+                                let _ = event_tx.send(TransportEvent::Eof);
                                 return;
                             }
                         }
@@ -91,7 +91,7 @@ impl LspTransport {
                     header_count += 1;
                     if header_count > 64 {
                         let _ = event_tx
-                            .try_send(TransportEvent::Error("Too many headers".to_string()));
+                            .send(TransportEvent::Error("Too many headers".to_string()));
                         return;
                     }
 
@@ -110,13 +110,13 @@ impl LspTransport {
                     Some(len) => len,
                     None => {
                         let _ = event_tx
-                            .try_send(TransportEvent::Error("Missing Content-Length".to_string()));
+                            .send(TransportEvent::Error("Missing Content-Length".to_string()));
                         break;
                     }
                 };
 
                 if len > MAX_LSP_FRAME_BYTES {
-                    let _ = event_tx.try_send(TransportEvent::Error(format!(
+                    let _ = event_tx.send(TransportEvent::Error(format!(
                         "Content-Length {} exceeds max",
                         len
                     )));
@@ -125,19 +125,19 @@ impl LspTransport {
 
                 let mut body = vec![0u8; len];
                 if reader.read_exact(&mut body).is_err() {
-                    let _ = event_tx.try_send(TransportEvent::Eof);
+                    let _ = event_tx.send(TransportEvent::Eof);
                     break;
                 }
 
                 match serde_json::from_slice::<RpcMessage>(&body) {
                     Ok(msg) => {
-                        if event_tx.try_send(TransportEvent::Message(msg)).is_err() {
+                        if event_tx.send(TransportEvent::Message(msg)).is_err() {
                             break;
                         }
                     }
                     Err(e) => {
                         if event_tx
-                            .try_send(TransportEvent::Error(format!("JSON parse error: {}", e)))
+                            .send(TransportEvent::Error(format!("JSON parse error: {}", e)))
                             .is_err()
                         {
                             break;

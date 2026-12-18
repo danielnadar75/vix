@@ -334,11 +334,34 @@ impl LspManager {
                 m.as_str().unwrap_or("").to_string(),
                 params.get("params").cloned().unwrap_or_default(),
             ),
-            None => ("".to_string(), params),
+            None => {
+                let default_method = match kind {
+                    LspRequestKind::Definition => "textDocument/definition",
+                    LspRequestKind::Declaration => "textDocument/declaration",
+                    LspRequestKind::Implementation => "textDocument/implementation",
+                    LspRequestKind::TypeDefinition => "textDocument/typeDefinition",
+                    LspRequestKind::References => "textDocument/references",
+                    LspRequestKind::Hover => "textDocument/hover",
+                    LspRequestKind::Format => "textDocument/formatting",
+                    LspRequestKind::RangeFormat => "textDocument/rangeFormatting",
+                };
+                (default_method.to_string(), params)
+            }
         };
+        
+        let mut cursor = (0, 0);
+        if let Some(pos) = p.get("position") {
+            if let (Some(l), Some(c)) = (
+                pos.get("line").and_then(|v| v.as_u64()),
+                pos.get("character").and_then(|v| v.as_u64()),
+            ) {
+                cursor = (l as usize, c as usize);
+            }
+        }
+        
         entry
             .client
-            .send_request(doc_id, revision, kind, (0, 0), &method, p)
+            .send_request(doc_id, revision, kind, cursor, &method, p)
     }
 
     pub fn poll(
@@ -352,23 +375,22 @@ impl LspManager {
             if let Some(since) = doc.dirty_since
                 && now.duration_since(since) >= Duration::from_millis(150)
             {
+                let is_ready_or_missing = match self.pool.get(&doc.pool_key) {
+                    Some(entry) => entry.client.status == ServerStatus::Ready,
+                    None => true,
+                };
+                if !is_ready_or_missing {
+                    continue;
+                }
                 if let Some((text, rev)) = doc_text_lookup(*id)
                     && rev != doc.last_synced_revision
                 {
-                    let mut sent = false;
                     if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                        if entry.client.status == ServerStatus::Ready {
-                            doc.version += 1;
-                            entry.client.send_did_change(&doc.uri, doc.version, &text);
-                            sent = true;
-                        }
-                    } else {
-                        sent = true;
+                        doc.version += 1;
+                        entry.client.send_did_change(&doc.uri, doc.version, &text);
                     }
-                    if sent {
-                        doc.last_synced_revision = rev;
-                        doc.dirty_since = None;
-                    }
+                    doc.last_synced_revision = rev;
+                    doc.dirty_since = None;
                 } else {
                     doc.dirty_since = None;
                 }
