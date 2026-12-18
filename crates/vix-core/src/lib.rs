@@ -81,6 +81,7 @@ pub use osc::{
 };
 pub mod lsp;
 pub use lsp::client::{ClientEvent, LspClient, LspRequestKind, ResolvedLocation, ServerStatus};
+pub use lsp::format::*;
 pub use lsp::manager::{LspManager, LspManagerEvent};
 pub use lsp::position::*;
 pub use lsp::presets::*;
