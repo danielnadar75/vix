@@ -418,6 +418,7 @@ impl LspManager {
         doc_id: DocId,
         revision: u64,
         kind: LspRequestKind,
+        cursor: (usize, usize),
         params: RequestParams,
     ) -> Result<LspRequestHandle, String> {
         let doc = self
@@ -456,16 +457,6 @@ impl LspManager {
                 (default_method.to_string(), params)
             }
         };
-
-        let mut cursor = (0, 0);
-        if let Some(pos) = p.get("position")
-            && let (Some(l), Some(c)) = (
-                pos.get("line").and_then(|v| v.as_u64()),
-                pos.get("character").and_then(|v| v.as_u64()),
-            )
-        {
-            cursor = (l as usize, c as usize);
-        }
 
         let id = entry
             .client
@@ -765,7 +756,74 @@ impl LspManager {
     }
 
     pub fn info_report(&self) -> String {
-        "report".to_string()
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "LSP Settings:");
+        let _ = writeln!(out, "  format_on_save: {}", self.config.format_on_save);
+        let _ = writeln!(out, "  diagnostics: {}", self.config.diagnostics);
+        let mut enabled_langs = self
+            .config
+            .languages
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .map(|(lang, _)| format!("{:?}", lang))
+            .collect::<Vec<_>>();
+        enabled_langs.sort();
+        let _ = writeln!(out, "  enabled languages: {}", enabled_langs.join(", "));
+
+        let _ = writeln!(out, "\nPooled Servers:");
+        for (key, entry) in &self.pool {
+            let _ = writeln!(out, "  Server: {} ({})", entry.server_name, key);
+            let status_str = match &entry.client.status {
+                crate::lsp::client::ServerStatus::Initializing => "Initializing".to_string(),
+                crate::lsp::client::ServerStatus::Ready => "Ready".to_string(),
+                crate::lsp::client::ServerStatus::Unavailable(e) => format!("Unavailable ({})", e),
+                crate::lsp::client::ServerStatus::Failed(e) => format!("Failed ({})", e),
+                crate::lsp::client::ServerStatus::Stopped => "Stopped".to_string(),
+            };
+            let _ = writeln!(out, "    Status: {}", status_str);
+            if let Some(pid) = entry.client.pid() {
+                let _ = writeln!(out, "    PID: {}", pid);
+            }
+            let _ = writeln!(out, "    Root: {}", entry.root_dir.display());
+            let _ = writeln!(out, "    Encoding: {:?}", entry.client.encoding);
+
+            let mut caps = Vec::new();
+            if entry.client.capabilities.definition_provider == Some(true) {
+                caps.push("definition");
+            }
+            if entry.client.capabilities.references_provider == Some(true) {
+                caps.push("references");
+            }
+            if entry.client.capabilities.hover_provider == Some(true) {
+                caps.push("hover");
+            }
+            if entry.client.capabilities.document_formatting_provider == Some(true) {
+                caps.push("formatting");
+            }
+            if entry.client.capabilities.document_range_formatting_provider == Some(true) {
+                caps.push("rangeFormatting");
+            }
+            let _ = writeln!(out, "    Capabilities: {}", caps.join(", "));
+
+            let mut docs = Vec::new();
+            for doc_state in self.docs.values() {
+                if doc_state.pool_key == *key {
+                    docs.push(doc_state.uri.clone());
+                }
+            }
+            docs.sort();
+            let _ = writeln!(out, "    Attached docs: {}", docs.join(", "));
+
+            let stderr = entry.client.stderr_log();
+            if !stderr.is_empty() {
+                let _ = writeln!(out, "    Stderr (last {} lines):", stderr.len());
+                for line in stderr {
+                    let _ = writeln!(out, "      {}", line);
+                }
+            }
+        }
+        out
     }
 
     pub fn restart_for_doc(
@@ -1453,10 +1511,22 @@ mod tests {
         );
 
         let h1 = manager
-            .send_request(DocId(1), 0, LspRequestKind::Format, serde_json::json!({}))
+            .send_request(
+                DocId(1),
+                0,
+                LspRequestKind::Format,
+                (0, 0),
+                serde_json::json!({}),
+            )
             .unwrap();
         let h2 = manager
-            .send_request(DocId(2), 0, LspRequestKind::Format, serde_json::json!({}))
+            .send_request(
+                DocId(2),
+                0,
+                LspRequestKind::Format,
+                (0, 0),
+                serde_json::json!({}),
+            )
             .unwrap();
         assert_eq!(h1.id, h2.id);
 
