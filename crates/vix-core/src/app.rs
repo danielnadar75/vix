@@ -8798,7 +8798,7 @@ impl AppState {
                 if let Some(h) = self.hover_popup.as_mut() {
                     let n = if page { 10 } else { 1 };
                     if down {
-                        h.scroll_down(n, self.viewport.height);
+                        h.scroll_down(n);
                     } else {
                         h.scroll_up(n);
                     }
@@ -9201,9 +9201,8 @@ impl AppState {
                     true
                 }
                 crate::key::KeyCode::Char('G') if shift_only => {
-                    let viewport_h = self.viewport.height;
                     if let Some(h) = self.hover_popup.as_mut() {
-                        h.scroll = h.max_scroll(viewport_h);
+                        h.scroll = h.max_scroll_limit(h.lines.len().saturating_sub(1));
                     }
                     true
                 }

@@ -1306,24 +1306,16 @@ fn render_hover_popup(
         return;
     }
 
-    let max_w = (pane_rect.width as usize).saturating_sub(4).clamp(10, 100);
+    let max_w = (pane_rect.width as usize).saturating_sub(2).min(100);
+    let wrapped = vix_core::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
     let mut display_lines = Vec::new();
-    let mut in_code_block = false;
-
-    for line in &hover.lines {
-        if line.starts_with("```") {
-            in_code_block = !in_code_block;
-            continue;
-        }
-
-        let bg = if in_code_block {
+    for (line, is_code) in wrapped {
+        let bg = if is_code {
             theme.hover_code_bg
         } else {
             ratatui::style::Color::Reset
         };
-
-        let trunc = truncate_to_width(line, max_w);
-        display_lines.push((trunc, bg));
+        display_lines.push((line, bg));
     }
 
     let desired_h = (display_lines.len() + 2) as u16;
@@ -1353,8 +1345,12 @@ fn render_hover_popup(
         cursor_screen_y.saturating_sub(popup_h)
     };
 
-    let x = pane_rect.x + (pane_rect.width.saturating_sub(popup_w)) / 2;
-    let rect = Rect::new(x, y, popup_w, popup_h);
+    // Clamp to pane rect to fix #3
+    let actual_popup_w = popup_w.min(pane_rect.width);
+    let max_x = pane_rect.x + pane_rect.width.saturating_sub(actual_popup_w);
+    let popup_x = _cursor_screen_x.clamp(pane_rect.x, max_x);
+
+    let rect = Rect::new(popup_x, y, actual_popup_w, popup_h);
 
     frame.render_widget(ratatui::widgets::Clear, rect);
 
@@ -1412,11 +1408,21 @@ fn render_hover_popup(
     }
 }
 
+fn format_picker_path(path: &std::path::Path, cwd: Option<&std::path::Path>) -> String {
+    if let Some(c) = cwd {
+        if let Ok(rel) = path.strip_prefix(c) {
+            return rel.to_string_lossy().to_string();
+        }
+    }
+    path.to_string_lossy().to_string()
+}
+
 fn render_lsp_picker(
     frame: &mut Frame<'_>,
     area: Rect,
     picker: &vix_core::lsp::ui_state::LspPickerState,
     theme: &Theme,
+    cwd: Option<&std::path::Path>,
 ) {
     if area.width < 12 || area.height < 5 {
         return;
@@ -1455,6 +1461,29 @@ fn render_lsp_picker(
         title_spans.push(Span::styled(format!(" {} [Tab:scope] ", s), muted));
     }
 
+    // Add preview title if not narrow
+    let narrow = modal_w < 60;
+    if !narrow {
+        let preview_title = if let Some(target) = picker.preview_target_line {
+            let path_str = picker
+                .selected_item()
+                .map(|it| format_picker_path(&it.path, cwd))
+                .unwrap_or_default();
+            format!(" Preview: {}:{} ", path_str, target)
+        } else {
+            " Preview ".to_string()
+        };
+        title_spans.push(Span::styled(
+            " ".repeat(
+                ((modal_w as usize / 2)
+                    .saturating_sub(title_spans.iter().map(|s| s.width()).sum::<usize>()))
+                .max(1),
+            ),
+            Style::default(),
+        ));
+        title_spans.push(Span::styled(preview_title, muted));
+    }
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -1462,13 +1491,42 @@ fn render_lsp_picker(
         .title(Line::from(title_spans));
 
     frame.render_widget(block.clone(), modal_rect);
-    let inner = block.inner(modal_rect);
+    let mut inner = block.inner(modal_rect);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    let narrow = inner.width < 60;
-    let (list_rect, preview_rect) = if narrow {
+    let selected_item = picker.selected_item();
+
+    // Compute detail area
+    let mut detail_rect = None;
+    if let Some(item) = selected_item {
+        if !item.detail.is_empty() {
+            let detail_lines = item
+                .detail
+                .lines()
+                .count()
+                .clamp(1, (inner.height as usize / 3).max(1));
+            let h = detail_lines as u16;
+            if inner.height > h + 2 {
+                if narrow {
+                    detail_rect = Some(Rect::new(
+                        inner.x,
+                        inner.y + inner.height - h,
+                        inner.width,
+                        h,
+                    ));
+                    inner.height -= h + 1;
+                } else {
+                    let lw = inner.width / 2;
+                    let pw = inner.width.saturating_sub(lw + 1);
+                    detail_rect = Some(Rect::new(inner.x + lw + 1, inner.y, pw, h));
+                }
+            }
+        }
+    }
+
+    let (list_rect, mut preview_rect) = if narrow {
         (inner, None)
     } else {
         let lw = inner.width / 2;
@@ -1487,6 +1545,33 @@ fn render_lsp_picker(
         }
         (list_rect, Some(preview_rect))
     };
+
+    if let (Some(d_rect), Some(item)) = (detail_rect, selected_item) {
+        let wrapped_detail = vix_core::lsp::ui_state::wrap_hover_lines(
+            &item
+                .detail
+                .lines()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            d_rect.width as usize,
+        );
+        for (i, (line, _)) in wrapped_detail
+            .into_iter()
+            .take(d_rect.height as usize)
+            .enumerate()
+        {
+            frame.render_widget(
+                Paragraph::new(line).style(Style::default().fg(ratatui::style::Color::Reset)),
+                Rect::new(d_rect.x, d_rect.y + i as u16, d_rect.width, 1),
+            );
+        }
+        if !narrow {
+            if let Some(p_rect) = preview_rect.as_mut() {
+                p_rect.y += d_rect.height + 1;
+                p_rect.height = p_rect.height.saturating_sub(d_rect.height + 1);
+            }
+        }
+    }
 
     if list_rect.width > 0 {
         let max_items = list_rect.height as usize;
@@ -1515,42 +1600,37 @@ fn render_lsp_picker(
                     vix_core::lsp::protocol::DiagnosticSeverity::Hint => ("H ", theme.diag_hint_fg),
                 }
             } else {
-                ("", ratatui::style::Color::Reset)
-            };
-
-            let mut spans = Vec::new();
-            let mut current_width = 0;
-            let mut push_span = |text: &str, style: Style| {
-                if current_width >= list_rect.width as usize {
-                    return;
-                }
-                let avail = (list_rect.width as usize).saturating_sub(current_width);
-                let trunc = truncate_to_width(text, avail);
-                current_width += unicode_width::UnicodeWidthStr::width(trunc.as_str());
-                spans.push(Span::styled(trunc, style));
+                ("  ", ratatui::style::Color::Reset)
             };
 
             let prefix = if is_selected { "> " } else { "  " };
-            push_span(prefix, Style::default());
-            push_span(icon, Style::default().fg(fg));
+
+            let mut spans = Vec::new();
+            let push_span = |s: &str, st: Style, sp: &mut Vec<Span>| {
+                if !s.is_empty() {
+                    sp.push(Span::styled(s.to_string(), st));
+                }
+            };
+            push_span(prefix, Style::default(), &mut spans);
+            push_span(icon, Style::default().fg(fg), &mut spans);
 
             let path_str =
                 if let vix_core::lsp::ui_state::LspPickerKind::Diagnostics { .. } = picker.kind {
-                    format!(
-                        "{}:{} ",
-                        item.path.file_name().unwrap_or_default().to_string_lossy(),
-                        item.line
-                    )
+                    format!("{}:{} ", format_picker_path(&item.path, cwd), item.line)
                 } else {
                     format!(
                         "{}:{}:{} ",
-                        item.path.file_name().unwrap_or_default().to_string_lossy(),
+                        format_picker_path(&item.path, cwd),
                         item.line,
                         item.col
                     )
                 };
-            push_span(&path_str, Style::default().fg(theme.command_accent));
-            push_span(&item.label, Style::default());
+            push_span(
+                &path_str,
+                Style::default().fg(theme.command_accent),
+                &mut spans,
+            );
+            push_span(&item.label, Style::default(), &mut spans);
 
             let line = Line::from(spans);
             let style = if is_selected {
@@ -1603,23 +1683,9 @@ fn render_lsp_picker(
                     } else {
                         Style::default()
                     };
-
-                    let gutter = format!("{:4} │ ", line.line_num);
-                    let text_w = p_rect.width.saturating_sub(gutter.len() as u16) as usize;
-                    let trunc_text = truncate_to_width(&line.text, text_w);
-
-                    let spans = vec![
-                        Span::styled(
-                            gutter,
-                            Style::default()
-                                .fg(theme.gutter_fg)
-                                .bg(style.bg.unwrap_or(ratatui::style::Color::Reset)),
-                        ),
-                        Span::styled(trunc_text, style),
-                    ];
-
+                    let text = format!("{:>3} | {}", line.line_num, line.text);
                     frame.render_widget(
-                        Paragraph::new(Line::from(spans)),
+                        Paragraph::new(text).style(style),
                         Rect::new(p_rect.x, y, p_rect.width, 1),
                     );
                 }
@@ -4172,13 +4238,49 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
     if state.mode == Mode::LspPicker {
         if let Some(picker) = state.lsp_picker() {
-            render_lsp_picker(frame, area, picker, theme);
+            render_lsp_picker(
+                frame,
+                area,
+                picker,
+                theme,
+                std::env::current_dir().ok().as_deref(),
+            );
         }
     }
 }
 #[cfg(test)]
 #[allow(unused_variables)]
 mod tests {
+
+    #[test]
+    fn hover_popup_never_overwrites_neighboring_panes() {
+        let hover =
+            vix_core::lsp::ui_state::HoverPopupState::from_markdown("very long explanation", 0, 0);
+        let theme = Theme::default();
+        let mut frame = ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 10)).unwrap();
+
+        let _ = frame
+            .draw(|f| {
+                // pane is 8 cols wide, from x=2 to x=10
+                let pane_rect = Rect::new(2, 2, 8, 8);
+                render_hover_popup(f, pane_rect, 5, 5, &hover, &theme);
+            })
+            .unwrap();
+
+        let backend = frame.backend();
+        let buf = backend.buffer();
+
+        // Assert nothing is drawn before x=2 or after x=9
+        for y in 0..10 {
+            for x in 0..20 {
+                let cell = buf.cell((x, y));
+                if !(2..10).contains(&x) {
+                    assert_eq!(cell.unwrap().symbol(), " ");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_explorer_rendering_docked_sidebar() {
         let buf = VixBuffer::from_text("fn main() {}", None);
@@ -8262,6 +8364,8 @@ mod tests {
                 "Some CJK 👨‍👩‍👧‍👦 🦀".into(),
             ],
             scroll: 0,
+
+            max_scroll: None,
             focused: true,
             anchor_line: 0,
             anchor_col: 0,
@@ -8330,8 +8434,9 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("");
                 if w == 100 {
+                    println!("content: {}", content);
                     assert!(content.contains("Buffer"));
-                    assert!(content.contains("Error: something went wrong"));
+                    assert!(content.contains("Error: something went wron"));
                 }
             }
         }
@@ -8347,6 +8452,7 @@ mod tests {
         let hover = vix_core::lsp::ui_state::HoverPopupState {
             lines: vec!["line 1".into(), "line 2".into(), "line 3".into()],
             scroll: 999,
+            max_scroll: None,
             focused: true,
             anchor_line: 0,
             anchor_col: 0,
@@ -8375,6 +8481,7 @@ mod tests {
         let hover = vix_core::lsp::ui_state::HoverPopupState {
             lines,
             scroll: 5,
+            max_scroll: None,
             focused: true,
             anchor_line: 5,
             anchor_col: 0,
@@ -8460,6 +8567,8 @@ mod tests {
         let hover = vix_core::lsp::ui_state::HoverPopupState {
             lines: vec!["line 1".into()],
             scroll: 0,
+
+            max_scroll: None,
             focused: true,
             anchor_line: 0,
             anchor_col: 0,

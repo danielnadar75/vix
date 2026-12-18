@@ -191,7 +191,7 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
 
     let pane_rects = state.layout.compute_rects(ws_rect);
     let mut pane_inner_sizes = Vec::with_capacity(pane_rects.len());
-    for (pane_id, lr) in pane_rects {
+    for &(pane_id, lr) in &pane_rects {
         let line_count = state
             .pane_view(pane_id)
             .map(|v| v.buffer.line_count())
@@ -205,7 +205,53 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
             lr.height.saturating_sub(2),
         ));
     }
+
     state.sync_terminal_sizes(&pane_inner_sizes);
+
+    if let Some(hover) = state.hover_popup.as_ref() {
+        let mut hover_lines_len = 0;
+        let max_w;
+        let mut best_space = 0;
+
+        if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
+            let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
+            if let Some(view) = state.pane_view(state.active_pane) {
+                let inner = crate::layout::compute_pane_layout(pr, view.buffer.line_count());
+                if let Some((_, cy)) = state.pane_cursor_screen_pos(
+                    state.active_pane,
+                    inner.text.width as usize,
+                    inner.text.height as usize,
+                ) {
+                    let cursor_screen_y = inner.text.y + cy;
+                    max_w = (pr.width as usize).saturating_sub(4).clamp(10, 100);
+
+                    // hover is in scope
+                    let wrapped = vix_core::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
+                    hover_lines_len = wrapped.len();
+
+                    let desired_h = (hover_lines_len + 2) as u16;
+                    let space_above = cursor_screen_y.saturating_sub(pr.y);
+                    let space_below = (pr.y + pr.height).saturating_sub(cursor_screen_y + 1);
+
+                    best_space = if space_below >= desired_h {
+                        space_below
+                    } else if space_above >= desired_h {
+                        space_above
+                    } else if space_below >= space_above {
+                        space_below
+                    } else {
+                        space_above
+                    } as usize;
+                }
+            }
+        }
+
+        if let Some(hover) = state.hover_popup.as_mut() {
+            let popup_h = (hover_lines_len + 2).min(best_space);
+            let content_h = popup_h.saturating_sub(2);
+            hover.max_scroll = Some(hover_lines_len.saturating_sub(content_h));
+        }
+    }
 }
 
 #[cfg(test)]
