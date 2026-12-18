@@ -39,7 +39,7 @@ pub fn preset_for(lang: LanguageId) -> LanguagePreset {
             },
             cmd: &["typescript-language-server", "--stdio"],
             root_markers: &["tsconfig.json", "jsconfig.json", "package.json"],
-            formatter: &["prettier", "--stdin-filepath"],
+            formatter: &["prettier", "--stdin-filepath", "{file}"],
             brace_indent: true,
         },
         LanguageId::Python => LanguagePreset {
@@ -48,7 +48,7 @@ pub fn preset_for(lang: LanguageId) -> LanguagePreset {
             cmd: &["pyright-langserver", "--stdio"],
             root_markers: &["pyproject.toml", "setup.py", "requirements.txt", ".git"],
             formatter: &["black", "-"],
-            brace_indent: true,
+            brace_indent: false,
         },
         LanguageId::C => LanguagePreset {
             server_group: "c",
@@ -71,7 +71,7 @@ pub fn preset_for(lang: LanguageId) -> LanguagePreset {
             lsp_language_id: "json",
             cmd: &["vscode-json-language-server", "--stdio"],
             root_markers: &[".git"],
-            formatter: &["prettier", "--stdin-filepath"],
+            formatter: &["prettier", "--stdin-filepath", "{file}"],
             brace_indent: true,
         },
         LanguageId::Yaml => LanguagePreset {
@@ -79,7 +79,7 @@ pub fn preset_for(lang: LanguageId) -> LanguagePreset {
             lsp_language_id: "yaml",
             cmd: &["yaml-language-server", "--stdio"],
             root_markers: &[".git"],
-            formatter: &["prettier", "--stdin-filepath"],
+            formatter: &["prettier", "--stdin-filepath", "{file}"],
             brace_indent: false,
         },
         LanguageId::Toml => LanguagePreset {
@@ -95,7 +95,7 @@ pub fn preset_for(lang: LanguageId) -> LanguagePreset {
             lsp_language_id: "markdown",
             cmd: &["marksman", "server"],
             root_markers: &[".git"],
-            formatter: &["prettier", "--stdin-filepath"],
+            formatter: &["prettier", "--stdin-filepath", "{file}"],
             brace_indent: false,
         },
     }

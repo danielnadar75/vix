@@ -222,6 +222,12 @@ impl LspClient {
             capabilities: ServerCapabilities {
                 document_formatting_provider: None,
                 document_range_formatting_provider: None,
+                definition_provider: None,
+                declaration_provider: None,
+                implementation_provider: None,
+                type_definition_provider: None,
+                references_provider: None,
+                hover_provider: None,
             }, // We don't have the full type, assume {} parses ok or is simplified
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
@@ -281,6 +287,12 @@ impl LspClient {
             capabilities: ServerCapabilities {
                 document_formatting_provider: None,
                 document_range_formatting_provider: None,
+                definition_provider: None,
+                declaration_provider: None,
+                implementation_provider: None,
+                type_definition_provider: None,
+                references_provider: None,
+                hover_provider: None,
             },
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
@@ -709,6 +721,10 @@ impl LspClient {
         );
 
         Ok(id)
+    }
+
+    pub fn cancel_request(&mut self, request_id: u64) {
+        self.pending.remove(&request_id);
     }
 
     pub fn shutdown(&mut self) {

@@ -608,6 +608,7 @@ impl AppState {
                                 encoding,
                             ) {
                                 self.set_message(MessageKind::Info, "Formatted".to_string());
+                                self.search.recompute_confirmed(&self.buffer);
                             } else {
                                 self.set_message(MessageKind::Info, "No changes".to_string());
                             }
@@ -9635,7 +9636,8 @@ impl AppState {
                     });
                 }
 
-                self.apply_motion(motion, Some(count));
+                let apply_count = if count == 0 { None } else { Some(count) };
+                self.apply_motion(motion, apply_count);
                 let mut end_line = self.cursor.line;
                 let mut end_col = self.cursor.col;
 
@@ -9924,6 +9926,7 @@ impl AppState {
                                 MessageKind::Info,
                                 "Formatted (CLI on save)".to_string(),
                             );
+                            self.search.recompute_confirmed(&self.buffer);
                         }
                         return true;
                     }
@@ -9962,62 +9965,67 @@ impl AppState {
                     "options": { "tabSize": 4, "insertSpaces": true }
                 }
             });
-            if let Err(e) = self.lsp.send_request(
+            match self.lsp.send_request(
                 self.active_doc,
                 rev,
                 crate::lsp::client::LspRequestKind::Format,
                 req,
             ) {
-                if !is_on_save {
-                    self.set_message(MessageKind::Error, format!("Format error: {}", e));
-                }
-            } else {
-                if is_on_save {
-                    // Poll wait for it
-                    let start = std::time::Instant::now();
-                    while start.elapsed() < timeout {
-                        let mut got_it = false;
-                        for event in self.lsp.poll(|_id| None) {
-                            // no changes while waiting
-                            if let crate::lsp::manager::LspManagerEvent::FormatResult {
-                                doc_id,
-                                revision,
-                                edits,
-                                encoding,
-                            } = event
-                                && doc_id == self.active_doc
-                                && revision == rev
-                            {
-                                if let Ok(true) = crate::lsp::format::apply_lsp_text_edits(
-                                    &mut self.buffer,
-                                    &mut self.history,
-                                    &mut self.cursor,
-                                    &edits,
-                                    encoding,
-                                ) {
-                                    self.set_message(
-                                        MessageKind::Info,
-                                        "Formatted (LSP on save)".to_string(),
-                                    );
-                                }
-                                got_it = true;
-                                break;
-                            }
-                        }
-                        if got_it {
-                            return true;
-                        }
-
-                        std::thread::sleep(std::time::Duration::from_millis(10));
+                Err(e) => {
+                    if !is_on_save {
+                        self.set_message(MessageKind::Error, format!("Format error: {}", e));
                     }
-                    self.set_message(
-                        MessageKind::Error,
-                        "(format skipped: timeout waiting for LSP)".to_string(),
-                    );
-                    return false;
-                } else {
-                    self.set_message(MessageKind::Info, "Formatting via LSP...".to_string());
-                    return true;
+                }
+                Ok(req_id) => {
+                    if is_on_save {
+                        // Poll wait for it
+                        let start = std::time::Instant::now();
+                        while start.elapsed() < timeout {
+                            let mut got_it = false;
+                            for event in self.lsp.poll(|_id| None) {
+                                // no changes while waiting
+                                if let crate::lsp::manager::LspManagerEvent::FormatResult {
+                                    doc_id,
+                                    revision,
+                                    edits,
+                                    encoding,
+                                } = event
+                                    && doc_id == self.active_doc
+                                    && revision == rev
+                                {
+                                    if let Ok(true) = crate::lsp::format::apply_lsp_text_edits(
+                                        &mut self.buffer,
+                                        &mut self.history,
+                                        &mut self.cursor,
+                                        &edits,
+                                        encoding,
+                                    ) {
+                                        self.set_message(
+                                            MessageKind::Info,
+                                            "Formatted (LSP on save)".to_string(),
+                                        );
+                                        self.search.recompute_confirmed(&self.buffer);
+                                    }
+                                    got_it = true;
+                                    break;
+                                }
+                            }
+                            if got_it {
+                                return true;
+                            }
+
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        self.lsp.cancel_request(req_id);
+                        self.set_message(
+                            MessageKind::Error,
+                            "(format skipped: timeout waiting for LSP)".to_string(),
+                        );
+                        return false;
+                    } else {
+                        self.set_message(MessageKind::Info, "Formatting via LSP...".to_string());
+                        return true;
+                    }
                 }
             }
         }
@@ -10109,6 +10117,7 @@ impl AppState {
                     );
                     self.clamp_cursor_col_and_restore_display_col();
                     self.ensure_cursor_visible();
+                    self.search.recompute_confirmed(&self.buffer);
                 } else {
                     self.set_message(MessageKind::Info, "No changes".to_string());
                 }
@@ -10143,40 +10152,6 @@ impl AppState {
             Some(s) => s,
             None => return,
         };
-
-        let yanked = if selection.linewise {
-            (selection.start_line..=selection.end_line)
-                .map(|i| self.buffer.line_str(i))
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            self.buffer
-                .slice_chars(selection.start_char, selection.end_char)
-                .to_string()
-        };
-        let effective_reg =
-            if op == Operator::Yank && register.is_none() && self.clipboard_sync_enabled() {
-                Some('+')
-            } else {
-                register
-            };
-        let synced_clipboard = if let Some(osc52) =
-            self.registers
-                .write(effective_reg, yanked.clone(), selection.linewise)
-        {
-            self.pending_clipboard_write = Some(osc52);
-            true
-        } else {
-            false
-        };
-
-        if op == Operator::Yank {
-            self.set_message(
-                MessageKind::Info,
-                format_yank_message(&yanked, selection.linewise, false, synced_clipboard),
-            );
-            return;
-        }
 
         if op == Operator::Format {
             self.dispatch(Command::ExitVisual);
@@ -10268,6 +10243,40 @@ impl AppState {
                     self.set_message(MessageKind::Info, "No formatter configured".to_string());
                 }
             }
+            return;
+        }
+
+        let yanked = if selection.linewise {
+            (selection.start_line..=selection.end_line)
+                .map(|i| self.buffer.line_str(i))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.buffer
+                .slice_chars(selection.start_char, selection.end_char)
+                .to_string()
+        };
+        let effective_reg =
+            if op == Operator::Yank && register.is_none() && self.clipboard_sync_enabled() {
+                Some('+')
+            } else {
+                register
+            };
+        let synced_clipboard = if let Some(osc52) =
+            self.registers
+                .write(effective_reg, yanked.clone(), selection.linewise)
+        {
+            self.pending_clipboard_write = Some(osc52);
+            true
+        } else {
+            false
+        };
+
+        if op == Operator::Yank {
+            self.set_message(
+                MessageKind::Info,
+                format_yank_message(&yanked, selection.linewise, false, synced_clipboard),
+            );
             return;
         }
 
@@ -20342,7 +20351,13 @@ mod theme_picker_and_write_tests {
         let temp_dir =
             std::env::temp_dir().join(format!("vix_test_format_timeout_{}", std::process::id()));
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let file_path = temp_dir.join("timeout.rs");
+        let file_path = temp_dir.join(format!(
+            "timeout_{}.rs",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
 
         app2.dispatch(Command::OpenFile {
             path: file_path.clone(),
@@ -20361,7 +20376,9 @@ mod theme_picker_and_write_tests {
         app2.ensure_syntax_ready();
 
         let start_save = std::time::Instant::now();
+
         app2.dispatch(Command::SaveFile { path: None });
+
         let elapsed = start_save.elapsed();
 
         assert!(elapsed < std::time::Duration::from_millis(1000));
