@@ -164,6 +164,14 @@ impl LspManager {
         false
     }
 
+    pub fn doc_needs_flush(&self, doc_id: DocId, revision: u64) -> bool {
+        if let Some(doc) = self.docs.get(&doc_id) {
+            doc.dirty_since.is_some() || doc.last_synced_revision != revision
+        } else {
+            false
+        }
+    }
+
     pub fn has_active_work(&self) -> bool {
         !self.pending_events.is_empty()
             || self.pool.values().any(|c| {
@@ -852,6 +860,12 @@ impl LspManager {
 
     pub fn shutdown_all(&mut self) {
         self.pool.clear(); // Drop will call shutdown
+    }
+
+    pub fn inject_mock_event(&mut self, server_key: &str, event: crate::lsp::client::ClientEvent) {
+        if let Some(entry) = self.pool.get_mut(server_key) {
+            entry.client.mock_events.push(event);
+        }
     }
 
     pub fn server_key_for_doc(&self, doc_id: DocId) -> Option<&str> {

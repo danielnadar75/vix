@@ -99,6 +99,7 @@ pub struct LspClient {
     pub capabilities: ServerCapabilities,
     pub encoding: PositionEncoding,
     queued_did_open: Vec<Value>,
+    pub mock_events: Vec<ClientEvent>,
 }
 
 impl LspClient {
@@ -233,6 +234,7 @@ impl LspClient {
             }, // We don't have the full type, assume {} parses ok or is simplified
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
+            mock_events: Vec::new(),
         };
 
         let init_params = json!({
@@ -298,11 +300,13 @@ impl LspClient {
             },
             encoding: PositionEncoding::Utf16,
             queued_did_open: Vec::new(),
+            mock_events: Vec::new(),
         }
     }
 
     pub fn poll_events(&mut self) -> Vec<ClientEvent> {
         let mut events = Vec::new();
+        events.append(&mut self.mock_events);
 
         while let Some(rx) = &self.transport_rx {
             let ev = rx.try_recv();

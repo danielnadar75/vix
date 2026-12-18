@@ -297,6 +297,9 @@ pub struct AppState {
     pub perf: crate::telemetry::PerfRecorder,
     pub log_path: Option<String>,
     pub lsp: crate::lsp::manager::LspManager,
+    pub hover_popup: Option<crate::lsp::ui_state::HoverPopupState>,
+    pub lsp_picker: Option<crate::lsp::ui_state::LspPickerState>,
+    pub lsp_attached_server: Option<String>,
     pub pending_cli_format: Option<crate::lsp::format::CliFormatJob>,
     pub pending_lsp_format_snapshots: std::collections::HashMap<
         crate::lsp::manager::LspRequestHandle,
@@ -308,6 +311,68 @@ pub struct AppState {
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    pub fn attach_mock_lsp_for_test(
+        &mut self,
+        doc_id: DocId,
+        server_name: &str,
+        client: crate::lsp::client::LspClient,
+    ) {
+        let path = self
+            .buffer_for_doc(doc_id)
+            .unwrap()
+            .path()
+            .unwrap()
+            .to_path_buf();
+        self.lsp.insert_headless_client(
+            server_name.to_string(),
+            server_name.to_string(),
+            path.parent().unwrap_or(path.as_path()).to_path_buf(),
+            client,
+        );
+        self.lsp.ensure_document_open(
+            doc_id,
+            &path,
+            crate::syntax::LanguageId::Rust,
+            &self.buffer_for_doc(doc_id).unwrap().rope().to_string(),
+            0,
+            None,
+        );
+    }
+
+    pub fn diagnostics_for_doc(&self, doc_id: DocId) -> &[crate::lsp::protocol::LspDiagnostic] {
+        let Some(path) = self.buffer_for_doc(doc_id).and_then(|b| b.path()) else {
+            return &[];
+        };
+        self.lsp.diagnostics_for_path(path)
+    }
+
+    pub fn active_lsp_status_label(&self) -> Option<String> {
+        let (name, status) = self.lsp.server_status_for_doc(self.active_doc)?;
+        match status {
+            crate::lsp::client::ServerStatus::Ready => Some(name.to_string()),
+            crate::lsp::client::ServerStatus::Initializing => Some(format!("{} (init)", name)),
+            _ => None,
+        }
+    }
+
+    pub fn active_diagnostic_counts(&self) -> (usize, usize) {
+        if !self.lsp.config().diagnostics {
+            return (0, 0);
+        }
+        let Some(path) = self.buffer.path() else {
+            return (0, 0);
+        };
+        self.lsp.diagnostic_counts(path)
+    }
+
+    pub fn hover_popup(&self) -> Option<&crate::lsp::ui_state::HoverPopupState> {
+        self.hover_popup.as_ref()
+    }
+
+    pub fn lsp_picker(&self) -> Option<&crate::lsp::ui_state::LspPickerState> {
+        self.lsp_picker.as_ref()
     }
 
     pub fn global_search(&self) -> Option<&GlobalSearchState> {
@@ -711,7 +776,128 @@ impl AppState {
                 self.set_message(MessageKind::Info, msg);
                 true
             }
-            _ => false,
+            crate::lsp::manager::LspManagerEvent::DiagnosticsUpdated { .. } => true,
+            crate::lsp::manager::LspManagerEvent::NavigationResult {
+                doc_id,
+                revision,
+                kind,
+                locations,
+            } => {
+                if doc_id == self.active_doc && revision == self.history.current_revision() {
+                    if locations.is_empty() {
+                        let msg = match kind {
+                            crate::lsp::client::LspRequestKind::Definition => "No definition found",
+                            crate::lsp::client::LspRequestKind::References => "No references found",
+                            crate::lsp::client::LspRequestKind::Implementation => {
+                                "No implementation found"
+                            }
+                            crate::lsp::client::LspRequestKind::TypeDefinition => {
+                                "No type definition found"
+                            }
+                            crate::lsp::client::LspRequestKind::Declaration => {
+                                "No declaration found"
+                            }
+                            _ => "No results found",
+                        };
+                        self.set_message(MessageKind::Info, msg.to_string());
+                    } else if locations.len() == 1
+                        && kind != crate::lsp::client::LspRequestKind::References
+                    {
+                        self.record_jump();
+                        let loc = &locations[0];
+                        let path = loc.path.clone();
+                        let current_dir = std::env::current_dir()
+                            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                        let is_external = !path.starts_with(&current_dir);
+                        let origin_pool_key = self
+                            .lsp
+                            .server_key_for_doc(self.active_doc)
+                            .map(|s| s.to_string());
+
+                        let _ = self.dispatch(Command::OpenFile { path, force: false });
+
+                        if is_external && self.lsp_attached_server.is_none() {
+                            self.lsp_attached_server = origin_pool_key;
+                            self.ensure_syntax_ready();
+                        }
+
+                        let enc = self.lsp.position_encoding(self.active_doc);
+                        let (tgt_line, char_col_clamped) =
+                            crate::lsp::position::lsp_pos_to_rope_char(
+                                self.buffer.rope(),
+                                loc.range.start.clone(),
+                                enc,
+                            );
+
+                        let grapheme_col = {
+                            let mut g = 0;
+                            while g < self.buffer.line_grapheme_count(tgt_line) {
+                                if self.buffer.char_idx_at(tgt_line, g) >= char_col_clamped {
+                                    break;
+                                }
+                                g += 1;
+                            }
+                            g
+                        };
+
+                        self.cursor.line = tgt_line;
+                        self.cursor.col = grapheme_col;
+                        self.ensure_cursor_visible();
+                    } else {
+                        let title = match kind {
+                            crate::lsp::client::LspRequestKind::Definition => "Definitions",
+                            crate::lsp::client::LspRequestKind::References => "References",
+                            crate::lsp::client::LspRequestKind::Implementation => "Implementations",
+                            crate::lsp::client::LspRequestKind::TypeDefinition => {
+                                "Type Definitions"
+                            }
+                            crate::lsp::client::LspRequestKind::Declaration => "Declarations",
+                            _ => "Locations",
+                        }
+                        .to_string();
+                        let items = locations
+                            .into_iter()
+                            .map(|loc| crate::lsp::ui_state::LspPickerItem {
+                                path: loc.path,
+                                line: loc.range.start.line as usize + 1,
+                                col: loc.range.start.character as usize + 1,
+                                label: String::new(),
+                                detail: String::new(),
+                                severity: None,
+                            })
+                            .collect();
+                        self.mode = Mode::LspPicker;
+                        self.lsp_picker = Some(crate::lsp::ui_state::LspPickerState::new(
+                            crate::lsp::ui_state::LspPickerKind::Locations { title },
+                            items,
+                        ));
+                    }
+                }
+                true
+            }
+            crate::lsp::manager::LspManagerEvent::HoverResult {
+                doc_id,
+                revision,
+                cursor,
+                markdown,
+            } => {
+                if doc_id == self.active_doc
+                    && revision == self.history.current_revision()
+                    && (self.cursor.line, self.cursor.col) == cursor
+                {
+                    if markdown.trim().is_empty() {
+                        self.set_message(MessageKind::Info, "No hover information".to_string());
+                    } else {
+                        self.hover_popup =
+                            Some(crate::lsp::ui_state::HoverPopupState::from_markdown(
+                                &markdown,
+                                self.cursor.line,
+                                self.cursor.col,
+                            ));
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -960,6 +1146,9 @@ impl AppState {
                 config.lsp.clone(),
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             ),
+            hover_popup: None,
+            lsp_picker: None,
+            lsp_attached_server: None,
             pending_cli_format: None,
             pending_lsp_format_snapshots: std::collections::HashMap::new(),
             dispatch_depth: 0,
@@ -1131,7 +1320,7 @@ impl AppState {
                     lang,
                     &text,
                     self.history.current_revision(),
-                    None,
+                    self.lsp_attached_server.as_deref(),
                 );
             }
         }
@@ -1170,7 +1359,7 @@ impl AppState {
                             lang,
                             &text,
                             doc.history.current_revision(),
-                            None,
+                            doc.lsp_attached_server.as_deref(),
                         );
                     }
                 }
@@ -1709,6 +1898,7 @@ impl AppState {
         old_doc.syntax = self.syntax.take();
         old_doc.language_override = self.language_override.take();
         old_doc.terminal = self.terminal.take();
+        old_doc.lsp_attached_server = self.lsp_attached_server.take();
         self.other_docs.insert(self.active_doc, old_doc);
     }
 
@@ -1723,6 +1913,7 @@ impl AppState {
         self.syntax = new_doc.syntax;
         self.language_override = new_doc.language_override;
         self.terminal = new_doc.terminal;
+        self.lsp_attached_server = new_doc.lsp_attached_server;
         last_cursor
     }
 
@@ -1749,7 +1940,7 @@ impl AppState {
     pub fn has_modal_prompt(&self) -> bool {
         matches!(
             self.mode,
-            Mode::Picker | Mode::GlobalSearch | Mode::Command | Mode::Search
+            Mode::Picker | Mode::GlobalSearch | Mode::Command | Mode::Search | Mode::LspPicker
         ) || self.agents_panel.prompt.is_some()
             || self.explorer.prompt.is_some()
             || self.git.prompt.is_some()
@@ -2783,6 +2974,9 @@ impl AppState {
     }
 
     fn dispatch_inner(&mut self, command: Command) -> DispatchOutcome {
+        let prev_cursor_state = (self.cursor.line, self.cursor.col);
+        let prev_mode_state = self.mode;
+        let is_lsp_hover = matches!(command, Command::LspHover);
         if self.terminal.is_some()
             && matches!(
                 command,
@@ -8461,21 +8655,345 @@ impl AppState {
             | Command::LspGotoDeclaration
             | Command::LspGotoImplementation
             | Command::LspGotoTypeDefinition
-            | Command::LspReferences
-            | Command::LspHover
-            | Command::LspHoverScroll { .. }
-            | Command::LspHoverClose
-            | Command::LspNextDiagnostic
-            | Command::LspPrevDiagnostic
-            | Command::OpenDiagnostics
-            | Command::LspPickerMoveUp
-            | Command::LspPickerMoveDown
-            | Command::LspPickerConfirm
-            | Command::LspPickerClose
-            | Command::LspPickerToggleScope
-            | Command::LspInfo
-            | Command::LspRestart { .. }
-            | Command::LspStop { .. } => {}
+            | Command::LspReferences => {
+                let status = self.lsp.server_status_for_doc(self.active_doc);
+                if status.is_none() {
+                    self.set_message(
+                        MessageKind::Info,
+                        "LSP not enabled (or still initializing...)".to_string(),
+                    );
+                } else {
+                    let req_kind = match command {
+                        Command::LspGotoDefinition => {
+                            crate::lsp::client::LspRequestKind::Definition
+                        }
+                        Command::LspGotoDeclaration => {
+                            crate::lsp::client::LspRequestKind::Declaration
+                        }
+                        Command::LspGotoImplementation => {
+                            crate::lsp::client::LspRequestKind::Implementation
+                        }
+                        Command::LspGotoTypeDefinition => {
+                            crate::lsp::client::LspRequestKind::TypeDefinition
+                        }
+                        Command::LspReferences => crate::lsp::client::LspRequestKind::References,
+                        _ => unreachable!(),
+                    };
+                    let rev = self.history.current_revision();
+                    if self.lsp.doc_needs_flush(self.active_doc, rev) {
+                        self.lsp.flush_document_changes(
+                            self.active_doc,
+                            &self.buffer.rope().to_string(),
+                            rev,
+                        );
+                    }
+                    let enc = self.lsp.position_encoding(self.active_doc);
+                    let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                    let lsp_pos = crate::lsp::position::rope_pos_to_lsp(
+                        self.buffer.rope(),
+                        self.cursor.line,
+                        char_idx,
+                        enc,
+                    );
+                    let uri = crate::lsp::uri::path_to_uri(self.buffer.path().unwrap());
+                    let mut params = serde_json::json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": lsp_pos.line, "character": lsp_pos.character }
+                    });
+                    if req_kind == crate::lsp::client::LspRequestKind::References {
+                        params["context"] = serde_json::json!({ "includeDeclaration": true });
+                    }
+                    let req = serde_json::json!({
+                        "method": match req_kind {
+                            crate::lsp::client::LspRequestKind::Definition => "textDocument/definition",
+                            crate::lsp::client::LspRequestKind::Declaration => "textDocument/declaration",
+                            crate::lsp::client::LspRequestKind::Implementation => "textDocument/implementation",
+                            crate::lsp::client::LspRequestKind::TypeDefinition => "textDocument/typeDefinition",
+                            crate::lsp::client::LspRequestKind::References => "textDocument/references",
+                            _ => unreachable!(),
+                        },
+                        "params": params
+                    });
+                    let rev = self.history.current_revision();
+                    let _ = self.lsp.send_request(self.active_doc, rev, req_kind, req);
+                }
+            }
+            Command::LspHover => {
+                if let Some(h) = self.hover_popup.as_mut() {
+                    if !h.focused {
+                        h.focused = true;
+                    }
+                } else {
+                    let status = self.lsp.server_status_for_doc(self.active_doc);
+                    if status.is_some() {
+                        let rev = self.history.current_revision();
+                        if self.lsp.doc_needs_flush(self.active_doc, rev) {
+                            self.lsp.flush_document_changes(
+                                self.active_doc,
+                                &self.buffer.rope().to_string(),
+                                rev,
+                            );
+                        }
+                        let enc = self.lsp.position_encoding(self.active_doc);
+                        let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                        let lsp_pos = crate::lsp::position::rope_pos_to_lsp(
+                            self.buffer.rope(),
+                            self.cursor.line,
+                            char_idx,
+                            enc,
+                        );
+                        let uri = crate::lsp::uri::path_to_uri(self.buffer.path().unwrap());
+                        let req = serde_json::json!({
+                            "method": "textDocument/hover",
+                            "params": {
+                                "textDocument": { "uri": uri },
+                                "position": { "line": lsp_pos.line, "character": lsp_pos.character }
+                            }
+                        });
+                        let rev = self.history.current_revision();
+                        let _ = self.lsp.send_request(
+                            self.active_doc,
+                            rev,
+                            crate::lsp::client::LspRequestKind::Hover,
+                            req,
+                        );
+                    }
+                }
+            }
+            Command::LspHoverScroll { down, page } => {
+                if let Some(h) = self.hover_popup.as_mut() {
+                    let n = if page { 10 } else { 1 };
+                    if down {
+                        h.scroll_down(n, self.viewport.height);
+                    } else {
+                        h.scroll_up(n);
+                    }
+                }
+            }
+            Command::LspHoverClose => {
+                self.hover_popup = None;
+            }
+            Command::LspNextDiagnostic => {
+                let diags = self.diagnostics_for_doc(self.active_doc).to_vec();
+                if !diags.is_empty() {
+                    let enc = self.lsp.position_encoding(self.active_doc);
+                    let rope = self.buffer.rope();
+                    let current_char_idx =
+                        self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+
+                    let mut next_diag = None;
+                    for d in &diags {
+                        let d_idx = crate::lsp::position::lsp_pos_to_char_idx(
+                            rope,
+                            d.range.start.clone(),
+                            enc,
+                        );
+                        if d_idx > current_char_idx {
+                            next_diag = Some(d.clone());
+                            break;
+                        }
+                    }
+                    let diag = next_diag.unwrap_or_else(|| diags[0].clone());
+                    let (line, char_col) = crate::lsp::position::lsp_pos_to_rope_char(
+                        rope,
+                        diag.range.start.clone(),
+                        enc,
+                    );
+                    let grapheme_col = {
+                        let mut g = 0;
+                        while g < self.buffer.line_grapheme_count(line) {
+                            if self.buffer.char_idx_at(line, g) >= char_col {
+                                break;
+                            }
+                            g += 1;
+                        }
+                        g
+                    };
+                    self.record_jump();
+                    self.cursor.line = line;
+                    self.cursor.col = grapheme_col;
+                    self.ensure_cursor_visible();
+
+                    let sev = match diag.severity {
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Error) => "E",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Warning) => "W",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Information) => "I",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Hint) => "H",
+                        None => "?",
+                    };
+                    let clean = crate::lsp::ui_state::sanitize_lsp_text(&diag.message);
+                    let first_line = clean.lines().next().unwrap_or("");
+                    let src = "";
+                    self.set_message(MessageKind::Info, format!("[{sev}] {first_line}{src}"));
+                }
+            }
+            Command::LspPrevDiagnostic => {
+                let diags = self.diagnostics_for_doc(self.active_doc).to_vec();
+                if !diags.is_empty() {
+                    let enc = self.lsp.position_encoding(self.active_doc);
+                    let rope = self.buffer.rope();
+                    let current_char_idx =
+                        self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+
+                    let mut prev_diag = None;
+                    for d in diags.iter().rev() {
+                        let d_idx = crate::lsp::position::lsp_pos_to_char_idx(
+                            rope,
+                            d.range.start.clone(),
+                            enc,
+                        );
+                        if d_idx < current_char_idx {
+                            prev_diag = Some(d.clone());
+                            break;
+                        }
+                    }
+                    let diag = prev_diag.unwrap_or_else(|| diags[diags.len() - 1].clone());
+                    let (line, char_col) = crate::lsp::position::lsp_pos_to_rope_char(
+                        rope,
+                        diag.range.start.clone(),
+                        enc,
+                    );
+                    let grapheme_col = {
+                        let mut g = 0;
+                        while g < self.buffer.line_grapheme_count(line) {
+                            if self.buffer.char_idx_at(line, g) >= char_col {
+                                break;
+                            }
+                            g += 1;
+                        }
+                        g
+                    };
+                    self.record_jump();
+                    self.cursor.line = line;
+                    self.cursor.col = grapheme_col;
+                    self.ensure_cursor_visible();
+
+                    let sev = match diag.severity {
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Error) => "E",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Warning) => "W",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Information) => "I",
+                        Some(crate::lsp::protocol::DiagnosticSeverity::Hint) => "H",
+                        None => "?",
+                    };
+                    let clean = crate::lsp::ui_state::sanitize_lsp_text(&diag.message);
+                    let first_line = clean.lines().next().unwrap_or("");
+                    let src = "";
+                    self.set_message(MessageKind::Info, format!("[{sev}] {first_line}{src}"));
+                }
+            }
+            Command::OpenDiagnostics => {
+                let diags = self.diagnostics_for_doc(self.active_doc);
+                let items = diags
+                    .iter()
+                    .map(|d| crate::lsp::ui_state::LspPickerItem {
+                        path: self.buffer.path().unwrap().to_path_buf(),
+                        line: d.range.start.line as usize + 1,
+                        col: d.range.start.character as usize + 1,
+                        label: d.message.lines().next().unwrap_or("").to_string(),
+                        detail: d.message.clone(),
+                        severity: d.severity,
+                    })
+                    .collect();
+                self.lsp_picker = Some(crate::lsp::ui_state::LspPickerState::new(
+                    crate::lsp::ui_state::LspPickerKind::Diagnostics {
+                        scope: crate::lsp::ui_state::DiagnosticScope::Buffer,
+                    },
+                    items,
+                ));
+                self.mode = Mode::LspPicker;
+            }
+            Command::LspPickerMoveUp => {
+                if let Some(mut p) = self.lsp_picker.take() {
+                    p.move_up();
+                    self.lsp_picker = Some(p);
+                }
+            }
+            Command::LspPickerMoveDown => {
+                if let Some(mut p) = self.lsp_picker.take() {
+                    p.move_down();
+                    self.lsp_picker = Some(p);
+                }
+            }
+            Command::LspPickerConfirm => {
+                if let Some(p) = self.lsp_picker.take()
+                    && let Some(item) = p.selected_item()
+                {
+                    self.record_jump();
+                    let path = item.path.clone();
+                    let _ = self.dispatch(Command::OpenFile { path, force: false });
+                    self.cursor.line = item.line.saturating_sub(1);
+                    self.cursor.col = 0; // approximate
+                    self.ensure_cursor_visible();
+                }
+                self.mode = Mode::Normal;
+            }
+            Command::LspPickerClose => {
+                self.lsp_picker = None;
+                self.mode = Mode::Normal;
+            }
+            Command::LspPickerToggleScope => {
+                if let Some(mut p) = self.lsp_picker.take() {
+                    if let crate::lsp::ui_state::LspPickerKind::Diagnostics { scope } = &p.kind {
+                        let new_scope = match scope {
+                            crate::lsp::ui_state::DiagnosticScope::Buffer => {
+                                crate::lsp::ui_state::DiagnosticScope::Workspace
+                            }
+                            crate::lsp::ui_state::DiagnosticScope::Workspace => {
+                                crate::lsp::ui_state::DiagnosticScope::Buffer
+                            }
+                        };
+
+                        let diags = if new_scope == crate::lsp::ui_state::DiagnosticScope::Buffer {
+                            self.diagnostics_for_doc(self.active_doc)
+                                .iter()
+                                .map(|d| (self.buffer.path().unwrap().to_path_buf(), d.clone()))
+                                .collect::<Vec<_>>()
+                        } else {
+                            self.lsp.all_diagnostics()
+                        };
+
+                        let items = diags
+                            .into_iter()
+                            .map(|(path, d)| crate::lsp::ui_state::LspPickerItem {
+                                path,
+                                line: d.range.start.line as usize + 1,
+                                col: d.range.start.character as usize + 1,
+                                label: d.message.lines().next().unwrap_or("").to_string(),
+                                detail: d.message,
+                                severity: d.severity,
+                            })
+                            .collect();
+
+                        p = crate::lsp::ui_state::LspPickerState::new(
+                            crate::lsp::ui_state::LspPickerKind::Diagnostics { scope: new_scope },
+                            items,
+                        );
+                    }
+                    self.lsp_picker = Some(p);
+                }
+            }
+            Command::LspInfo => {
+                let info = self.lsp.info_report();
+                let info_buf = Buffer::from_read_only_virtual(&info, "[LSP Info]");
+                let doc_id = DocId(self.next_doc_id);
+                self.next_doc_id += 1;
+                self.other_docs
+                    .insert(doc_id, Document::new(doc_id, info_buf));
+                self.split_to_existing_doc(crate::layout_tree::SplitAxis::Horizontal, doc_id);
+                self.switch_to_doc(doc_id);
+            }
+            Command::LspRestart { lang: _lang } => {
+                let text = self.buffer.rope().to_string();
+                let rev = self.history.current_revision();
+                let text_and_rev = |_id| Some((text.clone(), rev));
+                let msg = self.lsp.restart_for_doc(self.active_doc, text_and_rev);
+                self.set_message(MessageKind::Info, msg);
+            }
+            Command::LspStop { ref lang } => {
+                let stop_all = lang.as_deref() == Some("all");
+                let msg = self.lsp.stop_for_doc(self.active_doc, stop_all);
+                self.set_message(MessageKind::Info, msg);
+            }
             Command::SetTablineFilter(filter) => {
                 self.tabline_filter = filter;
                 let count = self.visible_tabline_summaries().len();
@@ -8496,6 +9014,15 @@ impl AppState {
             self.search.recompute_confirmed(&self.buffer);
             let rev = self.history.current_revision();
             self.lsp.notify_document_changed(self.active_doc, rev);
+        }
+
+        if (self.cursor.line != prev_cursor_state.0
+            || self.cursor.col != prev_cursor_state.1
+            || self.mode != prev_mode_state
+            || buffer_changed)
+            && !is_lsp_hover
+        {
+            self.hover_popup = None;
         }
 
         DispatchOutcome::Continue
@@ -8545,6 +9072,67 @@ impl AppState {
                 return self.dispatch(c);
             }
             return DispatchOutcome::Continue;
+        }
+
+        if self.mode == Mode::Normal && self.hover_popup.as_ref().is_some_and(|h| h.focused) {
+            let ctrl_only = key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.super_key;
+            let no_mods = !key.modifiers.has_non_shift();
+            let shift_only = key.modifiers.shift
+                && !key.modifiers.ctrl
+                && !key.modifiers.alt
+                && !key.modifiers.super_key;
+
+            let handled = match key.code {
+                crate::key::KeyCode::Char('j') | crate::key::KeyCode::Down if no_mods => {
+                    self.dispatch(Command::LspHoverScroll {
+                        down: true,
+                        page: false,
+                    });
+                    true
+                }
+                crate::key::KeyCode::Char('k') | crate::key::KeyCode::Up if no_mods => {
+                    self.dispatch(Command::LspHoverScroll {
+                        down: false,
+                        page: false,
+                    });
+                    true
+                }
+                crate::key::KeyCode::Char('d') if ctrl_only => {
+                    self.dispatch(Command::LspHoverScroll {
+                        down: true,
+                        page: true,
+                    });
+                    true
+                }
+                crate::key::KeyCode::Char('u') if ctrl_only => {
+                    self.dispatch(Command::LspHoverScroll {
+                        down: false,
+                        page: true,
+                    });
+                    true
+                }
+                crate::key::KeyCode::Char('g') if no_mods => {
+                    if let Some(h) = self.hover_popup.as_mut() {
+                        h.scroll = 0;
+                    }
+                    true
+                }
+                crate::key::KeyCode::Char('G') if shift_only => {
+                    let viewport_h = self.viewport.height;
+                    if let Some(h) = self.hover_popup.as_mut() {
+                        h.scroll = h.max_scroll(viewport_h);
+                    }
+                    true
+                }
+                crate::key::KeyCode::Char('q') | crate::key::KeyCode::Esc if no_mods => {
+                    self.dispatch(Command::LspHoverClose);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return DispatchOutcome::Continue;
+            }
         }
 
         if self.mode == Mode::Explorer && self.explorer.prompt.is_some() {

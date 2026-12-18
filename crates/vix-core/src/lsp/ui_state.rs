@@ -184,16 +184,14 @@ impl LspPickerState {
         self.preview_target_line = Some(item_line);
 
         use std::fs::File;
-        use std::io::Read;
 
-        let mut file = match File::open(&item_path) {
+        let file = match File::open(&item_path) {
             Ok(f) => f,
             Err(_) => return,
         };
 
-        let mut buf = vec![0; 256 * 1024];
-        let n = file.read(&mut buf).unwrap_or(0);
-        buf.truncate(n);
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::Read::take(file, 256 * 1024), &mut buf);
 
         let text = String::from_utf8_lossy(&buf);
         let sanitized = sanitize_lsp_text(&text);
