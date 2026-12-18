@@ -165,12 +165,13 @@ impl LspManager {
     }
 
     pub fn has_active_work(&self) -> bool {
-        self.pool.values().any(|c| {
-            matches!(
-                c.client.status,
-                ServerStatus::Initializing | ServerStatus::Ready
-            )
-        })
+        !self.pending_events.is_empty()
+            || self.pool.values().any(|c| {
+                matches!(
+                    c.client.status,
+                    ServerStatus::Initializing | ServerStatus::Ready
+                )
+            })
     }
 
     pub fn ensure_document_open(
@@ -199,10 +200,12 @@ impl LspManager {
         {
             if let Some(entry) = self.pool.get_mut(key)
                 && entry.client.status != ServerStatus::Stopped
-            {
-                entry
+                && !matches!(entry.client.status, ServerStatus::Unavailable(_))
+                && !entry
                     .client
-                    .send_did_open(&uri, preset.lsp_language_id, 1, text);
+                    .send_did_open(&uri, preset.lsp_language_id, 1, text)
+            {
+                return None;
             }
             self.docs.insert(
                 doc_id,
@@ -246,10 +249,12 @@ impl LspManager {
                 let key = found_key?;
                 if let Some(entry) = self.pool.get_mut(&key)
                     && entry.client.status != ServerStatus::Stopped
-                {
-                    entry
+                    && !matches!(entry.client.status, ServerStatus::Unavailable(_))
+                    && !entry
                         .client
-                        .send_did_open(&uri, preset.lsp_language_id, 1, text);
+                        .send_did_open(&uri, preset.lsp_language_id, 1, text)
+                {
+                    return None;
                 }
                 self.docs.insert(
                     doc_id,
@@ -322,10 +327,12 @@ impl LspManager {
         } else {
             if let Some(entry) = self.pool.get_mut(&pool_key)
                 && entry.client.status != ServerStatus::Stopped
-            {
-                entry
+                && !matches!(entry.client.status, ServerStatus::Unavailable(_))
+                && !entry
                     .client
-                    .send_did_open(&uri, preset.lsp_language_id, 1, text);
+                    .send_did_open(&uri, preset.lsp_language_id, 1, text)
+            {
+                return None;
             }
         }
 
@@ -379,7 +386,9 @@ impl LspManager {
     }
 
     pub fn notify_document_saved(&mut self, doc_id: DocId, text: &str, revision: u64) {
-        let _ = self.flush_document_changes(doc_id, text, revision);
+        if !self.flush_document_changes(doc_id, text, revision) {
+            return;
+        }
         if let Some(doc) = self.docs.get(&doc_id)
             && let Some(entry) = self.pool.get_mut(&doc.pool_key)
         {
@@ -391,6 +400,7 @@ impl LspManager {
         if let Some(doc) = self.docs.remove(&doc_id)
             && let Some(entry) = self.pool.get_mut(&doc.pool_key)
         {
+            entry.client.cancel_requests_for_doc(doc_id);
             entry.client.send_did_close(&doc.uri);
         }
     }
@@ -485,17 +495,13 @@ impl LspManager {
                 if !is_ready_or_missing {
                     continue;
                 }
-                if let Some((text, rev)) = doc_text_lookup(*id) {
-                    if rev != doc.last_synced_revision {
-                        if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                            let next_version = doc.version + 1;
-                            if entry.client.send_did_change(&doc.uri, next_version, &text) {
-                                doc.version = next_version;
-                                doc.last_synced_revision = rev;
-                                doc.dirty_since = None;
-                            }
-                        }
-                    } else {
+                if let Some((text, rev)) = doc_text_lookup(*id)
+                    && let Some(entry) = self.pool.get_mut(&doc.pool_key)
+                {
+                    let next_version = doc.version + 1;
+                    if entry.client.send_did_change(&doc.uri, next_version, &text) {
+                        doc.version = next_version;
+                        doc.last_synced_revision = rev;
                         doc.dirty_since = None;
                     }
                 }

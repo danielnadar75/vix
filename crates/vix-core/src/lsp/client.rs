@@ -549,17 +549,40 @@ impl LspClient {
                                         });
                                     }
                                     LspRequestKind::Format | LspRequestKind::RangeFormat => {
-                                        let edits = serde_json::from_value::<Vec<LspTextEdit>>(
-                                            result.clone(),
-                                        )
-                                        .unwrap_or_default();
-                                        events.push(ClientEvent::FormatResult {
-                                            request_id: id,
-                                            doc_id: pending.doc_id,
-                                            revision: pending.revision,
-                                            edits,
-                                            encoding: pending.request_encoding,
-                                        });
+                                        if result.is_null() {
+                                            events.push(ClientEvent::FormatResult {
+                                                request_id: id,
+                                                doc_id: pending.doc_id,
+                                                revision: pending.revision,
+                                                edits: Vec::new(),
+                                                encoding: pending.request_encoding,
+                                            });
+                                        } else {
+                                            match serde_json::from_value::<Vec<LspTextEdit>>(
+                                                result.clone(),
+                                            ) {
+                                                Ok(edits) => {
+                                                    events.push(ClientEvent::FormatResult {
+                                                        request_id: id,
+                                                        doc_id: pending.doc_id,
+                                                        revision: pending.revision,
+                                                        edits,
+                                                        encoding: pending.request_encoding,
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    events.push(ClientEvent::RequestFailed {
+                                                        request_id: id,
+                                                        doc_id: pending.doc_id,
+                                                        kind: pending.kind,
+                                                        message: format!(
+                                                            "Malformed formatting edits: {}",
+                                                            e
+                                                        ),
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -603,7 +626,7 @@ impl LspClient {
         events
     }
 
-    pub fn send_did_open(&mut self, uri: &str, lang: &str, version: i32, text: &str) {
+    pub fn send_did_open(&mut self, uri: &str, lang: &str, version: i32, text: &str) -> bool {
         let req = json!({
             "jsonrpc": "2.0",
             "method": "textDocument/didOpen",
@@ -618,8 +641,11 @@ impl LspClient {
         });
         if self.status == ServerStatus::Initializing {
             self.queued_did_open.push(req);
+            true
         } else if let Some(t) = &self.transport {
-            let _ = t.send_json(&req);
+            t.send_json(&req).is_ok()
+        } else {
+            false
         }
     }
 

@@ -298,8 +298,10 @@ pub struct AppState {
     pub log_path: Option<String>,
     pub lsp: crate::lsp::manager::LspManager,
     pub pending_cli_format: Option<crate::lsp::format::CliFormatJob>,
-    pub pending_lsp_format_snapshots:
-        std::collections::HashMap<crate::lsp::manager::LspRequestHandle, (DocId, (u64, u64))>,
+    pub pending_lsp_format_snapshots: std::collections::HashMap<
+        crate::lsp::manager::LspRequestHandle,
+        (DocId, (u64, u64), std::time::Instant),
+    >,
     dispatch_depth: usize,
 }
 
@@ -541,6 +543,10 @@ impl AppState {
                                         self.mode,
                                     );
                                     if modified {
+                                        if self.mode == Mode::Insert {
+                                            self.history.begin_group(self.cursor.clone());
+                                        }
+                                        self.clamp_pre_search_cursor();
                                         self.set_message(
                                             MessageKind::Info,
                                             "Formatted (CLI)".to_string(),
@@ -583,6 +589,23 @@ impl AppState {
             }
         }
 
+        // Expire manual LSP formatting requests that exceeded their configured timeout.
+        let now = std::time::Instant::now();
+        let expired: Vec<crate::lsp::manager::LspRequestHandle> = self
+            .pending_lsp_format_snapshots
+            .iter()
+            .filter_map(|(h, &(_, _, deadline))| (now >= deadline).then_some(h.clone()))
+            .collect();
+        for handle in expired {
+            self.pending_lsp_format_snapshots.remove(&handle);
+            self.lsp.cancel_request(&handle);
+            self.set_message(
+                MessageKind::Error,
+                "Format failed: timeout waiting for LSP".to_string(),
+            );
+            lsp_dirty = true;
+        }
+
         let events = self.lsp.poll(|doc_id| {
             if doc_id == self.active_doc {
                 Some((
@@ -605,24 +628,30 @@ impl AppState {
         term_dirty || search_dirty || lsp_dirty
     }
 
+    fn clamp_pre_search_cursor(&mut self) {
+        let max_line = self.buffer.line_count().saturating_sub(1);
+        self.search.pre_search_cursor.line = self.search.pre_search_cursor.line.min(max_line);
+        let max_col = self.max_col_for_mode(self.search.pre_search_cursor.line);
+        self.search.pre_search_cursor.col = self.search.pre_search_cursor.col.min(max_col);
+    }
+
     fn handle_lsp_event(&mut self, event: crate::lsp::manager::LspManagerEvent) -> bool {
         match event {
             crate::lsp::manager::LspManagerEvent::FormatResult {
                 handle,
                 doc_id,
-                revision,
                 edits,
                 encoding,
+                ..
             } => {
-                let expected_snapshot = self.pending_lsp_format_snapshots.remove(&handle);
+                let Some((snap_doc, snap, _deadline)) =
+                    self.pending_lsp_format_snapshots.remove(&handle)
+                else {
+                    return false;
+                };
                 if doc_id == self.active_doc {
-                    let snapshot_matches = match expected_snapshot {
-                        Some((snap_doc, snap)) => {
-                            snap_doc == self.active_doc
-                                && snap == (self.buffer_generation, self.buffer.version())
-                        }
-                        None => revision == self.history.current_revision(),
-                    };
+                    let snapshot_matches = snap_doc == self.active_doc
+                        && snap == (self.buffer_generation, self.buffer.version());
                     if snapshot_matches {
                         match crate::lsp::format::apply_lsp_text_edits(
                             &mut self.buffer,
@@ -633,6 +662,10 @@ impl AppState {
                             self.mode,
                         ) {
                             Ok(true) => {
+                                if self.mode == Mode::Insert {
+                                    self.history.begin_group(self.cursor.clone());
+                                }
+                                self.clamp_pre_search_cursor();
                                 self.set_message(MessageKind::Info, "Formatted".to_string());
                                 self.search.recompute_confirmed(&self.buffer);
                                 self.lsp.mark_document_dirty(self.active_doc);
@@ -827,7 +860,7 @@ impl AppState {
         let detached_docs = self.lsp.reload_config(config.lsp.clone());
         if !detached_docs.is_empty() {
             self.pending_lsp_format_snapshots
-                .retain(|_, (doc_id, _)| !detached_docs.contains(doc_id));
+                .retain(|_, (doc_id, _, _)| !detached_docs.contains(doc_id));
         }
 
         let old_wrap = self.wrap;
@@ -4430,6 +4463,9 @@ impl AppState {
                     Ok((buf, is_new)) => {
                         self.buffer = buf;
                         self.buffer_generation += 1;
+                        self.lsp.notify_document_closed(self.active_doc);
+                        self.pending_lsp_format_snapshots
+                            .retain(|_, (doc_id, _, _)| *doc_id != self.active_doc);
                         self.syntax = None;
                         self.history = History::new();
                         self.cursor = Cursor::default();
@@ -4494,9 +4530,10 @@ impl AppState {
                     &self.buffer,
                     dest_path.as_deref(),
                 );
-                let format_on_save = lang
-                    .map(|l| self.lsp.config().effective_format_on_save(l))
-                    .unwrap_or(false);
+                let format_on_save = !self.buffer.is_read_only()
+                    && lang
+                        .map(|l| self.lsp.config().effective_format_on_save(l))
+                        .unwrap_or(false);
                 let mut format_skipped_msg = None;
                 if format_on_save {
                     let old_msg = self.message.clone();
@@ -4518,11 +4555,23 @@ impl AppState {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
-                        self.lsp.notify_document_saved(
-                            self.active_doc,
-                            &self.buffer.rope().to_string(),
-                            self.history.current_revision(),
-                        );
+                        let saved_abs = Self::resolve_abs_path(&info.path);
+                        if save_path.is_some()
+                            && self
+                                .lsp
+                                .document_path(self.active_doc)
+                                .is_some_and(|bound| bound != saved_abs)
+                        {
+                            self.lsp.notify_document_closed(self.active_doc);
+                            self.pending_lsp_format_snapshots
+                                .retain(|_, (doc_id, _, _)| *doc_id != self.active_doc);
+                        } else {
+                            self.lsp.notify_document_saved(
+                                self.active_doc,
+                                &self.buffer.rope().to_string(),
+                                self.history.current_revision(),
+                            );
+                        }
 
                         if self.explorer.visible {
                             self.explorer.refresh();
@@ -4596,9 +4645,10 @@ impl AppState {
                     &self.buffer,
                     dest_path.as_deref(),
                 );
-                let format_on_save = lang
-                    .map(|l| self.lsp.config().effective_format_on_save(l))
-                    .unwrap_or(false);
+                let format_on_save = !self.buffer.is_read_only()
+                    && lang
+                        .map(|l| self.lsp.config().effective_format_on_save(l))
+                        .unwrap_or(false);
                 let mut format_skipped_msg = None;
                 if format_on_save {
                     let old_msg = self.message.clone();
@@ -4620,11 +4670,23 @@ impl AppState {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
-                        self.lsp.notify_document_saved(
-                            self.active_doc,
-                            &self.buffer.rope().to_string(),
-                            self.history.current_revision(),
-                        );
+                        let saved_abs = Self::resolve_abs_path(&info.path);
+                        if save_path.is_some()
+                            && self
+                                .lsp
+                                .document_path(self.active_doc)
+                                .is_some_and(|bound| bound != saved_abs)
+                        {
+                            self.lsp.notify_document_closed(self.active_doc);
+                            self.pending_lsp_format_snapshots
+                                .retain(|_, (doc_id, _, _)| *doc_id != self.active_doc);
+                        } else {
+                            self.lsp.notify_document_saved(
+                                self.active_doc,
+                                &self.buffer.rope().to_string(),
+                                self.history.current_revision(),
+                            );
+                        }
 
                         if self.explorer.visible {
                             self.explorer.refresh();
@@ -5836,6 +5898,8 @@ impl AppState {
                 }
 
                 self.lsp.notify_document_closed(deleted_id);
+                self.pending_lsp_format_snapshots
+                    .retain(|_, (doc_id, _, _)| *doc_id != deleted_id);
 
                 let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
                     first_id
@@ -10129,6 +10193,7 @@ impl AppState {
                                 })
                             };
 
+                            let mut settled: Option<bool> = None;
                             for event in events {
                                 match event {
                                     crate::lsp::manager::LspManagerEvent::FormatResult {
@@ -10137,32 +10202,42 @@ impl AppState {
                                         encoding,
                                         ..
                                     } if handle == req_handle => {
-                                        match crate::lsp::format::apply_lsp_text_edits(
-                                            &mut self.buffer,
-                                            &mut self.history,
-                                            &mut self.cursor,
-                                            &edits,
-                                            encoding,
-                                            self.mode,
-                                        ) {
-                                            Ok(true) => {
-                                                self.set_message(
-                                                    MessageKind::Info,
-                                                    "Formatted (LSP on save)".to_string(),
-                                                );
-                                                self.search.recompute_confirmed(&self.buffer);
-                                                self.lsp.mark_document_dirty(self.active_doc);
-                                                return true;
-                                            }
-                                            Ok(false) => {
-                                                return true;
-                                            }
-                                            Err(e) => {
-                                                self.set_message(
-                                                    MessageKind::Error,
-                                                    format!("(format skipped: {:?})", e),
-                                                );
-                                                return false;
+                                        if (self.buffer_generation, self.buffer.version())
+                                            != snapshot
+                                        {
+                                            self.set_message(
+                                                MessageKind::Error,
+                                                "(format skipped: buffer changed)".to_string(),
+                                            );
+                                            settled = Some(false);
+                                        } else {
+                                            match crate::lsp::format::apply_lsp_text_edits(
+                                                &mut self.buffer,
+                                                &mut self.history,
+                                                &mut self.cursor,
+                                                &edits,
+                                                encoding,
+                                                self.mode,
+                                            ) {
+                                                Ok(true) => {
+                                                    self.set_message(
+                                                        MessageKind::Info,
+                                                        "Formatted (LSP on save)".to_string(),
+                                                    );
+                                                    self.search.recompute_confirmed(&self.buffer);
+                                                    self.lsp.mark_document_dirty(self.active_doc);
+                                                    settled = Some(true);
+                                                }
+                                                Ok(false) => {
+                                                    settled = Some(true);
+                                                }
+                                                Err(e) => {
+                                                    self.set_message(
+                                                        MessageKind::Error,
+                                                        format!("(format skipped: {:?})", e),
+                                                    );
+                                                    settled = Some(false);
+                                                }
                                             }
                                         }
                                     }
@@ -10175,12 +10250,15 @@ impl AppState {
                                             MessageKind::Error,
                                             format!("(format skipped: {})", message),
                                         );
-                                        return false;
+                                        settled = Some(false);
                                     }
                                     other => {
                                         let _ = self.handle_lsp_event(other);
                                     }
                                 }
+                            }
+                            if let Some(outcome) = settled {
+                                return outcome;
                             }
 
                             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -10192,8 +10270,10 @@ impl AppState {
                         );
                         return false;
                     } else {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(config.format_timeout_ms);
                         self.pending_lsp_format_snapshots
-                            .insert(req_handle, (self.active_doc, snapshot));
+                            .insert(req_handle, (self.active_doc, snapshot, deadline));
                         self.set_message(MessageKind::Info, "Formatting via LSP...".to_string());
                         return true;
                     }
@@ -10398,8 +10478,10 @@ impl AppState {
                         crate::lsp::client::LspRequestKind::RangeFormat,
                         req,
                     ) {
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(self.lsp.config().format_timeout_ms);
                         self.pending_lsp_format_snapshots
-                            .insert(handle, (self.active_doc, snapshot));
+                            .insert(handle, (self.active_doc, snapshot, deadline));
                         formatted_via_lsp = true;
                     }
                 }
