@@ -306,9 +306,310 @@ pub fn format_range_brace_indent(
     true
 }
 
+pub const MAX_FORMATTER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+pub struct CliFormatJob {
+    pub doc_id: crate::layout_tree::DocId,
+    pub revision: u64,
+    pub rx: std::sync::mpsc::Receiver<Result<String, FormatError>>,
+}
+
+pub fn has_explicit_cli_formatter(
+    lang: crate::syntax::LanguageId,
+    config: &crate::config::LspConfig,
+) -> bool {
+    matches!(
+        config.language_config(lang).map(|c| &c.formatter),
+        Some(crate::config::FormatterSetting::Custom(cmd)) if !cmd.is_empty()
+    )
+}
+
+pub fn resolve_cli_formatter_argv(
+    lang: crate::syntax::LanguageId,
+    config: &crate::config::LspConfig,
+    file_path: Option<&std::path::Path>,
+) -> Option<Vec<String>> {
+    let raw_cmd = match config.language_config(lang).map(|c| &c.formatter) {
+        Some(crate::config::FormatterSetting::Custom(cmd)) => Some(cmd.clone()),
+        Some(crate::config::FormatterSetting::Disabled) => return None,
+        Some(crate::config::FormatterSetting::InheritPreset) | None => {
+            let preset = crate::lsp::presets::preset_for(lang);
+            if preset.formatter.is_empty() {
+                return None;
+            }
+            Some(preset.formatter.iter().map(|s| s.to_string()).collect())
+        }
+    }?;
+
+    if raw_cmd.is_empty() {
+        return None;
+    }
+
+    let file_str = match file_path {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => format!("stdin.{}", lang.name()),
+    };
+
+    Some(
+        raw_cmd
+            .into_iter()
+            .map(|s| s.replace("{file}", &file_str))
+            .collect(),
+    )
+}
+
+pub fn run_cli_formatter_sync(
+    argv: &[String],
+    input: &str,
+    cwd: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<String, FormatError> {
+    run_cli_formatter_sync_internal(argv, input, cwd, timeout, MAX_FORMATTER_OUTPUT_BYTES)
+}
+
+pub(crate) fn run_cli_formatter_sync_internal(
+    argv: &[String],
+    input: &str,
+    cwd: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+    output_cap: usize,
+) -> Result<String, FormatError> {
+    if argv.is_empty() {
+        return Err(FormatError::EmptyCommand);
+    }
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(FormatError::NotFound(argv[0].clone()));
+        }
+        Err(e) => return Err(FormatError::Io(e.to_string())),
+    };
+
+    let mut stdin = child.stdin.take().unwrap();
+    let input_owned = input.to_string();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(input_owned.as_bytes());
+    });
+
+    let mut stdout = child.stdout.take().unwrap();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if buf.len() > output_cap {
+                let _ = stdout_tx.send(Err(FormatError::OutputTooLarge));
+                return;
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let space_left = output_cap.saturating_sub(buf.len());
+                    let to_extend = n.min(space_left + 1);
+                    buf.extend_from_slice(&chunk[..to_extend]);
+                }
+                Err(e) => {
+                    let _ = stdout_tx.send(Err(FormatError::Io(e.to_string())));
+                    return;
+                }
+            }
+        }
+        if buf.len() > output_cap {
+            let _ = stdout_tx.send(Err(FormatError::OutputTooLarge));
+        } else {
+            let _ = stdout_tx.send(String::from_utf8(buf).map_err(|_| FormatError::InvalidUtf8));
+        }
+    });
+
+    let mut stderr = child.stderr.take().unwrap();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let space = 8192usize.saturating_sub(buf.len());
+                    let to_extend = n.min(space);
+                    buf.extend_from_slice(&chunk[..to_extend]);
+                    if buf.len() >= 8192 {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = stderr_tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+
+    let mut stdout_result = None;
+    let start = std::time::Instant::now();
+    let status = loop {
+        if stdout_result.is_none() {
+            let received = stdout_rx.try_recv();
+            if let Ok(res) = received {
+                if matches!(res, Err(FormatError::OutputTooLarge)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FormatError::OutputTooLarge);
+                }
+                stdout_result = Some(res);
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FormatError::TimedOut(timeout.as_millis() as u64));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(FormatError::Io(e.to_string()));
+            }
+        }
+    };
+
+    let out = match stdout_result {
+        Some(res) => res,
+        None => stdout_rx
+            .recv()
+            .unwrap_or(Err(FormatError::Io("stdout disconnected".to_string()))),
+    };
+
+    let err_str = stderr_rx.recv().unwrap_or_default();
+
+    if !status.success() {
+        return Err(FormatError::NonZeroExit {
+            exit_code: status.code(),
+            stderr: err_str,
+        });
+    }
+
+    out
+}
+
+pub fn spawn_cli_formatter_async(
+    doc_id: crate::layout_tree::DocId,
+    revision: u64,
+    argv: Vec<String>,
+    input: String,
+    cwd: Option<std::path::PathBuf>,
+    timeout: std::time::Duration,
+) -> CliFormatJob {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = run_cli_formatter_sync(&argv, &input, cwd.as_deref(), timeout);
+        let _ = tx.send(res);
+    });
+    CliFormatJob {
+        doc_id,
+        revision,
+        rx,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_formatter_pipes_stdin_to_stdout_and_substitutes_file_token() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "tr a-z A-Z".to_string()];
+        let res = run_cli_formatter_sync(&argv, "hello\n", None, std::time::Duration::from_secs(1));
+        assert_eq!(res, Ok("HELLO\n".to_string()));
+
+        let mut config = crate::config::LspConfig::default();
+        let lang_cfg = crate::config::LspLanguageConfig {
+            enabled: true,
+            cmd: None,
+            root_markers: None,
+            formatter: crate::config::FormatterSetting::Custom(vec![
+                "myfmt".to_string(),
+                "--file".to_string(),
+                "{file}".to_string(),
+                "; rm -rf /".to_string(),
+            ]),
+            format_on_save: None,
+        };
+        config
+            .languages
+            .insert(crate::syntax::LanguageId::Rust, lang_cfg);
+
+        let resolved = resolve_cli_formatter_argv(
+            crate::syntax::LanguageId::Rust,
+            &config,
+            Some(std::path::Path::new("/tmp/foo bar.rs")),
+        )
+        .unwrap();
+        assert_eq!(resolved[2], "/tmp/foo bar.rs");
+        assert_eq!(resolved[3], "; rm -rf /");
+    }
+
+    #[test]
+    fn cli_formatter_times_out_kills_and_reaps_child() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 5".to_string()];
+        let t0 = std::time::Instant::now();
+        let res = run_cli_formatter_sync(&argv, "", None, std::time::Duration::from_millis(120));
+        let elapsed = t0.elapsed();
+
+        assert!(matches!(res, Err(FormatError::TimedOut(_))));
+        assert!(elapsed < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn cli_formatter_not_found() {
+        let argv = vec!["__vix_nonexistent_formatter_bin__".to_string()];
+        let res = run_cli_formatter_sync(&argv, "hi", None, std::time::Duration::from_secs(1));
+        assert!(matches!(res, Err(FormatError::NotFound(_))));
+    }
+
+    #[test]
+    fn cli_formatter_nonzero_exit_and_output_cap() {
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo bad >&2; exit 2".to_string(),
+        ];
+        let res = run_cli_formatter_sync(&argv, "", None, std::time::Duration::from_secs(1));
+        match res {
+            Err(FormatError::NonZeroExit {
+                exit_code: Some(2),
+                stderr,
+            }) => {
+                assert!(stderr.contains("bad"));
+            }
+            _ => panic!("unexpected res: {:?}", res),
+        }
+
+        let argv2 = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo too big".to_string(),
+        ];
+        let res2 =
+            run_cli_formatter_sync_internal(&argv2, "", None, std::time::Duration::from_secs(1), 5);
+        assert!(matches!(res2, Err(FormatError::OutputTooLarge)));
+    }
+
     use crate::lsp::protocol::{LspPosition, LspRange};
 
     fn get_crlf_string(buffer: &Buffer) -> String {
