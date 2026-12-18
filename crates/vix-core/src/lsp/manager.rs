@@ -87,6 +87,10 @@ impl LspManager {
         }
     }
 
+    pub fn config(&self) -> &LspConfig {
+        &self.config
+    }
+
     pub fn reload_config(&mut self, config: LspConfig) {
         self.config = config;
     }
@@ -730,7 +734,33 @@ impl LspManager {
         self.docs.get(&doc_id).map(|d| d.pool_key.as_str())
     }
 
-    pub fn server_supports_formatting(&self, _doc_id: DocId, _range: bool) -> bool {
+    pub fn position_encoding(&self, doc_id: DocId) -> crate::lsp::position::PositionEncoding {
+        if let Some(doc) = self.docs.get(&doc_id)
+            && let Some(entry) = self.pool.get(&doc.pool_key)
+        {
+            return entry.client.encoding;
+        }
+        crate::lsp::position::PositionEncoding::Utf16
+    }
+
+    pub fn server_supports_formatting(&self, doc_id: DocId, range: bool) -> bool {
+        if let Some(doc) = self.docs.get(&doc_id)
+            && let Some(entry) = self.pool.get(&doc.pool_key)
+        {
+            if range {
+                return entry
+                    .client
+                    .capabilities
+                    .document_range_formatting_provider
+                    .unwrap_or(false);
+            } else {
+                return entry
+                    .client
+                    .capabilities
+                    .document_formatting_provider
+                    .unwrap_or(false);
+            }
+        }
         false
     }
 }

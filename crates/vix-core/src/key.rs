@@ -233,6 +233,7 @@ impl KeyMapper {
                 crate::command::Operator::Delete => 'd',
                 crate::command::Operator::Change => 'c',
                 crate::command::Operator::Yank => 'y',
+                crate::command::Operator::Format => '=',
             };
             self.pending_display.push(ch);
         }
@@ -1964,6 +1965,7 @@ impl KeyMapper {
                     'd' => self.handle_action(mode, None, Some(Operator::Delete), None),
                     'c' => self.handle_action(mode, None, Some(Operator::Change), None),
                     'y' => self.handle_action(mode, None, Some(Operator::Yank), None),
+                    '=' => self.handle_action(mode, None, Some(Operator::Format), None),
                     'h' => self.handle_direction(Direction::Left),
                     'j' => self.handle_direction(Direction::Down),
                     'k' => self.handle_direction(Direction::Up),
@@ -2166,6 +2168,68 @@ impl KeyMapper {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn equals_operator_maps_double_equals_motion_and_visual() {
+        let mut km = KeyMapper::new(' ');
+        let ch = |c| KeyEvent::plain(KeyCode::Char(c));
+
+        // == maps to Format Line
+        assert_eq!(km.map(Mode::Normal, ch('=')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('=')),
+            Some(Command::ApplyOperator {
+                op: Operator::Format,
+                target: OperatorTarget::Line,
+                count: 1,
+                register: None,
+            })
+        );
+
+        // 2== maps to Format Line count 2
+        assert_eq!(km.map(Mode::Normal, ch('2')), None);
+        assert_eq!(km.map(Mode::Normal, ch('=')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('=')),
+            Some(Command::ApplyOperator {
+                op: Operator::Format,
+                target: OperatorTarget::Line,
+                count: 2,
+                register: None,
+            })
+        );
+
+        // gg=G maps to FileStart then Format FileEnd
+        assert_eq!(km.map(Mode::Normal, ch('g')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('g')),
+            Some(Command::Motion {
+                motion: Motion::FileStart,
+                count: None
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('=')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('G')),
+            Some(Command::ApplyOperator {
+                op: Operator::Format,
+                target: OperatorTarget::Motion(Motion::FileEnd),
+                count: 1,
+                register: None,
+            })
+        );
+
+        // Visual = maps to Format VisualSelection
+        assert_eq!(
+            km.map(Mode::Visual, ch('=')),
+            Some(Command::ApplyOperator {
+                op: Operator::Format,
+                target: OperatorTarget::VisualSelection,
+                count: 1,
+                register: None,
+            })
+        );
+    }
+
     #[test]
     fn maps_m4_1_motions_and_commands() {
         let mut mapper = KeyMapper::new(' ');

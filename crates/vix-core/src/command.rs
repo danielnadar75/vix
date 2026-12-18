@@ -12,6 +12,7 @@ pub enum Operator {
     Delete,
     Change,
     Yank,
+    Format,
 }
 
 #[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq)]
@@ -347,6 +348,7 @@ pub enum Command {
         replacement: String,
         global: bool,
     },
+    FormatBuffer,
     IndentLines {
         outdent: bool,
         count: usize,
@@ -579,6 +581,7 @@ pub enum ExCommand {
     Agents,
     SetTablineFilter(TablineFilter),
     GlobalSearch(Option<String>),
+    Format,
 }
 
 /// Errors arising during ex-command line parsing.
@@ -734,6 +737,13 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
         "perf" => {
             if rest.is_empty() {
                 Ok(ExCommand::Perf)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "Format" | "format" | "Fmt" | "fmt" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Format)
             } else {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
@@ -1034,6 +1044,14 @@ mod tests {
                 "foo.toml"
             ))))
         );
+    }
+
+    #[test]
+    fn parse_ex_format_aliases() {
+        assert_eq!(parse_ex_command("Format"), Ok(ExCommand::Format));
+        assert_eq!(parse_ex_command("format"), Ok(ExCommand::Format));
+        assert_eq!(parse_ex_command("Fmt"), Ok(ExCommand::Format));
+        assert_eq!(parse_ex_command("fmt"), Ok(ExCommand::Format));
     }
 
     #[test]

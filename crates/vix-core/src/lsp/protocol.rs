@@ -91,9 +91,11 @@ pub struct LspHover {
     // Simplified hover structure
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerCapabilities {
-    // Simplified capabilities
+    pub document_formatting_provider: Option<bool>,
+    pub document_range_formatting_provider: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
