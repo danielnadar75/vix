@@ -53,12 +53,14 @@ pub enum ClientEvent {
         markdown: String,
     },
     FormatResult {
+        request_id: u64,
         doc_id: DocId,
         revision: u64,
         edits: Vec<LspTextEdit>,
         encoding: PositionEncoding,
     },
     RequestFailed {
+        request_id: u64,
         doc_id: DocId,
         kind: LspRequestKind,
         message: String,
@@ -452,6 +454,7 @@ impl LspClient {
                         if let Some(pending) = self.pending.remove(&id) {
                             if let Some(error) = msg.error {
                                 events.push(ClientEvent::RequestFailed {
+                                    request_id: id,
                                     doc_id: pending.doc_id,
                                     kind: pending.kind,
                                     message: error.message.clone(),
@@ -551,6 +554,7 @@ impl LspClient {
                                         )
                                         .unwrap_or_default();
                                         events.push(ClientEvent::FormatResult {
+                                            request_id: id,
                                             doc_id: pending.doc_id,
                                             revision: pending.revision,
                                             edits,
@@ -586,8 +590,9 @@ impl LspClient {
         }
 
         if matches!(self.status, ServerStatus::Failed(_)) {
-            for (_, pending) in self.pending.drain() {
+            for (req_id, pending) in self.pending.drain() {
                 events.push(ClientEvent::RequestFailed {
+                    request_id: req_id,
                     doc_id: pending.doc_id,
                     kind: pending.kind,
                     message: "Server crashed".to_string(),
@@ -618,9 +623,9 @@ impl LspClient {
         }
     }
 
-    pub fn send_did_change(&mut self, uri: &str, version: i32, text: &str) {
+    pub fn send_did_change(&mut self, uri: &str, version: i32, text: &str) -> bool {
         if self.status != ServerStatus::Ready {
-            return;
+            return false;
         }
         let req = json!({
             "jsonrpc": "2.0",
@@ -636,7 +641,9 @@ impl LspClient {
             }
         });
         if let Some(t) = &self.transport {
-            let _ = t.send_json(&req);
+            t.send_json(&req).is_ok()
+        } else {
+            false
         }
     }
 
@@ -725,6 +732,15 @@ impl LspClient {
 
     pub fn cancel_request(&mut self, request_id: u64) {
         self.pending.remove(&request_id);
+    }
+
+    pub fn cancel_requests_for_doc(&mut self, doc_id: DocId) {
+        self.pending.retain(|_, req| req.doc_id != doc_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     pub fn shutdown(&mut self) {

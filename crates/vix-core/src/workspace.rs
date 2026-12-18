@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub struct Document {
     pub id: DocId,
     pub buffer: Buffer,
+    pub buffer_generation: u64,
     pub history: History,
     pub marks: HashMap<char, (usize, usize)>,
     pub has_ever_edited: bool,
@@ -26,6 +27,7 @@ impl Document {
         Self {
             id,
             buffer,
+            buffer_generation: 0,
             history: History::new(),
             marks: HashMap::new(),
             has_ever_edited: false,

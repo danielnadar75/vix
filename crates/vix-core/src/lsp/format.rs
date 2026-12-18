@@ -19,15 +19,22 @@ pub enum FormatError {
     Io(String),
 }
 
-fn clamp_cursor(buffer: &Buffer, cursor: &mut Cursor) {
+use crate::key::Mode;
+
+fn clamp_cursor(buffer: &Buffer, cursor: &mut Cursor, mode: Mode) {
     let max_line = buffer.line_count().saturating_sub(1);
     if cursor.line > max_line {
         cursor.line = max_line;
     }
-    let max_col = buffer.rope().line(cursor.line).len_chars();
+    let count = buffer.line_grapheme_count(cursor.line);
+    let max_col = match mode {
+        Mode::Insert => count,
+        _ => count.saturating_sub(1),
+    };
     if cursor.col > max_col {
         cursor.col = max_col;
     }
+    cursor.desired_display_col = buffer.display_col_for_grapheme(cursor.line, cursor.col);
 }
 
 pub fn normalize_to_lf_only(text: &str) -> String {
@@ -40,6 +47,7 @@ pub fn apply_lsp_text_edits(
     cursor: &mut Cursor,
     edits: &[LspTextEdit],
     enc: PositionEncoding,
+    mode: Mode,
 ) -> Result<bool, FormatError> {
     if edits.is_empty() {
         return Ok(false);
@@ -106,7 +114,7 @@ pub fn apply_lsp_text_edits(
         }
     }
 
-    clamp_cursor(buffer, cursor);
+    clamp_cursor(buffer, cursor, mode);
 
     history.commit_group(cursor.clone());
     Ok(true)
@@ -117,6 +125,7 @@ pub fn apply_full_text_replacement(
     history: &mut History,
     cursor: &mut Cursor,
     formatted: &str,
+    mode: Mode,
 ) -> bool {
     let formatted = normalize_to_lf_only(formatted);
     let current = buffer.rope().to_string();
@@ -171,7 +180,7 @@ pub fn apply_full_text_replacement(
         history.record_op(op, cursor.clone(), cursor.clone());
     }
 
-    clamp_cursor(buffer, cursor);
+    clamp_cursor(buffer, cursor, mode);
 
     history.commit_group(cursor.clone());
     true
@@ -184,13 +193,16 @@ pub fn format_range_brace_indent(
     start_line: usize,
     end_line: usize,
     tab_width: usize,
-) -> bool {
+    mode: Mode,
+) -> Result<bool, FormatError> {
     let rope = buffer.rope().clone();
     let mut new_lines = Vec::new();
     let mut current_indent: usize = 0;
 
     let mut in_string = false;
+    let mut in_backtick = false;
     let mut escape_next = false;
+    let mut estimated_output_len = 0usize;
 
     for line_idx in 0..=end_line {
         if line_idx >= rope.len_lines() {
@@ -205,9 +217,10 @@ pub fn format_range_brace_indent(
         }
 
         let started_in_string = in_string;
-        let _started_in_block_comment = false; // Add if needed, prompt says track it
+        let started_in_backtick = in_backtick;
+        let _started_in_block_comment = false;
 
-        let trimmed = if started_in_string {
+        let trimmed = if started_in_string || started_in_backtick {
             line_str.as_str()
         } else {
             line_str.trim_start()
@@ -219,16 +232,21 @@ pub fn format_range_brace_indent(
         }
 
         if line_idx >= start_line {
-            if started_in_string {
+            if started_in_string || started_in_backtick {
                 new_lines.push(line_str.clone());
             } else if trimmed.is_empty() {
                 new_lines.push(String::new());
             } else {
-                new_lines.push(format!(
-                    "{}{}",
-                    " ".repeat(line_indent * tab_width),
-                    trimmed
-                ));
+                let indent_spaces = line_indent * tab_width;
+                estimated_output_len = estimated_output_len
+                    .checked_add(indent_spaces)
+                    .and_then(|x| x.checked_add(trimmed.len()))
+                    .and_then(|x| x.checked_add(1))
+                    .ok_or(FormatError::OutputTooLarge)?;
+                if estimated_output_len > MAX_BRACE_INDENT_BYTES {
+                    return Err(FormatError::OutputTooLarge);
+                }
+                new_lines.push(format!("{}{}", " ".repeat(indent_spaces), trimmed));
             }
         }
 
@@ -245,6 +263,14 @@ pub fn format_range_brace_indent(
                 continue;
             }
 
+            if in_backtick {
+                if c == '\\' {
+                    escape_next = true;
+                } else if c == '`' {
+                    in_backtick = false;
+                }
+                continue;
+            }
             if in_string {
                 if c == '\\' {
                     escape_next = true;
@@ -256,6 +282,8 @@ pub fn format_range_brace_indent(
 
             if c == '"' {
                 in_string = true;
+            } else if c == '`' {
+                in_backtick = true;
             } else if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
                 in_comment = true;
             } else if c == '{' {
@@ -287,7 +315,7 @@ pub fn format_range_brace_indent(
     }
 
     if old_text == new_text {
-        return false;
+        return Ok(false);
     }
 
     history.begin_group(cursor.clone());
@@ -306,16 +334,17 @@ pub fn format_range_brace_indent(
     buffer.apply_edit(&op_ins);
     history.record_op(op_ins, cursor.clone(), cursor.clone());
 
-    clamp_cursor(buffer, cursor);
+    clamp_cursor(buffer, cursor, mode);
     history.commit_group(cursor.clone());
-    true
+    Ok(true)
 }
 
 pub const MAX_FORMATTER_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_BRACE_INDENT_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct CliFormatJob {
     pub doc_id: crate::layout_tree::DocId,
-    pub revision: u64,
+    pub snapshot: (u64, u64),
     pub rx: std::sync::mpsc::Receiver<Result<String, FormatError>>,
 }
 
@@ -379,6 +408,18 @@ pub fn run_cli_formatter_sync(
     run_cli_formatter_sync_internal(argv, input, cwd, timeout, MAX_FORMATTER_OUTPUT_BYTES)
 }
 
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) {
+    if pgid == 0 {
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-s", "KILL", "--", &format!("-{}", pgid)])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub(crate) fn run_cli_formatter_sync_internal(
     argv: &[String],
     input: &str,
@@ -394,6 +435,11 @@ pub(crate) fn run_cli_formatter_sync_internal(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -408,9 +454,11 @@ pub(crate) fn run_cli_formatter_sync_internal(
 
     let mut stdin = child.stdin.take().unwrap();
     let input_owned = input.to_string();
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use std::io::Write;
-        let _ = stdin.write_all(input_owned.as_bytes());
+        let res = stdin.write_all(input_owned.as_bytes());
+        let _ = stdin_tx.send(res);
     });
 
     let mut stdout = child.stdout.take().unwrap();
@@ -484,7 +532,9 @@ pub(crate) fn run_cli_formatter_sync_internal(
             Ok(Some(s)) => break s,
             Ok(None) => {
                 if start.elapsed() > timeout {
-                    let _ = child.kill();
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
+                    let _ = child.kill(); // Fallback for direct child
                     let _ = child.wait();
                     return Err(FormatError::TimedOut(timeout.as_millis() as u64));
                 }
@@ -503,11 +553,37 @@ pub(crate) fn run_cli_formatter_sync_internal(
         Some(res) => res,
         None => {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            stdout_rx
-                .recv_timeout(remaining)
-                .unwrap_or(Err(FormatError::TimedOut(timeout.as_millis() as u64)))
+            match stdout_rx.recv_timeout(remaining) {
+                Ok(res) => res,
+                Err(_) => {
+                    #[cfg(unix)]
+                    kill_process_group(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(FormatError::TimedOut(timeout.as_millis() as u64))
+                }
+            }
         }
     };
+
+    let out = out?;
+
+    // Reject if stdin write failed (e.g., BrokenPipe means the formatter didn't read all input).
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    match stdin_rx.recv_timeout(remaining) {
+        Ok(Err(e)) => return Err(FormatError::Io(format!("stdin write failed: {}", e))),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(unix)]
+            kill_process_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(FormatError::TimedOut(timeout.as_millis() as u64));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(FormatError::Io("stdin thread disconnected".to_string()));
+        }
+        _ => {}
+    }
 
     let err_str = {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -521,12 +597,12 @@ pub(crate) fn run_cli_formatter_sync_internal(
         });
     }
 
-    out
+    Ok(out)
 }
 
 pub fn spawn_cli_formatter_async(
     doc_id: crate::layout_tree::DocId,
-    revision: u64,
+    snapshot: (u64, u64),
     argv: Vec<String>,
     input: String,
     cwd: Option<std::path::PathBuf>,
@@ -539,7 +615,7 @@ pub fn spawn_cli_formatter_async(
     });
     CliFormatJob {
         doc_id,
-        revision,
+        snapshot,
         rx,
     }
 }
@@ -547,6 +623,61 @@ pub fn spawn_cli_formatter_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_format_range_brace_indent_preserves_backticks() {
+        let text = "function test() {\nconst a = `\n    hello\n  world`;\n}";
+        let mut buffer = Buffer::from_text(text, None);
+        let mut history = History::new();
+        let mut cursor = Cursor {
+            line: 0,
+            col: 0,
+            desired_display_col: 0,
+        };
+
+        let modified = format_range_brace_indent(
+            &mut buffer,
+            &mut history,
+            &mut cursor,
+            0,
+            4,
+            4,
+            Mode::Normal,
+        )
+        .unwrap();
+        assert!(modified);
+
+        // leading spaces inside the backtick string should be preserved!
+        assert_eq!(
+            buffer.rope().to_string(),
+            "function test() {\n    const a = `\n    hello\n  world`;\n}"
+        );
+    }
+
+    #[test]
+    fn test_format_range_brace_indent_output_too_large() {
+        let text = "{\na\n}";
+        let mut buffer = Buffer::from_text(text, None);
+        let mut history = History::new();
+        let mut cursor = Cursor {
+            line: 0,
+            col: 0,
+            desired_display_col: 0,
+        };
+
+        // to test the limit, we can just temporarily replace the limit in the test, but since it's hardcoded to 16MB, we just test that a huge tab_width triggers it without memory exhaustion
+        let res = format_range_brace_indent(
+            &mut buffer,
+            &mut history,
+            &mut cursor,
+            0,
+            2,
+            MAX_BRACE_INDENT_BYTES,
+            Mode::Normal,
+        );
+        assert!(matches!(res, Err(FormatError::OutputTooLarge)));
+        assert_eq!(buffer.rope().to_string(), "{\na\n}");
+    }
 
     #[test]
     fn cli_formatter_pipes_stdin_to_stdout_and_substitutes_file_token() {
@@ -721,6 +852,7 @@ mod tests {
             &mut cursor,
             &edits,
             PositionEncoding::Utf16,
+            Mode::Normal,
         )
         .unwrap();
         assert!(modified);
@@ -733,7 +865,13 @@ mod tests {
 
         // Verify saving to a temp file writes exact
 
-        let temp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("vix_crlf_test_{}_{}", pid, nanos));
+        std::fs::create_dir_all(&temp_dir).unwrap();
         let file_path = temp_dir.join("test.rs");
         buffer.save(Some(&file_path)).unwrap();
         let saved_content = std::fs::read_to_string(&file_path).unwrap();
@@ -753,6 +891,7 @@ mod tests {
             buffer.rope().to_string(),
             "fn main() {\nlet str = \"👋\"; // hi\n}\n"
         );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -801,6 +940,7 @@ mod tests {
             &mut cursor,
             &edits,
             PositionEncoding::Utf8,
+            Mode::Normal,
         );
         assert_eq!(res, Err(FormatError::OverlappingEdits));
         assert_eq!(buffer.rope().to_string(), "abcdef");
@@ -823,6 +963,7 @@ mod tests {
             &mut history,
             &mut cursor,
             "identical\ntext\n",
+            Mode::Normal,
         );
         assert!(!modified);
         assert!(!history.is_dirty());
@@ -840,8 +981,13 @@ mod tests {
             desired_display_col: 0,
         };
 
-        let modified =
-            apply_full_text_replacement(&mut buffer, &mut history, &mut cursor, formatted);
+        let modified = apply_full_text_replacement(
+            &mut buffer,
+            &mut history,
+            &mut cursor,
+            formatted,
+            Mode::Normal,
+        );
         assert!(modified);
         assert_eq!(buffer.rope().to_string(), formatted);
 
@@ -862,7 +1008,16 @@ mod tests {
             desired_display_col: 0,
         };
 
-        let modified = format_range_brace_indent(&mut buffer, &mut history, &mut cursor, 0, 4, 4);
+        let modified = format_range_brace_indent(
+            &mut buffer,
+            &mut history,
+            &mut cursor,
+            0,
+            4,
+            4,
+            Mode::Normal,
+        )
+        .unwrap();
         assert!(modified);
         assert_eq!(
             buffer.rope().to_string(),
@@ -889,10 +1044,35 @@ mod additional_tests {
             desired_display_col: 0,
         };
 
-        format_range_brace_indent(&mut buffer, &mut history, &mut cursor, 0, 4, 4);
+        format_range_brace_indent(
+            &mut buffer,
+            &mut history,
+            &mut cursor,
+            0,
+            4,
+            4,
+            Mode::Normal,
+        )
+        .unwrap();
         assert_eq!(
             buffer.rope().to_string(),
             "fn a() {\n    let s = \"multi\nline\nstring\";\n}"
         );
+    }
+
+    #[test]
+    fn test_cli_formatter_rejects_partial_stdin() {
+        // A command that exits 0 immediately without reading stdin
+        let argv = vec!["true".to_string()];
+        // Generate a large stdin so it blocks and triggers BrokenPipe
+        let large_input = "a\n".repeat(100_000);
+        let res = run_cli_formatter_sync_internal(
+            &argv,
+            &large_input,
+            None,
+            std::time::Duration::from_secs(2),
+            MAX_FORMATTER_OUTPUT_BYTES,
+        );
+        assert!(matches!(res, Err(FormatError::Io(_))));
     }
 }

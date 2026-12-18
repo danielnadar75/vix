@@ -239,6 +239,7 @@ fn format_yank_message(
 
 pub struct AppState {
     pub buffer: Buffer,
+    pub buffer_generation: u64,
     pub cursor: Cursor,
     pub viewport: Viewport,
     pub mode: Mode,
@@ -297,6 +298,8 @@ pub struct AppState {
     pub log_path: Option<String>,
     pub lsp: crate::lsp::manager::LspManager,
     pub pending_cli_format: Option<crate::lsp::format::CliFormatJob>,
+    pub pending_lsp_format_snapshots:
+        std::collections::HashMap<crate::lsp::manager::LspRequestHandle, (DocId, (u64, u64))>,
     dispatch_depth: usize,
 }
 
@@ -527,7 +530,7 @@ impl AppState {
             match job.rx.try_recv() {
                 Ok(res) => {
                     if job.doc_id == self.active_doc {
-                        if job.revision == self.history.current_revision() {
+                        if job.snapshot == (self.buffer_generation, self.buffer.version()) {
                             match res {
                                 Ok(formatted) => {
                                     let modified = crate::lsp::format::apply_full_text_replacement(
@@ -535,12 +538,15 @@ impl AppState {
                                         &mut self.history,
                                         &mut self.cursor,
                                         &formatted,
+                                        self.mode,
                                     );
                                     if modified {
                                         self.set_message(
                                             MessageKind::Info,
                                             "Formatted (CLI)".to_string(),
                                         );
+                                        self.search.recompute_confirmed(&self.buffer);
+                                        self.lsp.mark_document_dirty(self.active_doc);
                                     } else {
                                         self.set_message(
                                             MessageKind::Info,
@@ -591,55 +597,89 @@ impl AppState {
         });
 
         for event in events {
-            match event {
-                crate::lsp::manager::LspManagerEvent::FormatResult {
-                    doc_id,
-                    revision,
-                    edits,
-                    encoding,
-                } => {
-                    if doc_id == self.active_doc {
-                        if revision == self.history.current_revision() {
-                            if let Ok(true) = crate::lsp::format::apply_lsp_text_edits(
-                                &mut self.buffer,
-                                &mut self.history,
-                                &mut self.cursor,
-                                &edits,
-                                encoding,
-                            ) {
-                                self.set_message(MessageKind::Info, "Formatted".to_string());
-                                self.search.recompute_confirmed(&self.buffer);
-                            } else {
-                                self.set_message(MessageKind::Info, "No changes".to_string());
-                            }
-                        } else {
-                            self.set_message(
-                                MessageKind::Info,
-                                "Format discarded (buffer changed)".to_string(),
-                            );
-                        }
-                    }
-                    lsp_dirty = true;
-                }
-                crate::lsp::manager::LspManagerEvent::RequestFailed { kind, message, .. } => {
-                    if matches!(
-                        kind,
-                        crate::lsp::client::LspRequestKind::Format
-                            | crate::lsp::client::LspRequestKind::RangeFormat
-                    ) {
-                        self.set_message(MessageKind::Error, format!("Format failed: {}", message));
-                        lsp_dirty = true;
-                    }
-                }
-                crate::lsp::manager::LspManagerEvent::StatusNotice(msg) => {
-                    self.set_message(MessageKind::Info, msg);
-                    lsp_dirty = true;
-                }
-                _ => {}
+            if self.handle_lsp_event(event) {
+                lsp_dirty = true;
             }
         }
 
         term_dirty || search_dirty || lsp_dirty
+    }
+
+    fn handle_lsp_event(&mut self, event: crate::lsp::manager::LspManagerEvent) -> bool {
+        match event {
+            crate::lsp::manager::LspManagerEvent::FormatResult {
+                handle,
+                doc_id,
+                revision,
+                edits,
+                encoding,
+            } => {
+                let expected_snapshot = self.pending_lsp_format_snapshots.remove(&handle);
+                if doc_id == self.active_doc {
+                    let snapshot_matches = match expected_snapshot {
+                        Some((snap_doc, snap)) => {
+                            snap_doc == self.active_doc
+                                && snap == (self.buffer_generation, self.buffer.version())
+                        }
+                        None => revision == self.history.current_revision(),
+                    };
+                    if snapshot_matches {
+                        match crate::lsp::format::apply_lsp_text_edits(
+                            &mut self.buffer,
+                            &mut self.history,
+                            &mut self.cursor,
+                            &edits,
+                            encoding,
+                            self.mode,
+                        ) {
+                            Ok(true) => {
+                                self.set_message(MessageKind::Info, "Formatted".to_string());
+                                self.search.recompute_confirmed(&self.buffer);
+                                self.lsp.mark_document_dirty(self.active_doc);
+                            }
+                            Ok(false) => {
+                                self.set_message(MessageKind::Info, "No changes".to_string());
+                            }
+                            Err(e) => {
+                                self.set_message(
+                                    MessageKind::Error,
+                                    format!("Format skipped: {:?}", e),
+                                );
+                            }
+                        }
+                    } else {
+                        self.set_message(
+                            MessageKind::Info,
+                            "Format discarded (buffer changed)".to_string(),
+                        );
+                    }
+                }
+                true
+            }
+            crate::lsp::manager::LspManagerEvent::RequestFailed {
+                handle,
+                kind,
+                message,
+                ..
+            } => {
+                self.pending_lsp_format_snapshots.remove(&handle);
+                if matches!(
+                    kind,
+                    crate::lsp::client::LspRequestKind::Format
+                        | crate::lsp::client::LspRequestKind::RangeFormat
+                ) {
+                    self.set_message(MessageKind::Error, format!("Format failed: {}", message));
+                    true
+                } else {
+                    false
+                }
+            }
+            crate::lsp::manager::LspManagerEvent::StatusNotice(msg) => {
+                self.set_message(MessageKind::Info, msg);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn split_to_existing_doc(&mut self, axis: crate::layout_tree::SplitAxis, doc_id: DocId) {
@@ -784,7 +824,11 @@ impl AppState {
     pub fn apply_config(&mut self, config: &Config) {
         self.key_mapper = KeyMapper::new(config.leader);
         self.relative_number = config.relative_number;
-        self.lsp.reload_config(config.lsp.clone());
+        let detached_docs = self.lsp.reload_config(config.lsp.clone());
+        if !detached_docs.is_empty() {
+            self.pending_lsp_format_snapshots
+                .retain(|_, (doc_id, _)| !detached_docs.contains(doc_id));
+        }
 
         let old_wrap = self.wrap;
         self.wrap = config.wrap;
@@ -815,6 +859,7 @@ impl AppState {
     pub fn new(buffer: Buffer, config: &Config) -> Self {
         Self {
             buffer,
+            buffer_generation: 0,
             cursor: Cursor::default(),
             viewport: Viewport::default(),
             mode: Mode::Normal,
@@ -883,6 +928,7 @@ impl AppState {
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             ),
             pending_cli_format: None,
+            pending_lsp_format_snapshots: std::collections::HashMap::new(),
             dispatch_depth: 0,
         }
     }
@@ -1006,20 +1052,55 @@ impl AppState {
         Self::resolve_language(self.language_override, &self.buffer)
     }
 
+    fn resolve_abs_path(path: &Path) -> PathBuf {
+        let expanded = crate::buffer::expand_tilde(path);
+        if expanded.is_absolute() {
+            expanded
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(expanded)
+        }
+    }
+
+    fn resolve_language_for_path(
+        language_override: Option<Option<crate::syntax::LanguageId>>,
+        buffer: &Buffer,
+        path_override: Option<&Path>,
+    ) -> Option<crate::syntax::LanguageId> {
+        match language_override {
+            Some(forced) => forced,
+            None => {
+                let first_line = buffer.line_str(0);
+                crate::syntax::LanguageId::from_path_and_first_line(
+                    path_override.or_else(|| buffer.path()),
+                    Some(first_line.as_ref()),
+                )
+            }
+        }
+    }
+
     pub fn ensure_syntax_ready(&mut self) {
         let active_lang = self.active_language_id();
         if let Some(lang) = active_lang
             && self.lsp.config().is_enabled(lang)
             && let Some(path) = self.buffer.path()
         {
-            self.lsp.ensure_document_open(
-                self.active_doc,
-                path,
-                lang,
-                &self.buffer.rope().to_string(),
-                self.history.current_revision(),
-                None,
-            );
+            let abs_path = Self::resolve_abs_path(path);
+            if !self
+                .lsp
+                .is_document_open_for(self.active_doc, &abs_path, lang)
+            {
+                let text = self.buffer.rope().to_string();
+                self.lsp.ensure_document_open(
+                    self.active_doc,
+                    &abs_path,
+                    lang,
+                    &text,
+                    self.history.current_revision(),
+                    None,
+                );
+            }
         }
 
         if self.syntax_enabled {
@@ -1047,14 +1128,18 @@ impl AppState {
                     && self.lsp.config().is_enabled(lang)
                     && let Some(path) = doc.buffer.path()
                 {
-                    self.lsp.ensure_document_open(
-                        doc_id,
-                        path,
-                        lang,
-                        &doc.buffer.rope().to_string(),
-                        doc.history.current_revision(),
-                        None,
-                    );
+                    let abs_path = Self::resolve_abs_path(path);
+                    if !self.lsp.is_document_open_for(doc_id, &abs_path, lang) {
+                        let text = doc.buffer.rope().to_string();
+                        self.lsp.ensure_document_open(
+                            doc_id,
+                            &abs_path,
+                            lang,
+                            &text,
+                            doc.history.current_revision(),
+                            None,
+                        );
+                    }
                 }
 
                 if self.syntax_enabled {
@@ -1584,6 +1669,7 @@ impl AppState {
     fn save_active_doc(&mut self) {
         let mut old_doc = Document::new(self.active_doc, std::mem::take(&mut self.buffer));
         old_doc.history = std::mem::replace(&mut self.history, History::new());
+        old_doc.buffer_generation = self.buffer_generation;
         old_doc.marks = std::mem::take(&mut self.marks);
         old_doc.has_ever_edited = self.has_ever_edited;
         old_doc.last_cursor = (self.cursor.line, self.cursor.col);
@@ -1597,6 +1683,7 @@ impl AppState {
         let last_cursor = new_doc.last_cursor;
         self.active_doc = new_doc.id;
         self.buffer = new_doc.buffer;
+        self.buffer_generation = new_doc.buffer_generation;
         self.history = new_doc.history;
         self.marks = new_doc.marks;
         self.has_ever_edited = new_doc.has_ever_edited;
@@ -3826,6 +3913,7 @@ impl AppState {
                     let is_active = self.active_doc == doc_id;
                     if is_active {
                         self.buffer = perf_buf;
+                        self.buffer_generation += 1;
                         self.syntax = None;
                         self.cursor = Cursor::default();
                         self.viewport.top_line = 0;
@@ -4265,6 +4353,7 @@ impl AppState {
 
                             if is_scratch {
                                 self.buffer = buf;
+                                self.buffer_generation += 1;
                                 self.syntax = None;
                                 self.language_override = None;
                                 self.terminal = None;
@@ -4292,6 +4381,7 @@ impl AppState {
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
+                                self.buffer_generation += 1;
                                 self.syntax = None;
                                 self.language_override = None;
                                 self.terminal = None;
@@ -4339,6 +4429,7 @@ impl AppState {
                 match Buffer::open_or_new(&path) {
                     Ok((buf, is_new)) => {
                         self.buffer = buf;
+                        self.buffer_generation += 1;
                         self.syntax = None;
                         self.history = History::new();
                         self.cursor = Cursor::default();
@@ -4397,14 +4488,19 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
-                let lang = self.active_language_id();
+                let dest_path = save_path.map(crate::buffer::expand_tilde);
+                let lang = Self::resolve_language_for_path(
+                    self.language_override,
+                    &self.buffer,
+                    dest_path.as_deref(),
+                );
                 let format_on_save = lang
                     .map(|l| self.lsp.config().effective_format_on_save(l))
                     .unwrap_or(false);
                 let mut format_skipped_msg = None;
                 if format_on_save {
                     let old_msg = self.message.clone();
-                    if !self.format_full_buffer(true)
+                    if !self.format_full_buffer_for_path(true, dest_path.as_deref())
                         && let Some(msg) = self.message.clone()
                         && msg.kind == MessageKind::Error
                         && msg.text.starts_with("(format skipped:")
@@ -4494,14 +4590,19 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
-                let lang = self.active_language_id();
+                let dest_path = save_path.map(crate::buffer::expand_tilde);
+                let lang = Self::resolve_language_for_path(
+                    self.language_override,
+                    &self.buffer,
+                    dest_path.as_deref(),
+                );
                 let format_on_save = lang
                     .map(|l| self.lsp.config().effective_format_on_save(l))
                     .unwrap_or(false);
                 let mut format_skipped_msg = None;
                 if format_on_save {
                     let old_msg = self.message.clone();
-                    if !self.format_full_buffer(true)
+                    if !self.format_full_buffer_for_path(true, dest_path.as_deref())
                         && let Some(msg) = self.message.clone()
                         && msg.kind == MessageKind::Error
                         && msg.text.starts_with("(format skipped:")
@@ -9763,6 +9864,8 @@ impl AppState {
                         | Motion::ScreenTop
                         | Motion::ScreenMiddle
                         | Motion::ScreenBottom
+                        | Motion::FileStart
+                        | Motion::FileEnd
                 );
 
                 Some(SelectionRange {
@@ -9892,19 +9995,34 @@ impl AppState {
     }
 
     pub fn format_full_buffer(&mut self, is_on_save: bool) -> bool {
-        let lang = match self.active_language_id() {
+        self.format_full_buffer_for_path(is_on_save, None)
+    }
+
+    pub fn format_full_buffer_for_path(
+        &mut self,
+        is_on_save: bool,
+        target_path_override: Option<&Path>,
+    ) -> bool {
+        let lang = match Self::resolve_language_for_path(
+            self.language_override,
+            &self.buffer,
+            target_path_override,
+        ) {
             Some(l) => l,
             None => return false,
         };
         let preset = crate::lsp::presets::preset_for(lang);
         let config = self.lsp.config().clone();
 
-        let file_path = self.buffer.path().map(|p| p.to_path_buf());
+        let file_path = target_path_override
+            .map(|p| p.to_path_buf())
+            .or_else(|| self.buffer.path().map(|p| p.to_path_buf()));
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let timeout_ms = config.format_timeout_ms.min(1500);
         let timeout = std::time::Duration::from_millis(timeout_ms);
         let text = self.buffer.rope().to_string();
         let rev = self.history.current_revision();
+        let snapshot = (self.buffer_generation, self.buffer.version());
 
         // 1. Explicit CLI formatter overrides LSP
         if crate::lsp::format::has_explicit_cli_formatter(lang, &config)
@@ -9920,6 +10038,7 @@ impl AppState {
                             &mut self.history,
                             &mut self.cursor,
                             &formatted,
+                            self.mode,
                         );
                         if modified {
                             self.set_message(
@@ -9927,6 +10046,7 @@ impl AppState {
                                 "Formatted (CLI on save)".to_string(),
                             );
                             self.search.recompute_confirmed(&self.buffer);
+                            self.lsp.mark_document_dirty(self.active_doc);
                         }
                         return true;
                     }
@@ -9938,7 +10058,7 @@ impl AppState {
             } else {
                 self.pending_cli_format = Some(crate::lsp::format::spawn_cli_formatter_async(
                     self.active_doc,
-                    rev,
+                    snapshot,
                     argv,
                     text,
                     Some(cwd),
@@ -9949,15 +10069,22 @@ impl AppState {
             }
         }
 
-        // 2. Active LSP formatting
-        if self.lsp.server_supports_formatting(self.active_doc, false) {
-            self.lsp.flush_document_changes(self.active_doc, &text, rev);
-
-            let uri = self
-                .buffer
-                .path()
-                .map(|p| crate::lsp::uri::path_to_uri(p).unwrap_or_default())
-                .unwrap_or_default();
+        // 2. Active LSP formatting (only when binding matches target path if save-as)
+        let lsp_binding_matches_target = match target_path_override {
+            Some(dest) => {
+                let abs_dest = Self::resolve_abs_path(dest);
+                self.lsp
+                    .document_path(self.active_doc)
+                    .map(|p| p == abs_dest)
+                    .unwrap_or(false)
+            }
+            None => true,
+        };
+        if lsp_binding_matches_target
+            && self.lsp.server_supports_formatting(self.active_doc, false)
+            && let Some(uri) = self.lsp.document_uri(self.active_doc).map(str::to_string)
+            && self.lsp.flush_document_changes(self.active_doc, &text, rev)
+        {
             let req = serde_json::json!({
                 "method": "textDocument/formatting",
                 "params": {
@@ -9976,53 +10103,97 @@ impl AppState {
                         self.set_message(MessageKind::Error, format!("Format error: {}", e));
                     }
                 }
-                Ok(req_id) => {
+                Ok(req_handle) => {
                     if is_on_save {
-                        // Poll wait for it
                         let start = std::time::Instant::now();
                         while start.elapsed() < timeout {
-                            let mut got_it = false;
-                            for event in self.lsp.poll(|_id| None) {
-                                // no changes while waiting
-                                if let crate::lsp::manager::LspManagerEvent::FormatResult {
-                                    doc_id,
-                                    revision,
-                                    edits,
-                                    encoding,
-                                } = event
-                                    && doc_id == self.active_doc
-                                    && revision == rev
-                                {
-                                    if let Ok(true) = crate::lsp::format::apply_lsp_text_edits(
-                                        &mut self.buffer,
-                                        &mut self.history,
-                                        &mut self.cursor,
-                                        &edits,
-                                        encoding,
-                                    ) {
-                                        self.set_message(
-                                            MessageKind::Info,
-                                            "Formatted (LSP on save)".to_string(),
-                                        );
-                                        self.search.recompute_confirmed(&self.buffer);
+                            let events = {
+                                let active_doc = self.active_doc;
+                                let buffer = &self.buffer;
+                                let history = &self.history;
+                                let other_docs = &self.other_docs;
+                                self.lsp.poll(|doc_id| {
+                                    if doc_id == active_doc {
+                                        Some((
+                                            buffer.rope().to_string(),
+                                            history.current_revision(),
+                                        ))
+                                    } else {
+                                        other_docs.get(&doc_id).map(|d| {
+                                            (
+                                                d.buffer.rope().to_string(),
+                                                d.history.current_revision(),
+                                            )
+                                        })
                                     }
-                                    got_it = true;
-                                    break;
+                                })
+                            };
+
+                            for event in events {
+                                match event {
+                                    crate::lsp::manager::LspManagerEvent::FormatResult {
+                                        handle,
+                                        edits,
+                                        encoding,
+                                        ..
+                                    } if handle == req_handle => {
+                                        match crate::lsp::format::apply_lsp_text_edits(
+                                            &mut self.buffer,
+                                            &mut self.history,
+                                            &mut self.cursor,
+                                            &edits,
+                                            encoding,
+                                            self.mode,
+                                        ) {
+                                            Ok(true) => {
+                                                self.set_message(
+                                                    MessageKind::Info,
+                                                    "Formatted (LSP on save)".to_string(),
+                                                );
+                                                self.search.recompute_confirmed(&self.buffer);
+                                                self.lsp.mark_document_dirty(self.active_doc);
+                                                return true;
+                                            }
+                                            Ok(false) => {
+                                                return true;
+                                            }
+                                            Err(e) => {
+                                                self.set_message(
+                                                    MessageKind::Error,
+                                                    format!("(format skipped: {:?})", e),
+                                                );
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    crate::lsp::manager::LspManagerEvent::RequestFailed {
+                                        handle,
+                                        message,
+                                        ..
+                                    } if handle == req_handle => {
+                                        self.set_message(
+                                            MessageKind::Error,
+                                            format!("(format skipped: {})", message),
+                                        );
+                                        return false;
+                                    }
+                                    other => {
+                                        let _ = self.handle_lsp_event(other);
+                                    }
                                 }
-                            }
-                            if got_it {
-                                return true;
                             }
 
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
-                        self.lsp.cancel_request(req_id);
+                        self.lsp.cancel_request(&req_handle);
                         self.set_message(
                             MessageKind::Error,
                             "(format skipped: timeout waiting for LSP)".to_string(),
                         );
                         return false;
                     } else {
+                        self.pending_lsp_format_snapshots
+                            .insert(req_handle, (self.active_doc, snapshot));
                         self.set_message(MessageKind::Info, "Formatting via LSP...".to_string());
                         return true;
                     }
@@ -10060,12 +10231,15 @@ impl AppState {
                                 &mut self.history,
                                 &mut self.cursor,
                                 &formatted,
+                                self.mode,
                             );
                             if modified {
                                 self.set_message(
                                     MessageKind::Info,
                                     "Formatted (CLI preset on save)".to_string(),
                                 );
+                                self.search.recompute_confirmed(&self.buffer);
+                                self.lsp.mark_document_dirty(self.active_doc);
                             }
                             return true;
                         }
@@ -10083,7 +10257,7 @@ impl AppState {
                 } else {
                     self.pending_cli_format = Some(crate::lsp::format::spawn_cli_formatter_async(
                         self.active_doc,
-                        rev,
+                        snapshot,
                         argv,
                         text,
                         Some(cwd),
@@ -10109,17 +10283,25 @@ impl AppState {
                     0,
                     end_line,
                     4,
+                    self.mode,
                 );
-                if modified {
-                    self.set_message(
-                        MessageKind::Info,
-                        "Formatted (brace indent fallback)".to_string(),
-                    );
-                    self.clamp_cursor_col_and_restore_display_col();
-                    self.ensure_cursor_visible();
-                    self.search.recompute_confirmed(&self.buffer);
-                } else {
-                    self.set_message(MessageKind::Info, "No changes".to_string());
+                match modified {
+                    Ok(true) => {
+                        self.set_message(
+                            MessageKind::Info,
+                            "Formatted (brace indent fallback)".to_string(),
+                        );
+                        self.clamp_cursor_col_and_restore_display_col();
+                        self.ensure_cursor_visible();
+                        self.search.recompute_confirmed(&self.buffer);
+                        self.lsp.mark_document_dirty(self.active_doc);
+                    }
+                    Ok(false) => {
+                        self.set_message(MessageKind::Info, "No changes".to_string());
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, format!("Format skipped: {:?}", e));
+                    }
                 }
             } else {
                 self.set_message(
@@ -10138,11 +10320,20 @@ impl AppState {
         count: usize,
         register: Option<char>,
     ) {
-        let count = count.max(1);
         let actual_target = target;
+        let count = if matches!(
+            actual_target,
+            OperatorTarget::Motion(crate::command::Motion::FileEnd)
+        ) && count == 0
+        {
+            0
+        } else {
+            count.max(1)
+        };
 
         if self.mode == Mode::VisualBlock
             && matches!(actual_target, OperatorTarget::VisualSelection)
+            && op != Operator::Format
         {
             self.apply_operator_visual_block(op, register);
             return;
@@ -10183,52 +10374,61 @@ impl AppState {
             let lang = self.active_language_id();
             let mut formatted_via_lsp = false;
 
-            if self.lsp.server_supports_formatting(self.active_doc, true) {
+            if self.lsp.server_supports_formatting(self.active_doc, true)
+                && let Some(uri) = self.lsp.document_uri(self.active_doc).map(str::to_string)
+            {
                 let text = self.buffer.rope().to_string();
                 let rev = self.history.current_revision();
-                self.lsp.flush_document_changes(self.active_doc, &text, rev);
-
-                let uri = self
-                    .buffer
-                    .path()
-                    .map(|p| crate::lsp::uri::path_to_uri(p).unwrap_or_default())
-                    .unwrap_or_default();
-                let req = serde_json::json!({
-                    "method": "textDocument/rangeFormatting",
-                    "params": {
-                        "textDocument": { "uri": uri },
-                        "range": {
-                            "start": { "line": start_line, "character": 0 },
-                            "end": { "line": end_line, "character": end_line_len }
-                        },
-                        "options": { "tabSize": 4, "insertSpaces": true }
+                let snapshot = (self.buffer_generation, self.buffer.version());
+                if self.lsp.flush_document_changes(self.active_doc, &text, rev) {
+                    let req = serde_json::json!({
+                        "method": "textDocument/rangeFormatting",
+                        "params": {
+                            "textDocument": { "uri": uri },
+                            "range": {
+                                "start": { "line": start_line, "character": 0 },
+                                "end": { "line": end_line, "character": end_line_len }
+                            },
+                            "options": { "tabSize": 4, "insertSpaces": true }
+                        }
+                    });
+                    if let Ok(handle) = self.lsp.send_request(
+                        self.active_doc,
+                        rev,
+                        crate::lsp::client::LspRequestKind::RangeFormat,
+                        req,
+                    ) {
+                        self.pending_lsp_format_snapshots
+                            .insert(handle, (self.active_doc, snapshot));
+                        formatted_via_lsp = true;
                     }
-                });
-                if let Err(e) = self.lsp.send_request(
-                    self.active_doc,
-                    rev,
-                    crate::lsp::client::LspRequestKind::RangeFormat,
-                    req,
-                ) {
-                    self.set_message(MessageKind::Error, format!("Range format error: {}", e));
                 }
-                formatted_via_lsp = true;
             }
 
             if !formatted_via_lsp {
                 if let Some(lang) = lang {
                     if crate::lsp::presets::preset_for(lang).brace_indent {
-                        let modified = crate::lsp::format::format_range_brace_indent(
+                        match crate::lsp::format::format_range_brace_indent(
                             &mut self.buffer,
                             &mut self.history,
                             &mut self.cursor,
                             start_line,
                             end_line,
                             4,
-                        );
-                        if modified {
-                            let rev = self.history.current_revision();
-                            self.lsp.notify_document_changed(self.active_doc, rev);
+                            self.mode,
+                        ) {
+                            Ok(true) => {
+                                let rev = self.history.current_revision();
+                                self.lsp.notify_document_changed(self.active_doc, rev);
+                                self.search.recompute_confirmed(&self.buffer);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                self.set_message(
+                                    MessageKind::Error,
+                                    format!("Format skipped: {:?}", e),
+                                );
+                            }
                         }
                     } else {
                         self.set_message(
@@ -14456,6 +14656,7 @@ hi
                 lsp_attached_server: None,
                 id: doc1,
                 buffer: buf1,
+                buffer_generation: 0,
                 history: crate::history::History::new(),
                 marks: std::collections::HashMap::new(),
                 has_ever_edited: false,
@@ -14500,6 +14701,7 @@ hi
                 lsp_attached_server: None,
                 id: doc2,
                 buffer: buf2,
+                buffer_generation: 0,
                 history: crate::history::History::new(),
                 marks: std::collections::HashMap::new(),
                 has_ever_edited: false,
@@ -20388,5 +20590,170 @@ mod theme_picker_and_write_tests {
 
         let msg = app2.message.as_ref().unwrap().text.clone();
         assert!(msg.contains("written") && msg.contains("format skipped"));
+    }
+
+    #[test]
+    fn async_format_rejected_after_uncommitted_insert_edit_and_reload() {
+        use crate::config::{Config, FormatterSetting, LspLanguageConfig};
+        let mut config = Config::default();
+        config.lsp.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            LspLanguageConfig {
+                enabled: false,
+                cmd: None,
+                root_markers: None,
+                formatter: FormatterSetting::Custom(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 0.08 && tr a-z A-Z".to_string(),
+                ]),
+                format_on_save: None,
+            },
+        );
+
+        let mut app = AppState::new(
+            Buffer::from_text(
+                "fn main() {}\n",
+                Some(PathBuf::from("/tmp/unsaved_test.rs")),
+            ),
+            &config,
+        );
+        app.dispatch(Command::FormatBuffer);
+        assert!(app.pending_cli_format.is_some());
+
+        // Enter Insert mode and type WITHOUT leaving Insert mode (uncommitted transaction).
+        app.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        app.dispatch(Command::InsertChar('x'));
+        let expected_after_insert = app.buffer.rope().to_string();
+
+        let start = std::time::Instant::now();
+        while app.pending_cli_format.is_some()
+            && start.elapsed() < std::time::Duration::from_secs(2)
+        {
+            app.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.buffer.rope().to_string(), expected_after_insert);
+        assert!(
+            app.message
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("Format discarded")
+        );
+    }
+
+    #[test]
+    fn format_on_save_resolves_destination_filename_for_save_as() {
+        use crate::config::{Config, FormatterSetting, LspLanguageConfig};
+        let mut config = Config::default();
+        config.lsp.format_on_save = true;
+        config.lsp.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            LspLanguageConfig {
+                enabled: false,
+                cmd: None,
+                root_markers: None,
+                formatter: FormatterSetting::Custom(vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "tr a-z A-Z".to_string(),
+                ]),
+                format_on_save: Some(true),
+            },
+        );
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "vix_save_as_fmt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dest = temp_dir.join("new_file.rs");
+
+        // Start with an unnamed buffer (no path yet!).
+        let mut app = AppState::new(Buffer::from_text("fn main() {}\n", None), &config);
+        app.dispatch(Command::SaveFile {
+            path: Some(dest.clone()),
+        });
+
+        let disk = std::fs::read_to_string(&dest).unwrap();
+        assert_eq!(disk, "FN MAIN() {}\n");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn gg_eq_g_formats_whole_file_eq_1g_formats_first_line_and_visual_block_preserves_register() {
+        use crate::config::{Config, FormatterSetting, LspLanguageConfig};
+        let mut config = Config::default();
+        config.lsp.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            LspLanguageConfig {
+                enabled: false,
+                cmd: None,
+                root_markers: None,
+                formatter: FormatterSetting::Disabled,
+                format_on_save: None,
+            },
+        );
+
+        let mut app = AppState::new(
+            Buffer::from_text(
+                "fn a() {\nlet x = 1;\nlet y = 2;\n}",
+                Some(PathBuf::from("/tmp/gg_eq_g.rs")),
+            ),
+            &config,
+        );
+        // `gg=G` emits Operator::Format with Motion::FileEnd and count 0.
+        app.apply_operator(
+            Operator::Format,
+            OperatorTarget::Motion(Motion::FileEnd),
+            0,
+            None,
+        );
+        assert_eq!(
+            app.buffer.rope().to_string(),
+            "fn a() {\n    let x = 1;\n    let y = 2;\n}"
+        );
+
+        // `=1G` from line 1 formats only lines 0..=1, leaving line 2 untouched.
+        let mut app2 = AppState::new(
+            Buffer::from_text(
+                "fn a() {\nlet x = 1;\nlet y = 2;\n}",
+                Some(PathBuf::from("/tmp/eq_1g.rs")),
+            ),
+            &config,
+        );
+        app2.cursor.line = 1;
+        app2.apply_operator(
+            Operator::Format,
+            OperatorTarget::Motion(Motion::FileEnd),
+            1,
+            None,
+        );
+        assert_eq!(
+            app2.buffer.rope().to_string(),
+            "fn a() {\n    let x = 1;\nlet y = 2;\n}"
+        );
+
+        // VisualBlock `=` must NOT clobber the unnamed register.
+        let mut app3 = AppState::new(
+            Buffer::from_text(
+                "fn a() {\nlet x = 1;\n}",
+                Some(PathBuf::from("/tmp/vblock_eq.rs")),
+            ),
+            &config,
+        );
+        app3.registers.set_unnamed("keep_me", false);
+        app3.cursor.line = 1;
+        app3.dispatch(Command::EnterVisual(VisualKind::Block));
+        app3.apply_operator(Operator::Format, OperatorTarget::VisualSelection, 1, None);
+        assert_eq!(
+            app3.registers.unnamed().map(|e| e.text.as_str()),
+            Some("keep_me")
+        );
     }
 }

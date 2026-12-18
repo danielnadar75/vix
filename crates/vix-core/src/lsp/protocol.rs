@@ -99,13 +99,16 @@ where
     #[serde(untagged)]
     enum BoolOrObject {
         Bool(bool),
-        Object(()),
+        Object(serde_json::Map<String, serde_json::Value>),
     }
 
     let opt = Option::<BoolOrObject>::deserialize(deserializer)?;
     match opt {
         Some(BoolOrObject::Bool(b)) => Ok(Some(b)),
-        Some(BoolOrObject::Object(_)) => Ok(Some(true)),
+        Some(BoolOrObject::Object(_map)) => {
+            let _ = _map;
+            Ok(Some(true))
+        }
         None => Ok(None),
     }
 }
@@ -177,5 +180,23 @@ mod tests {
         );
         assert!(serde_json::from_str::<DiagnosticSeverity>("5").is_err());
         assert!(serde_json::from_str::<DiagnosticSeverity>("\"Error\"").is_err());
+    }
+    #[test]
+    fn test_server_capabilities_bool_or_object() {
+        let sc: ServerCapabilities = serde_json::from_str("{}").unwrap();
+        assert_eq!(sc.document_formatting_provider, None);
+        let sc: ServerCapabilities =
+            serde_json::from_str(r#"{"documentFormattingProvider": true}"#).unwrap();
+        assert_eq!(sc.document_formatting_provider, Some(true));
+        let sc: ServerCapabilities =
+            serde_json::from_str(r#"{"documentFormattingProvider": false}"#).unwrap();
+        assert_eq!(sc.document_formatting_provider, Some(false));
+        let sc: ServerCapabilities =
+            serde_json::from_str(r#"{"documentFormattingProvider": null}"#).unwrap();
+        assert_eq!(sc.document_formatting_provider, None);
+        let sc: ServerCapabilities =
+            serde_json::from_str(r#"{"documentFormattingProvider": {"workDoneProgress": true}}"#)
+                .unwrap();
+        assert_eq!(sc.document_formatting_provider, Some(true));
     }
 }
