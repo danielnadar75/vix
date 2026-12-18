@@ -73,6 +73,18 @@ theme = "default"
 icons = "nerd"
 syntax = true
 log_path = ""
+
+[lsp]
+format_on_save = false
+rust = true
+typescript = true
+
+[lsp.python]
+enabled = true
+format_on_save = true
+cmd = ["pyright", "--stdio"]
+formatter = ["black", "-"]
+
 .fi
 .SH FILES
 .TP
@@ -156,6 +168,35 @@ Press c to open a quick commit message popup.
 .B Inline Diff Review Bubbles (.git/vix-review.json)
 In Continuous Diff mode (both Changes and Commits views), leave and navigate code review comments directly on diff hunks. Comments are persisted in \fB.git/vix-review.json\fR for persistent human-AI paired review workflows.
 Keybindings: \fBm\fR/\fBi\fR (add/edit comment bubble), \fBEnter\fR (edit comment on comment rows, or jump to file line on code rows), \fB]m\fR/\fB[m\fR (jump to next/previous comment bubble), \fBt\fR/\fBSpace\fR (toggle comment resolved status), \fBx\fR/\fBD\fR (delete comment bubble under cursor).
+.SH LSP, FORMATTING & DIAGNOSTICS
+
+By default, zero background LSP servers are spawned, and \fBformat_on_save\fR is disabled. Manual formatting (\fB=\fR, \fB:Format\fR) works out of the box using built-in CLI formatter presets on your PATH, with built-in brace-indent fallback.
+
+.TP
+
+.B Keybindings
+
+\fBK\fR (Hover), \fBgd\fR (Definition), \fBgD\fR (Declaration), \fBgi\fR (Implementation), \fBgy\fR (Type), \fBgr\fR (References), \fB[d\fR / \fB]d\fR (Next/Prev Diagnostic), \fB<leader>d\fR (Workspace Diagnostics).
+
+.TP
+
+.B Formatting
+
+\fB=\fR, \fB==\fR, \fBgg=G\fR (Format visual selection, line, or buffer).
+
+.TP
+
+.B Ex Commands
+
+\fB:Format\fR, \fB:Diagnostics\fR, \fB:LspInfo\fR, \fB:LspRestart\fR, \fB:LspStop\fR.
+
+.TP
+
+.B Configuration (~/.vixrc)
+
+Enable globally via \fB[lsp]\fR \fBformat_on_save = true\fR, \fBrust = true\fR, etc. See \fB:help lsp\fR for details. Note: autocomplete, rename, and code actions are deferred non-goals and not yet supported.
+
+
 .SH REVIEW CLI
 The \fBvix review\fR command provides a scriptable CLI interface for AI agents and automation to interact with \fB.git/vix-review.json\fR:
 .TP

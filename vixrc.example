@@ -40,3 +40,22 @@
 
 # Set path for flight recorder telemetry/performance log
 # log_path = "/tmp/vix_telemetry.jsonl"
+
+# LSP & Formatting (Opt-In)
+# By default, zero background LSP servers are spawned and format-on-save is disabled.
+# Manual formatting (=, :Format) works out of the box using built-in CLI formatter presets
+# on your PATH, with built-in brace-indent fallback for supported languages.
+#
+# [lsp]
+# format_on_save = true       # enable format on save globally
+# format_timeout_ms = 3000    # max formatting duration
+# rust = true                 # quick boolean opt-in for default Rust config (rust-analyzer)
+# typescript = true           # quick boolean opt-in for default TS config (typescript-language-server)
+#
+# # Language-specific overrides
+# [lsp.python]
+# enabled = true
+# format_on_save = false
+# cmd = ["pyright", "--stdio"]
+# formatter = ["black", "-"]
+# root_markers = ["pyproject.toml", ".git"]
