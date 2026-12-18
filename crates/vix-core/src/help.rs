@@ -4,9 +4,12 @@ pub const HELP_TOPICS: &[&str] = &[
     "colorscheme",
     "commands",
     "config",
+    "diagnostics",
     "editing",
     "explorer",
+    "format",
     "git",
+    "lsp",
     "modes",
     "motions",
     "options",
@@ -98,6 +101,46 @@ Unified Global Search (Project Files, Open Buffers, Live Agents & Terminals):
     Ctrl+t / Ctrl+i / Alt+c           Cycle case sensitivity (Smart -> Exact -> Ignore)
     Ctrl+r / Alt+r                    Toggle Regex vs Literal matching
     Alt+h / Ctrl+h                    Toggle hidden files (dotfiles)
+
+*lsp* *format* *diagnostics*
+LSP, Formatting & Diagnostics (Opt-In)
+By default, zero background LSP servers are spawned.
+Format-on-save is disabled by default.
+Manual formatting works out of the box using built-in CLI formatter presets on PATH, with built-in brace-indent fallback.
+
+LSP Features:
+  K                     Focused Hover: show documentation under cursor. 
+                        Hover modal keys: j/k, Ctrl+d/Ctrl+u to scroll, Esc to close.
+  gd                    Go to Definition
+  gD                    Go to Declaration
+  gi                    Go to Implementation
+  gy                    Go to Type Definition
+  gr                    Find References
+  [d / ]d               Go to previous / next diagnostic
+  <leader>d             Open workspace Diagnostics picker
+  Ctrl+o / Ctrl+i       Cross-file jump list navigation (works seamlessly with LSP jumps)
+
+Formatting:
+  =, ==, gg=G           Format selection or buffer
+  :Format               Format entire buffer
+
+Ex Commands:
+  :Diagnostics          Open workspace Diagnostics picker
+  :LspInfo              Show active LSP servers, status, and log path
+  :LspRestart           Restart all active LSP servers
+  :LspStop              Stop all active LSP servers
+
+Configuration (~/.vixrc):
+  [lsp]
+  format_on_save = true
+  rust = true
+  
+  [lsp.python]
+  enabled = true
+  cmd = ["pyright", "--stdio"]
+  formatter = ["black", "-"]
+  
+  Note: autocomplete, rename, and code actions are deferred non-goals and not yet supported.
 
 *buffers*
 :e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
@@ -420,7 +463,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 28);
+        assert_eq!(HELP_TOPICS.len(), 31);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -506,5 +549,29 @@ mod tests {
         assert!(find_help_topic_line("skill").is_some());
         assert_eq!(find_help_topic_line(""), Some(0));
         assert_eq!(find_help_topic_line("zzz_nonexistent_topic"), None);
+    }
+
+    #[test]
+    fn help_includes_lsp_and_format_topics() {
+        assert!(find_help_topic_line("lsp").is_some(), "missing lsp topic");
+        assert!(
+            find_help_topic_line("format").is_some(),
+            "missing format topic"
+        );
+        let keys = [
+            "gd",
+            "gr",
+            "K",
+            "[d",
+            "]d",
+            "<leader>d",
+            "=",
+            ":Format",
+            ":LspInfo",
+            "[lsp]",
+        ];
+        for key in keys {
+            assert!(HELP_TEXT.contains(key), "HELP_TEXT missing key {}", key);
+        }
     }
 }

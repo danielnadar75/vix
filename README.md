@@ -127,6 +127,45 @@ The workspace is organized into three decoupled crates:
 - **`vix-tui`**: The ratatui-based TUI renderer. Translates the `vix-core` state into the terminal interface.
 - **`vix`**: The executable CLI entry point that wires `vix-core` and `vix-tui` together.
 
+## LSP, Formatting & Diagnostics
+
+
+
+By default, zero background LSP servers are spawned, and `format_on_save` is disabled. Manual formatting (`=`, `:Format`) works out of the box using built-in CLI formatter presets on your `PATH`, with built-in brace-indent fallback.
+
+
+
+```toml
+
+# ~/.vixrc
+
+[lsp]
+
+format_on_save = true       # enable format on save globally
+
+rust = true                 # quick boolean opt-in for rust-analyzer
+
+typescript = true           # quick boolean opt-in for typescript-language-server
+
+
+
+[lsp.python]
+
+enabled = true
+
+format_on_save = false
+
+cmd = ["pyright", "--stdio"]
+
+formatter = ["black", "-"]
+
+```
+
+
+
+*See `:help lsp` for all keybindings (`gd`, `gr`, `K`, `[d`, `]d`, `<leader>d`, etc.) and Ex commands (`:Format`, `:Diagnostics`, `:LspInfo`, `:LspRestart`, `:LspStop`). Note: autocomplete, rename, and code actions are deferred non-goals and not yet supported.*
+
+
 ## Supported Operations
 
 ### Modes & Visual Theme
@@ -414,4 +453,5 @@ Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear center
 The following standard Vim features are **not** supported yet:
 - In-buffer regex `/` search & `:s` substitute (project-wide regex is available via `<leader>fg` / `:Rg`)
 - Macros (`q` / `@`), folding
+- LSP autocomplete, rename, and code actions (deferred non-goals)
 - Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**
