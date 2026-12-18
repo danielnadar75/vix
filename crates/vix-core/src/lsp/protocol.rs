@@ -91,11 +91,44 @@ pub struct LspHover {
     // Simplified hover structure
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub fn deserialize_bool_or_object<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrObject {
+        Bool(bool),
+        Object(()),
+    }
+
+    let opt = Option::<BoolOrObject>::deserialize(deserializer)?;
+    match opt {
+        Some(BoolOrObject::Bool(b)) => Ok(Some(b)),
+        Some(BoolOrObject::Object(_)) => Ok(Some(true)),
+        None => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerCapabilities {
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
     pub document_formatting_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
     pub document_range_formatting_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub definition_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub declaration_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub implementation_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub type_definition_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub references_provider: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_bool_or_object")]
+    pub hover_provider: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

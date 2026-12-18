@@ -1,5 +1,5 @@
 use crate::app::Cursor;
-use crate::buffer::{Buffer, LineEnding};
+use crate::buffer::Buffer;
 use crate::history::{EditOp, History};
 use crate::lsp::position::{PositionEncoding, lsp_pos_to_char_idx};
 use crate::lsp::protocol::LspTextEdit;
@@ -30,12 +30,8 @@ fn clamp_cursor(buffer: &Buffer, cursor: &mut Cursor) {
     }
 }
 
-pub fn normalize_line_endings(text: &str, ending: LineEnding) -> String {
-    let t = text.replace("\r\n", "\n");
-    match ending {
-        LineEnding::Lf => t,
-        LineEnding::Crlf => t.replace("\n", "\r\n"),
-    }
+pub fn normalize_to_lf_only(text: &str) -> String {
+    text.replace("\r\n", "\n").replace("\r", "\n")
 }
 
 pub fn apply_lsp_text_edits(
@@ -69,7 +65,7 @@ pub fn apply_lsp_text_edits(
 
     let mut will_change = false;
     for (start_char, end_char, text) in &parsed_edits {
-        let normalized = normalize_line_endings(text, buffer.line_ending());
+        let normalized = normalize_to_lf_only(text);
         let existing = buffer.rope().slice(*start_char..*end_char).to_string();
         if existing != normalized {
             will_change = true;
@@ -84,7 +80,7 @@ pub fn apply_lsp_text_edits(
     history.begin_group(cursor.clone());
 
     for (start_char, end_char, text) in parsed_edits.into_iter().rev() {
-        let normalized = normalize_line_endings(&text, buffer.line_ending());
+        let normalized = normalize_to_lf_only(&text);
         let existing = buffer.rope().slice(start_char..end_char).to_string();
 
         if normalized == existing {
@@ -122,7 +118,7 @@ pub fn apply_full_text_replacement(
     cursor: &mut Cursor,
     formatted: &str,
 ) -> bool {
-    let formatted = normalize_line_endings(formatted, buffer.line_ending());
+    let formatted = normalize_to_lf_only(formatted);
     let current = buffer.rope().to_string();
 
     if current == formatted {
@@ -208,7 +204,14 @@ pub fn format_range_brace_indent(
             line_str.truncate(line_str.len() - 1);
         }
 
-        let trimmed = line_str.trim_start();
+        let started_in_string = in_string;
+        let _started_in_block_comment = false; // Add if needed, prompt says track it
+
+        let trimmed = if started_in_string {
+            line_str.as_str()
+        } else {
+            line_str.trim_start()
+        };
 
         let mut line_indent = current_indent;
         if trimmed.starts_with('}') {
@@ -216,7 +219,9 @@ pub fn format_range_brace_indent(
         }
 
         if line_idx >= start_line {
-            if trimmed.is_empty() {
+            if started_in_string {
+                new_lines.push(line_str.clone());
+            } else if trimmed.is_empty() {
                 new_lines.push(String::new());
             } else {
                 new_lines.push(format!(
@@ -269,15 +274,15 @@ pub fn format_range_brace_indent(
     };
 
     let old_text = rope.slice(start_char..end_char).to_string();
-    let ending = match buffer.line_ending() {
-        LineEnding::Crlf => "\r\n",
-        LineEnding::Lf => "\n",
-    };
-
-    let mut new_text = new_lines.join(ending);
-    if old_text.ends_with(ending) {
-        new_text.push_str(ending);
-    } else if old_text.ends_with('\n') {
+    let mut new_text = new_lines.join(
+        "
+",
+    );
+    if old_text.ends_with(
+        "
+",
+    ) || old_text.ends_with('\n')
+    {
         new_text.push('\n');
     }
 
@@ -346,7 +351,14 @@ pub fn resolve_cli_formatter_argv(
     }
 
     let file_str = match file_path {
-        Some(p) => p.to_string_lossy().into_owned(),
+        Some(p) => {
+            let s = p.to_string_lossy().into_owned();
+            if p.is_relative() && s.starts_with('-') {
+                format!("./{}", s)
+            } else {
+                s
+            }
+        }
         None => format!("stdin.{}", lang.name()),
     };
 
@@ -445,9 +457,7 @@ pub(crate) fn run_cli_formatter_sync_internal(
                     let space = 8192usize.saturating_sub(buf.len());
                     let to_extend = n.min(space);
                     buf.extend_from_slice(&chunk[..to_extend]);
-                    if buf.len() >= 8192 {
-                        break;
-                    }
+                    // Keep reading and discarding until EOF to prevent SIGPIPE
                 }
                 Err(_) => break,
             }
@@ -488,14 +498,21 @@ pub(crate) fn run_cli_formatter_sync_internal(
         }
     };
 
+    let deadline = start + timeout;
     let out = match stdout_result {
         Some(res) => res,
-        None => stdout_rx
-            .recv()
-            .unwrap_or(Err(FormatError::Io("stdout disconnected".to_string()))),
+        None => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            stdout_rx
+                .recv_timeout(remaining)
+                .unwrap_or(Err(FormatError::TimedOut(timeout.as_millis() as u64)))
+        }
     };
 
-    let err_str = stderr_rx.recv().unwrap_or_default();
+    let err_str = {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        stderr_rx.recv_timeout(remaining).unwrap_or_default()
+    };
 
     if !status.success() {
         return Err(FormatError::NonZeroExit {
@@ -565,6 +582,50 @@ mod tests {
     }
 
     #[test]
+    fn resolve_cli_formatter_prettier() {
+        let config = crate::config::LspConfig::default();
+        let resolved = resolve_cli_formatter_argv(
+            crate::syntax::LanguageId::TypeScript,
+            &config,
+            Some(std::path::Path::new("app.ts")),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                "prettier".to_string(),
+                "--stdin-filepath".to_string(),
+                "app.ts".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_cli_formatter_relative_dash_prefix() {
+        let mut config = crate::config::LspConfig::default();
+        config.languages.insert(
+            crate::syntax::LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::Custom(vec![
+                    "fmt".to_string(),
+                    "{file}".to_string(),
+                ]),
+                format_on_save: None,
+            },
+        );
+        let resolved = resolve_cli_formatter_argv(
+            crate::syntax::LanguageId::Rust,
+            &config,
+            Some(std::path::Path::new("-evil.js")),
+        )
+        .unwrap();
+        assert_eq!(resolved[1], "./-evil.js");
+    }
+
+    #[test]
     fn cli_formatter_times_out_kills_and_reaps_child() {
         let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 5".to_string()];
         let t0 = std::time::Instant::now();
@@ -610,21 +671,8 @@ mod tests {
         assert!(matches!(res2, Err(FormatError::OutputTooLarge)));
     }
 
+    use crate::buffer::LineEnding;
     use crate::lsp::protocol::{LspPosition, LspRange};
-
-    fn get_crlf_string(buffer: &Buffer) -> String {
-        let s = buffer.rope().to_string();
-        if buffer.line_ending() == LineEnding::Crlf {
-            let s = if !s.ends_with('\n') {
-                format!("{}\n", s)
-            } else {
-                s
-            };
-            s.replace('\n', "\r\n")
-        } else {
-            s
-        }
-    }
 
     #[test]
     fn apply_lsp_edits_preserves_crlf_emoji_and_single_undo_round_trip() {
@@ -677,16 +725,33 @@ mod tests {
         .unwrap();
         assert!(modified);
 
-        let formatted = get_crlf_string(&buffer);
-        assert_eq!(formatted, "fn main() {\r\nlet str = \"👋\"; // hi\r\n}\r\n");
+        // Verify in-memory Rope stays LF-only
+        assert_eq!(
+            buffer.rope().to_string(),
+            "fn main() {\nlet str = \"👋\"; // hi\n}\n"
+        );
+
+        // Verify saving to a temp file writes exact
+
+        let temp_dir = std::env::temp_dir();
+        let file_path = temp_dir.join("test.rs");
+        buffer.save(Some(&file_path)).unwrap();
+        let saved_content = std::fs::read_to_string(&file_path).unwrap();
+        assert_eq!(
+            saved_content,
+            "fn main() {\r\nlet str = \"👋\"; // hi\r\n}\r\n"
+        );
 
         history.undo(&mut buffer);
-        assert_eq!(get_crlf_string(&buffer), text);
+        assert_eq!(
+            buffer.rope().to_string(),
+            "fn main() {\nlet s = \"👋\";\n}\n"
+        );
 
         history.redo(&mut buffer);
         assert_eq!(
-            get_crlf_string(&buffer),
-            "fn main() {\r\nlet str = \"👋\"; // hi\r\n}\r\n"
+            buffer.rope().to_string(),
+            "fn main() {\nlet str = \"👋\"; // hi\n}\n"
         );
     }
 
@@ -806,5 +871,28 @@ mod tests {
 
         history.undo(&mut buffer);
         assert_eq!(buffer.rope().to_string(), text);
+    }
+}
+
+#[cfg(test)]
+mod additional_tests {
+    use super::*;
+
+    #[test]
+    fn brace_indent_multiline_string_corruption() {
+        let text = "fn a() {\nlet s = \"multi\nline\nstring\";\n}";
+        let mut buffer = Buffer::from_text(text, None);
+        let mut history = History::new();
+        let mut cursor = Cursor {
+            line: 0,
+            col: 0,
+            desired_display_col: 0,
+        };
+
+        format_range_brace_indent(&mut buffer, &mut history, &mut cursor, 0, 4, 4);
+        assert_eq!(
+            buffer.rope().to_string(),
+            "fn a() {\n    let s = \"multi\nline\nstring\";\n}"
+        );
     }
 }

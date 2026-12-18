@@ -96,9 +96,12 @@ impl LspManager {
     }
 
     pub fn has_active_work(&self) -> bool {
-        self.pool
-            .values()
-            .any(|c| c.client.status == ServerStatus::Initializing)
+        self.pool.values().any(|c| {
+            matches!(
+                c.client.status,
+                ServerStatus::Initializing | ServerStatus::Ready
+            )
+        })
     }
 
     pub fn ensure_document_open(
@@ -111,6 +114,16 @@ impl LspManager {
         attached_server: Option<&str>,
     ) -> Option<String> {
         let preset = preset_for(lang);
+        let uri = path_to_uri(path).unwrap_or_default();
+
+        if let Some(existing) = self.docs.get(&doc_id)
+            && existing.uri == uri
+            && existing.lsp_language_id == preset.lsp_language_id
+            && let Some(entry) = self.pool.get(&existing.pool_key)
+            && entry.client.status != ServerStatus::Stopped
+        {
+            return Some(existing.pool_key.clone());
+        }
 
         if let Some(key) = attached_server
             && self.pool.contains_key(key)
@@ -366,6 +379,12 @@ impl LspManager {
         entry
             .client
             .send_request(doc_id, revision, kind, cursor, &method, p)
+    }
+
+    pub fn cancel_request(&mut self, request_id: u64) {
+        for entry in self.pool.values_mut() {
+            entry.client.cancel_request(request_id);
+        }
     }
 
     pub fn poll(

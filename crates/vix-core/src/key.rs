@@ -350,10 +350,16 @@ impl KeyMapper {
 
         if let Some(m) = motion {
             if let Some(pop) = pending_op {
+                let apply_count =
+                    if matches!(m, crate::command::Motion::FileEnd) && actual_count.is_none() {
+                        0
+                    } else {
+                        cnt
+                    };
                 return Some(Command::ApplyOperator {
                     op: pop,
                     target: OperatorTarget::Motion(m),
-                    count: cnt,
+                    count: apply_count,
                     register: reg,
                 });
             } else {
@@ -2213,7 +2219,7 @@ mod tests {
             Some(Command::ApplyOperator {
                 op: Operator::Format,
                 target: OperatorTarget::Motion(Motion::FileEnd),
-                count: 1,
+                count: 0,
                 register: None,
             })
         );
