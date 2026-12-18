@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 pub use crate::lsp::client::ClientEvent as ReExportedClientEvent;
 pub use crate::lsp::client::ResolvedLocation;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LspRequestHandle {
+    pub pool_key: String,
+    pub generation: u64,
+    pub id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LspManagerEvent {
     StatusNotice(String),
@@ -32,12 +39,14 @@ pub enum LspManagerEvent {
         markdown: String,
     },
     FormatResult {
+        handle: LspRequestHandle,
         doc_id: DocId,
         revision: u64,
         edits: Vec<crate::lsp::protocol::LspTextEdit>,
         encoding: crate::lsp::position::PositionEncoding,
     },
     RequestFailed {
+        handle: LspRequestHandle,
         doc_id: DocId,
         kind: LspRequestKind,
         message: String,
@@ -60,6 +69,7 @@ pub struct PoolEntry {
     pub cmd: Vec<String>,
     pub root_dir: PathBuf,
     pub server_name: String,
+    pub generation: u64,
 }
 
 pub struct LspManager {
@@ -71,6 +81,7 @@ pub struct LspManager {
     pub crash_info: HashMap<String, VecDeque<Instant>>,
     pending_events: Vec<LspManagerEvent>,
     canonical_cache: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
+    next_generation: u64,
 }
 
 impl LspManager {
@@ -84,15 +95,73 @@ impl LspManager {
             crash_info: HashMap::new(),
             pending_events: Vec::new(),
             canonical_cache: std::cell::RefCell::new(HashMap::new()),
+            next_generation: 1,
         }
+    }
+
+    fn alloc_generation(&mut self) -> u64 {
+        let g = self.next_generation;
+        self.next_generation += 1;
+        g
     }
 
     pub fn config(&self) -> &LspConfig {
         &self.config
     }
 
-    pub fn reload_config(&mut self, config: LspConfig) {
+    pub fn reload_config(&mut self, config: LspConfig) -> Vec<DocId> {
         self.config = config;
+        let to_detach: Vec<DocId> = self
+            .docs
+            .iter()
+            .filter_map(|(&doc_id, doc)| {
+                let explicitly_disabled = self
+                    .config
+                    .languages
+                    .get(&doc.lang)
+                    .map(|l| !l.enabled)
+                    .unwrap_or(false);
+                if !self.config.is_enabled(doc.lang) || explicitly_disabled {
+                    Some(doc_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for &doc_id in &to_detach {
+            if let Some(doc) = self.docs.remove(&doc_id)
+                && let Some(entry) = self.pool.get_mut(&doc.pool_key)
+            {
+                entry.client.cancel_requests_for_doc(doc_id);
+                entry.client.send_did_close(&doc.uri);
+            }
+        }
+        to_detach
+    }
+
+    pub fn document_uri(&self, doc_id: DocId) -> Option<&str> {
+        self.docs.get(&doc_id).map(|d| d.uri.as_str())
+    }
+
+    pub fn document_path(&self, doc_id: DocId) -> Option<&Path> {
+        self.docs.get(&doc_id).map(|d| d.path.as_path())
+    }
+
+    pub fn is_document_open_for(&self, doc_id: DocId, path: &Path, lang: LanguageId) -> bool {
+        let Some(uri) = path_to_uri(path) else {
+            return false;
+        };
+        let preset = preset_for(lang);
+        if let Some(existing) = self.docs.get(&doc_id)
+            && existing.uri == uri
+            && existing.lsp_language_id == preset.lsp_language_id
+            && let Some(entry) = self.pool.get(&existing.pool_key)
+            && entry.client.status != ServerStatus::Stopped
+        {
+            return true;
+        }
+        false
     }
 
     pub fn has_active_work(&self) -> bool {
@@ -114,7 +183,7 @@ impl LspManager {
         attached_server: Option<&str>,
     ) -> Option<String> {
         let preset = preset_for(lang);
-        let uri = path_to_uri(path).unwrap_or_default();
+        let uri = path_to_uri(path)?;
 
         if let Some(existing) = self.docs.get(&doc_id)
             && existing.uri == uri
@@ -128,7 +197,6 @@ impl LspManager {
         if let Some(key) = attached_server
             && self.pool.contains_key(key)
         {
-            let uri = path_to_uri(path).unwrap_or_default();
             if let Some(entry) = self.pool.get_mut(key)
                 && entry.client.status != ServerStatus::Stopped
             {
@@ -176,7 +244,6 @@ impl LspManager {
             }
             {
                 let key = found_key?;
-                let uri = path_to_uri(path).unwrap_or_default();
                 if let Some(entry) = self.pool.get_mut(&key)
                     && entry.client.status != ServerStatus::Stopped
                 {
@@ -209,12 +276,11 @@ impl LspManager {
         let canonical_root = std::fs::canonicalize(&root_dir).unwrap_or(root_dir.clone());
         let pool_key = format!("{}::{}", preset.server_group, canonical_root.display());
 
-        let uri = path_to_uri(path).unwrap_or_default();
-
         if !self.pool.contains_key(&pool_key) {
             let cmd: Vec<String> = lang_cfg
                 .and_then(|c| c.cmd.clone())
                 .unwrap_or_else(|| preset.cmd.iter().map(|s| s.to_string()).collect());
+            let generation = self.alloc_generation();
             match LspClient::spawn(&cmd, &canonical_root, preset.server_group) {
                 Ok(mut client) => {
                     client.send_did_open(&uri, preset.lsp_language_id, 1, text);
@@ -225,6 +291,7 @@ impl LspManager {
                             cmd: cmd.clone(),
                             root_dir: canonical_root.clone(),
                             server_name: preset.server_group.to_string(),
+                            generation,
                         },
                     );
                 }
@@ -242,6 +309,7 @@ impl LspManager {
                             cmd: cmd.clone(),
                             root_dir: canonical_root.clone(),
                             server_name: preset.server_group.to_string(),
+                            generation,
                         },
                     );
                     self.pending_events
@@ -286,29 +354,32 @@ impl LspManager {
         }
     }
 
-    pub fn flush_document_changes(&mut self, doc_id: DocId, text: &str, revision: u64) {
-        if let Some(doc) = self.docs.get_mut(&doc_id)
-            && revision != doc.last_synced_revision
-        {
-            let mut sent = false;
-            if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                if entry.client.status == ServerStatus::Ready {
-                    doc.version += 1;
-                    entry.client.send_did_change(&doc.uri, doc.version, text);
-                    sent = true;
-                }
-            } else {
-                sent = true;
-            }
-            if sent {
-                doc.last_synced_revision = revision;
-                doc.dirty_since = None;
-            }
+    pub fn flush_document_changes(&mut self, doc_id: DocId, text: &str, revision: u64) -> bool {
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return false;
+        };
+        if revision == doc.last_synced_revision && doc.dirty_since.is_none() {
+            return true;
+        }
+        let Some(entry) = self.pool.get_mut(&doc.pool_key) else {
+            return false;
+        };
+        if entry.client.status != ServerStatus::Ready {
+            return false;
+        }
+        let next_version = doc.version + 1;
+        if entry.client.send_did_change(&doc.uri, next_version, text) {
+            doc.version = next_version;
+            doc.last_synced_revision = revision;
+            doc.dirty_since = None;
+            true
+        } else {
+            false
         }
     }
 
     pub fn notify_document_saved(&mut self, doc_id: DocId, text: &str, revision: u64) {
-        self.flush_document_changes(doc_id, text, revision);
+        let _ = self.flush_document_changes(doc_id, text, revision);
         if let Some(doc) = self.docs.get(&doc_id)
             && let Some(entry) = self.pool.get_mut(&doc.pool_key)
         {
@@ -330,7 +401,7 @@ impl LspManager {
         revision: u64,
         kind: LspRequestKind,
         params: RequestParams,
-    ) -> Result<u64, String> {
+    ) -> Result<LspRequestHandle, String> {
         let doc = self
             .docs
             .get(&doc_id)
@@ -342,10 +413,12 @@ impl LspManager {
             );
         }
 
+        let pool_key = doc.pool_key.clone();
         let entry = self
             .pool
-            .get_mut(&doc.pool_key)
+            .get_mut(&pool_key)
             .ok_or_else(|| "Client not found".to_string())?;
+        let generation = entry.generation;
         let (method, p) = match params.get("method") {
             Some(m) => (
                 m.as_str().unwrap_or("").to_string(),
@@ -376,14 +449,21 @@ impl LspManager {
             cursor = (l as usize, c as usize);
         }
 
-        entry
+        let id = entry
             .client
-            .send_request(doc_id, revision, kind, cursor, &method, p)
+            .send_request(doc_id, revision, kind, cursor, &method, p)?;
+        Ok(LspRequestHandle {
+            pool_key,
+            generation,
+            id,
+        })
     }
 
-    pub fn cancel_request(&mut self, request_id: u64) {
-        for entry in self.pool.values_mut() {
-            entry.client.cancel_request(request_id);
+    pub fn cancel_request(&mut self, handle: &LspRequestHandle) {
+        if let Some(entry) = self.pool.get_mut(&handle.pool_key)
+            && entry.generation == handle.generation
+        {
+            entry.client.cancel_request(handle.id);
         }
     }
 
@@ -405,17 +485,19 @@ impl LspManager {
                 if !is_ready_or_missing {
                     continue;
                 }
-                if let Some((text, rev)) = doc_text_lookup(*id)
-                    && rev != doc.last_synced_revision
-                {
-                    if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
-                        doc.version += 1;
-                        entry.client.send_did_change(&doc.uri, doc.version, &text);
+                if let Some((text, rev)) = doc_text_lookup(*id) {
+                    if rev != doc.last_synced_revision {
+                        if let Some(entry) = self.pool.get_mut(&doc.pool_key) {
+                            let next_version = doc.version + 1;
+                            if entry.client.send_did_change(&doc.uri, next_version, &text) {
+                                doc.version = next_version;
+                                doc.last_synced_revision = rev;
+                                doc.dirty_since = None;
+                            }
+                        }
+                    } else {
+                        doc.dirty_since = None;
                     }
-                    doc.last_synced_revision = rev;
-                    doc.dirty_since = None;
-                } else {
-                    doc.dirty_since = None;
                 }
             }
         }
@@ -482,12 +564,18 @@ impl LspManager {
                         });
                     }
                     ClientEvent::FormatResult {
+                        request_id,
                         doc_id,
                         revision,
                         edits,
                         encoding,
                     } => {
                         events.push(LspManagerEvent::FormatResult {
+                            handle: LspRequestHandle {
+                                pool_key: key.clone(),
+                                generation: entry.generation,
+                                id: request_id,
+                            },
                             doc_id,
                             revision,
                             edits,
@@ -495,11 +583,17 @@ impl LspManager {
                         });
                     }
                     ClientEvent::RequestFailed {
+                        request_id,
                         doc_id,
                         kind,
                         message,
                     } => {
                         events.push(LspManagerEvent::RequestFailed {
+                            handle: LspRequestHandle {
+                                pool_key: key.clone(),
+                                generation: entry.generation,
+                                id: request_id,
+                            },
                             doc_id,
                             kind,
                             message,
@@ -534,6 +628,7 @@ impl LspManager {
                     match LspClient::spawn(&entry.cmd, &entry.root_dir, &entry.server_name) {
                         Ok(new_client) => {
                             entry.client = new_client;
+                            entry.generation = self.alloc_generation();
                             for (id, doc) in &self.docs {
                                 if doc.pool_key == key
                                     && let Some((text, _)) = doc_text_lookup(*id)
@@ -576,6 +671,7 @@ impl LspManager {
         root_dir: PathBuf,
         client: LspClient,
     ) {
+        let generation = self.alloc_generation();
         self.pool.insert(
             key,
             PoolEntry {
@@ -583,6 +679,7 @@ impl LspManager {
                 cmd: Vec::new(),
                 root_dir,
                 server_name: server_group,
+                generation,
             },
         );
     }
@@ -690,6 +787,8 @@ impl LspManager {
                             }
                             entry.client = new_client;
                             entry.client.status = ServerStatus::Initializing;
+                            entry.generation = self.next_generation;
+                            self.next_generation += 1;
                             return format!("Restarted LSP server {}", entry.server_name);
                         }
                         Err(e) => {
@@ -751,6 +850,14 @@ impl LspManager {
 
     pub fn server_key_for_doc(&self, doc_id: DocId) -> Option<&str> {
         self.docs.get(&doc_id).map(|d| d.pool_key.as_str())
+    }
+
+    pub fn mark_document_dirty(&mut self, doc_id: DocId) {
+        if let Some(doc) = self.docs.get_mut(&doc_id)
+            && doc.dirty_since.is_none()
+        {
+            doc.dirty_since = Some(std::time::Instant::now());
+        }
     }
 
     pub fn position_encoding(&self, doc_id: DocId) -> crate::lsp::position::PositionEncoding {
@@ -999,6 +1106,7 @@ mod tests {
                 cmd: cmd.clone(),
                 root_dir: workspace_path.clone(),
                 server_name: "fake_lsp".to_string(),
+                generation: 1,
             },
         );
         manager.docs.insert(
@@ -1132,5 +1240,215 @@ mod tests {
                 .last_synced_revision,
             2
         );
+    }
+
+    #[test]
+    fn reload_config_detaches_disabled_languages_and_keeps_enabled() {
+        let mut cfg = LspConfig::default();
+        cfg.languages.insert(
+            LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        cfg.languages.insert(
+            LanguageId::Go,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        let mut manager = LspManager::new(cfg, PathBuf::from("/tmp"));
+        let (tx1, _rx1) = mpsc::channel();
+        let (_stx1, crx1) = mpsc::channel();
+        let mut c1 = LspClient::from_headless_streams(
+            Box::new(ChannelReader {
+                rx: crx1,
+                buffer: Vec::new(),
+            }),
+            Box::new(ChannelWriter { tx: tx1 }),
+            PathBuf::from("/tmp"),
+            "rust".to_string(),
+        );
+        c1.status = ServerStatus::Ready;
+        manager.insert_headless_client(
+            "rust::/tmp".to_string(),
+            "rust".to_string(),
+            PathBuf::from("/tmp"),
+            c1,
+        );
+
+        let (tx2, _rx2) = mpsc::channel();
+        let (_stx2, crx2) = mpsc::channel();
+        let mut c2 = LspClient::from_headless_streams(
+            Box::new(ChannelReader {
+                rx: crx2,
+                buffer: Vec::new(),
+            }),
+            Box::new(ChannelWriter { tx: tx2 }),
+            PathBuf::from("/tmp"),
+            "go".to_string(),
+        );
+        c2.status = ServerStatus::Ready;
+        manager.insert_headless_client(
+            "go::/tmp".to_string(),
+            "go".to_string(),
+            PathBuf::from("/tmp"),
+            c2,
+        );
+
+        manager.ensure_document_open(
+            DocId(1),
+            Path::new("/tmp/a.rs"),
+            LanguageId::Rust,
+            "",
+            0,
+            Some("rust::/tmp"),
+        );
+        manager.ensure_document_open(
+            DocId(2),
+            Path::new("/tmp/b.go"),
+            LanguageId::Go,
+            "",
+            0,
+            Some("go::/tmp"),
+        );
+
+        let mut new_cfg = LspConfig::default();
+        new_cfg.languages.insert(
+            LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: false,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        new_cfg.languages.insert(
+            LanguageId::Go,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        let detached = manager.reload_config(new_cfg);
+        assert_eq!(detached, vec![DocId(1)]);
+        assert!(manager.document_uri(DocId(1)).is_none());
+        assert!(manager.document_uri(DocId(2)).is_some());
+    }
+
+    #[test]
+    fn ensure_document_open_rejects_relative_path_without_registering_empty_uri() {
+        let mut cfg = LspConfig::default();
+        cfg.languages.insert(
+            LanguageId::Rust,
+            crate::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: crate::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        let mut manager = LspManager::new(cfg, PathBuf::from("/tmp"));
+        let res = manager.ensure_document_open(
+            DocId(1),
+            Path::new("relative/main.rs"),
+            LanguageId::Rust,
+            "",
+            0,
+            None,
+        );
+        assert!(res.is_none());
+        assert!(manager.document_uri(DocId(1)).is_none());
+    }
+
+    #[test]
+    fn cancel_request_scoped_to_connection_and_generation() {
+        let mut manager = LspManager::new(LspConfig::default(), PathBuf::from("/tmp"));
+        let (tx1, _rx1) = mpsc::channel();
+        let (_stx1, crx1) = mpsc::channel();
+        let mut c1 = LspClient::from_headless_streams(
+            Box::new(ChannelReader {
+                rx: crx1,
+                buffer: Vec::new(),
+            }),
+            Box::new(ChannelWriter { tx: tx1 }),
+            PathBuf::from("/tmp"),
+            "rust".to_string(),
+        );
+        c1.status = ServerStatus::Ready;
+        manager.insert_headless_client(
+            "rust::/tmp".to_string(),
+            "rust".to_string(),
+            PathBuf::from("/tmp"),
+            c1,
+        );
+
+        let (tx2, _rx2) = mpsc::channel();
+        let (_stx2, crx2) = mpsc::channel();
+        let mut c2 = LspClient::from_headless_streams(
+            Box::new(ChannelReader {
+                rx: crx2,
+                buffer: Vec::new(),
+            }),
+            Box::new(ChannelWriter { tx: tx2 }),
+            PathBuf::from("/tmp"),
+            "go".to_string(),
+        );
+        c2.status = ServerStatus::Ready;
+        manager.insert_headless_client(
+            "go::/tmp".to_string(),
+            "go".to_string(),
+            PathBuf::from("/tmp"),
+            c2,
+        );
+
+        manager.ensure_document_open(
+            DocId(1),
+            Path::new("/tmp/a.rs"),
+            LanguageId::Rust,
+            "",
+            0,
+            Some("rust::/tmp"),
+        );
+        manager.ensure_document_open(
+            DocId(2),
+            Path::new("/tmp/b.go"),
+            LanguageId::Go,
+            "",
+            0,
+            Some("go::/tmp"),
+        );
+
+        let h1 = manager
+            .send_request(DocId(1), 0, LspRequestKind::Format, serde_json::json!({}))
+            .unwrap();
+        let h2 = manager
+            .send_request(DocId(2), 0, LspRequestKind::Format, serde_json::json!({}))
+            .unwrap();
+        assert_eq!(h1.id, h2.id);
+
+        // Cancelling h1 must NOT cancel h2 on the Go client.
+        manager.cancel_request(&h1);
+        assert!(manager.pool.get("go::/tmp").unwrap().client.pending_len() == 1);
+        assert!(manager.pool.get("rust::/tmp").unwrap().client.pending_len() == 0);
+
+        // Cancelling with a stale generation must NOT cancel h2 either.
+        let mut stale = h2.clone();
+        stale.generation += 99;
+        manager.cancel_request(&stale);
+        assert!(manager.pool.get("go::/tmp").unwrap().client.pending_len() == 1);
     }
 }
