@@ -2478,6 +2478,32 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 None
             };
             let match_paren_style = theme.match_paren_style();
+
+            let mut line_severities = None;
+            if state.lsp.config().diagnostics {
+                let diags = state.diagnostics_for_doc(view.doc_id);
+                if !diags.is_empty() && inner.text.height > 0 {
+                    let top_line = visual_rows.first().map(|r| r.line_idx).unwrap_or(0);
+                    let bottom_line = top_line + inner.text.height as usize;
+                    let start_idx =
+                        diags.partition_point(|d| (d.range.start.line as usize) < top_line);
+                    for diag in &diags[start_idx..] {
+                        let line = diag.range.start.line as usize;
+                        if line > bottom_line {
+                            break;
+                        }
+                        let sev = diag
+                            .severity
+                            .unwrap_or(vix_core::lsp::protocol::DiagnosticSeverity::Error);
+                        let map =
+                            line_severities.get_or_insert_with(std::collections::HashMap::new);
+                        let current = map.entry(line).or_insert(sev);
+                        if (sev as u8) < (*current as u8) {
+                            *current = sev;
+                        }
+                    }
+                }
+            }
             let bracket_targets: [Option<(usize, usize, usize)>; 2] =
                 if let Some((b1, b2)) = active_brackets {
                     let text_w = inner.text.width as usize;
@@ -2522,44 +2548,68 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
                     if inner.gutter.width > 0 {
                         let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
+
+                        let mut diag_char = " ";
+                        let mut diag_style = Style::default();
+
+                        if row.is_first_row {
+                            if let Some(sev) =
+                                line_severities.as_ref().and_then(|m| m.get(&row.line_idx))
+                            {
+                                match sev {
+                                    vix_core::lsp::protocol::DiagnosticSeverity::Error => {
+                                        diag_char = "E";
+                                        diag_style = diag_style
+                                            .fg(theme.diag_error_fg)
+                                            .add_modifier(Modifier::BOLD);
+                                    }
+                                    vix_core::lsp::protocol::DiagnosticSeverity::Warning => {
+                                        diag_char = "W";
+                                        diag_style = diag_style
+                                            .fg(theme.diag_warn_fg)
+                                            .add_modifier(Modifier::BOLD);
+                                    }
+                                    vix_core::lsp::protocol::DiagnosticSeverity::Information => {
+                                        diag_char = "I";
+                                        diag_style = diag_style
+                                            .fg(theme.diag_info_fg)
+                                            .add_modifier(Modifier::BOLD);
+                                    }
+                                    vix_core::lsp::protocol::DiagnosticSeverity::Hint => {
+                                        diag_char = "H";
+                                        diag_style = diag_style
+                                            .fg(theme.diag_hint_fg)
+                                            .add_modifier(Modifier::BOLD);
+                                    }
+                                }
+                            }
+                        }
+
                         if row.is_first_row {
                             let line_idx = row.line_idx;
+                            let mut base_style = Style::default().fg(theme.gutter_fg);
+                            let mut gutter_num =
+                                format!("{:>w$}", line_idx + 1, w = inner.gutter_digits);
+
                             if state.relative_number && view.is_active {
                                 if line_idx == view.cursor.line {
-                                    let gutter_text = format!(
-                                        " {:>w$} │ ",
-                                        line_idx + 1,
-                                        w = inner.gutter_digits
-                                    );
-                                    frame.render_widget(
-                                        Paragraph::new(gutter_text).style(
-                                            Style::default()
-                                                .fg(theme.normal_accent)
-                                                .add_modifier(Modifier::BOLD),
-                                        ),
-                                        gutter_rect,
-                                    );
+                                    base_style = Style::default()
+                                        .fg(theme.normal_accent)
+                                        .add_modifier(Modifier::BOLD);
                                 } else {
-                                    let gutter_text = format!(
-                                        " {:>w$} │ ",
+                                    gutter_num = format!(
+                                        "{:>w$}",
                                         line_idx.abs_diff(view.cursor.line),
                                         w = inner.gutter_digits
                                     );
-                                    frame.render_widget(
-                                        Paragraph::new(gutter_text)
-                                            .style(Style::default().fg(theme.gutter_fg)),
-                                        gutter_rect,
-                                    );
                                 }
-                            } else {
-                                let gutter_text =
-                                    format!(" {:>w$} │ ", line_idx + 1, w = inner.gutter_digits);
-                                frame.render_widget(
-                                    Paragraph::new(gutter_text)
-                                        .style(Style::default().fg(theme.gutter_fg)),
-                                    gutter_rect,
-                                );
                             }
+
+                            let gutter_line = Line::from(vec![
+                                Span::styled(diag_char.to_string(), diag_style),
+                                Span::styled(format!("{} │ ", gutter_num), base_style),
+                            ]);
+                            frame.render_widget(Paragraph::new(gutter_line), gutter_rect);
                         } else {
                             let gutter_text = format!(" {:>w$} │ ", "", w = inner.gutter_digits);
                             frame.render_widget(
@@ -3061,7 +3111,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             format!("{}:{} ", cur_line_num, cur_col_num)
         };
 
-        let status_line = Line::from(vec![
+        let mut left_spans = vec![
             Span::styled(
                 mode_str,
                 theme
@@ -3069,7 +3119,45 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(" {}{}{}{} ", file_name, dirty, ro, buf_pos)),
-        ]);
+        ];
+
+        if state.lsp.config().diagnostics {
+            if let Some(label) = state.active_lsp_status_label() {
+                left_spans.push(Span::styled(
+                    format!("LSP:{} ", label),
+                    Style::default().fg(theme.command_accent),
+                ));
+            }
+
+            let (e, w) = state.active_diagnostic_counts();
+
+            if e > 0 {
+                left_spans.push(Span::styled(
+                    format!("E:{} ", e),
+                    Style::default().fg(theme.diag_error_fg),
+                ));
+            }
+            if w > 0 {
+                left_spans.push(Span::styled(
+                    format!("W:{} ", w),
+                    Style::default().fg(theme.diag_warn_fg),
+                ));
+            }
+        }
+
+        let total_width = areas.status.width as usize;
+        let right_width = right_status.chars().count();
+        let max_left_width = total_width.saturating_sub(right_width);
+
+        let truncated_left_spans = truncate_spans_to_width(
+            left_spans
+                .into_iter()
+                .map(|s| Span::styled(s.content.into_owned(), s.style))
+                .collect(),
+            max_left_width,
+        );
+
+        let status_line = Line::from(truncated_left_spans);
 
         let right_line = Line::from(vec![Span::raw(right_status)]);
 
@@ -7636,6 +7724,155 @@ mod tests {
                 .unwrap();
             backend = terminal.backend().clone();
             let _ = backend.buffer();
+        }
+    }
+
+    #[test]
+    fn renders_diagnostic_gutter_signs_without_shifting_text_column() {
+        use vix_core::lsp::protocol::{DiagnosticSeverity, LspDiagnostic, LspPosition, LspRange};
+        let buf = VixBuffer::from_text(
+            "line1\nline2\nline3",
+            Some(std::path::PathBuf::from("/usr/include/test.rs")),
+        );
+        let mut config = Config::default();
+        config.lsp.diagnostics = true;
+        config.lsp.languages.insert(
+            vix_core::syntax::LanguageId::Rust,
+            vix_core::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: vix_core::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        let mut state = AppState::new(buf, &config);
+
+        let diags = vec![
+            LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 1,
+                    },
+                },
+                severity: Some(DiagnosticSeverity::Warning),
+                message: "w".to_string(),
+            },
+            LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 2,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 3,
+                    },
+                },
+                severity: Some(DiagnosticSeverity::Error),
+                message: "e".to_string(),
+            },
+            LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 1,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 1,
+                        character: 1,
+                    },
+                },
+                severity: Some(DiagnosticSeverity::Warning),
+                message: "w2".to_string(),
+            },
+        ];
+
+        state
+            .lsp
+            .diagnostics
+            .insert(std::path::PathBuf::from("/usr/include/test.rs"), diags);
+
+        let mut client = vix_core::lsp::client::LspClient::unavailable("rust-analyzer".into());
+        client.status = vix_core::lsp::client::ServerStatus::Ready;
+        let active_doc = state.active_doc;
+        state.attach_mock_lsp_for_test(active_doc, "rust-analyzer", client);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 10);
+
+        let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 10);
+        let l0 = get_line(&buffer, 1);
+        assert!(l0.contains("E 1 │ line1"), "Line 0 was: {}", l0);
+
+        let l1 = get_line(&buffer, 2);
+        assert!(l1.contains("W 2 │ line2"), "Line 1 was: {}", l1);
+
+        let status = get_line(&buffer, 8);
+        assert!(
+            status.contains("LSP:rust-analyzer"),
+            "Status was: {}",
+            status
+        );
+        assert!(status.contains("E:1"), "Status was: {}", status);
+        assert!(status.contains("W:2"), "Status was: {}", status);
+
+        state.lsp.diagnostics.clear();
+        let (buffer_empty, _) = render_to_buffer_and_cursor(&mut state, 80, 10);
+        let status_empty = get_line(&buffer_empty, 8);
+        assert!(!status_empty.contains("E:"), "Should not show E:0");
+        assert!(!status_empty.contains("W:"), "Should not show W:0");
+    }
+
+    #[test]
+    fn diagnostic_gutter_and_statusline_safe_on_tiny_terminals() {
+        use vix_core::lsp::protocol::{DiagnosticSeverity, LspDiagnostic, LspPosition, LspRange};
+        let buf = VixBuffer::from_text("abc\ndef\n", Some(std::path::PathBuf::from("test.rs")));
+        let mut config = Config::default();
+        config.lsp.diagnostics = true;
+        config.lsp.languages.insert(
+            vix_core::syntax::LanguageId::Rust,
+            vix_core::config::LspLanguageConfig {
+                enabled: true,
+                cmd: None,
+                root_markers: None,
+                formatter: vix_core::config::FormatterSetting::InheritPreset,
+                format_on_save: None,
+            },
+        );
+        let mut state = AppState::new(buf, &config);
+
+        state.lsp.diagnostics.insert(
+            std::path::PathBuf::from("test.rs"),
+            vec![LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 1,
+                    },
+                },
+                severity: Some(DiagnosticSeverity::Error),
+                message: "err".to_string(),
+            }],
+        );
+
+        let theme = Theme::default();
+
+        for &(w, h) in &[(0, 0), (1, 1), (10, 2), (20, 4)] {
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, &state, &theme))
+                .unwrap();
+            let _ = terminal.backend().buffer();
         }
     }
 }

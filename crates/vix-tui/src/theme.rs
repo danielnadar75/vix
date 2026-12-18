@@ -41,6 +41,12 @@ pub struct Theme {
     pub comment_open_fg: Color,
     pub comment_resolved_bg: Color,
     pub comment_resolved_fg: Color,
+    pub diag_error_fg: Color,
+    pub diag_warn_fg: Color,
+    pub diag_info_fg: Color,
+    pub diag_hint_fg: Color,
+    pub hover_border_fg: Color,
+    pub hover_code_bg: Color,
 }
 
 impl Default for Theme {
@@ -84,6 +90,12 @@ impl Default for Theme {
             comment_open_fg: Color::Rgb(150, 180, 255),
             comment_resolved_bg: Color::Rgb(20, 45, 30),
             comment_resolved_fg: Color::Rgb(140, 200, 140),
+            diag_error_fg: Color::Red,
+            diag_warn_fg: Color::Yellow,
+            diag_info_fg: Color::Blue,
+            diag_hint_fg: Color::Cyan,
+            hover_border_fg: Color::Rgb(100, 100, 100),
+            hover_code_bg: Color::Rgb(30, 30, 30),
         }
     }
 }
@@ -140,6 +152,12 @@ impl Theme {
             comment_open_fg: Color::Rgb(137, 180, 250), // Blue
             comment_resolved_bg: Color::Rgb(49, 50, 68), // Surface0
             comment_resolved_fg: Color::Rgb(166, 227, 161), // Green
+            diag_error_fg: Color::Rgb(243, 139, 168),
+            diag_warn_fg: Color::Rgb(249, 226, 175),
+            diag_info_fg: Color::Rgb(137, 180, 250),
+            diag_hint_fg: Color::Rgb(148, 226, 213),
+            hover_border_fg: Color::Rgb(88, 91, 112),
+            hover_code_bg: Color::Rgb(30, 30, 46),
         }
     }
 
@@ -183,6 +201,12 @@ impl Theme {
             comment_open_fg: Color::Rgb(30, 102, 245),  // Blue
             comment_resolved_bg: Color::Rgb(230, 233, 239), // Crust
             comment_resolved_fg: Color::Rgb(64, 160, 43), // Green
+            diag_error_fg: Color::Rgb(210, 15, 57),
+            diag_warn_fg: Color::Rgb(223, 142, 29),
+            diag_info_fg: Color::Rgb(30, 102, 245),
+            diag_hint_fg: Color::Rgb(23, 146, 153),
+            hover_border_fg: Color::Rgb(188, 192, 204),
+            hover_code_bg: Color::Rgb(230, 233, 239),
         }
     }
 
@@ -226,6 +250,12 @@ impl Theme {
             comment_open_fg: Color::Rgb(122, 162, 247), // Blue
             comment_resolved_bg: Color::Rgb(22, 22, 30),
             comment_resolved_fg: Color::Rgb(158, 206, 106), // Green
+            diag_error_fg: Color::Rgb(219, 75, 75),
+            diag_warn_fg: Color::Rgb(224, 175, 104),
+            diag_info_fg: Color::Rgb(10, 175, 230),
+            diag_hint_fg: Color::Rgb(26, 188, 156),
+            hover_border_fg: Color::Rgb(86, 95, 137),
+            hover_code_bg: Color::Rgb(22, 22, 30),
         }
     }
 
@@ -269,6 +299,12 @@ impl Theme {
             comment_open_fg: Color::Rgb(131, 165, 152), // blue
             comment_resolved_bg: Color::Rgb(60, 56, 54), // bg1
             comment_resolved_fg: Color::Rgb(184, 187, 38), // green
+            diag_error_fg: Color::Rgb(204, 36, 29),
+            diag_warn_fg: Color::Rgb(215, 153, 33),
+            diag_info_fg: Color::Rgb(69, 133, 136),
+            diag_hint_fg: Color::Rgb(104, 157, 106),
+            hover_border_fg: Color::Rgb(168, 153, 132),
+            hover_code_bg: Color::Rgb(40, 40, 40),
         }
     }
     pub fn border_style(&self, mode: Mode) -> Style {
@@ -458,6 +494,16 @@ mod tests {
                 theme.error_fg, theme.gutter_fg,
                 "theme {name} error banner should stand out from muted gutter"
             );
+        }
+    }
+
+    #[test]
+    fn lsp_diagnostic_and_hover_tokens_populated_for_all_themes() {
+        for name in vix_core::config::VALID_THEMES {
+            let theme = Theme::by_name(name).expect("valid theme");
+            assert_ne!(theme.diag_error_fg, theme.diag_warn_fg);
+            assert_ne!(theme.diag_info_fg, theme.diag_hint_fg);
+            assert_ne!(theme.hover_border_fg, theme.hover_code_bg);
         }
     }
 }
