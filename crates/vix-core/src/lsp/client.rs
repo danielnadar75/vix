@@ -103,6 +103,14 @@ pub struct LspClient {
 }
 
 impl LspClient {
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    pub fn stderr_log(&self) -> Vec<String> {
+        self.stderr_log.lock().unwrap().iter().cloned().collect()
+    }
+
     pub fn spawn(cmd: &[String], root_dir: &Path, server_name: &str) -> Result<Self, SpawnError> {
         let mut child_cmd = Command::new(&cmd[0]);
         if cmd.len() > 1 {

@@ -814,35 +814,50 @@ impl AppState {
                             .server_key_for_doc(self.active_doc)
                             .map(|s| s.to_string());
 
-                        let _ = self.dispatch(Command::OpenFile { path, force: false });
+                        let _ = self.dispatch(Command::OpenFile {
+                            path: path.clone(),
+                            force: false,
+                        });
 
-                        if is_external && self.lsp_attached_server.is_none() {
-                            self.lsp_attached_server = origin_pool_key;
-                            self.ensure_syntax_ready();
-                        }
-
-                        let enc = self.lsp.position_encoding(self.active_doc);
-                        let (tgt_line, char_col_clamped) =
-                            crate::lsp::position::lsp_pos_to_rope_char(
-                                self.buffer.rope(),
-                                loc.range.start.clone(),
-                                enc,
-                            );
-
-                        let grapheme_col = {
-                            let mut g = 0;
-                            while g < self.buffer.line_grapheme_count(tgt_line) {
-                                if self.buffer.char_idx_at(tgt_line, g) >= char_col_clamped {
-                                    break;
-                                }
-                                g += 1;
+                        let path_can =
+                            std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        let buf_can = self
+                            .buffer
+                            .path()
+                            .and_then(|p| std::fs::canonicalize(p).ok())
+                            .unwrap_or_default();
+                        if path_can == buf_can {
+                            if is_external && self.lsp_attached_server.is_none() {
+                                self.lsp_attached_server = origin_pool_key;
+                                self.ensure_syntax_ready();
                             }
-                            g
-                        };
 
-                        self.cursor.line = tgt_line;
-                        self.cursor.col = grapheme_col;
-                        self.ensure_cursor_visible();
+                            let enc = self.lsp.position_encoding(self.active_doc);
+                            let (tgt_line, char_col_clamped) =
+                                crate::lsp::position::lsp_pos_to_rope_char(
+                                    self.buffer.rope(),
+                                    loc.range.start.clone(),
+                                    enc,
+                                );
+
+                            let line_start_char = self.buffer.rope().line_to_char(tgt_line);
+                            let grapheme_col = {
+                                let mut g = 0;
+                                while g < self.buffer.line_grapheme_count(tgt_line) {
+                                    if self.buffer.char_idx_at(tgt_line, g)
+                                        >= line_start_char + char_col_clamped
+                                    {
+                                        break;
+                                    }
+                                    g += 1;
+                                }
+                                g
+                            };
+
+                            self.cursor.line = tgt_line;
+                            self.cursor.col = grapheme_col;
+                            self.ensure_cursor_visible();
+                        }
                     } else {
                         let title = match kind {
                             crate::lsp::client::LspRequestKind::Definition => "Definitions",
@@ -4489,10 +4504,18 @@ impl AppState {
                     return self.dispatch(Command::OpenGlobalSearch { initial_query });
                 }
 
-                Ok(ExCommand::Diagnostics)
-                | Ok(ExCommand::LspInfo)
-                | Ok(ExCommand::LspRestart(_))
-                | Ok(ExCommand::LspStop(_)) => {}
+                Ok(ExCommand::Diagnostics) => {
+                    return self.dispatch(Command::OpenDiagnostics);
+                }
+                Ok(ExCommand::LspInfo) => {
+                    return self.dispatch(Command::LspInfo);
+                }
+                Ok(ExCommand::LspRestart(lang)) => {
+                    return self.dispatch(Command::LspRestart { lang });
+                }
+                Ok(ExCommand::LspStop(lang)) => {
+                    return self.dispatch(Command::LspStop { lang });
+                }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
                     return self.dispatch(Command::OpenPerf);
@@ -8689,10 +8712,12 @@ impl AppState {
                     }
                     let enc = self.lsp.position_encoding(self.active_doc);
                     let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                    let line_char_col =
+                        char_idx.saturating_sub(self.buffer.rope().line_to_char(self.cursor.line));
                     let lsp_pos = crate::lsp::position::rope_pos_to_lsp(
                         self.buffer.rope(),
                         self.cursor.line,
-                        char_idx,
+                        line_char_col,
                         enc,
                     );
                     let uri = crate::lsp::uri::path_to_uri(self.buffer.path().unwrap());
@@ -8715,7 +8740,13 @@ impl AppState {
                         "params": params
                     });
                     let rev = self.history.current_revision();
-                    let _ = self.lsp.send_request(self.active_doc, rev, req_kind, req);
+                    let _ = self.lsp.send_request(
+                        self.active_doc,
+                        rev,
+                        req_kind,
+                        (self.cursor.line, self.cursor.col),
+                        req,
+                    );
                 }
             }
             Command::LspHover => {
@@ -8736,10 +8767,12 @@ impl AppState {
                         }
                         let enc = self.lsp.position_encoding(self.active_doc);
                         let char_idx = self.buffer.char_idx_at(self.cursor.line, self.cursor.col);
+                        let line_char_col = char_idx
+                            .saturating_sub(self.buffer.rope().line_to_char(self.cursor.line));
                         let lsp_pos = crate::lsp::position::rope_pos_to_lsp(
                             self.buffer.rope(),
                             self.cursor.line,
-                            char_idx,
+                            line_char_col,
                             enc,
                         );
                         let uri = crate::lsp::uri::path_to_uri(self.buffer.path().unwrap());
@@ -8755,6 +8788,7 @@ impl AppState {
                             self.active_doc,
                             rev,
                             crate::lsp::client::LspRequestKind::Hover,
+                            (self.cursor.line, self.cursor.col),
                             req,
                         );
                     }
@@ -8885,13 +8919,16 @@ impl AppState {
                 let diags = self.diagnostics_for_doc(self.active_doc);
                 let items = diags
                     .iter()
-                    .map(|d| crate::lsp::ui_state::LspPickerItem {
-                        path: self.buffer.path().unwrap().to_path_buf(),
-                        line: d.range.start.line as usize + 1,
-                        col: d.range.start.character as usize + 1,
-                        label: d.message.lines().next().unwrap_or("").to_string(),
-                        detail: d.message.clone(),
-                        severity: d.severity,
+                    .map(|d| {
+                        let clean_msg = crate::lsp::ui_state::sanitize_lsp_text(&d.message);
+                        crate::lsp::ui_state::LspPickerItem {
+                            path: self.buffer.path().unwrap().to_path_buf(),
+                            line: d.range.start.line as usize + 1,
+                            col: d.range.start.character as usize + 1,
+                            label: clean_msg.lines().next().unwrap_or("").to_string(),
+                            detail: clean_msg,
+                            severity: d.severity,
+                        }
                     })
                     .collect();
                 self.lsp_picker = Some(crate::lsp::ui_state::LspPickerState::new(
@@ -8920,10 +8957,42 @@ impl AppState {
                 {
                     self.record_jump();
                     let path = item.path.clone();
-                    let _ = self.dispatch(Command::OpenFile { path, force: false });
-                    self.cursor.line = item.line.saturating_sub(1);
-                    self.cursor.col = 0; // approximate
-                    self.ensure_cursor_visible();
+                    let _ = self.dispatch(Command::OpenFile {
+                        path: path.clone(),
+                        force: false,
+                    });
+
+                    let path_can = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    let buf_can = self
+                        .buffer
+                        .path()
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .unwrap_or_default();
+                    if path_can == buf_can {
+                        let tgt_line = item
+                            .line
+                            .saturating_sub(1)
+                            .min(self.buffer.line_count().saturating_sub(1));
+
+                        let char_col_clamped = item.col.saturating_sub(1);
+                        let line_start_char = self.buffer.rope().line_to_char(tgt_line);
+                        let grapheme_col = {
+                            let mut g = 0;
+                            while g < self.buffer.line_grapheme_count(tgt_line) {
+                                if self.buffer.char_idx_at(tgt_line, g)
+                                    >= line_start_char + char_col_clamped
+                                {
+                                    break;
+                                }
+                                g += 1;
+                            }
+                            g
+                        };
+
+                        self.cursor.line = tgt_line;
+                        self.cursor.col = grapheme_col;
+                        self.ensure_cursor_visible();
+                    }
                 }
                 self.mode = Mode::Normal;
             }
@@ -8954,13 +9023,16 @@ impl AppState {
 
                         let items = diags
                             .into_iter()
-                            .map(|(path, d)| crate::lsp::ui_state::LspPickerItem {
-                                path,
-                                line: d.range.start.line as usize + 1,
-                                col: d.range.start.character as usize + 1,
-                                label: d.message.lines().next().unwrap_or("").to_string(),
-                                detail: d.message,
-                                severity: d.severity,
+                            .map(|(path, d)| {
+                                let clean_msg = crate::lsp::ui_state::sanitize_lsp_text(&d.message);
+                                crate::lsp::ui_state::LspPickerItem {
+                                    path,
+                                    line: d.range.start.line as usize + 1,
+                                    col: d.range.start.character as usize + 1,
+                                    label: clean_msg.lines().next().unwrap_or("").to_string(),
+                                    detail: clean_msg,
+                                    severity: d.severity,
+                                }
                             })
                             .collect();
 
@@ -8983,10 +9055,21 @@ impl AppState {
                 self.switch_to_doc(doc_id);
             }
             Command::LspRestart { lang: _lang } => {
-                let text = self.buffer.rope().to_string();
-                let rev = self.history.current_revision();
-                let text_and_rev = |_id| Some((text.clone(), rev));
-                let msg = self.lsp.restart_for_doc(self.active_doc, text_and_rev);
+                let msg = self.lsp.restart_for_doc(self.active_doc, |id| {
+                    if id == self.active_doc {
+                        Some((
+                            self.buffer.rope().to_string(),
+                            self.history.current_revision(),
+                        ))
+                    } else {
+                        self.other_docs.get(&id).map(|doc| {
+                            (
+                                doc.buffer.rope().to_string(),
+                                doc.history.current_revision(),
+                            )
+                        })
+                    }
+                });
                 self.set_message(MessageKind::Info, msg);
             }
             Command::LspStop { ref lang } => {
@@ -9311,9 +9394,13 @@ impl AppState {
             if mode == Mode::Normal
                 && key.code == crate::key::KeyCode::Esc
                 && !key.modifiers.has_non_shift()
-                && self.attention_toast.is_some()
             {
-                return self.dispatch(Command::DismissAttentionToast);
+                if self.hover_popup.is_some() {
+                    return self.dispatch(Command::LspHoverClose);
+                }
+                if self.attention_toast.is_some() {
+                    return self.dispatch(Command::DismissAttentionToast);
+                }
             }
             DispatchOutcome::Continue
         }
@@ -10771,6 +10858,7 @@ impl AppState {
                 self.active_doc,
                 rev,
                 crate::lsp::client::LspRequestKind::Format,
+                (self.cursor.line, self.cursor.col),
                 req,
             ) {
                 Err(e) => {
@@ -11087,6 +11175,7 @@ impl AppState {
                         self.active_doc,
                         rev,
                         crate::lsp::client::LspRequestKind::RangeFormat,
+                        (self.cursor.line, self.cursor.col),
                         req,
                     ) {
                         let deadline = std::time::Instant::now()

@@ -185,6 +185,10 @@ impl LspPickerState {
 
         use std::fs::File;
 
+        if !std::fs::metadata(&item_path).is_ok_and(|m| m.is_file()) {
+            return;
+        }
+
         let file = match File::open(&item_path) {
             Ok(f) => f,
             Err(_) => return,
