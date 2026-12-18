@@ -51,6 +51,7 @@ pub(crate) fn cursor_style_for_mode(mode: Mode) -> SetCursorStyle {
         Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
         Mode::AgentsSidebar => SetCursorStyle::SteadyBlock,
         Mode::Terminal => SetCursorStyle::SteadyBlock,
+        Mode::LspPicker => SetCursorStyle::SteadyBlock,
     }
 }
 

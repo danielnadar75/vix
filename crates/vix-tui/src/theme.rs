@@ -287,6 +287,7 @@ impl Theme {
             Mode::GitDiff => Style::default().fg(self.syntax_property),
             Mode::AgentsSidebar => Style::default().fg(self.agents_accent),
             Mode::Terminal => Style::default().fg(self.terminal_accent),
+            Mode::LspPicker => Style::default().fg(self.normal_accent),
         }
     }
 
@@ -306,6 +307,7 @@ impl Theme {
             Mode::GitDiff => Style::default().bg(self.syntax_property).fg(self.pill_fg),
             Mode::AgentsSidebar => Style::default().bg(self.agents_accent).fg(self.pill_fg),
             Mode::Terminal => Style::default().bg(self.terminal_accent).fg(self.pill_fg),
+            Mode::LspPicker => Style::default().bg(self.normal_accent).fg(self.pill_fg),
         }
     }
 

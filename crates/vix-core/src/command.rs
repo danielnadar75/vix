@@ -514,6 +514,32 @@ pub enum Command {
     GlobalSearchSelect {
         split: Option<SplitAxis>,
     },
+    LspGotoDefinition,
+    LspGotoDeclaration,
+    LspGotoImplementation,
+    LspGotoTypeDefinition,
+    LspReferences,
+    LspHover,
+    LspHoverScroll {
+        down: bool,
+        page: bool,
+    },
+    LspHoverClose,
+    LspNextDiagnostic,
+    LspPrevDiagnostic,
+    OpenDiagnostics,
+    LspPickerMoveUp,
+    LspPickerMoveDown,
+    LspPickerConfirm,
+    LspPickerClose,
+    LspPickerToggleScope,
+    LspInfo,
+    LspRestart {
+        lang: Option<String>,
+    },
+    LspStop {
+        lang: Option<String>,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -582,6 +608,10 @@ pub enum ExCommand {
     SetTablineFilter(TablineFilter),
     GlobalSearch(Option<String>),
     Format,
+    Diagnostics,
+    LspInfo,
+    LspRestart(Option<String>),
+    LspStop(Option<String>),
 }
 
 /// Errors arising during ex-command line parsing.
@@ -747,6 +777,36 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
             } else {
                 Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
             }
+        }
+        "Diagnostics" | "diagnostics" | "Diag" | "diag" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Diagnostics)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "LspInfo" | "lspinfo" | "lspInfo" => {
+            if rest.is_empty() {
+                Ok(ExCommand::LspInfo)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "LspRestart" | "lsprestart" | "lspRestart" => {
+            let lang = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::LspRestart(lang))
+        }
+        "LspStop" | "lspstop" | "lspStop" => {
+            let lang = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::LspStop(lang))
         }
         "q" | "quit" | "q!" | "quit!" => {
             if rest.is_empty() {
@@ -2094,5 +2154,27 @@ mod help_tests {
             let roundtrip: Command = serde_json::from_str(&json).unwrap();
             assert_eq!(cmd, roundtrip);
         }
+    }
+}
+
+#[cfg(test)]
+mod lsp_ex_commands_tests {
+    use super::*;
+    #[test]
+    fn parse_lsp_ex_commands() {
+        assert_eq!(parse_ex_command("LspInfo"), Ok(ExCommand::LspInfo));
+        assert_eq!(
+            parse_ex_command("LspRestart"),
+            Ok(ExCommand::LspRestart(None))
+        );
+        assert_eq!(
+            parse_ex_command("LspRestart rust"),
+            Ok(ExCommand::LspRestart(Some("rust".to_string())))
+        );
+        assert_eq!(
+            parse_ex_command("LspStop all"),
+            Ok(ExCommand::LspStop(Some("all".to_string())))
+        );
+        assert_eq!(parse_ex_command("Diagnostics"), Ok(ExCommand::Diagnostics));
     }
 }

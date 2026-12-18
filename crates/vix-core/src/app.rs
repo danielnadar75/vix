@@ -4295,6 +4295,10 @@ impl AppState {
                     return self.dispatch(Command::OpenGlobalSearch { initial_query });
                 }
 
+                Ok(ExCommand::Diagnostics)
+                | Ok(ExCommand::LspInfo)
+                | Ok(ExCommand::LspRestart(_))
+                | Ok(ExCommand::LspStop(_)) => {}
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
                     return self.dispatch(Command::OpenPerf);
@@ -5384,7 +5388,7 @@ impl AppState {
                                 self.ensure_cursor_visible();
                             }
                         }
-                        Mode::AgentsSidebar | Mode::Terminal => {}
+                        Mode::AgentsSidebar | Mode::Terminal | Mode::LspPicker => {}
                     }
                 }
             }
@@ -8453,6 +8457,25 @@ impl AppState {
                     }
                 }
             }
+            Command::LspGotoDefinition
+            | Command::LspGotoDeclaration
+            | Command::LspGotoImplementation
+            | Command::LspGotoTypeDefinition
+            | Command::LspReferences
+            | Command::LspHover
+            | Command::LspHoverScroll { .. }
+            | Command::LspHoverClose
+            | Command::LspNextDiagnostic
+            | Command::LspPrevDiagnostic
+            | Command::OpenDiagnostics
+            | Command::LspPickerMoveUp
+            | Command::LspPickerMoveDown
+            | Command::LspPickerConfirm
+            | Command::LspPickerClose
+            | Command::LspPickerToggleScope
+            | Command::LspInfo
+            | Command::LspRestart { .. }
+            | Command::LspStop { .. } => {}
             Command::SetTablineFilter(filter) => {
                 self.tabline_filter = filter;
                 let count = self.visible_tabline_summaries().len();

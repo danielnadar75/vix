@@ -284,7 +284,20 @@ fn complete_from_list(input: &str, candidates: &[&str]) -> Vec<String> {
         .collect()
 }
 
-const EX_SEARCH_COMMANDS: &[&str] = &["Rg", "rg", "Grep", "grep", "Format", "format", "Fmt", "fmt"];
+const EX_SEARCH_COMMANDS: &[&str] = &[
+    "Rg",
+    "rg",
+    "Grep",
+    "grep",
+    "Format",
+    "format",
+    "Fmt",
+    "fmt",
+    "Diagnostics",
+    "LspInfo",
+    "LspRestart",
+    "LspStop",
+];
 
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     if !input.is_empty() && !input.contains(' ') {
@@ -732,5 +745,24 @@ mod tests {
         assert_eq!(prefix, exact);
         let plus = complete_ex_command("set clipboard=unnamedp").unwrap();
         assert_eq!(plus, vec!["set clipboard=unnamedplus".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod lsp_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn completes_lsp_ex_commands() {
+        let lsp_completions = complete_ex_command("Lsp").unwrap();
+        assert!(lsp_completions.contains(&"LspInfo".to_string()));
+        assert!(lsp_completions.contains(&"LspRestart".to_string()));
+        assert!(lsp_completions.contains(&"LspStop".to_string()));
+
+        let for_completions = complete_ex_command("For").unwrap();
+        assert!(for_completions.contains(&"Format".to_string()));
+
+        let diag_completions = complete_ex_command("Diag").unwrap();
+        assert!(diag_completions.contains(&"Diagnostics".to_string()));
     }
 }
