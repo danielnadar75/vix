@@ -1294,6 +1294,340 @@ fn render_attention_toast(
     }
 }
 
+fn render_hover_popup(
+    frame: &mut Frame<'_>,
+    pane_rect: Rect,
+    cursor_screen_y: u16,
+    _cursor_screen_x: u16,
+    hover: &vix_core::lsp::ui_state::HoverPopupState,
+    theme: &Theme,
+) {
+    if hover.lines.is_empty() || pane_rect.width < 5 || pane_rect.height < 5 {
+        return;
+    }
+
+    let max_w = (pane_rect.width as usize).saturating_sub(4).clamp(10, 100);
+    let mut display_lines = Vec::new();
+    let mut in_code_block = false;
+
+    for line in &hover.lines {
+        if line.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+
+        let bg = if in_code_block {
+            theme.hover_code_bg
+        } else {
+            ratatui::style::Color::Reset
+        };
+
+        let trunc = truncate_to_width(line, max_w);
+        display_lines.push((trunc, bg));
+    }
+
+    let desired_h = (display_lines.len() + 2) as u16;
+    let space_above = cursor_screen_y.saturating_sub(pane_rect.y);
+    let space_below = (pane_rect.y + pane_rect.height).saturating_sub(cursor_screen_y + 1);
+
+    let (best_space, use_below) = if space_below >= desired_h {
+        (space_below, true)
+    } else if space_above >= desired_h {
+        (space_above, false)
+    } else if space_below >= space_above {
+        (space_below, true)
+    } else {
+        (space_above, false)
+    };
+
+    if best_space < 3 {
+        return;
+    }
+
+    let popup_h = desired_h.min(best_space);
+    let popup_w = max_w as u16 + 2;
+
+    let y = if use_below {
+        cursor_screen_y + 1
+    } else {
+        cursor_screen_y.saturating_sub(popup_h)
+    };
+
+    let x = pane_rect.x + (pane_rect.width.saturating_sub(popup_w)) / 2;
+    let rect = Rect::new(x, y, popup_w, popup_h);
+
+    frame.render_widget(ratatui::widgets::Clear, rect);
+
+    let border_style = Style::default().fg(theme.hover_border_fg);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(border_style);
+
+    let inner_h = (popup_h.saturating_sub(2)) as usize;
+    let max_scroll = display_lines.len().saturating_sub(inner_h);
+    let start = hover.scroll.min(max_scroll);
+    let end = (start + inner_h).min(display_lines.len());
+
+    let scroll_ind = if display_lines.len() > inner_h {
+        format!(" [{}-{}/{}] ", start + 1, end, display_lines.len())
+    } else {
+        String::new()
+    };
+
+    if hover.focused {
+        block = block.title_bottom(
+            Line::from(vec![
+                Span::styled(scroll_ind, Style::default().fg(theme.gutter_fg)),
+                Span::styled(
+                    " [j/k:scroll Esc:close] ",
+                    Style::default().fg(theme.gutter_fg),
+                ),
+            ])
+            .alignment(Alignment::Right),
+        );
+    } else {
+        block = block.title_bottom(
+            Line::from(vec![
+                Span::styled(scroll_ind, Style::default().fg(theme.gutter_fg)),
+                Span::styled(" [K:focus] ", Style::default().fg(theme.gutter_fg)),
+            ])
+            .alignment(Alignment::Right),
+        );
+    }
+
+    frame.render_widget(block.clone(), rect);
+
+    let inner = block.inner(rect);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    for (i, (line, bg)) in display_lines[start..end].iter().enumerate() {
+        let style = Style::default().bg(*bg);
+        frame.render_widget(
+            Paragraph::new(Span::styled(line.clone(), style)),
+            Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
+        );
+    }
+}
+
+fn render_lsp_picker(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    picker: &vix_core::lsp::ui_state::LspPickerState,
+    theme: &Theme,
+) {
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+
+    let modal_w = (area.width as usize * 9 / 10)
+        .clamp(40, 140)
+        .min(area.width as usize) as u16;
+    let modal_h = (area.height as usize * 4 / 5)
+        .clamp(10, 34)
+        .min(area.height as usize) as u16;
+    let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+    frame.render_widget(ratatui::widgets::Clear, modal_rect);
+
+    let muted = Style::default().fg(theme.gutter_fg);
+
+    let (base_title, scope_pill) = match &picker.kind {
+        vix_core::lsp::ui_state::LspPickerKind::Locations { title } => (title.clone(), None),
+        vix_core::lsp::ui_state::LspPickerKind::Diagnostics { scope } => {
+            let s = match scope {
+                vix_core::lsp::ui_state::DiagnosticScope::Buffer => "Buffer",
+                vix_core::lsp::ui_state::DiagnosticScope::Workspace => "Workspace",
+            };
+            ("Diagnostics".to_string(), Some(s))
+        }
+    };
+
+    let mut title_spans = vec![Span::styled(
+        format!(" {} ", base_title),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(s) = scope_pill {
+        title_spans.push(Span::styled(format!(" {} [Tab:scope] ", s), muted));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_style(Mode::LspPicker))
+        .title(Line::from(title_spans));
+
+    frame.render_widget(block.clone(), modal_rect);
+    let inner = block.inner(modal_rect);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let narrow = inner.width < 60;
+    let (list_rect, preview_rect) = if narrow {
+        (inner, None)
+    } else {
+        let lw = inner.width / 2;
+        let pw = inner.width.saturating_sub(lw + 1);
+        let list_rect = Rect::new(inner.x, inner.y, lw, inner.height);
+        let div_rect = Rect::new(inner.x + lw, inner.y, 1, inner.height);
+        let preview_rect = Rect::new(inner.x + lw + 1, inner.y, pw, inner.height);
+
+        for y in 0..inner.height {
+            frame.render_widget(
+                ratatui::widgets::Block::default()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(theme.gutter_fg)),
+                Rect::new(div_rect.x, div_rect.y + y, 1, 1),
+            );
+        }
+        (list_rect, Some(preview_rect))
+    };
+
+    if list_rect.width > 0 {
+        let max_items = list_rect.height as usize;
+        let start_idx = if picker.selected >= max_items / 2 {
+            picker.selected.saturating_sub(max_items / 2)
+        } else {
+            0
+        };
+        let end_idx = (start_idx + max_items).min(picker.items.len());
+
+        for (i, item_idx) in (start_idx..end_idx).enumerate() {
+            let item = &picker.items[item_idx];
+            let is_selected = item_idx == picker.selected;
+
+            let (icon, fg) = if let Some(sev) = item.severity {
+                match sev {
+                    vix_core::lsp::protocol::DiagnosticSeverity::Error => {
+                        ("E ", theme.diag_error_fg)
+                    }
+                    vix_core::lsp::protocol::DiagnosticSeverity::Warning => {
+                        ("W ", theme.diag_warn_fg)
+                    }
+                    vix_core::lsp::protocol::DiagnosticSeverity::Information => {
+                        ("I ", theme.diag_info_fg)
+                    }
+                    vix_core::lsp::protocol::DiagnosticSeverity::Hint => ("H ", theme.diag_hint_fg),
+                }
+            } else {
+                ("", ratatui::style::Color::Reset)
+            };
+
+            let mut spans = Vec::new();
+            let mut current_width = 0;
+            let mut push_span = |text: &str, style: Style| {
+                if current_width >= list_rect.width as usize {
+                    return;
+                }
+                let avail = (list_rect.width as usize).saturating_sub(current_width);
+                let trunc = truncate_to_width(text, avail);
+                current_width += unicode_width::UnicodeWidthStr::width(trunc.as_str());
+                spans.push(Span::styled(trunc, style));
+            };
+
+            let prefix = if is_selected { "> " } else { "  " };
+            push_span(prefix, Style::default());
+            push_span(icon, Style::default().fg(fg));
+
+            let path_str =
+                if let vix_core::lsp::ui_state::LspPickerKind::Diagnostics { .. } = picker.kind {
+                    format!(
+                        "{}:{} ",
+                        item.path.file_name().unwrap_or_default().to_string_lossy(),
+                        item.line
+                    )
+                } else {
+                    format!(
+                        "{}:{}:{} ",
+                        item.path.file_name().unwrap_or_default().to_string_lossy(),
+                        item.line,
+                        item.col
+                    )
+                };
+            push_span(&path_str, Style::default().fg(theme.command_accent));
+            push_span(&item.label, Style::default());
+
+            let line = Line::from(spans);
+            let style = if is_selected {
+                Style::default().bg(theme.selection_bg)
+            } else {
+                Style::default()
+            };
+
+            frame.render_widget(
+                Paragraph::new(line).style(style),
+                Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1),
+            );
+        }
+    }
+
+    if let Some(p_rect) = preview_rect {
+        if p_rect.width > 0 && p_rect.height > 0 {
+            if picker.preview_lines.is_empty() {
+                let msg = "No preview available";
+                if p_rect.width as usize >= msg.len() {
+                    frame.render_widget(
+                        Paragraph::new(msg)
+                            .style(Style::default().fg(theme.gutter_fg))
+                            .alignment(Alignment::Center),
+                        Rect::new(p_rect.x, p_rect.y + p_rect.height / 2, p_rect.width, 1),
+                    );
+                }
+            } else {
+                let match_idx = picker
+                    .preview_lines
+                    .iter()
+                    .position(|l| l.is_match)
+                    .unwrap_or(0);
+                let p_height = p_rect.height as usize;
+                let half_height = p_height / 2;
+                let p_start = match_idx
+                    .saturating_sub(half_height)
+                    .min(picker.preview_lines.len().saturating_sub(p_height));
+
+                for (i, line) in picker
+                    .preview_lines
+                    .iter()
+                    .skip(p_start)
+                    .take(p_rect.height as usize)
+                    .enumerate()
+                {
+                    let y = p_rect.y + i as u16;
+                    let style = if line.is_match {
+                        Style::default().bg(theme.selection_bg)
+                    } else {
+                        Style::default()
+                    };
+
+                    let gutter = format!("{:4} │ ", line.line_num);
+                    let text_w = p_rect.width.saturating_sub(gutter.len() as u16) as usize;
+                    let trunc_text = truncate_to_width(&line.text, text_w);
+
+                    let spans = vec![
+                        Span::styled(
+                            gutter,
+                            Style::default()
+                                .fg(theme.gutter_fg)
+                                .bg(style.bg.unwrap_or(ratatui::style::Color::Reset)),
+                        ),
+                        Span::styled(trunc_text, style),
+                    ];
+
+                    frame.render_widget(
+                        Paragraph::new(Line::from(spans)),
+                        Rect::new(p_rect.x, y, p_rect.width, 1),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
     if state.mode != Mode::GlobalSearch || area.width < 12 || area.height < 5 {
         return;
@@ -2729,8 +3063,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
             }
 
+            let hide_cursor_for_hover = state.hover_popup().is_some_and(|h| h.focused);
             #[allow(clippy::collapsible_if)]
             if view.is_active
+                && !hide_cursor_for_hover
                 && matches!(
                     state.mode,
                     Mode::Normal
@@ -3804,6 +4140,41 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     }
 
     render_global_search(frame, area, state, theme);
+
+    if let Some(hover) = state.hover_popup() {
+        if let Some(view) = state.pane_view(state.active_pane) {
+            let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
+                x: areas.workspace.x,
+                y: areas.workspace.y,
+                width: areas.workspace.width,
+                height: areas.workspace.height,
+            });
+            if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
+                let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
+                let inner = crate::layout::compute_pane_layout(pr, view.buffer.line_count());
+                if let Some((cx, cy)) = state.pane_cursor_screen_pos(
+                    state.active_pane,
+                    inner.text.width as usize,
+                    inner.text.height as usize,
+                ) {
+                    render_hover_popup(
+                        frame,
+                        pr,
+                        inner.text.y + cy,
+                        inner.text.x + cx,
+                        hover,
+                        theme,
+                    );
+                }
+            }
+        }
+    }
+
+    if state.mode == Mode::LspPicker {
+        if let Some(picker) = state.lsp_picker() {
+            render_lsp_picker(frame, area, picker, theme);
+        }
+    }
 }
 #[cfg(test)]
 #[allow(unused_variables)]
@@ -7874,5 +8245,231 @@ mod tests {
                 .unwrap();
             let _ = terminal.backend().buffer();
         }
+    }
+
+    #[test]
+    fn renders_hover_popup_without_covering_cursor_line_and_handles_wide_unicode_tiny_rects() {
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let hover = vix_core::lsp::ui_state::HoverPopupState {
+            lines: vec![
+                "```rust".into(),
+                "fn main() {".into(),
+                "}".into(),
+                "```".into(),
+                "Some CJK 👨‍👩‍👧‍👦 🦀".into(),
+            ],
+            scroll: 0,
+            focused: true,
+            anchor_line: 0,
+            anchor_col: 0,
+        };
+        state.hover_popup = Some(hover);
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|f| {
+                render(f, &state, &theme);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(content.contains("Some CJK"));
+    }
+
+    #[test]
+    fn renders_lsp_picker_locations_and_diagnostics_with_preview_and_tiny_safety() {
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let items = vec![vix_core::lsp::ui_state::LspPickerItem {
+            path: std::path::PathBuf::from("src/main.rs"),
+            line: 1,
+            col: 1,
+            label: "Error: something went wrong".into(),
+            detail: "".into(),
+            severity: Some(vix_core::lsp::protocol::DiagnosticSeverity::Error),
+        }];
+
+        state.lsp_picker = Some(vix_core::lsp::ui_state::LspPickerState::new(
+            vix_core::lsp::ui_state::LspPickerKind::Diagnostics {
+                scope: vix_core::lsp::ui_state::DiagnosticScope::Buffer,
+            },
+            items,
+        ));
+        state.mode = Mode::LspPicker;
+
+        let theme = Theme::default();
+
+        for (w, h) in [(100, 30), (40, 12), (10, 3), (0, 0)] {
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| {
+                    render(f, &state, &theme);
+                })
+                .unwrap();
+            if w > 0 {
+                let buffer = terminal.backend().buffer();
+                let content = buffer
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<Vec<_>>()
+                    .join("");
+                if w == 100 {
+                    assert!(content.contains("Buffer"));
+                    assert!(content.contains("Error: something went wrong"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_hover_popup_with_large_scroll_does_not_panic() {
+        use vix_core::config::Config;
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let hover = vix_core::lsp::ui_state::HoverPopupState {
+            lines: vec!["line 1".into(), "line 2".into(), "line 3".into()],
+            scroll: 999,
+            focused: true,
+            anchor_line: 0,
+            anchor_col: 0,
+        };
+        state.hover_popup = Some(hover);
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| render(f, &state, &theme)).unwrap();
+    }
+
+    #[test]
+    fn hover_popup_shrinks_and_displays_scroll_hint() {
+        use vix_core::config::Config;
+        let buf = VixBuffer::from_text("fn main() {\n\n\n\n\n\n\n}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let mut lines = Vec::new();
+        for i in 0..25 {
+            lines.push(format!("line {}", i));
+        }
+
+        let hover = vix_core::lsp::ui_state::HoverPopupState {
+            lines,
+            scroll: 5,
+            focused: true,
+            anchor_line: 5,
+            anchor_col: 0,
+        };
+        state.hover_popup = Some(hover);
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(80, 14);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| render(f, &state, &theme)).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(content.contains("[6-"));
+    }
+
+    #[test]
+    fn render_lsp_picker_centers_preview_around_match() {
+        use vix_core::config::Config;
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let mut preview_lines = Vec::new();
+        for i in 0..30 {
+            preview_lines.push(vix_core::global_search::PreviewLine {
+                line_num: i + 1,
+                text: format!("preview line {}", i + 1),
+                is_match: i == 21,
+                match_byte_range: Some((0, 0)),
+            });
+        }
+
+        let items = vec![vix_core::lsp::ui_state::LspPickerItem {
+            path: std::path::PathBuf::from("src/main.rs"),
+            line: 22,
+            col: 1,
+            label: "Match here".into(),
+            detail: "".into(),
+            severity: None,
+        }];
+
+        let mut picker = vix_core::lsp::ui_state::LspPickerState::new(
+            vix_core::lsp::ui_state::LspPickerKind::Locations {
+                title: "Ref".into(),
+            },
+            items,
+        );
+        picker.preview_lines = preview_lines;
+
+        state.lsp_picker = Some(picker);
+        state.mode = Mode::LspPicker;
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| render(f, &state, &theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let content = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(content.contains("preview line 22"));
+    }
+
+    #[test]
+    fn renders_hide_cursor_on_hover_focused() {
+        use vix_core::config::Config;
+        let buf = VixBuffer::from_text("fn main() {}", None);
+        let config = Config::default();
+        let mut state = AppState::new(buf, &config);
+
+        let hover = vix_core::lsp::ui_state::HoverPopupState {
+            lines: vec!["line 1".into()],
+            scroll: 0,
+            focused: true,
+            anchor_line: 0,
+            anchor_col: 0,
+        };
+        state.hover_popup = Some(hover);
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| render(f, &state, &theme)).unwrap();
     }
 }

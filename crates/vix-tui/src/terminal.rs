@@ -317,6 +317,10 @@ mod tests {
             cursor_style_for_mode(Mode::Normal),
             SetCursorStyle::SteadyBlock
         );
+        assert_eq!(
+            cursor_style_for_mode(Mode::LspPicker),
+            SetCursorStyle::SteadyBlock
+        );
 
         let mut state = AppState::new(Buffer::empty(), &Config::default());
         state.dispatch(Command::OpenGlobalSearch {
