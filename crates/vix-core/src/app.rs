@@ -429,6 +429,9 @@ pub struct AppState {
 
     pub active_pane: PaneId,
     pub active_doc: DocId,
+    pub preview_pane: Option<PaneId>,
+    pub preview_doc: Option<DocId>,
+    pub preview_highlight_line: Option<(DocId, usize)>,
     pub layout: SplitNode,
     pub workspace_area: LayoutRect,
     pub other_docs: BTreeMap<DocId, Document>,
@@ -1374,6 +1377,9 @@ impl AppState {
             has_parked_workspaces: false,
             in_workspace_hub: false,
             pending_workspace_action: None,
+            preview_pane: None,
+            preview_doc: None,
+            preview_highlight_line: None,
             dispatch_depth: 0,
         };
         for buf in it {
@@ -1707,6 +1713,7 @@ impl AppState {
             is_dirty: self.is_dirty(),
             is_active: true,
             is_read_only: self.buffer.is_read_only(),
+            is_preview: self.preview_doc == Some(self.active_doc) && !self.is_dirty(),
             kind: active_kind,
             agent_status: active_agent_status,
             needs_attention: active_needs_attention,
@@ -1743,6 +1750,7 @@ impl AppState {
                 is_dirty: doc.is_dirty(),
                 is_active: false,
                 is_read_only: doc.buffer.is_read_only(),
+                is_preview: self.preview_doc == Some(*id) && !doc.is_dirty(),
                 kind,
                 agent_status,
                 needs_attention,
@@ -1892,6 +1900,7 @@ impl AppState {
                 viewport: &self.viewport,
                 is_dirty: self.is_dirty(),
                 is_active: true,
+                is_preview: self.preview_doc == Some(self.active_doc) && !self.is_dirty(),
                 show_welcome: self.show_welcome(),
                 terminal: self.terminal.as_ref(),
             })
@@ -1917,6 +1926,7 @@ impl AppState {
                 viewport: &pane.viewport,
                 is_dirty,
                 is_active: false,
+                is_preview: self.preview_doc == Some(pane.doc_id) && !is_dirty,
                 show_welcome,
                 terminal,
             })
@@ -2266,6 +2276,187 @@ impl AppState {
         }
         if was_marked && self.sidebar == SidebarKind::Agents {
             self.refresh_agents_panel();
+        }
+    }
+
+    pub fn is_clean_preview_pane_active(&self) -> bool {
+        self.preview_pane == Some(self.active_pane) && !self.is_dirty()
+    }
+
+    fn doc_is_displayed_in_other_pane(&self, doc_id: DocId) -> bool {
+        self.other_panes.values().any(|p| p.doc_id == doc_id)
+    }
+
+    fn cleanup_unreferenced_preview_doc(&mut self, doc_id: DocId) {
+        if doc_id == self.active_doc || self.doc_is_displayed_in_other_pane(doc_id) {
+            return;
+        }
+        let is_clean = self.other_docs.get(&doc_id).is_some_and(|d| !d.is_dirty());
+        if is_clean {
+            self.other_docs.remove(&doc_id);
+            self.lsp.notify_document_closed(doc_id);
+            self.pending_lsp_format_snapshots
+                .retain(|_, (d, _, _)| *d != doc_id);
+        }
+    }
+
+    pub fn open_file_in_right_preview(
+        &mut self,
+        source_pane: PaneId,
+        target: crate::terminal_buf::TerminalFileTarget,
+    ) {
+        let canon_path =
+            std::fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
+
+        let existing_id = if self
+            .buffer
+            .path()
+            .is_some_and(|p| p == canon_path.as_path())
+        {
+            Some(self.active_doc)
+        } else {
+            self.other_docs
+                .iter()
+                .find(|(_, doc)| doc.buffer.path().is_some_and(|p| p == canon_path.as_path()))
+                .map(|(id, _)| *id)
+        };
+
+        let old_transient = self.preview_doc;
+        let target_doc_id = if let Some(id) = existing_id {
+            if self.preview_doc != Some(id) {
+                self.preview_doc = None;
+            }
+            id
+        } else {
+            match Buffer::open_or_new(&canon_path) {
+                Ok((buf, _)) => {
+                    let new_id = DocId(self.next_doc_id);
+                    self.next_doc_id += 1;
+                    self.other_docs.insert(new_id, Document::new(new_id, buf));
+                    self.preview_doc = Some(new_id);
+                    new_id
+                }
+                Err(e) => {
+                    self.set_message(MessageKind::Error, e.to_string());
+                    return;
+                }
+            }
+        };
+
+        let can_reuse = self
+            .preview_pane
+            .is_some_and(|pp| pp != source_pane && self.layout.contains(pp));
+
+        if can_reuse {
+            let pp = self.preview_pane.unwrap();
+            if pp == self.active_pane {
+                if self.active_doc != target_doc_id {
+                    self.save_active_doc();
+                    if let Some(new_doc) = self.other_docs.remove(&target_doc_id) {
+                        let _ = self.restore_active_doc(new_doc);
+                    }
+                    self.search.recompute_confirmed(&self.buffer);
+                }
+            } else {
+                if let Some(pane) = self.other_panes.get_mut(&pp) {
+                    pane.doc_id = target_doc_id;
+                }
+                self.focus_pane(pp);
+            }
+        } else {
+            let new_pane_id = PaneId(self.next_pane_id);
+            self.next_pane_id += 1;
+            self.other_panes
+                .insert(new_pane_id, Pane::new(new_pane_id, target_doc_id));
+            if !self.layout.split_with_ratio(
+                source_pane,
+                crate::layout_tree::SplitAxis::Vertical,
+                new_pane_id,
+                0.48,
+            ) {
+                self.layout.split_with_ratio(
+                    self.active_pane,
+                    crate::layout_tree::SplitAxis::Vertical,
+                    new_pane_id,
+                    0.48,
+                );
+            }
+            self.preview_pane = Some(new_pane_id);
+            self.focus_pane(new_pane_id);
+        }
+
+        if let Some(old_id) = old_transient
+            && old_id != target_doc_id
+        {
+            self.cleanup_unreferenced_preview_doc(old_id);
+        }
+
+        self.mode = Mode::Normal;
+        self.key_mapper.clear_pending();
+
+        let line_count = self.buffer.line_count();
+        let target_line = target
+            .line
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .min(line_count.saturating_sub(1));
+        let max_col = self.max_col_for_mode(target_line);
+        let target_col = target.col.unwrap_or(1).saturating_sub(1).min(max_col);
+
+        self.cursor.line = target_line;
+        self.cursor.col = target_col;
+        self.update_desired_display_col();
+        self.record_jump();
+        let _ = self.dispatch(Command::AlignViewport(
+            crate::command::ViewportAlign::Center,
+        ));
+        self.ensure_cursor_visible();
+        self.preview_highlight_line = Some((self.active_doc, target_line));
+    }
+
+    fn dispatch_open_terminal_file_link(&mut self) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let roots = [self.root_dir.as_path()];
+        let target = if let Some(session) = self.terminal.as_ref() {
+            session.file_target_under_vi_cursor(&roots)
+        } else {
+            let line_cow = self.buffer.line_str(self.cursor.line);
+            let line_str = line_cow.as_ref();
+            let byte_pos = line_str
+                .grapheme_indices(true)
+                .nth(self.cursor.col)
+                .map_or(line_str.len(), |(idx, _)| idx);
+            let start = line_str[..byte_pos.min(line_str.len())]
+                .rfind(|c: char| c.is_whitespace())
+                .map_or(0, |idx| {
+                    idx + line_str[idx..].chars().next().map_or(1, char::len_utf8)
+                });
+            let end = line_str[byte_pos.min(line_str.len())..]
+                .find(|c: char| c.is_whitespace())
+                .map_or(line_str.len(), |off| byte_pos.min(line_str.len()) + off);
+            crate::terminal_buf::parse_file_reference_token(&line_str[start..end], &roots)
+        };
+        if let Some(target) = target {
+            self.open_file_in_right_preview(self.active_pane, target);
+        } else {
+            self.set_message(MessageKind::Error, "E447: Can't find file under cursor");
+        }
+    }
+
+    pub fn dismiss_preview_pane(&mut self) {
+        if !self.is_clean_preview_pane_active() {
+            return;
+        }
+        let closing_doc = self.active_doc;
+        let transient = self.preview_doc;
+        if self.pane_count() > 1 {
+            let _ = self.dispatch(Command::ClosePane { force: false });
+        }
+        self.preview_pane = None;
+        self.preview_highlight_line = None;
+        if transient == Some(closing_doc) {
+            self.preview_doc = None;
+            self.cleanup_unreferenced_preview_doc(closing_doc);
         }
     }
 
@@ -3052,6 +3243,57 @@ impl AppState {
             Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
         );
 
+        if is_left_down {
+            let is_terminal_doc = if pane_id == self.active_pane {
+                self.terminal.is_some()
+            } else if let Some(pane) = self.other_panes.get(&pane_id) {
+                if pane.doc_id == self.active_doc {
+                    self.terminal.is_some()
+                } else {
+                    self.other_docs
+                        .get(&pane.doc_id)
+                        .is_some_and(|d| d.terminal.is_some())
+                }
+            } else {
+                false
+            };
+            if is_terminal_doc {
+                let in_terminal_mode = pane_id == self.active_pane && self.mode == Mode::Terminal;
+                let roots = [self.root_dir.as_path()];
+                let doc_id = if pane_id == self.active_pane {
+                    self.active_doc
+                } else {
+                    self.other_panes[&pane_id].doc_id
+                };
+                let click_target = {
+                    let session = if doc_id == self.active_doc {
+                        self.terminal.as_ref()
+                    } else {
+                        self.other_docs
+                            .get(&doc_id)
+                            .and_then(|d| d.terminal.as_ref())
+                    };
+                    session.and_then(|s| {
+                        let force_intercept = modifiers.ctrl
+                            || modifiers.alt
+                            || !in_terminal_mode
+                            || !s.mouse_mode_active()
+                            || s.has_hyperlink_at_viewport(rel_col_1based, rel_row_1based);
+                        let hit = s.file_target_at_viewport(rel_col_1based, rel_row_1based, &roots);
+                        if force_intercept || hit.is_some() {
+                            hit
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(target) = click_target {
+                    self.open_file_in_right_preview(pane_id, target);
+                    return true;
+                }
+            }
+        }
+
         if is_left_down && (pane_id != self.active_pane || in_sidebar_mode) {
             if pane_id != self.active_pane {
                 self.focus_pane(pane_id);
@@ -3366,6 +3608,10 @@ impl AppState {
         let prev_cursor_state = (self.cursor.line, self.cursor.col);
         let prev_mode_state = self.mode;
         let is_lsp_hover = matches!(command, Command::LspHover);
+        let keep_preview_highlight = matches!(
+            command,
+            Command::OpenTerminalFileLink | Command::AlignViewport(_)
+        );
         if self.terminal.is_some()
             && matches!(
                 command,
@@ -5247,6 +5493,9 @@ impl AppState {
 
                 match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
+                        if self.preview_doc == Some(self.active_doc) {
+                            self.preview_doc = None;
+                        }
                         if save_path.is_some() {
                             self.syntax = None;
                         }
@@ -5362,6 +5611,9 @@ impl AppState {
 
                 match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
+                        if self.preview_doc == Some(self.active_doc) {
+                            self.preview_doc = None;
+                        }
                         if save_path.is_some() {
                             self.syntax = None;
                         }
@@ -6449,8 +6701,13 @@ impl AppState {
             }
             Command::ClosePane { force } => {
                 if self.pane_count() > 1 {
+                    let closing_pane = self.active_pane;
                     self.commit_transient_modes();
                     if let Some(next_pane_id) = self.layout.close(self.active_pane) {
+                        if self.preview_pane == Some(closing_pane) {
+                            self.preview_pane = None;
+                            self.preview_highlight_line = None;
+                        }
                         let next_pane = self.other_panes.remove(&next_pane_id).unwrap();
                         self.active_pane = next_pane_id;
 
@@ -9522,6 +9779,12 @@ impl AppState {
                     }
                 }
             }
+            Command::OpenTerminalFileLink => {
+                self.dispatch_open_terminal_file_link();
+            }
+            Command::DismissPreviewPane => {
+                self.dismiss_preview_pane();
+            }
             Command::LspGotoDefinition
             | Command::LspGotoDeclaration
             | Command::LspGotoImplementation
@@ -9942,6 +10205,10 @@ impl AppState {
             }
         }
         if buffer_changed {
+            if self.preview_doc == Some(self.active_doc) {
+                self.preview_doc = None;
+            }
+            self.preview_highlight_line = None;
             self.search.recompute_confirmed(&self.buffer);
             let rev = self.history.current_revision();
             self.lsp.notify_document_changed(self.active_doc, rev);
@@ -9954,6 +10221,11 @@ impl AppState {
             && !is_lsp_hover
         {
             self.hover_popup = None;
+        }
+        if (self.cursor.line != prev_cursor_state.0 || self.cursor.col != prev_cursor_state.1)
+            && !keep_preview_highlight
+        {
+            self.preview_highlight_line = None;
         }
 
         DispatchOutcome::Continue
@@ -10327,6 +10599,15 @@ impl AppState {
         {
             self.key_mapper.clear_pending();
             return self.dispatch(Command::OpenTermComment);
+        }
+
+        if self.mode == Mode::Normal
+            && key.code == crate::key::KeyCode::Char('q')
+            && key.modifiers == Modifiers::NONE
+            && !self.key_mapper_has_pending()
+            && self.is_clean_preview_pane_active()
+        {
+            return self.dispatch(Command::DismissPreviewPane);
         }
 
         let mode = self.mode;
@@ -22691,6 +22972,153 @@ mod theme_picker_and_write_tests {
 
         assert_eq!(discover_git_workspace_root(&wt_dir), Some(wt_dir.clone()));
         assert_eq!(read_git_head_branch(&wt_dir), Some("wt-branch".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn make_numbered_lines(prefix: &str, count: usize) -> String {
+        (1..=count)
+            .map(|i| format!("{prefix} line {i}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn clicking_multiple_agent_file_links_reuses_right_preview_pane_replaces_transient_doc_promotes_on_edit_and_q_dismisses()
+     {
+        let base = std::env::temp_dir().join(format!(
+            "vix_preview_click_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.rs"), make_numbered_lines("a", 30)).unwrap();
+        std::fs::write(base.join("b.rs"), make_numbered_lines("b", 30)).unwrap();
+        std::fs::write(base.join("c.rs"), make_numbered_lines("c", 30)).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.root_dir = base.clone();
+        let mut agent = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            12,
+            "agent",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent.feed_bytes(b"a.rs:10\r\nb.rs:20\r\nc.rs:5\r\n");
+        app.terminal = Some(agent);
+        let agent_pane = app.active_pane;
+        app.mode = Mode::Terminal;
+
+        // 1. Click a.rs:10 -> opens right preview pane, cursor line 9, is_preview == true
+        let changed = app.handle_pane_mouse(
+            agent_pane,
+            crate::key::MouseKind::Down(crate::key::MouseButton::Left),
+            2,
+            1,
+            Modifiers::NONE,
+        );
+        assert!(changed);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.doc_count(), 2);
+        let preview_pane = app.preview_pane.expect("preview_pane should be set");
+        assert_eq!(app.active_pane, preview_pane);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.cursor.line, 9);
+        assert!(app.pane_view(preview_pane).unwrap().is_preview);
+        assert!(
+            app.buffer_summaries()
+                .iter()
+                .any(|s| s.id == app.active_doc && s.is_preview)
+        );
+
+        // 2. Click b.rs:20 in agent pane -> reuses preview_pane, replaces transient a.rs
+        let changed = app.handle_pane_mouse(
+            agent_pane,
+            crate::key::MouseKind::Down(crate::key::MouseButton::Left),
+            2,
+            2,
+            Modifiers::NONE,
+        );
+        assert!(changed);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.doc_count(), 2);
+        assert_eq!(app.active_pane, preview_pane);
+        assert_eq!(app.cursor.line, 19);
+        assert!(app.pane_view(preview_pane).unwrap().is_preview);
+
+        // 3. Edit b.rs -> promotes to permanent doc
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Char('i')));
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Char('/')));
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Esc));
+        assert_eq!(app.preview_doc, None);
+        assert!(!app.pane_view(preview_pane).unwrap().is_preview);
+
+        // 4. Click c.rs:5 in agent pane -> reuses preview_pane, keeps edited b.rs open
+        let changed = app.handle_pane_mouse(
+            agent_pane,
+            crate::key::MouseKind::Down(crate::key::MouseButton::Left),
+            2,
+            3,
+            Modifiers::NONE,
+        );
+        assert!(changed);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.doc_count(), 3);
+        assert_eq!(app.active_pane, preview_pane);
+        assert_eq!(app.cursor.line, 4);
+        assert!(app.pane_view(preview_pane).unwrap().is_preview);
+
+        // 5. Press 'q' in unmodified c.rs preview pane -> closes preview pane, cleans up c.rs, focuses agent pane
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Char('q')));
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.doc_count(), 2);
+        assert_eq!(app.preview_pane, None);
+        assert_eq!(app.preview_doc, None);
+        assert_eq!(app.active_pane, agent_pane);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gf_in_terminal_normal_mode_opens_file_under_vi_cursor_in_right_preview() {
+        let base = std::env::temp_dir().join(format!(
+            "vix_preview_gf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("target.rs"), make_numbered_lines("t", 25)).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.root_dir = base.clone();
+        let mut agent = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            10,
+            "agent",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent.feed_bytes(b"see target.rs:12\r\n");
+        agent.enter_vi_mode();
+        // Move vi cursor to row 0, col 5 (inside "target.rs:12")
+        agent.vi_goto_abs_pos(0, 5, None);
+        app.terminal = Some(agent);
+        let agent_pane = app.active_pane;
+        app.mode = Mode::Normal;
+
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Char('g')));
+        app.handle_key(KeyEvent::plain(crate::key::KeyCode::Char('f')));
+
+        assert_eq!(app.pane_count(), 2);
+        let preview_pane = app.preview_pane.expect("preview_pane should be set");
+        assert_ne!(preview_pane, agent_pane);
+        assert_eq!(app.active_pane, preview_pane);
+        assert_eq!(app.cursor.line, 11);
+        assert!(app.pane_view(preview_pane).unwrap().is_preview);
 
         let _ = std::fs::remove_dir_all(&base);
     }

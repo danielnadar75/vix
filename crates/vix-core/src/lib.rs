@@ -115,6 +115,6 @@ pub use global_search::{
 pub use terminal_buf::{
     BufferKind, PendingCommentAnchor, PollOutcome, ResumeMetadata, TermCell, TermColor,
     TermLogicalLine, TermRowSegment, TermSnapshot, TerminalCommentAnchor, TerminalDimensions,
-    TerminalMeta, TerminalSearchSnapshot, TerminalSession, ViMotionOutcome, encode_key_for_pty,
-    encode_key_for_pty_with_mode, encode_mouse_for_pty, encode_paste_for_pty,
+    TerminalFileTarget, TerminalMeta, TerminalSearchSnapshot, TerminalSession, ViMotionOutcome,
+    encode_key_for_pty, encode_key_for_pty_with_mode, encode_mouse_for_pty, encode_paste_for_pty,
 };

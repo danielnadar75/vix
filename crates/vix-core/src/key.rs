@@ -1926,6 +1926,10 @@ impl KeyMapper {
                             self.clear_pending();
                             return Some(Command::LspReferences);
                         }
+                        'f' => {
+                            self.clear_pending();
+                            return Some(Command::OpenTerminalFileLink);
+                        }
                         '_' => {
                             return self.handle_action(
                                 mode,

@@ -44,13 +44,23 @@ pub enum SplitNode {
 
 impl SplitNode {
     pub fn split(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {
+        self.split_with_ratio(target, axis, new_pane, 0.5)
+    }
+
+    pub fn split_with_ratio(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        new_pane: PaneId,
+        ratio: f32,
+    ) -> bool {
         match self {
             SplitNode::Leaf(pane_id) => {
                 if *pane_id == target {
                     let old_pane = *pane_id;
                     *self = SplitNode::Split {
                         axis,
-                        ratio: 0.5,
+                        ratio: ratio.clamp(0.1, 0.9),
                         first: Box::new(SplitNode::Leaf(old_pane)),
                         second: Box::new(SplitNode::Leaf(new_pane)),
                     };
@@ -60,7 +70,8 @@ impl SplitNode {
                 }
             }
             SplitNode::Split { first, second, .. } => {
-                first.split(target, axis, new_pane) || second.split(target, axis, new_pane)
+                first.split_with_ratio(target, axis, new_pane, ratio)
+                    || second.split_with_ratio(target, axis, new_pane, ratio)
             }
         }
     }
