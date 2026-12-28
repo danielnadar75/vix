@@ -550,7 +550,7 @@ impl WorkspaceHub {
         spawn_agent: bool,
     ) -> Result<WorkspaceId, String> {
         let info = crate::worktree::inspect_worktree_repo(repo_cwd)?;
-        let wt_path = crate::worktree::create_git_worktree(repo_cwd, branch, base_ref)?;
+        let wt_path = crate::worktree::create_git_worktree_with_info(&info, branch, base_ref)?;
         let mut record = self.upsert_record(&wt_path);
         record.kind = WorkspaceKind::Worktree {
             parent_repo: info.main_checkout.clone(),
@@ -1242,7 +1242,7 @@ impl WorkspaceHub {
         dirty
     }
 
-    pub fn rebuild_global_inbox(&mut self) {
+    fn collect_all_session_entries(&self) -> Vec<crate::agents_panel::SessionEntry> {
         let mut entries = self.active.session_entries_for(
             &self.active_id,
             &self.workspace_name_for(&self.active_id),
@@ -1252,6 +1252,11 @@ impl WorkspaceHub {
             let ws_name = self.workspace_name_for(id);
             entries.extend(state.session_entries_for(id, &ws_name, false));
         }
+        entries
+    }
+
+    pub fn rebuild_global_inbox(&mut self) {
+        let entries = self.collect_all_session_entries();
         self.active.agents_panel.rebuild(&entries);
     }
 
@@ -1296,15 +1301,7 @@ impl WorkspaceHub {
         use crate::osc::AgentState;
         use crate::terminal_buf::BufferKind;
 
-        let mut all = self.active.session_entries_for(
-            &self.active_id,
-            &self.workspace_name_for(&self.active_id),
-            true,
-        );
-        for (id, state) in &self.parked {
-            let ws_name = self.workspace_name_for(id);
-            all.extend(state.session_entries_for(id, &ws_name, false));
-        }
+        let all = self.collect_all_session_entries();
 
         let mut candidates: Vec<_> = all
             .iter()
@@ -1328,20 +1325,7 @@ impl WorkspaceHub {
         }
 
         candidates.sort_by(|a, b| {
-            (
-                a.status.sort_rank(),
-                !a.needs_attention,
-                !a.is_current_workspace,
-                a.workspace_name.as_str(),
-                a.doc_id.0,
-            )
-                .cmp(&(
-                    b.status.sort_rank(),
-                    !b.needs_attention,
-                    !b.is_current_workspace,
-                    b.workspace_name.as_str(),
-                    b.doc_id.0,
-                ))
+            crate::agents_panel::urgency_sort_key(a).cmp(&crate::agents_panel::urgency_sort_key(b))
         });
 
         let target_idx = if let Some(pos) = candidates
@@ -2142,6 +2126,8 @@ mod tests {
     fn init_git_repo(dir: &Path) {
         let run = |args: &[&str]| {
             let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .arg("-C")
                 .arg(dir)
                 .args(args)
@@ -2339,6 +2325,8 @@ mod tests {
 
         // Seed refs/remotes/origin/main so Tab can toggle Head <-> OriginMain
         let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
             .arg(&repo)
             .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
@@ -2707,6 +2695,89 @@ mod tests {
             hub.active().terminal.as_ref().unwrap().meta.display_title(),
             "claude-a"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bracket_prev_urgent_agent_cycles_in_reverse_across_workspaces() {
+        let tmp = make_temp_dir("prev_urgent");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        let ws_c = tmp.join("gamma");
+        for d in [&ws_a, &ws_b, &ws_c] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+
+        // WS A: blocked agent
+        let mut sess_a = TerminalSession::new_headless(80, 24, "claude-a", BufferKind::Agent);
+        sess_a.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=A?\x07");
+        hub.active_mut().attach_terminal_session(sess_a, None);
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+
+        // WS B: blocked agent
+        let id_b = hub.add_and_switch(&ws_b).unwrap();
+        let mut sess_b = TerminalSession::new_headless(80, 24, "claude-b", BufferKind::Agent);
+        sess_b.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=B?\x07");
+        hub.active_mut().attach_terminal_session(sess_b, None);
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+
+        // WS C: blocked agent
+        let id_c = hub.add_and_switch(&ws_c).unwrap();
+        let mut sess_c = TerminalSession::new_headless(80, 24, "claude-c", BufferKind::Agent);
+        sess_c.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=C?\x07");
+        hub.active_mut().attach_terminal_session(sess_c, None);
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+
+        // Starting on WS C (active -> sorted first among same-rank urgent agents),
+        // `[a` wraps backward to WS B (alphabetically last non-current: alpha < beta).
+        let ch = |c: char| KeyEvent::plain(KeyCode::Char(c));
+        hub.active_mut().mode = Mode::Normal;
+        hub.handle_key(ch('['));
+        hub.handle_key(ch('a'));
+        assert_eq!(
+            hub.active_id(),
+            &id_b,
+            "[a from WS C should wrap backward to WS B"
+        );
+
+        // From WS B (now current), keep WS A and WS C blocked and jump backward again via command.
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        hub.active_mut().mode = Mode::Normal;
+        hub.parked
+            .get_mut(&id_c)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=C2?\x07");
+        hub.parked
+            .get_mut(&id_a)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=A2?\x07");
+        hub.active_mut()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=B2?\x07");
+
+        // Sorted order when B is current: [B (current), A (alpha), C (gamma)] -> reverse from B goes to C!
+        hub.dispatch(Command::JumpUrgentAgent { next: false });
+        assert_eq!(hub.active_id(), &id_c);
+
+        // Sorted order when C is current: [C (current), A (alpha), B (beta)] -> reverse from C goes to B!
+        let _ = id_a;
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        hub.dispatch(Command::JumpUrgentAgent { next: false });
+        assert_eq!(hub.active_id(), &id_b);
 
         let _ = fs::remove_dir_all(&tmp);
     }

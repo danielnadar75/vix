@@ -1270,12 +1270,18 @@ impl KeyMapper {
             Mode::WorkspacesSidebar => {
                 if let KeyCode::Char(c) = event.code
                     && c.is_ascii_digit()
+                    && !event.modifiers.has_non_shift()
                 {
                     if c == '0' && self.pre_count.is_none() {
                         // nothing
                     } else {
                         let val = c.to_digit(10).unwrap() as usize;
-                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.pre_count = Some(
+                            self.pre_count
+                                .unwrap_or(0)
+                                .saturating_mul(10)
+                                .saturating_add(val),
+                        );
                         self.refresh_display();
                         return None;
                     }
@@ -5712,5 +5718,49 @@ mod lsp_key_tests {
 
         assert_eq!(km.map(Mode::Normal, ch('[')), None);
         assert_eq!(km.map(Mode::Normal, ch('w')), Some(Command::PrevWorkspace));
+    }
+
+    #[test]
+    fn workspaces_sidebar_ignores_modified_digits_and_saturates_count() {
+        let mut km = KeyMapper::new(' ');
+        let ctrl2 = KeyEvent::new(KeyCode::Char('2'), Modifiers::CTRL);
+        let alt3 = KeyEvent::new(KeyCode::Char('3'), Modifiers::ALT);
+        let j = KeyEvent::new(KeyCode::Char('j'), Modifiers::NONE);
+
+        assert_eq!(km.map(Mode::WorkspacesSidebar, ctrl2), None);
+        assert_eq!(
+            km.map(Mode::WorkspacesSidebar, j),
+            Some(Command::WorkspacesSidebarMove {
+                down: true,
+                count: 1
+            })
+        );
+
+        assert_eq!(km.map(Mode::WorkspacesSidebar, alt3), None);
+        assert_eq!(
+            km.map(Mode::WorkspacesSidebar, j),
+            Some(Command::WorkspacesSidebarMove {
+                down: true,
+                count: 1
+            })
+        );
+
+        // Plain digits still accumulate a count and saturate without overflowing.
+        for _ in 0..25 {
+            assert_eq!(
+                km.map(
+                    Mode::WorkspacesSidebar,
+                    KeyEvent::new(KeyCode::Char('9'), Modifiers::NONE)
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            km.map(Mode::WorkspacesSidebar, j),
+            Some(Command::WorkspacesSidebarMove {
+                down: true,
+                count: usize::MAX
+            })
+        );
     }
 }

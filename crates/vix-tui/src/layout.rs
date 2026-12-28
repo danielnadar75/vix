@@ -154,6 +154,15 @@ pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLa
     }
 }
 
+pub const SIDEBAR_TAB_LEADING: &str = "  ";
+pub const SIDEBAR_TAB_SEP: &str = "   ";
+pub const SIDEBAR_TABS: [(vix_core::SidebarKind, &str); 4] = [
+    (vix_core::SidebarKind::Workspaces, "ws"),
+    (vix_core::SidebarKind::Files, "files"),
+    (vix_core::SidebarKind::Git, "git"),
+    (vix_core::SidebarKind::Agents, "inbox"),
+];
+
 pub fn sidebar_tab_at_col(tabs_row: Rect, col: u16) -> Option<vix_core::SidebarKind> {
     if tabs_row.width == 0
         || tabs_row.height == 0
@@ -162,12 +171,18 @@ pub fn sidebar_tab_at_col(tabs_row: Rect, col: u16) -> Option<vix_core::SidebarK
     {
         return None;
     }
-    match col - tabs_row.x {
-        0..6 => Some(vix_core::SidebarKind::Workspaces),
-        6..14 => Some(vix_core::SidebarKind::Files),
-        14..20 => Some(vix_core::SidebarKind::Git),
-        _ => Some(vix_core::SidebarKind::Agents),
+    let rel = (col - tabs_row.x) as usize;
+    let sep_len = SIDEBAR_TAB_SEP.len();
+    let sep_mid = sep_len.div_ceil(2);
+    let mut cursor = SIDEBAR_TAB_LEADING.len();
+    for (idx, &(kind, label)) in SIDEBAR_TABS.iter().enumerate() {
+        let label_end = cursor + label.len();
+        if idx + 1 == SIDEBAR_TABS.len() || rel < label_end + sep_mid {
+            return Some(kind);
+        }
+        cursor = label_end + sep_len;
     }
+    None
 }
 
 pub fn compute_pane_layout_with_header(
@@ -459,28 +474,31 @@ mod tests {
 
     #[test]
     fn sidebar_tab_at_col_maps_all_four_tabs_and_matches_rendered_tab_header() {
-        let header = "  ws   files   git   inbox";
+        let mut header = String::from(SIDEBAR_TAB_LEADING);
+        let mut ranges = Vec::new();
+        for (idx, &(kind, label)) in SIDEBAR_TABS.iter().enumerate() {
+            if idx > 0 {
+                header.push_str(SIDEBAR_TAB_SEP);
+            }
+            let start = header.len() as u16;
+            header.push_str(label);
+            let end = (header.len() - 1) as u16;
+            ranges.push((kind, label, start, end));
+        }
+
         let tr = Rect::new(4, 1, 28, 1);
-        let ws_col = 4 + header.find("ws").unwrap() as u16;
-        let files_col = 4 + header.find("files").unwrap() as u16;
-        let git_col = 4 + header.find("git").unwrap() as u16;
-        let inbox_col = 4 + header.find("inbox").unwrap() as u16;
-        assert_eq!(
-            sidebar_tab_at_col(tr, ws_col),
-            Some(vix_core::SidebarKind::Workspaces)
-        );
-        assert_eq!(
-            sidebar_tab_at_col(tr, files_col),
-            Some(vix_core::SidebarKind::Files)
-        );
-        assert_eq!(
-            sidebar_tab_at_col(tr, git_col),
-            Some(vix_core::SidebarKind::Git)
-        );
-        assert_eq!(
-            sidebar_tab_at_col(tr, inbox_col),
-            Some(vix_core::SidebarKind::Agents)
-        );
+        for (kind, label, start, end) in ranges {
+            assert_eq!(
+                sidebar_tab_at_col(tr, tr.x + start),
+                Some(kind),
+                "first char of '{label}' at offset {start}"
+            );
+            assert_eq!(
+                sidebar_tab_at_col(tr, tr.x + end),
+                Some(kind),
+                "last char of '{label}' at offset {end}"
+            );
+        }
         assert_eq!(sidebar_tab_at_col(tr, 3), None);
         assert_eq!(sidebar_tab_at_col(tr, 32), None);
     }

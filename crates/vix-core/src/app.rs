@@ -9476,8 +9476,13 @@ impl AppState {
                             let (parent, prefix) = if input.ends_with('/') {
                                 (expanded.as_path(), "")
                             } else {
+                                let raw_parent = expanded.parent();
+                                let scan_dir = match raw_parent {
+                                    Some(dir) if !dir.as_os_str().is_empty() => dir,
+                                    _ => self.root_dir.as_path(),
+                                };
                                 (
-                                    expanded.parent().unwrap_or_else(|| Path::new(".")),
+                                    scan_dir,
                                     expanded.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                                 )
                             };

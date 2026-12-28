@@ -2,7 +2,8 @@
 #[cfg(test)]
 use crate::layout::compute_pane_layout;
 use crate::layout::{
-    compute_pane_layout_with_header, compute_sidebar_layout, compute_workspace_areas_full,
+    SIDEBAR_TAB_LEADING, SIDEBAR_TAB_SEP, SIDEBAR_TABS, compute_pane_layout_with_header,
+    compute_sidebar_layout, compute_workspace_areas_full,
 };
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -1739,7 +1740,9 @@ fn render_workspaces_sidebar_body(
                 let right_text = if *waiting_count > 0 {
                     format!("{waiting_count} waiting")
                 } else {
-                    branch_hint.as_deref().unwrap_or("").trim().to_string()
+                    sanitize_single_line(branch_hint.as_deref().unwrap_or(""))
+                        .trim()
+                        .to_string()
                 };
                 let right_fg = if *waiting_count > 0 {
                     theme.command_accent
@@ -1798,10 +1801,19 @@ fn render_workspaces_sidebar_body(
     }
 
     let vis_h = body_rect.height as usize;
-    let start = state
-        .workspaces_sidebar
-        .scroll
-        .min(visual_rows.len().saturating_sub(1));
+    let max_start = visual_rows.len().saturating_sub(vis_h);
+    let mut start = state.workspaces_sidebar.scroll.min(max_start);
+    if vis_h > 0 {
+        let sel = state
+            .workspaces_sidebar
+            .selected
+            .min(visual_rows.len().saturating_sub(1));
+        if sel < start {
+            start = sel;
+        } else if sel >= start + vis_h {
+            start = sel + 1 - vis_h;
+        }
+    }
     let lines: Vec<Line<'static>> = visual_rows.into_iter().skip(start).take(vis_h).collect();
     frame.render_widget(Paragraph::new(lines), body_rect);
 }
@@ -5346,26 +5358,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 theme.bg_mantle
             };
 
-            // Column zones align with `sidebar_tab_at_col`: 0..6 Ws, 6..14 Files, 14..20 Git, 20.. Inbox
-            let mut tab_spans = vec![
-                Span::styled("  ".to_string(), sep_style),
-                Span::styled(
-                    "ws".to_string(),
-                    tab_style(active_tab == vix_core::SidebarKind::Workspaces),
-                ),
-                Span::styled("   ".to_string(), sep_style),
-                Span::styled(
-                    "files".to_string(),
-                    tab_style(active_tab == vix_core::SidebarKind::Files),
-                ),
-                Span::styled("   ".to_string(), sep_style),
-                Span::styled(
-                    "git".to_string(),
-                    tab_style(active_tab == vix_core::SidebarKind::Git),
-                ),
-                Span::styled("   ".to_string(), sep_style),
-                Span::styled("inbox".to_string(), tab_style(inbox_active)),
-            ];
+            // Column zones derive from `SIDEBAR_TAB_LEADING`, `SIDEBAR_TAB_SEP`, and `SIDEBAR_TABS`
+            let mut tab_spans = vec![Span::styled(SIDEBAR_TAB_LEADING.to_string(), sep_style)];
+            for (idx, &(kind, label)) in SIDEBAR_TABS.iter().enumerate() {
+                if idx > 0 {
+                    tab_spans.push(Span::styled(SIDEBAR_TAB_SEP.to_string(), sep_style));
+                }
+                tab_spans.push(Span::styled(
+                    label.to_string(),
+                    tab_style(active_tab == kind),
+                ));
+            }
             if any_attn {
                 let dot = if state.icon_style == "ascii" {
                     "*"
