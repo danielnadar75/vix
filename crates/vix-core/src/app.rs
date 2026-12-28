@@ -3258,7 +3258,6 @@ impl AppState {
                 false
             };
             if is_terminal_doc {
-                let in_terminal_mode = pane_id == self.active_pane && self.mode == Mode::Terminal;
                 let roots = [self.root_dir.as_path()];
                 let doc_id = if pane_id == self.active_pane {
                     self.active_doc
@@ -3274,17 +3273,7 @@ impl AppState {
                             .and_then(|d| d.terminal.as_ref())
                     };
                     session.and_then(|s| {
-                        let force_intercept = modifiers.ctrl
-                            || modifiers.alt
-                            || !in_terminal_mode
-                            || !s.mouse_mode_active()
-                            || s.has_hyperlink_at_viewport(rel_col_1based, rel_row_1based);
-                        let hit = s.file_target_at_viewport(rel_col_1based, rel_row_1based, &roots);
-                        if force_intercept || hit.is_some() {
-                            hit
-                        } else {
-                            None
-                        }
+                        s.file_target_at_viewport(rel_col_1based, rel_row_1based, &roots)
                     })
                 };
                 if let Some(target) = click_target {
@@ -6757,6 +6746,10 @@ impl AppState {
             Command::CloseOtherPanes => {
                 self.layout.only(self.active_pane);
                 self.other_panes.clear();
+                if self.preview_pane.is_some_and(|pp| pp != self.active_pane) {
+                    self.preview_pane = None;
+                    self.preview_highlight_line = None;
+                }
             }
             Command::NextBuffer => {
                 let mut summaries = self.visible_tabline_summaries();
@@ -6859,6 +6852,15 @@ impl AppState {
                 self.lsp.notify_document_closed(deleted_id);
                 self.pending_lsp_format_snapshots
                     .retain(|_, (doc_id, _, _)| *doc_id != deleted_id);
+                if self.preview_doc == Some(deleted_id) {
+                    self.preview_doc = None;
+                }
+                if self
+                    .preview_highlight_line
+                    .is_some_and(|(doc_id, _)| doc_id == deleted_id)
+                {
+                    self.preview_highlight_line = None;
+                }
 
                 let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
                     first_id
