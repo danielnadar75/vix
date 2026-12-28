@@ -696,10 +696,11 @@ fn render_modal_header(
 
 fn terminal_session_status_badges(
     session: &vix_core::TerminalSession,
-    snap: &vix_core::TermSnapshot,
+    badge_info: (bool, usize, usize),
     is_active: bool,
     mode: Mode,
 ) -> String {
+    let (in_alt_screen, display_offset, history_size) = badge_info;
     let comment_count = session.comments().len();
     let detached_count = session.detached_comment_count();
     let comment_badge = if comment_count == 0 {
@@ -716,8 +717,8 @@ fn terminal_session_status_badges(
     };
 
     let state_badge = if is_active && mode == Mode::Terminal {
-        if snap.display_offset > 0 {
-            format!(" [scrolled -{}]", snap.display_offset)
+        if display_offset > 0 {
+            format!(" [scrolled -{display_offset}]")
         } else {
             String::new()
         }
@@ -728,13 +729,10 @@ fn terminal_session_status_badges(
             } else {
                 format!(" [EXITED {code} · R:restart]")
             }
-        } else if snap.in_alt_screen {
+        } else if in_alt_screen {
             " [COPY · ALT SCREEN · i:live]".to_string()
-        } else if snap.display_offset > 0 {
-            format!(
-                " [SCROLLBACK · -{}/{} · i:live]",
-                snap.display_offset, snap.history_size
-            )
+        } else if display_offset > 0 {
+            format!(" [SCROLLBACK · -{display_offset}/{history_size} · i:live]")
         } else {
             " [SCROLLBACK · i:live]".to_string()
         }
@@ -3698,6 +3696,10 @@ fn render_tabline(
     };
 
     let prefix_w = span_list_width(&prefix_spans);
+    let tab_widths: Vec<usize> = rendered_tabs
+        .iter()
+        .map(|(_, spans)| span_list_width(spans))
+        .collect();
     let active_tab_idx = rendered_tabs
         .iter()
         .position(|(active, _)| *active)
@@ -3706,15 +3708,14 @@ fn render_tabline(
     let mut start_tab = 0usize;
     if active_tab_idx > 0 && max_w > prefix_w + 4 {
         let tab_budget = max_w - prefix_w;
+        let mut needed: usize =
+            tab_widths[..=active_tab_idx].iter().sum::<usize>() + active_tab_idx;
         while start_tab < active_tab_idx {
             let lead_w = if start_tab > 0 { 2 } else { 0 };
-            let needed: usize = (start_tab..=active_tab_idx)
-                .map(|i| span_list_width(&rendered_tabs[i].1) + usize::from(i > start_tab))
-                .sum::<usize>()
-                + lead_w;
-            if needed <= tab_budget {
+            if needed + lead_w <= tab_budget {
                 break;
             }
+            needed = needed.saturating_sub(tab_widths[start_tab] + 1);
             start_tab += 1;
         }
     }
@@ -4213,8 +4214,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 let snap = session.snapshot();
                 if let Some(hdr_rect) = inner.header {
                     let base_title = session.meta.display_title();
-                    let badges =
-                        terminal_session_status_badges(session, &snap, view.is_active, state.mode);
+                    let badges = terminal_session_status_badges(
+                        session,
+                        (snap.in_alt_screen, snap.display_offset, snap.history_size),
+                        view.is_active,
+                        state.mode,
+                    );
                     let left_label = format!("{base_title}{badges}");
                     let right_label = if session.meta.exited.is_none()
                         && view.is_active
@@ -5185,18 +5190,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::Terminal => "  TERMINAL  ",
             Mode::LspPicker => "  LSP PICKER  ",
         };
-        let file_name =
-            if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
-                state.git.branch.clone()
-            } else if let Some(term) = state.terminal.as_ref() {
-                let snap = term.snapshot();
-                let badges = terminal_session_status_badges(term, &snap, true, state.mode);
-                format!("{}{}", term.meta.display_title(), badges)
-            } else if state.buffer.display_name().is_empty() {
-                "[No Name]".to_string()
-            } else {
-                state.buffer.display_name()
-            };
+        let file_name = if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff)
+            || state.git.active
+        {
+            state.git.branch.clone()
+        } else if let Some(term) = state.terminal.as_ref() {
+            let badges =
+                terminal_session_status_badges(term, term.status_badge_info(), true, state.mode);
+            format!("{}{}", term.meta.display_title(), badges)
+        } else if state.buffer.display_name().is_empty() {
+            "[No Name]".to_string()
+        } else {
+            state.buffer.display_name()
+        };
         let ro = if state.buffer.is_read_only() {
             " [RO]"
         } else {
@@ -5358,7 +5364,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             ("spc g", "git"),
                             ("spc a", "inbox"),
                         ],
-                        Mode::Insert => &[("esc", "normal"), ("ctrl+s", "save")],
+                        Mode::Insert => &[("esc", "normal"), ("tab", "indent"), ("bksp", "delete")],
                         Mode::Visual | Mode::VisualLine | Mode::VisualBlock => &[
                             ("y", "yank"),
                             ("d", "delete"),
@@ -5422,7 +5428,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             ("f", "filter"),
                             ("q", "close"),
                         ],
-                        Mode::Terminal => &[("ctrl+\\", "scrollback"), ("spc a", "inbox")],
+                        Mode::Terminal => {
+                            &[("ctrl+space", "scrollback"), ("ctrl+\\ ctrl+n", "normal")]
+                        }
                         Mode::Command
                         | Mode::Search
                         | Mode::Picker
@@ -10574,6 +10582,52 @@ mod tests {
         assert!(
             found_combined_e,
             "expected intact `e\\u{{0301}}` combining cluster in picker"
+        );
+    }
+
+    #[test]
+    fn idle_footer_hints_for_insert_and_terminal_modes() {
+        let row_string = |buf: &ratatui::buffer::Buffer, y: u16| -> String {
+            (0..buf.area.width)
+                .map(|x| buf.cell((x, y)).unwrap().symbol())
+                .collect()
+        };
+        let mut state = AppState::new(
+            vix_core::Buffer::from_text("hello\n", None),
+            &Config::default(),
+        );
+        state.mode = Mode::Insert;
+        let (buf_ins, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let footer_ins = row_string(&buf_ins, 23);
+        assert!(
+            footer_ins.contains("esc normal")
+                && footer_ins.contains("tab indent")
+                && footer_ins.contains("bksp delete"),
+            "unexpected Insert footer hints: {footer_ins:?}"
+        );
+        assert!(
+            !footer_ins.contains("ctrl+s"),
+            "Insert footer must not advertise unbound ctrl+s: {footer_ins:?}"
+        );
+
+        let term = vix_core::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            vix_core::BufferKind::Terminal,
+        );
+        state.terminal = Some(term);
+        state.mode = Mode::Terminal;
+        let (buf_term, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let footer_term = row_string(&buf_term, 23);
+        assert!(
+            footer_term.contains("ctrl+space scrollback")
+                && footer_term.contains("ctrl+\\ ctrl+n normal"),
+            "unexpected Terminal footer hints: {footer_term:?}"
+        );
+        assert!(
+            !footer_term.contains("spc a"),
+            "Terminal footer must not advertise spc a: {footer_term:?}"
         );
     }
 }

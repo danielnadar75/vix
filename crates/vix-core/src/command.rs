@@ -918,11 +918,15 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "tabline" | "tl" => Ok(ExCommand::SetTabline(Some(true))),
                     "notabline" | "notl" => Ok(ExCommand::SetTabline(Some(false))),
                     "tabline!" | "tl!" => Ok(ExCommand::SetTabline(None)),
-                    "transparent_bg" | "transbg" => Ok(ExCommand::SetTransparentBg(Some(true))),
-                    "notransparent_bg" | "notransbg" => {
+                    "transparent_bg" | "transbg" | "trans" => {
+                        Ok(ExCommand::SetTransparentBg(Some(true)))
+                    }
+                    "notransparent_bg" | "notransbg" | "notrans" => {
                         Ok(ExCommand::SetTransparentBg(Some(false)))
                     }
-                    "transparent_bg!" | "transbg!" => Ok(ExCommand::SetTransparentBg(None)),
+                    "transparent_bg!" | "transbg!" | "trans!" => {
+                        Ok(ExCommand::SetTransparentBg(None))
+                    }
                     _ => {
                         if let Some(val) = rest
                             .strip_prefix("clipboard=")
@@ -1278,6 +1282,18 @@ mod tests {
         );
         assert_eq!(
             parse_ex_command("set transbg!"),
+            Ok(ExCommand::SetTransparentBg(None))
+        );
+        assert_eq!(
+            parse_ex_command("set trans"),
+            Ok(ExCommand::SetTransparentBg(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set notrans"),
+            Ok(ExCommand::SetTransparentBg(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set trans!"),
             Ok(ExCommand::SetTransparentBg(None))
         );
     }
