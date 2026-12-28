@@ -303,6 +303,10 @@ const EX_SEARCH_COMMANDS: &[&str] = &[
 ];
 
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
+    complete_ex_command_in(input, Path::new("."))
+}
+
+pub fn complete_ex_command_in(input: &str, base_dir: &Path) -> Option<Vec<String>> {
     if !input.is_empty() && !input.contains(' ') {
         let matches: Vec<String> = EX_SEARCH_COMMANDS
             .iter()
@@ -343,10 +347,14 @@ pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
     if lower_input.starts_with("set ") {
         return Some(complete_from_list(input, SET_OPTIONS));
     }
-    complete_ex_path(input)
+    complete_ex_path_in(input, base_dir)
 }
 
 pub fn complete_ex_path(input: &str) -> Option<Vec<String>> {
+    complete_ex_path_in(input, Path::new("."))
+}
+
+pub fn complete_ex_path_in(input: &str, base_dir: &Path) -> Option<Vec<String>> {
     let mut parts = input.splitn(2, ' ');
     let cmd = parts.next()?;
 
@@ -368,45 +376,61 @@ pub fn complete_ex_path(input: &str) -> Option<Vec<String>> {
     let cmd_prefix = &input[..prefix_len];
     let path_fragment = &input[prefix_len..];
 
-    let mut dir_to_scan;
+    let dir_to_scan: std::path::PathBuf;
     let file_prefix;
     let display_prefix;
 
     if path_fragment == "~" {
-        dir_to_scan = std::env::var("HOME").unwrap_or_default();
+        let home = std::env::var("HOME").unwrap_or_default();
+        dir_to_scan = if home.is_empty() {
+            base_dir.to_path_buf()
+        } else {
+            std::path::PathBuf::from(home)
+        };
         file_prefix = String::new();
         display_prefix = "~/".to_string();
     } else if let Some(stripped) = path_fragment.strip_prefix("~/") {
         let home = std::env::var("HOME").unwrap_or_default();
         if let Some(last_slash) = stripped.rfind('/') {
             let dir_part = &stripped[..last_slash];
-            dir_to_scan = format!("{}/{}", home, dir_part);
+            dir_to_scan = if home.is_empty() {
+                base_dir.join(dir_part)
+            } else {
+                std::path::PathBuf::from(home).join(dir_part)
+            };
             file_prefix = stripped[last_slash + 1..].to_string();
             display_prefix = format!("~/{}/", dir_part);
         } else {
-            dir_to_scan = home;
+            dir_to_scan = if home.is_empty() {
+                base_dir.to_path_buf()
+            } else {
+                std::path::PathBuf::from(home)
+            };
             file_prefix = stripped.to_string();
             display_prefix = "~/".to_string();
         }
     } else if let Some(last_slash) = path_fragment.rfind('/') {
-        dir_to_scan = path_fragment[..last_slash].to_string();
-        if dir_to_scan.is_empty() {
-            dir_to_scan = "/".to_string();
-        }
+        let dir_part = &path_fragment[..last_slash];
+        dir_to_scan = if dir_part.is_empty() {
+            std::path::PathBuf::from("/")
+        } else {
+            let part_path = Path::new(dir_part);
+            if part_path.is_absolute() {
+                part_path.to_path_buf()
+            } else {
+                base_dir.join(part_path)
+            }
+        };
         file_prefix = path_fragment[last_slash + 1..].to_string();
-        display_prefix = format!("{}/", &path_fragment[..last_slash]);
+        display_prefix = format!("{}/", dir_part);
     } else {
-        dir_to_scan = ".".to_string();
+        dir_to_scan = base_dir.to_path_buf();
         file_prefix = path_fragment.to_string();
         display_prefix = "".to_string();
     }
 
-    if dir_to_scan.is_empty() {
-        dir_to_scan = ".".to_string();
-    }
-
     let mut candidates = Vec::new();
-    if let Ok(entries) = fs::read_dir(Path::new(&dir_to_scan)) {
+    if let Ok(entries) = fs::read_dir(&dir_to_scan) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with('.') && !file_prefix.starts_with('.') {
@@ -710,32 +734,27 @@ mod tests {
         fs::create_dir(path.join("src")).unwrap();
         fs::File::create(path.join(".hidden")).unwrap();
 
-        // Temporarily change current dir for test
-        let old_pwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&path).unwrap();
-
-        let c = complete_ex_path("e f").unwrap();
+        let c = complete_ex_path_in("e f", &path).unwrap();
         assert_eq!(c, vec!["e file1.txt", "e file2.rs"]);
 
-        let c = complete_ex_path("edit  f").unwrap();
+        let c = complete_ex_path_in("edit  f", &path).unwrap();
         assert_eq!(c, vec!["edit  file1.txt", "edit  file2.rs"]);
 
-        let c = complete_ex_path("e s").unwrap();
+        let c = complete_ex_path_in("e s", &path).unwrap();
         assert_eq!(c, vec!["e src/"]);
 
-        let c = complete_ex_path("e .").unwrap();
+        let c = complete_ex_path_in("e .", &path).unwrap();
         assert!(c.contains(&"e .hidden".to_string()));
 
-        let c = complete_ex_path("vsp f").unwrap();
+        let c = complete_ex_path_in("vsp f", &path).unwrap();
         assert_eq!(c, vec!["vsp file1.txt", "vsp file2.rs"]);
 
-        let c = complete_ex_path("sp s").unwrap();
+        let c = complete_ex_path_in("sp s", &path).unwrap();
         assert_eq!(c, vec!["sp src/"]);
 
-        let c = complete_ex_path("set f");
+        let c = complete_ex_path_in("set f", &path);
         assert_eq!(c, None);
 
-        std::env::set_current_dir(old_pwd).unwrap();
         fs::remove_dir_all(&path).unwrap();
     }
 

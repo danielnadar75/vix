@@ -33,7 +33,8 @@ pub use agents_panel::{
 };
 pub use app::{
     AppState, AttentionToast, Cursor, DispatchOutcome, JumpEntry, MessageKind, SidebarKind,
-    StatusMessage, TermCommentPrompt, TermCommentPromptKind, Viewport,
+    StatusMessage, TermCommentPrompt, TermCommentPromptKind, Viewport, discover_git_workspace_root,
+    read_git_head_branch,
 };
 pub use buffer::{Buffer, BufferError, LineEnding, SaveInfo, TAB_WIDTH, expand_tilde};
 pub use command::{
@@ -52,7 +53,9 @@ pub use motion::{
     find_matching_bracket_bounded, line_last_non_blank_col, paragraph_backward, paragraph_forward,
     word_under_cursor,
 };
-pub use prompt::{PromptState, complete_ex_command, complete_ex_path};
+pub use prompt::{
+    PromptState, complete_ex_command, complete_ex_command_in, complete_ex_path, complete_ex_path_in,
+};
 pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;

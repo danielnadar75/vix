@@ -5496,13 +5496,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     if state.mode == Mode::LspPicker
         && let Some(picker) = state.lsp_picker()
     {
-        render_lsp_picker(
-            frame,
-            area,
-            picker,
-            theme,
-            std::env::current_dir().ok().as_deref(),
-        );
+        render_lsp_picker(frame, area, picker, theme, Some(state.root_dir.as_path()));
     }
 }
 #[cfg(test)]
