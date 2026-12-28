@@ -295,6 +295,7 @@ fn handle_hub_tui_input(
             let t0 = Instant::now();
 
             let dirty = route_mouse_event(hub.active_mut(), m, terminal_area);
+            hub.flush_pending_workspace_action();
 
             if !was_terminal && let Some(r) = recorder {
                 r.end_op(

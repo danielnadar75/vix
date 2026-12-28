@@ -155,7 +155,7 @@ pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLa
 }
 
 pub const SIDEBAR_TAB_LEADING: &str = "  ";
-pub const SIDEBAR_TAB_SEP: &str = "   ";
+pub const SIDEBAR_TAB_SEP: &str = "  ";
 pub const SIDEBAR_TABS: [(vix_core::SidebarKind, &str); 4] = [
     (vix_core::SidebarKind::Workspaces, "ws"),
     (vix_core::SidebarKind::Files, "files"),
@@ -448,21 +448,21 @@ mod tests {
             Some(vix_core::SidebarKind::Workspaces)
         );
         assert_eq!(
-            sidebar_tab_at_col(tr, 5),
+            sidebar_tab_at_col(tr, 4),
             Some(vix_core::SidebarKind::Workspaces)
         );
         assert_eq!(
-            sidebar_tab_at_col(tr, 6),
+            sidebar_tab_at_col(tr, 5),
             Some(vix_core::SidebarKind::Files)
         );
         assert_eq!(
-            sidebar_tab_at_col(tr, 13),
+            sidebar_tab_at_col(tr, 11),
             Some(vix_core::SidebarKind::Files)
         );
-        assert_eq!(sidebar_tab_at_col(tr, 14), Some(vix_core::SidebarKind::Git));
-        assert_eq!(sidebar_tab_at_col(tr, 19), Some(vix_core::SidebarKind::Git));
+        assert_eq!(sidebar_tab_at_col(tr, 12), Some(vix_core::SidebarKind::Git));
+        assert_eq!(sidebar_tab_at_col(tr, 16), Some(vix_core::SidebarKind::Git));
         assert_eq!(
-            sidebar_tab_at_col(tr, 20),
+            sidebar_tab_at_col(tr, 17),
             Some(vix_core::SidebarKind::Agents)
         );
         assert_eq!(

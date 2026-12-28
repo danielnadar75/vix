@@ -109,8 +109,23 @@ pub enum AgentsPanelPromptKind {
     },
 }
 
-pub(crate) fn urgency_sort_key(e: &SessionEntry) -> (u8, bool, bool, &str, usize) {
+/// Shared section rank matching the 3 headers rendered in the Inbox sidebar:
+/// - `0`: waiting for input (`Blocked`, `Error`, or `needs_attention`)
+/// - `1`: active (`Working`)
+/// - `2`: idle (`Done`, `Idle`)
+pub fn inbox_section_rank(status: AgentState, needs_attention: bool) -> u8 {
+    if needs_attention || matches!(status, AgentState::Blocked | AgentState::Error) {
+        0
+    } else if matches!(status, AgentState::Working) {
+        1
+    } else {
+        2
+    }
+}
+
+pub(crate) fn urgency_sort_key(e: &SessionEntry) -> (u8, u8, bool, bool, &str, usize) {
     (
+        inbox_section_rank(e.status, e.needs_attention),
         e.status.sort_rank(),
         !e.needs_attention,
         !e.is_current_workspace,

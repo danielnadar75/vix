@@ -66,7 +66,7 @@ fn parse_first_worktree_from_porcelain(porcelain: &str) -> Option<PathBuf> {
     porcelain
         .lines()
         .find_map(|line| line.strip_prefix("worktree "))
-        .map(|raw| canonicalize_or_self(Path::new(raw.trim())))
+        .map(|raw| canonicalize_or_self(Path::new(raw.trim_end_matches(['\r', '\n']))))
 }
 
 /// Inspects the git repository containing `cwd` to locate the main checkout,
@@ -78,21 +78,23 @@ pub fn inspect_worktree_repo(cwd: &Path) -> Result<WorktreeRepoInfo, String> {
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
-    let git_common_dir = canonicalize_or_self(Path::new(common_raw.trim()));
+    let git_common_dir = canonicalize_or_self(Path::new(common_raw.trim_end_matches(['\r', '\n'])));
 
     let main_checkout = match parse_first_worktree_from_porcelain(&porcelain) {
         Some(path) if path != git_common_dir => path,
         _ => {
             let git_dir_raw =
                 git_stdout(cwd, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
-            let git_dir = canonicalize_or_self(Path::new(git_dir_raw.trim()));
+            let git_dir =
+                canonicalize_or_self(Path::new(git_dir_raw.trim_end_matches(['\r', '\n'])));
             if git_dir != git_common_dir {
                 return Err(
                     "Unable to determine main git worktree path from linked worktree".to_string(),
                 );
             }
             let toplevel_raw = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
-            let toplevel = canonicalize_or_self(Path::new(toplevel_raw.trim()));
+            let toplevel =
+                canonicalize_or_self(Path::new(toplevel_raw.trim_end_matches(['\r', '\n'])));
             if toplevel.as_os_str().is_empty() {
                 return Err("Unable to determine main git worktree path".to_string());
             }
@@ -173,13 +175,15 @@ pub fn ensure_worktrees_excluded(
     git_common_dir: &Path,
     main_checkout: &Path,
 ) -> Result<(), String> {
-    let already_ignored = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(main_checkout)
-        .args(["check-ignore", "-q", ".worktrees"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if already_ignored {
+    let is_worktrees_ignored = || {
+        ProcessCommand::new("git")
+            .arg("-C")
+            .arg(main_checkout)
+            .args(["check-ignore", "-q", ".worktrees/"])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if is_worktrees_ignored() {
         return Ok(());
     }
 
@@ -187,21 +191,25 @@ pub fn ensure_worktrees_excluded(
     fs::create_dir_all(&info_dir)
         .map_err(|e| format!("Failed to create '{}': {e}", info_dir.display()))?;
     let exclude_path = info_dir.join("exclude");
-    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    if existing
-        .lines()
-        .any(|line| matches!(line.trim(), ".worktrees" | ".worktrees/"))
-    {
-        return Ok(());
-    }
+    let mut updated = match fs::read(&exclude_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!("Failed to read '{}': {e}", exclude_path.display()));
+        }
+    };
 
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
+    if !updated.is_empty() && !updated.ends_with(b"\n") {
+        updated.push(b'\n');
     }
-    updated.push_str(".worktrees/\n");
+    updated.extend_from_slice(b".worktrees/\n");
     fs::write(&exclude_path, updated)
         .map_err(|e| format!("Failed to write '{}': {e}", exclude_path.display()))?;
+    if !is_worktrees_ignored() {
+        return Err(
+            "Unable to ignore '.worktrees/' (check for a negation rule in .gitignore)".to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -209,18 +217,22 @@ pub fn ensure_worktrees_excluded(
 ///
 /// If `branch` already exists as a local branch (`refs/heads/<branch>`), omits
 /// `-b` and checks out that branch. Otherwise creates a new branch starting at
-/// `base_ref` (or `HEAD` when `None`).
+/// `base_ref` (or `HEAD` when `None`), resolved in `cwd`.
 pub fn create_git_worktree(
     cwd: &Path,
     branch: &str,
     base_ref: Option<&str>,
 ) -> Result<PathBuf, String> {
     let info = inspect_worktree_repo(cwd)?;
-    create_git_worktree_with_info(&info, branch, base_ref)
+    create_git_worktree_with_info(cwd, &info, branch, base_ref)
 }
 
 /// Creates a git worktree using a previously inspected [`WorktreeRepoInfo`].
+///
+/// `cwd` is used to resolve `base_ref` (or `HEAD` when `None`) so creating a
+/// new branch from a linked worktree bases it on that worktree's `HEAD`.
 pub fn create_git_worktree_with_info(
+    cwd: &Path,
     info: &WorktreeRepoInfo,
     branch: &str,
     base_ref: Option<&str>,
@@ -254,6 +266,15 @@ pub fn create_git_worktree_with_info(
         .status()
         .is_ok_and(|s| s.success());
 
+    let resolved_base = if branch_exists {
+        None
+    } else {
+        let target = base_ref.as_deref().unwrap_or("HEAD");
+        let rev_expr = format!("{target}^{{commit}}");
+        let sha = git_stdout(cwd, &["rev-parse", "--verify", &rev_expr])?;
+        Some(sha.trim_end_matches(['\r', '\n']).to_string())
+    };
+
     let mut cmd = ProcessCommand::new("git");
     cmd.arg("-C")
         .arg(&info.main_checkout)
@@ -264,8 +285,8 @@ pub fn create_git_worktree_with_info(
     cmd.arg("--").arg(&wt_path);
     if branch_exists {
         cmd.arg(&branch);
-    } else if let Some(base) = base_ref.as_deref() {
-        cmd.arg(base);
+    } else if let Some(sha) = resolved_base.as_deref() {
+        cmd.arg(sha);
     }
 
     let out = cmd
@@ -595,5 +616,85 @@ mod tests {
             hub.active().root_dir,
             canon_repo.join(".worktrees").join("feat-hub-cmd")
         );
+    }
+
+    #[test]
+    fn create_worktree_from_linked_worktree_bases_on_invoking_head() {
+        let tmp = TempDir::new("stacked-wt");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+
+        let main_head = String::from_utf8_lossy(&run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let wt_a = create_git_worktree(&repo, "feat/a", None).expect("create wt_a");
+        fs::write(wt_a.join("a.txt"), "commit inside wt_a\n").unwrap();
+        run_git(&wt_a, &["add", "a.txt"]);
+        run_git(
+            &wt_a,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "wt_a commit",
+            ],
+        );
+        let wt_a_head = String::from_utf8_lossy(&run_git(&wt_a, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_ne!(wt_a_head, main_head);
+
+        let wt_stacked = create_git_worktree(&wt_a, "feat/stacked", None).expect("create stacked");
+        assert_eq!(
+            wt_stacked,
+            canon_repo.join(".worktrees").join("feat-stacked")
+        );
+        let stacked_head =
+            String::from_utf8_lossy(&run_git(&wt_stacked, &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(stacked_head, wt_a_head);
+    }
+
+    #[test]
+    fn ensure_worktrees_excluded_overrides_negation_and_preserves_raw_bytes() {
+        let tmp = TempDir::new("exclude-negation");
+        let repo = tmp.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo_with_commit(&repo);
+
+        let info = inspect_worktree_repo(&repo).expect("inspect repo");
+        let exclude_path = info.git_common_dir.join("info").join("exclude");
+        fs::create_dir_all(exclude_path.parent().unwrap()).unwrap();
+        let initial = b"# \xff non-utf8 comment\n.worktrees/\n!.worktrees/\n";
+        fs::write(&exclude_path, initial).unwrap();
+
+        ensure_worktrees_excluded(&info.git_common_dir, &info.main_checkout)
+            .expect("ensure_worktrees_excluded should re-append");
+
+        let updated = fs::read(&exclude_path).unwrap();
+        assert!(updated.starts_with(initial));
+        assert!(updated.ends_with(b".worktrees/\n"));
+
+        let check = ProcessCommand::new("git")
+            .arg("-C")
+            .arg(&info.main_checkout)
+            .args(["check-ignore", "-q", ".worktrees/"])
+            .status()
+            .unwrap();
+        assert!(check.success());
+    }
+
+    #[test]
+    fn parse_first_worktree_preserves_trailing_space() {
+        let porcelain = "worktree /tmp/repo with space \nHEAD abcdef\n";
+        let parsed = parse_first_worktree_from_porcelain(porcelain).unwrap();
+        assert_eq!(parsed, PathBuf::from("/tmp/repo with space "));
     }
 }

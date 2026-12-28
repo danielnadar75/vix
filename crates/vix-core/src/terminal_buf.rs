@@ -141,7 +141,7 @@ pub struct TermCell {
     pub wide_spacer: bool,
     pub selected: bool,
     pub search_match: bool,
-    pub hyperlink: Option<String>,
+    pub hyperlink: Option<std::sync::Arc<str>>,
 }
 
 impl TermCell {
@@ -1184,8 +1184,10 @@ impl TerminalSession {
         }
 
         // 1. Prefer explicit OSC 8 hyperlink on the targeted cell.
+        // Preserve path punctuation in explicit `file://` URIs (do not strip prose punctuation).
         if let Some(hyperlink) = grid[pt.line][pt.column].hyperlink()
-            && let Some(target) = parse_file_reference_token(hyperlink.uri(), fallback_roots)
+            && let Some(target) =
+                parse_file_reference_token_inner(hyperlink.uri(), fallback_roots, false)
         {
             return Some(target);
         }
@@ -3111,6 +3113,7 @@ impl TerminalSession {
             let grid_row = &grid[grid_line];
 
             let mut row_cells = Vec::with_capacity(cols);
+            let mut last_hyperlink: Option<std::sync::Arc<str>> = None;
             for col_idx in 0..cols {
                 let cell = &grid_row[Column(col_idx)];
                 let flags = cell.flags;
@@ -3134,7 +3137,21 @@ impl TerminalSession {
                     .and_then(|row| row.get(col_idx))
                     .copied()
                     .unwrap_or(false);
-                let hyperlink = cell.hyperlink().map(|h| h.uri().to_string());
+                let hyperlink = cell.hyperlink().map(|h| {
+                    let uri = h.uri();
+                    if let Some(prev) = last_hyperlink.as_ref()
+                        && prev.as_ref() == uri
+                    {
+                        std::sync::Arc::clone(prev)
+                    } else {
+                        let arc: std::sync::Arc<str> = std::sync::Arc::from(uri);
+                        last_hyperlink = Some(std::sync::Arc::clone(&arc));
+                        arc
+                    }
+                });
+                if hyperlink.is_none() {
+                    last_hyperlink = None;
+                }
                 let has_hyperlink = hyperlink.is_some();
                 row_cells.push(TermCell {
                     ch,
@@ -3900,10 +3917,30 @@ fn parse_markdown_link_at(
             continue;
         }
         let target_start = mid + 2;
-        let Some(close_rel) = logical[target_start..].find(')') else {
+        let mut depth = 1usize;
+        let mut escaped = false;
+        let mut close_opt = None;
+        for (off, ch) in logical[target_start..].char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_opt = Some(target_start + off);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close_opt else {
             break;
         };
-        let close = target_start + close_rel;
         if byte_pos >= open && byte_pos <= close {
             let link_target = logical[target_start..close].trim();
             if let Some(parsed) = parse_file_reference_token(link_target, fallback_roots) {
@@ -3919,13 +3956,25 @@ pub(crate) fn parse_file_reference_token(
     raw: &str,
     fallback_roots: &[&Path],
 ) -> Option<TerminalFileTarget> {
-    let trimmed = raw.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
-            )
-    });
+    parse_file_reference_token_inner(raw, fallback_roots, true)
+}
+
+fn parse_file_reference_token_inner(
+    raw: &str,
+    fallback_roots: &[&Path],
+    strip_prose_punct: bool,
+) -> Option<TerminalFileTarget> {
+    let trimmed = if strip_prose_punct {
+        raw.trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+                )
+        })
+    } else {
+        raw.trim()
+    };
     if trimmed.is_empty() {
         return None;
     }
@@ -6635,6 +6684,41 @@ mod tests {
         assert_eq!(linked.path, plain_canon);
         assert_eq!(linked.line, Some(18));
         assert_eq!(linked.col, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_markdown_link_supports_balanced_parens_and_osc8_preserves_semicolon() {
+        let base =
+            std::env::temp_dir().join(format!("vix_term_link_parens_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let route = base.join("app/(auth)/page.tsx");
+        let semi = base.join("report;");
+        std::fs::create_dir_all(route.parent().unwrap()).unwrap();
+        std::fs::write(&route, "export default function Page() {}\n").unwrap();
+        std::fs::write(&semi, "ok\n").unwrap();
+        let route_canon = std::fs::canonicalize(&route).unwrap();
+        let semi_canon = std::fs::canonicalize(&semi).unwrap();
+        let roots: [&Path; 1] = [base.as_path()];
+
+        let mut session = TerminalSession::new_headless(120, 4, "agent", BufferKind::Agent);
+        session.feed_bytes(b"[route](app/(auth)/page.tsx)\r\n");
+        let osc8 = format!(
+            "\x1b]8;;file://{}\x1b\\open\x1b]8;;\x1b\\\r\n",
+            semi_canon.display()
+        );
+        session.feed_bytes(osc8.as_bytes());
+
+        let md_target = session
+            .file_target_at_viewport(3, 1, &roots)
+            .expect("markdown link with balanced parens should resolve");
+        assert_eq!(md_target.path, route_canon);
+
+        let osc_target = session
+            .file_target_at_viewport(2, 2, &roots)
+            .expect("OSC 8 file:// URI with trailing semicolon should resolve");
+        assert_eq!(osc_target.path, semi_canon);
 
         let _ = std::fs::remove_dir_all(&base);
     }

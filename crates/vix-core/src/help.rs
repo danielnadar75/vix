@@ -163,15 +163,21 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
   <leader>w             2-state toggle for Workspaces sidebar (ws | files | git | inbox)
   <leader>fw            Open workspace switcher fuzzy picker
   ]w / [w               Switch to next / previous workspace
-  :ws [add|wt|rm|pin|rename]
-                        Manage registered folders and linked Git worktrees
+  :ws                   Open workspace fuzzy picker (same as <leader>fw)
+  :ws <name|path>       Switch to workspace by name or path
+  :ws add <path>        Register and switch to folder
+  :ws wt <branch> [base]
+                        Create linked Git worktree and switch
+  :ws next / prev / close[!]
+                        Cycle workspaces or close current workspace
   Workspaces sidebar keys:
     j / k, gg / G       Navigate workspaces
     Enter               Switch to selected workspace
     a                   Add folder to workspace list
     w                   Create new Git worktree (Tab: HEAD / origin/main, Ctrl+a: +agent)
     r / p / x           Rename / toggle pin / remove or delete worktree
-    q / Esc             Close sidebar
+    q                   Close sidebar
+    Esc                 Return focus to editor (keep sidebar open)
 
   Global Agent Inbox (<leader>a, :Agents):
     Tab                 Toggle scope between all workspaces and current workspace

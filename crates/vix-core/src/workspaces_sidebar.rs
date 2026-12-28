@@ -58,6 +58,7 @@ pub enum WorkspacesPromptKind {
     ConfirmRemoveLocal {
         id: WorkspaceId,
         name: String,
+        force_warning: Option<String>,
     },
     ConfirmRemoveWorktree {
         id: WorkspaceId,
@@ -379,8 +380,21 @@ impl WorkspacesSidebarState {
     }
 
     pub fn start_confirm_remove_local(&mut self, id: WorkspaceId, name: String) {
+        self.start_confirm_remove_local_with_warning(id, name, None);
+    }
+
+    pub fn start_confirm_remove_local_with_warning(
+        &mut self,
+        id: WorkspaceId,
+        name: String,
+        force_warning: Option<String>,
+    ) {
         self.prompt = Some(WorkspacesPrompt {
-            kind: WorkspacesPromptKind::ConfirmRemoveLocal { id, name },
+            kind: WorkspacesPromptKind::ConfirmRemoveLocal {
+                id,
+                name,
+                force_warning,
+            },
             prompt: PromptState::new(),
         });
     }
