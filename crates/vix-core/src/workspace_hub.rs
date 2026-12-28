@@ -6,11 +6,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::{AppState, AttentionToast, DispatchOutcome, MessageKind, read_git_head_branch};
+use crate::app::{
+    AppState, AttentionToast, DispatchOutcome, MessageKind, PendingWorkspaceAction,
+    read_git_head_branch,
+};
 use crate::buffer::{Buffer, expand_tilde};
 use crate::command::Command;
 use crate::config::Config;
+use crate::key::{KeyCode, KeyEvent, Mode, Modifiers};
 use crate::osc::sha256_hex;
+use crate::picker::{PickerItem, PickerKind};
 use crate::prompt::PromptState;
 
 const STORE_VERSION: u32 = 1;
@@ -115,6 +120,19 @@ fn workspace_display_name(root: &Path) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| root.display().to_string())
+}
+
+fn short_tilde_path(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 fn detect_workspace_kind(root: &Path) -> WorkspaceKind {
@@ -477,6 +495,15 @@ impl WorkspaceHub {
         if trimmed.is_empty() {
             return Err("Workspace target cannot be empty".to_string());
         }
+        if let Some(id) = self
+            .records
+            .iter()
+            .find(|r| r.id.0 == trimmed)
+            .map(|r| r.id.clone())
+        {
+            self.switch_to_id(&id)?;
+            return Ok(id);
+        }
         let needle = trimmed.to_ascii_lowercase();
         if let Some(id) = self
             .records
@@ -584,6 +611,135 @@ impl WorkspaceHub {
         DispatchOutcome::Continue
     }
 
+    pub fn handle_key(&mut self, key: KeyEvent) -> DispatchOutcome {
+        if key.modifiers == Modifiers::NONE
+            && let KeyCode::Char(c @ '1'..='5') = key.code
+            && self.active.mode == Mode::Normal
+            && self.active.show_welcome()
+            && !self.active.key_mapper_has_pending()
+        {
+            let index = (c as usize) - ('0' as usize);
+            if index <= self.active.recent_workspaces_snapshot.len() {
+                return self.dispatch(Command::OpenRecentWorkspace { index });
+            }
+        }
+        let outcome = self.active.handle_key(key);
+        self.resolve_pending_workspace_action(outcome)
+    }
+
+    pub fn dispatch(&mut self, command: Command) -> DispatchOutcome {
+        if matches!(command, Command::OpenPicker(PickerKind::Workspaces)) {
+            self.sync_active_ui_snapshot();
+        }
+        let outcome = self.active.dispatch(command);
+        self.resolve_pending_workspace_action(outcome)
+    }
+
+    fn park_active_and_switch_next(&mut self) -> DispatchOutcome {
+        let parked_name = self.workspace_name_for(&self.active_id);
+        let cur_idx = self
+            .open_order
+            .iter()
+            .position(|id| id == &self.active_id)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.open_order.len();
+        let next_id = self.open_order[next_idx].clone();
+        if next_id == self.active_id {
+            return DispatchOutcome::Quit;
+        }
+        if self.switch_to_id(&next_id).is_ok() {
+            self.active.set_message(
+                MessageKind::Info,
+                format!(
+                    "Parked workspace '{parked_name}' (live session running · use :qa to quit all)"
+                ),
+            );
+        }
+        DispatchOutcome::Continue
+    }
+
+    fn resolve_pending_workspace_action(&mut self, outcome: DispatchOutcome) -> DispatchOutcome {
+        let Some(action) = self.active.pending_workspace_action.take() else {
+            return outcome;
+        };
+        match action {
+            PendingWorkspaceAction::Switch { target } => {
+                if let Err(err) = self.switch_or_add(&target) {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::Add { path } => {
+                if let Err(err) = self.add_and_switch(&path) {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::Next => {
+                self.next_workspace();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::Prev => {
+                self.prev_workspace();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::Close { force } => self.close_active_workspace(force),
+            PendingWorkspaceAction::OpenRecent { index } => {
+                if index >= 1
+                    && let Some(entry) = self
+                        .active
+                        .recent_workspaces_snapshot
+                        .get(index - 1)
+                        .cloned()
+                    && let Err(err) = self.switch_to_id(&entry.id)
+                {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::QuitOrPark { force } => {
+                if !force && self.active.any_doc_dirty() {
+                    self.active.set_message(
+                        MessageKind::Error,
+                        "E37: No write since last change (add ! to override)",
+                    );
+                    return DispatchOutcome::Continue;
+                }
+                if !force && self.active.has_live_terminals() && !self.parked.is_empty() {
+                    return self.park_active_and_switch_next();
+                }
+                self.close_active_workspace(force)
+            }
+            PendingWorkspaceAction::QuitAll { force } => self.quit_all(force),
+            PendingWorkspaceAction::WriteQuitAll => self.write_quit_all(),
+            PendingWorkspaceAction::ReloadConfig { path } => {
+                let res = if let Some(p) = path {
+                    Config::load_from_path(&p).and_then(|cfg_opt| {
+                        cfg_opt.ok_or_else(|| {
+                            crate::config::ConfigError::Io(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "File not found",
+                            ))
+                        })
+                    })
+                } else {
+                    Config::load_default()
+                };
+                match res {
+                    Ok(cfg) => {
+                        self.reload_config(&cfg);
+                        self.active
+                            .set_message(MessageKind::Info, "Config reloaded");
+                    }
+                    Err(e) => {
+                        self.active.set_message(MessageKind::Error, e.to_string());
+                    }
+                }
+                DispatchOutcome::Continue
+            }
+        }
+    }
+
     pub fn quit_all(&mut self, force: bool) -> DispatchOutcome {
         if !force {
             if let Some(buf_name) = self.active.first_dirty_buffer_name() {
@@ -591,7 +747,7 @@ impl WorkspaceHub {
                 self.active.set_message(
                     MessageKind::Error,
                     format!(
-                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) (add ! to override)"
+                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) — <leader>fw to review or :qa! to override"
                     ),
                 );
                 return DispatchOutcome::Continue;
@@ -605,7 +761,7 @@ impl WorkspaceHub {
                 self.active.set_message(
                     MessageKind::Error,
                     format!(
-                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) (add ! to override)"
+                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) — <leader>fw to review or :qa! to override"
                     ),
                 );
                 return DispatchOutcome::Continue;
@@ -746,7 +902,8 @@ impl WorkspaceHub {
             .values()
             .map(|s| s.urgent_session_count(true))
             .sum();
-        self.active.has_parked_workspaces = self.records.len() > self.open_order.len();
+        self.active.has_parked_workspaces =
+            !self.parked.is_empty() || self.records.len() > self.open_order.len();
         self.active.recent_workspaces_snapshot = self
             .records
             .iter()
@@ -769,6 +926,103 @@ impl WorkspaceHub {
                     waiting_count,
                     is_active,
                     is_live,
+                }
+            })
+            .collect();
+
+        let mut sorted_records: Vec<(&WorkspaceRecord, bool, bool, usize)> = self
+            .records
+            .iter()
+            .map(|r| {
+                let is_active = r.id == self.active_id;
+                let parked_state = self.parked.get(&r.id);
+                let is_live = is_active || parked_state.is_some();
+                let waiting_count = if is_active {
+                    self.active.urgent_session_count(false)
+                } else if let Some(s) = parked_state {
+                    s.urgent_session_count(true)
+                } else {
+                    0
+                };
+                (r, is_active, is_live, waiting_count)
+            })
+            .collect();
+
+        sorted_records.sort_by(|a, b| {
+            let tier =
+                |&(r, is_active, _is_live, waiting): &(&WorkspaceRecord, bool, bool, usize)| {
+                    if waiting > 0 {
+                        0u8
+                    } else if is_active {
+                        1u8
+                    } else if r.pinned {
+                        2u8
+                    } else {
+                        3u8
+                    }
+                };
+            tier(a)
+                .cmp(&tier(b))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.0.last_opened_unix.cmp(&a.0.last_opened_unix))
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+
+        self.active.workspace_picker_entries = sorted_records
+            .into_iter()
+            .map(|(record, is_active, is_live, waiting_count)| {
+                let short_path = short_tilde_path(&record.root_dir);
+                let label = format!("{}  {}", record.name, short_path);
+                let mut badge_parts: Vec<String> = Vec::new();
+                if waiting_count > 0 {
+                    badge_parts.push(format!("[WAIT {waiting_count}]"));
+                } else if is_live {
+                    badge_parts.push("[LIVE]".to_string());
+                }
+                if let Some(branch) = record.branch_hint.as_deref()
+                    && !branch.is_empty()
+                {
+                    badge_parts.push(branch.to_string());
+                }
+                if is_active {
+                    badge_parts.push("*".to_string());
+                }
+
+                let state_ref = if is_active {
+                    Some(&self.active)
+                } else {
+                    self.parked.get(&record.id)
+                };
+                let (open_buffers, sessions) = if let Some(s) = state_ref {
+                    let summaries = s.buffer_summaries();
+                    let session_count = summaries
+                        .iter()
+                        .filter(|b| {
+                            matches!(
+                                b.kind,
+                                crate::terminal_buf::BufferKind::Agent
+                                    | crate::terminal_buf::BufferKind::Terminal
+                            )
+                        })
+                        .count();
+                    (summaries.len(), session_count)
+                } else {
+                    (0, 0)
+                };
+                let branch_label = record.branch_hint.as_deref().unwrap_or("-");
+                let status_label = if is_live { "Live" } else { "Cold" };
+                let detail = format!(
+                    "Path: {short_path}\nBranch: {branch_label}\nStatus: {status_label}\nOpen buffers: {open_buffers}\nSessions: {sessions}"
+                );
+
+                PickerItem {
+                    label,
+                    path: None,
+                    doc_id: None,
+                    badge: badge_parts.join(" "),
+                    kind_tag: None,
+                    workspace_id: Some(record.id.0.clone()),
+                    detail: Some(detail),
                 }
             })
             .collect();
@@ -1208,6 +1462,132 @@ mod tests {
             .buffer
             .slice_chars(0, hub.active().buffer.len_chars());
         assert!(text_a.contains("closing_yank"), "got: {text_a:?}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_hub_e2e_picker_ex_brackets_welcome_and_ex_quit_guards() {
+        use crate::key::{KeyCode, KeyEvent, Modifiers};
+
+        let ch = |c: char| KeyEvent::new(KeyCode::Char(c), Modifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, Modifiers::NONE);
+
+        let send_text = |hub: &mut WorkspaceHub, s: &str| {
+            let mut last = DispatchOutcome::Continue;
+            for c in s.chars() {
+                last = hub.handle_key(ch(c));
+            }
+            last
+        };
+
+        let tmp = make_temp_dir("e2e_task3");
+        let ws1 = tmp.join("ws1");
+        let ws2 = tmp.join("ws2");
+        let ws3 = tmp.join("ws3");
+        let ws4 = tmp.join("ws4");
+        for d in [&ws1, &ws2, &ws3, &ws4] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let store_path = tmp.join("workspaces.json");
+        let cfg = Config::default();
+
+        // Pre-seed ws4 as a cold record in store
+        let cold_rec = build_record(&ws4, None);
+        let cold_id = cold_rec.id.clone();
+        persist_records(&store_path, &[cold_rec]).unwrap();
+
+        let state1 = AppState::new_in(ws1.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::open_startup(state1, cfg.clone(), Some(store_path), true);
+        let id1 = hub.active_id().clone();
+        let id2 = hub.add_and_switch(&ws2).unwrap();
+        let id3 = hub.add_and_switch(&ws3).unwrap();
+        hub.switch_to_id(&id1).unwrap();
+        assert_eq!(hub.open_order(), &[id1.clone(), id2.clone(), id3.clone()]);
+
+        // <Space>fw, type "ws4", press Enter -> activates cold ws4
+        assert_eq!(hub.handle_key(ch(' ')), DispatchOutcome::Continue);
+        assert_eq!(hub.handle_key(ch('f')), DispatchOutcome::Continue);
+        assert_eq!(hub.handle_key(ch('w')), DispatchOutcome::Continue);
+        assert_eq!(
+            hub.active().picker().map(|p| p.kind()),
+            Some(crate::picker::PickerKind::Workspaces)
+        );
+        send_text(&mut hub, "ws4");
+        assert_eq!(hub.handle_key(enter), DispatchOutcome::Continue);
+        assert_eq!(hub.active_id(), &cold_id);
+        assert_eq!(
+            hub.open_order(),
+            &[id1.clone(), id2.clone(), id3.clone(), cold_id.clone()]
+        );
+
+        // ]w / [w cycles live open workspaces in stable open_order without ping-ponging
+        send_text(&mut hub, "]w");
+        assert_eq!(hub.active_id(), &id1);
+        send_text(&mut hub, "]w");
+        assert_eq!(hub.active_id(), &id2);
+        send_text(&mut hub, "]w");
+        assert_eq!(hub.active_id(), &id3);
+        send_text(&mut hub, "]w");
+        assert_eq!(hub.active_id(), &cold_id);
+        send_text(&mut hub, "[w");
+        assert_eq!(hub.active_id(), &id3);
+        send_text(&mut hub, "]w");
+        assert_eq!(hub.active_id(), &cold_id);
+
+        // :ws close<Enter> -> closes ws4 and focuses remaining live workspace
+        send_text(&mut hub, ":ws close");
+        assert_eq!(hub.handle_key(enter), DispatchOutcome::Continue);
+        assert!(!hub.open_order().contains(&cold_id));
+        assert_eq!(hub.active_id(), &id3);
+
+        // Dirty a buffer in ws2, switch to ws1, :qa<Enter> -> Continue with E37 naming ws2
+        hub.switch_to_id(&id2).unwrap();
+        let file2 = ws2.join("notes.txt");
+        fs::write(&file2, "hello\n").unwrap();
+        hub.active_mut().buffer = Buffer::from_file(&file2).unwrap();
+        hub.active_mut().dispatch(Command::InsertChar('x'));
+        assert!(hub.active().any_doc_dirty());
+
+        hub.switch_to_id(&id1).unwrap();
+        send_text(&mut hub, ":qa");
+        assert_eq!(hub.handle_key(enter), DispatchOutcome::Continue);
+        let msg = hub.active().message.as_ref().expect("E37 message");
+        assert_eq!(msg.kind, MessageKind::Error);
+        assert!(msg.text.contains("E37"), "got: {}", msg.text);
+        assert!(msg.text.contains("ws2"), "got: {}", msg.text);
+        assert!(
+            msg.text
+                .contains("<leader>fw to review or :qa! to override"),
+            "got: {}",
+            msg.text
+        );
+
+        // :qa!<Enter> -> Quit
+        send_text(&mut hub, ":qa!");
+        assert_eq!(hub.handle_key(enter), DispatchOutcome::Quit);
+
+        // Welcome quick-open: on fresh startup state where show_welcome() == true,
+        // pressing '2' opens recent workspace #2; after entering text (show_welcome() == false),
+        // pressing '2' then 'j' moves down 2 lines.
+        let fresh_state = AppState::new_in(ws1.clone(), vec![Buffer::empty()], &cfg);
+        assert!(fresh_state.show_welcome());
+        let mut hub2 = WorkspaceHub::from_single(fresh_state);
+        hub2.add_and_switch(&ws2).unwrap();
+        hub2.switch_to_id(&id1).unwrap();
+        assert!(hub2.active().show_welcome());
+        assert!(hub2.active().recent_workspaces_snapshot.len() >= 2);
+        let expected_ws2 = hub2.active().recent_workspaces_snapshot[1].id.clone();
+        assert_eq!(hub2.handle_key(ch('2')), DispatchOutcome::Continue);
+        assert_eq!(hub2.active_id(), &expected_ws2);
+
+        hub2.active_mut().buffer = Buffer::from_text("line0\nline1\nline2\nline3\n", None);
+        hub2.active_mut().has_ever_edited = true;
+        hub2.active_mut().cursor.line = 0;
+        assert!(!hub2.active().show_welcome());
+        assert_eq!(hub2.handle_key(ch('2')), DispatchOutcome::Continue);
+        assert_eq!(hub2.handle_key(ch('j')), DispatchOutcome::Continue);
+        assert_eq!(hub2.active().cursor.line, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

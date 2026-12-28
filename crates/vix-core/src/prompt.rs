@@ -300,6 +300,8 @@ const EX_SEARCH_COMMANDS: &[&str] = &[
     "LspInfo",
     "LspRestart",
     "LspStop",
+    "ws",
+    "workspace",
 ];
 
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
@@ -358,19 +360,36 @@ pub fn complete_ex_path_in(input: &str, base_dir: &Path) -> Option<Vec<String>> 
     let mut parts = input.splitn(2, ' ');
     let cmd = parts.next()?;
 
-    let is_valid_cmd = matches!(
-        cmd,
-        "e" | "e!" | "edit" | "edit!" | "w" | "write" | "wq" | "sp" | "split" | "vsp" | "vsplit"
-    );
+    let is_ws_cmd = matches!(cmd, "ws" | "workspace");
+    let is_valid_cmd = is_ws_cmd
+        || matches!(
+            cmd,
+            "e" | "e!"
+                | "edit"
+                | "edit!"
+                | "w"
+                | "write"
+                | "wq"
+                | "sp"
+                | "split"
+                | "vsp"
+                | "vsplit"
+        );
 
     if !is_valid_cmd || input.len() == cmd.len() {
         return None;
     }
 
     let space_len = input[cmd.len()..].chars().take_while(|c| *c == ' ').count();
-    let prefix_len = cmd.len() + space_len;
+    let mut prefix_len = cmd.len() + space_len;
     if space_len == 0 {
         return None;
+    }
+
+    if is_ws_cmd && input[prefix_len..].starts_with("add ") {
+        let after_add = &input[prefix_len + 3..];
+        let add_spaces = after_add.chars().take_while(|c| *c == ' ').count();
+        prefix_len += 3 + add_spaces;
     }
 
     let cmd_prefix = &input[..prefix_len];
@@ -438,6 +457,9 @@ pub fn complete_ex_path_in(input: &str, base_dir: &Path) -> Option<Vec<String>> 
             }
             if name.starts_with(&file_prefix) {
                 let is_dir = entry.path().is_dir();
+                if is_ws_cmd && !is_dir {
+                    continue;
+                }
                 let suffix = if is_dir { "/" } else { "" };
                 candidates.push(format!(
                     "{}{}{}{}",

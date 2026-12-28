@@ -50,6 +50,7 @@ pub enum PickerKind {
     Buffers,
     Themes,
     Languages,
+    Workspaces,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,8 @@ pub struct PickerItem {
     pub doc_id: Option<DocId>,
     pub badge: String,
     pub kind_tag: Option<BufferKind>,
+    pub workspace_id: Option<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -444,6 +447,8 @@ mod tests {
                 doc_id: None,
                 badge: "".into(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "src/lib.rs".into(),
@@ -451,6 +456,8 @@ mod tests {
                 doc_id: None,
                 badge: "".into(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "Cargo.toml".into(),
@@ -458,6 +465,8 @@ mod tests {
                 doc_id: None,
                 badge: "".into(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
         ];
 
@@ -498,6 +507,8 @@ mod tests {
                 doc_id: Some(DocId(1)),
                 badge: "*".into(),
                 kind_tag: Some(BufferKind::File),
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "2: claude".into(),
@@ -505,6 +516,8 @@ mod tests {
                 doc_id: Some(DocId(2)),
                 badge: "[BLOCKED]".into(),
                 kind_tag: Some(BufferKind::Agent),
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "3: zsh".into(),
@@ -512,6 +525,8 @@ mod tests {
                 doc_id: Some(DocId(3)),
                 badge: "[TERM]".into(),
                 kind_tag: Some(BufferKind::Terminal),
+                workspace_id: None,
+                detail: None,
             },
         ];
 

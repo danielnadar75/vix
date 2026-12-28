@@ -307,6 +307,20 @@ pub fn read_git_head_branch(root: &Path) -> Option<String> {
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingWorkspaceAction {
+    Switch { target: String },
+    Add { path: PathBuf },
+    Next,
+    Prev,
+    Close { force: bool },
+    OpenRecent { index: usize },
+    QuitOrPark { force: bool },
+    QuitAll { force: bool },
+    WriteQuitAll,
+    ReloadConfig { path: Option<PathBuf> },
+}
+
 pub struct AppState {
     pub root_dir: PathBuf,
     pub buffer: Buffer,
@@ -381,13 +395,19 @@ pub struct AppState {
     pub workspace_slot_pos: Option<(usize, usize)>,
     pub cross_workspace_urgent_count: usize,
     pub recent_workspaces_snapshot: Vec<crate::workspace_hub::RecentWorkspaceEntry>,
+    pub workspace_picker_entries: Vec<PickerItem>,
     pub has_parked_workspaces: bool,
+    pub pending_workspace_action: Option<PendingWorkspaceAction>,
     dispatch_depth: usize,
 }
 
 impl AppState {
     pub fn picker(&self) -> Option<&PickerState> {
         self.picker.as_ref()
+    }
+
+    pub fn key_mapper_has_pending(&self) -> bool {
+        self.key_mapper.pending_keys().is_some()
     }
 
     pub fn attach_mock_lsp_for_test(
@@ -1100,6 +1120,8 @@ impl AppState {
                 doc_id: None,
                 badge: String::new(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             })
             .collect();
         self.picker = Some(PickerState::new(PickerKind::Files, items));
@@ -1255,7 +1277,9 @@ impl AppState {
             workspace_slot_pos: None,
             cross_workspace_urgent_count: 0,
             recent_workspaces_snapshot: Vec::new(),
+            workspace_picker_entries: Vec::new(),
             has_parked_workspaces: false,
+            pending_workspace_action: None,
             dispatch_depth: 0,
         };
         for buf in it {
@@ -4171,6 +4195,11 @@ impl AppState {
                 }
             }
             Command::ReloadConfig(path_opt) => {
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::ReloadConfig { path: path_opt });
+                    return DispatchOutcome::Continue;
+                }
                 let res = if let Some(p) = path_opt {
                     crate::config::Config::load_from_path(&p).and_then(|cfg_opt| {
                         cfg_opt.ok_or_else(|| {
@@ -4460,6 +4489,10 @@ impl AppState {
                 if self.pane_count() > 1 {
                     let _ = self.dispatch(Command::ClosePane { force: false });
                     return DispatchOutcome::Continue;
+                } else if self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::QuitOrPark { force });
+                    return DispatchOutcome::Continue;
                 } else {
                     if !force && self.any_doc_dirty() {
                         self.set_message(
@@ -4675,6 +4708,18 @@ impl AppState {
                 }
                 Ok(ExCommand::LspStop(lang)) => {
                     return self.dispatch(Command::LspStop { lang });
+                }
+                Ok(ExCommand::WorkspacePicker) => {
+                    return self.dispatch(Command::OpenPicker(PickerKind::Workspaces));
+                }
+                Ok(ExCommand::WorkspaceSwitchOrAdd(target)) => {
+                    return self.dispatch(Command::SwitchWorkspace { target });
+                }
+                Ok(ExCommand::WorkspaceAdd(path)) => {
+                    return self.dispatch(Command::AddWorkspace { path });
+                }
+                Ok(ExCommand::WorkspaceClose { force }) => {
+                    return self.dispatch(Command::CloseWorkspace { force });
                 }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -6337,6 +6382,10 @@ impl AppState {
                 self.set_message(MessageKind::Info, text);
             }
             Command::QuitAll { force } => {
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action = Some(PendingWorkspaceAction::QuitAll { force });
+                    return DispatchOutcome::Continue;
+                }
                 if !force && self.any_doc_dirty() {
                     self.set_message(
                         MessageKind::Error,
@@ -6385,10 +6434,38 @@ impl AppState {
                 self.set_message(MessageKind::Info, format!("{} buffer(s) written", written));
             }
             Command::WriteQuitAll => {
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action = Some(PendingWorkspaceAction::WriteQuitAll);
+                    return DispatchOutcome::Continue;
+                }
                 let _ = self.dispatch(Command::WriteAll);
                 if !self.any_doc_dirty() {
                     return DispatchOutcome::Quit;
                 }
+            }
+            Command::NextWorkspace => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::Next);
+                return DispatchOutcome::Continue;
+            }
+            Command::PrevWorkspace => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::Prev);
+                return DispatchOutcome::Continue;
+            }
+            Command::SwitchWorkspace { target } => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::Switch { target });
+                return DispatchOutcome::Continue;
+            }
+            Command::AddWorkspace { path } => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::Add { path });
+                return DispatchOutcome::Continue;
+            }
+            Command::CloseWorkspace { force } => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::Close { force });
+                return DispatchOutcome::Continue;
+            }
+            Command::OpenRecentWorkspace { index } => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::OpenRecent { index });
+                return DispatchOutcome::Continue;
             }
             Command::OpenPicker(kind) => {
                 if let Some(orig) = self.theme_picker_original.take() {
@@ -6451,6 +6528,8 @@ impl AppState {
                                     doc_id: Some(s.id),
                                     badge: parts.join(" "),
                                     kind_tag: Some(s.kind),
+                                    workspace_id: None,
+                                    detail: None,
                                 }
                             })
                             .collect();
@@ -6471,6 +6550,8 @@ impl AppState {
                                     String::new()
                                 },
                                 kind_tag: None,
+                                workspace_id: None,
+                                detail: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Themes, items);
@@ -6510,6 +6591,8 @@ impl AppState {
                                     String::new()
                                 },
                                 kind_tag: None,
+                                workspace_id: None,
+                                detail: None,
                             })
                             .collect();
                         let mut picker = PickerState::new(PickerKind::Languages, items);
@@ -6521,6 +6604,11 @@ impl AppState {
                             picker.selected = pos;
                         }
                         self.picker = Some(picker);
+                        self.mode = Mode::Picker;
+                    }
+                    PickerKind::Workspaces => {
+                        let items = self.workspace_picker_entries.clone();
+                        self.picker = Some(PickerState::new(PickerKind::Workspaces, items));
                         self.mode = Mode::Picker;
                     }
                 }
@@ -6570,6 +6658,11 @@ impl AppState {
                     } else if p.kind == PickerKind::Languages {
                         if let Some(item) = p.selected_item().cloned() {
                             return self.dispatch(Command::SetLanguage(Some(item.label)));
+                        }
+                    } else if p.kind == PickerKind::Workspaces {
+                        if let Some(item) = p.selected_item().cloned() {
+                            let target = item.workspace_id.unwrap_or(item.label);
+                            return self.dispatch(Command::SwitchWorkspace { target });
                         }
                     } else if let Some(item) = p.selected_item().cloned() {
                         let path = item.path;
@@ -6912,7 +7005,7 @@ impl AppState {
                             split: Some(crate::layout_tree::SplitAxis::Horizontal),
                         });
                     }
-                    PickerKind::Languages => {
+                    PickerKind::Languages | PickerKind::Workspaces => {
                         return self.dispatch(Command::PickerSelect { split: None });
                     }
                     PickerKind::Themes => {}
