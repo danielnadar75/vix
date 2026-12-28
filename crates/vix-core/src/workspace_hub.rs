@@ -563,7 +563,8 @@ impl WorkspaceHub {
         let next_idx = cur_idx.min(self.open_order.len() - 1);
         let next_id = self.open_order[next_idx].clone();
 
-        if let Some(next_state) = self.parked.remove(&next_id) {
+        if let Some(mut next_state) = self.parked.remove(&next_id) {
+            sync_shared_state(&self.active, &mut next_state);
             let _dropped = std::mem::replace(&mut self.active, next_state);
             self.active_id = next_id;
         } else {
@@ -641,11 +642,38 @@ impl WorkspaceHub {
         }
 
         let _ = self.active.dispatch(Command::WriteAll);
-        for state in self.parked.values_mut() {
-            let _ = state.dispatch(Command::WriteAll);
+        if self.active.any_doc_dirty() {
+            return DispatchOutcome::Continue;
         }
 
-        if self.active.any_doc_dirty() || self.parked.values().any(|s| s.any_doc_dirty()) {
+        let mut first_parked_failure: Option<(String, String)> = None;
+        for (id, state) in &mut self.parked {
+            let _ = state.dispatch(Command::WriteAll);
+            if state.any_doc_dirty() && first_parked_failure.is_none() {
+                let ws_name = self
+                    .records
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| id.0.clone());
+                let err = state
+                    .message
+                    .as_ref()
+                    .filter(|m| m.kind == MessageKind::Error)
+                    .map(|m| m.text.clone())
+                    .unwrap_or_else(|| {
+                        let buf_name = state
+                            .first_dirty_buffer_name()
+                            .unwrap_or_else(|| "[unnamed]".to_string());
+                        format!("E37: Failed to write '{buf_name}'")
+                    });
+                first_parked_failure = Some((ws_name, err));
+            }
+        }
+
+        if let Some((ws_name, err)) = first_parked_failure {
+            self.active
+                .set_message(MessageKind::Error, format!("Workspace '{ws_name}': {err}"));
             return DispatchOutcome::Continue;
         }
         DispatchOutcome::Quit
@@ -1082,6 +1110,104 @@ mod tests {
                 parent_repo: expected_parent
             }
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_quit_all_propagates_parked_write_failure_to_active_message() {
+        let tmp = make_temp_dir("wqa_err");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let sub_dir = ws_a.join("gone");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let file_a = sub_dir.join("note.txt");
+        fs::write(&file_a, "initial\n").unwrap();
+        let buf_a = Buffer::from_file(&file_a).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![buf_a], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+
+        // Make WS A dirty and remove its parent directory so WriteAll fails.
+        hub.active_mut()
+            .dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.active_mut().dispatch(Command::InsertChar('Z'));
+        hub.active_mut().dispatch(Command::ExitInsertMode);
+        fs::remove_dir_all(&sub_dir).unwrap();
+
+        // Switch to clean WS B and invoke write_quit_all().
+        hub.add_and_switch(&ws_b).unwrap();
+        let outcome = hub.write_quit_all();
+        assert_eq!(outcome, DispatchOutcome::Continue);
+
+        let msg = hub
+            .active()
+            .message
+            .as_ref()
+            .expect("expected error message on active workspace");
+        assert_eq!(msg.kind, MessageKind::Error);
+        assert!(msg.text.contains("alpha"), "msg={}", msg.text);
+        assert!(msg.text.contains("note.txt"), "msg={}", msg.text);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn close_active_workspace_syncs_shared_state_to_next_workspace() {
+        let tmp = make_temp_dir("close_sync");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let file_b = ws_b.join("b.txt");
+        fs::write(&file_b, "closing_yank\n").unwrap();
+        let buf_b = Buffer::from_file(&file_b).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+
+        hub.add_and_switch(&ws_b).unwrap();
+        hub.active_mut().buffer = buf_b;
+
+        hub.active_mut().theme_name = "tokyonight".to_string();
+        hub.active_mut()
+            .global_search_history
+            .push("from_closed_ws".to_string());
+        hub.active_mut().clipboard = "unnamedplus".to_string();
+        hub.active_mut().dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+
+        assert_eq!(hub.close_active_workspace(true), DispatchOutcome::Continue);
+        assert_eq!(hub.active_id(), &id_a);
+        assert_eq!(hub.active().theme_name, "tokyonight");
+        assert_eq!(
+            hub.active().global_search_history,
+            vec!["from_closed_ws".to_string()]
+        );
+        assert_eq!(hub.active().clipboard, "unnamedplus");
+
+        hub.active_mut().dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: None,
+            move_cursor_after: false,
+        });
+        let text_a = hub
+            .active()
+            .buffer
+            .slice_chars(0, hub.active().buffer.len_chars());
+        assert!(text_a.contains("closing_yank"), "got: {text_a:?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
