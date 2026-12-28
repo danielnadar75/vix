@@ -9,9 +9,13 @@
 # Enable soft line wrapping (default is true)
 # wrap = true
 
-# Show top buffer tabline (default is false; toggle with :set tabline / :set notabline / :set tabline!)
+# Show top buffer tabline (default is true; toggle with :set tabline / :set notabline / :set tabline!)
 # Filter visible tabs at runtime with :tabs all|files|agents|terms
-# tabline = false
+# tabline = true
+
+# Preserve terminal emulator background transparency on base chrome layers (default is false;
+# toggle at runtime with :set transparent_bg / :set notransparent_bg / :set transparent_bg! or alias :set trans!)
+# transparent_bg = false
 
 # System clipboard sync for default unnamed yanks via OSC 52 (default is "")
 # Valid values: "" (internal only; explicit "+y still syncs), "unnamed", "unnamedplus"
@@ -25,8 +29,8 @@
 #   ]c / [c                                        Jump between OSC 133 prompt zones in scrollback
 #   <leader>fb + Tab                               Filter buffers by All / Files / Agents / Terms
 
-# Set color theme (default is "default")
-# Available themes: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
+# Set color theme (default is "default" — Vix Obsidian)
+# Available themes: "default", "opencode", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
 # theme = "default"
 
 # Set icons style for file explorer (default is "nerd")

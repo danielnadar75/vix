@@ -9,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use vix_core::{AppState, MessageKind, Mode};
 
 fn truncate_to_width(s: &str, max_w: usize) -> String {
@@ -619,6 +619,81 @@ fn build_two_tone_hint_spans(
     truncate_spans_to_width(spans, max_w)
 }
 
+fn dim_backdrop(buf: &mut ratatui::buffer::Buffer, area: Rect, theme: &Theme) {
+    let x_end = area.right().min(buf.area.right());
+    let y_end = area.bottom().min(buf.area.bottom());
+    let x_start = area.x.max(buf.area.x);
+    let y_start = area.y.max(buf.area.y);
+    let apply_crust = theme.bg_crust != ratatui::style::Color::Reset;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.modifier.insert(Modifier::DIM);
+                if apply_crust {
+                    cell.set_bg(theme.bg_crust);
+                }
+            }
+        }
+    }
+}
+
+fn build_modal_footer_spans(
+    hints: &[(&str, &str)],
+    bg: ratatui::style::Color,
+    theme: &Theme,
+    max_w: usize,
+) -> Vec<Span<'static>> {
+    if max_w == 0 || hints.is_empty() {
+        return Vec::new();
+    }
+    let key_style = Style::default().fg(theme.fg_secondary).bg(bg);
+    let desc_style = Style::default().fg(theme.fg_muted).bg(bg);
+    let mut spans = Vec::with_capacity(hints.len() * 3);
+    for (idx, (key, desc)) in hints.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("   ".to_string(), desc_style));
+        }
+        spans.push(Span::styled((*key).to_string(), key_style));
+        spans.push(Span::styled(format!(" {desc}"), desc_style));
+    }
+    truncate_spans_to_width(spans, max_w)
+}
+
+fn render_modal_header(
+    frame: &mut Frame<'_>,
+    row_rect: Rect,
+    left_spans: Vec<Span<'static>>,
+    right_hint: &str,
+    bg: ratatui::style::Color,
+    theme: &Theme,
+) {
+    if row_rect.width == 0 || row_rect.height == 0 {
+        return;
+    }
+    let right_w = unicode_width::UnicodeWidthStr::width(right_hint);
+    let show_right = !right_hint.is_empty() && (row_rect.width as usize) >= right_w + 8;
+    let left_budget = if show_right {
+        (row_rect.width as usize).saturating_sub(right_w + 1)
+    } else {
+        row_rect.width as usize
+    };
+    let clipped_left = truncate_spans_to_width(left_spans, left_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(clipped_left)),
+        Rect::new(row_rect.x, row_rect.y, left_budget as u16, 1),
+    );
+    if show_right {
+        let rx = row_rect.right().saturating_sub(right_w as u16);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                right_hint.to_string(),
+                Style::default().fg(theme.fg_muted).bg(bg),
+            )),
+            Rect::new(rx, row_rect.y, right_w as u16, 1),
+        );
+    }
+}
+
 fn terminal_session_status_badges(
     session: &vix_core::TerminalSession,
     snap: &vix_core::TermSnapshot,
@@ -1029,77 +1104,138 @@ fn render_term_comment_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState
     }
     use vix_core::TermCommentPromptKind;
 
-    let popup_width = 76u16.min(area.width.saturating_sub(4));
-    let popup_height = 8u16.min(area.height.saturating_sub(2));
+    let popup_width = 76u16
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(10));
+    let popup_height = 9u16
+        .min(area.height.saturating_sub(2))
+        .max(area.height.min(5));
     if popup_width < 4 || popup_height < 3 {
         return;
     }
     let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
     let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
     let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
-    let inner_rect = Rect::new(
-        popup_rect.x + 1,
-        popup_rect.y + 1,
-        popup_rect.width.saturating_sub(2),
-        popup_rect.height.saturating_sub(2),
+
+    dim_backdrop(frame.buffer_mut(), area, theme);
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        popup_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
     );
 
-    frame.render_widget(ratatui::widgets::Clear, popup_rect);
-
-    let max_title_w = popup_rect.width.saturating_sub(2) as usize;
-    let title = match &prompt.kind {
-        TermCommentPromptKind::Add { .. } => truncate_to_width(
-            &format!(" Add Terminal Comment ({}) ", prompt.session_title),
-            max_title_w,
-        ),
-        TermCommentPromptKind::Edit { comment_id } => truncate_to_width(
-            &format!(
-                " Edit Terminal Comment #{} ({}) ",
-                comment_id, prompt.session_title
-            ),
-            max_title_w,
-        ),
+    let pad_x = if popup_rect.width >= 24 {
+        2u16
+    } else if popup_rect.width >= 10 {
+        1u16
+    } else {
+        0u16
     };
-    let footer_raw = match &prompt.kind {
-        TermCommentPromptKind::Add { .. } => " Enter:save  Ctrl+s:paste to PTY  Esc:cancel ",
-        TermCommentPromptKind::Edit { .. } => {
-            " Enter:save  Ctrl+s:paste to PTY  Ctrl+r:resolve  Ctrl+d:del  Esc:cancel "
+    let pad_y = u16::from(popup_rect.height >= 7);
+    let content_x = popup_rect.x + pad_x;
+    let content_w = popup_rect.width.saturating_sub(pad_x * 2);
+    let content_y = popup_rect.y + pad_y;
+    let content_h = popup_rect.height.saturating_sub(pad_y * 2);
+    if content_w == 0 || content_h == 0 {
+        return;
+    }
+
+    let raw_title = match &prompt.kind {
+        TermCommentPromptKind::Add { .. } => {
+            format!("Add Terminal Comment ({})", prompt.session_title)
+        }
+        TermCommentPromptKind::Edit { comment_id } => {
+            format!(
+                "Edit Terminal Comment #{} ({})",
+                comment_id, prompt.session_title
+            )
         }
     };
-    let footer = truncate_to_width(footer_raw, max_title_w);
+    render_modal_header(
+        frame,
+        Rect::new(content_x, content_y, content_w, 1),
+        vec![Span::styled(
+            raw_title,
+            Style::default()
+                .fg(theme.fg_primary)
+                .bg(theme.bg_elevated)
+                .add_modifier(Modifier::BOLD),
+        )],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme.border_style(Mode::Terminal))
-        .title(title)
-        .title_bottom(Line::from(footer).style(Style::default().fg(theme.gutter_fg)));
-    frame.render_widget(block, popup_rect);
+    let has_footer = content_h >= 3;
+    let footer_y = content_y + content_h - 1;
+    let input_y = content_y + 1;
+    let input_h = if has_footer {
+        content_h.saturating_sub(2)
+    } else {
+        content_h.saturating_sub(1)
+    };
 
-    if inner_rect.width > 0 && inner_rect.height > 0 {
-        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
-            prompt.prompt.input(),
-            prompt.prompt.cursor_display_width(),
-            inner_rect.width as usize,
+    if input_h > 0 {
+        let input_box = Rect::new(content_x, input_y, content_w, input_h);
+        fill_rect(
+            frame.buffer_mut(),
+            input_box,
+            Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
         );
-        let vis_rows = inner_rect.height as usize;
-        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
-        let display_lines: Vec<Line> = wrapped_lines
-            .iter()
-            .skip(scroll_y)
-            .take(vis_rows)
-            .map(|s| {
-                Line::from(Span::styled(
-                    s.as_str(),
-                    Style::default().fg(theme.command_accent),
-                ))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(display_lines), inner_rect);
-        frame.set_cursor_position(ratatui::layout::Position {
-            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
-            y: inner_rect.y + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
-        });
+        let in_pad = u16::from(input_box.width >= 12);
+        let text_rect = Rect::new(
+            input_box.x + in_pad,
+            input_box.y,
+            input_box.width.saturating_sub(in_pad * 2),
+            input_box.height,
+        );
+        if text_rect.width > 0 {
+            let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
+                prompt.prompt.input(),
+                prompt.prompt.cursor_display_width(),
+                text_rect.width as usize,
+            );
+            let vis_rows = text_rect.height as usize;
+            let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
+            let display_lines: Vec<Line> = wrapped_lines
+                .iter()
+                .skip(scroll_y)
+                .take(vis_rows)
+                .map(|s| {
+                    Line::from(Span::styled(
+                        s.as_str(),
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                    ))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(display_lines), text_rect);
+            frame.set_cursor_position(ratatui::layout::Position {
+                x: text_rect.x + (cx as u16).min(text_rect.width.saturating_sub(1)),
+                y: text_rect.y + ((cy - scroll_y) as u16).min(text_rect.height.saturating_sub(1)),
+            });
+        }
+    }
+
+    if has_footer {
+        let hints: &[(&str, &str)] = match &prompt.kind {
+            TermCommentPromptKind::Add { .. } => {
+                &[("↵", "save"), ("ctrl+s", "paste to PTY"), ("esc", "cancel")]
+            }
+            TermCommentPromptKind::Edit { .. } => &[
+                ("↵", "save"),
+                ("ctrl+s", "paste to PTY"),
+                ("ctrl+r", "resolve"),
+                ("ctrl+d", "del"),
+                ("esc", "cancel"),
+            ],
+        };
+        let footer_spans =
+            build_modal_footer_spans(hints, theme.bg_elevated, theme, content_w as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(footer_spans)),
+            Rect::new(content_x, footer_y, content_w, 1),
+        );
     }
 }
 
@@ -1379,151 +1515,598 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     }
 
     use vix_core::AgentsPanelPromptKind;
-    let popup_width = 52u16.min(area.width.saturating_sub(4));
-    let popup_height = 5u16;
+    let popup_width = 52u16
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(10));
+    let popup_height = 6u16
+        .min(area.height.saturating_sub(2))
+        .max(5u16.min(area.height));
     let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
     let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
     let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
-    let inner_rect = Rect::new(
-        popup_rect.x + 1,
-        popup_rect.y + 1,
-        popup_rect.width.saturating_sub(2),
-        popup_rect.height.saturating_sub(2),
-    );
-    let max_w = inner_rect.width as usize;
 
+    dim_backdrop(frame.buffer_mut(), area, theme);
     frame.render_widget(ratatui::widgets::Clear, popup_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        popup_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
 
-    match &prompt.kind {
-        AgentsPanelPromptKind::NewAgent => {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(theme.border_style(Mode::AgentsSidebar))
-                .title(truncate_to_width(" New Agent Session ", max_w));
-            frame.render_widget(block, popup_rect);
+    let pad_x = if popup_rect.width >= 20 { 2u16 } else { 1u16 };
+    let pad_y = u16::from(popup_rect.height >= 6);
+    let cx = popup_rect.x + pad_x;
+    let cw = popup_rect.width.saturating_sub(pad_x * 2);
+    let cy = popup_rect.y + pad_y;
+    let ch = popup_rect.height.saturating_sub(pad_y * 2);
+    if cw == 0 || ch == 0 {
+        return;
+    }
 
-            let (display_input, cursor_col) = prompt.prompt.horizontal_window(max_w);
-            frame.render_widget(
-                Paragraph::new(display_input),
-                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-            );
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(
-                    "cmd (claude, agy, ...) · Enter: run · Esc: cancel",
-                    max_w,
-                ))
-                .style(Style::default().fg(theme.gutter_fg)),
-                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-            );
-            if inner_rect.width > 0 {
+    let (title_text, title_fg, hints): (&str, ratatui::style::Color, &[(&str, &str)]) =
+        match &prompt.kind {
+            AgentsPanelPromptKind::NewAgent => (
+                "New Agent Session",
+                theme.fg_primary,
+                &[("↵", "run"), ("esc", "cancel")],
+            ),
+            AgentsPanelPromptKind::Rename { .. } => (
+                "Rename Session",
+                theme.fg_primary,
+                &[("↵", "rename"), ("esc", "cancel")],
+            ),
+            AgentsPanelPromptKind::ConfirmKill { .. } => (
+                "Confirm Kill Session",
+                theme.error_fg,
+                &[("y", "kill"), ("n/esc", "cancel")],
+            ),
+        };
+
+    render_modal_header(
+        frame,
+        Rect::new(cx, cy, cw, 1),
+        vec![Span::styled(
+            title_text.to_string(),
+            Style::default()
+                .fg(title_fg)
+                .bg(theme.bg_elevated)
+                .add_modifier(Modifier::BOLD),
+        )],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    if ch >= 2 {
+        let input_row_y = cy + 1;
+        match &prompt.kind {
+            AgentsPanelPromptKind::NewAgent | AgentsPanelPromptKind::Rename { .. } => {
+                let input_rect = Rect::new(cx, input_row_y, cw, 1);
+                fill_rect(
+                    frame.buffer_mut(),
+                    input_rect,
+                    Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+                );
+                let prefix = if cw >= 8 { "  > " } else { "> " };
+                let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+                let avail_w = (cw as usize).saturating_sub(prefix_w);
+                let (display_input, cursor_col) = prompt.prompt.horizontal_window(avail_w);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            prefix.to_string(),
+                            Style::default()
+                                .fg(theme.agents_accent)
+                                .bg(theme.bg_surface0)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            display_input,
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                        ),
+                    ])),
+                    input_rect,
+                );
                 frame.set_cursor_position(ratatui::layout::Position {
-                    x: inner_rect.x + (cursor_col as u16).min(inner_rect.width.saturating_sub(1)),
-                    y: inner_rect.y,
+                    x: input_rect.x
+                        + ((prefix_w + cursor_col) as u16).min(input_rect.width.saturating_sub(1)),
+                    y: input_row_y,
                 });
             }
-        }
-        AgentsPanelPromptKind::Rename { .. } => {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(theme.border_style(Mode::AgentsSidebar))
-                .title(truncate_to_width(" Rename Session ", max_w));
-            frame.render_widget(block, popup_rect);
-
-            let (display_input, cursor_col) = prompt.prompt.horizontal_window(max_w);
-            frame.render_widget(
-                Paragraph::new(display_input),
-                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-            );
-            frame.render_widget(
-                Paragraph::new(truncate_to_width("Enter: rename · Esc: cancel", max_w))
-                    .style(Style::default().fg(theme.gutter_fg)),
-                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-            );
-            if inner_rect.width > 0 {
-                frame.set_cursor_position(ratatui::layout::Position {
-                    x: inner_rect.x + (cursor_col as u16).min(inner_rect.width.saturating_sub(1)),
-                    y: inner_rect.y,
-                });
+            AgentsPanelPromptKind::ConfirmKill { title, .. } => {
+                let msg = truncate_to_width(&format!("Terminate '{title}'?"), cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, input_row_y, cw, 1),
+                );
             }
         }
-        AgentsPanelPromptKind::ConfirmKill { title, .. } => {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme.error_fg))
-                .title(truncate_to_width(" Confirm Kill Session ", max_w));
-            frame.render_widget(block, popup_rect);
+    }
 
-            let msg = truncate_to_width(&format!("Terminate '{title}'?"), max_w);
-            frame.render_widget(
-                Paragraph::new(msg),
-                Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-            );
-            frame.render_widget(
-                Paragraph::new(truncate_to_width("y: kill · n/Esc: cancel", max_w))
-                    .style(Style::default().fg(theme.gutter_fg)),
-                Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-            );
+    if ch >= 3 {
+        let footer_y = cy + ch - 1;
+        let spans = build_modal_footer_spans(hints, theme.bg_elevated, theme, cw as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(cx, footer_y, cw, 1),
+        );
+    }
+}
+
+fn render_git_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(ref prompt) = state.git.prompt else {
+        return;
+    };
+    if !matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || area.width < 10 || area.height < 5
+    {
+        return;
+    }
+
+    use vix_core::{GitDiscardTarget, GitPromptKind};
+    let is_comment_prompt = matches!(
+        prompt.kind,
+        GitPromptKind::AddComment { .. } | GitPromptKind::EditComment { .. }
+    );
+    let popup_width = if is_comment_prompt {
+        72u16
+            .min(area.width.saturating_sub(4))
+            .max(area.width.min(10))
+    } else {
+        60u16
+            .min(area.width.saturating_sub(4))
+            .max(area.width.min(10))
+    };
+    let popup_height = if is_comment_prompt {
+        9u16.min(area.height.saturating_sub(2))
+            .max(area.height.min(5))
+    } else {
+        6u16.min(area.height.saturating_sub(2))
+            .max(5u16.min(area.height))
+    };
+    if popup_width < 4 || popup_height < 3 {
+        return;
+    }
+    let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+
+    dim_backdrop(frame.buffer_mut(), area, theme);
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        popup_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
+
+    let pad_x = if popup_rect.width >= 24 {
+        2u16
+    } else if popup_rect.width >= 10 {
+        1u16
+    } else {
+        0u16
+    };
+    let pad_y = u16::from(popup_rect.height >= if is_comment_prompt { 7 } else { 6 });
+    let cx = popup_rect.x + pad_x;
+    let cw = popup_rect.width.saturating_sub(pad_x * 2);
+    let cy = popup_rect.y + pad_y;
+    let ch = popup_rect.height.saturating_sub(pad_y * 2);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+
+    let (title_text, title_fg, hints): (String, ratatui::style::Color, &[(&str, &str)]) =
+        match &prompt.kind {
+            GitPromptKind::Commit => (
+                "Git Commit".to_string(),
+                theme.fg_primary,
+                &[("↵", "commit"), ("esc", "cancel")],
+            ),
+            GitPromptKind::AddComment { file, line, .. } => (
+                format!("Add Review Comment ({file}:{line})"),
+                theme.fg_primary,
+                &[("↵", "save"), ("esc", "cancel")],
+            ),
+            GitPromptKind::EditComment { comment_id } => (
+                format!("Edit Review Comment #{comment_id}"),
+                theme.fg_primary,
+                &[("↵", "save"), ("esc", "cancel")],
+            ),
+            GitPromptKind::DeleteComment { comment_id } => (
+                format!("Delete Comment #{comment_id}?"),
+                theme.error_fg,
+                &[("y", "delete"), ("n/esc", "cancel")],
+            ),
+            GitPromptKind::Discard(_) => (
+                "Confirm Discard".to_string(),
+                theme.error_fg,
+                &[("y", "discard"), ("n/esc", "cancel")],
+            ),
+        };
+
+    render_modal_header(
+        frame,
+        Rect::new(cx, cy, cw, 1),
+        vec![Span::styled(
+            title_text,
+            Style::default()
+                .fg(title_fg)
+                .bg(theme.bg_elevated)
+                .add_modifier(Modifier::BOLD),
+        )],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    let has_footer = ch >= 3;
+    if has_footer {
+        let footer_spans = build_modal_footer_spans(hints, theme.bg_elevated, theme, cw as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(footer_spans)),
+            Rect::new(cx, cy + ch - 1, cw, 1),
+        );
+    }
+
+    if ch >= 2 {
+        match &prompt.kind {
+            GitPromptKind::Commit => {
+                let input_rect = Rect::new(cx, cy + 1, cw, 1);
+                fill_rect(
+                    frame.buffer_mut(),
+                    input_rect,
+                    Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+                );
+                let prefix = if cw >= 8 { "  > " } else { "> " };
+                let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+                let avail_w = (cw as usize).saturating_sub(prefix_w);
+                let (display_input, cursor_col) = prompt.prompt.horizontal_window(avail_w);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            prefix.to_string(),
+                            Style::default()
+                                .fg(theme.command_accent)
+                                .bg(theme.bg_surface0)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            display_input,
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                        ),
+                    ])),
+                    input_rect,
+                );
+                frame.set_cursor_position(ratatui::layout::Position {
+                    x: input_rect.x
+                        + ((prefix_w + cursor_col) as u16).min(input_rect.width.saturating_sub(1)),
+                    y: cy + 1,
+                });
+            }
+            GitPromptKind::AddComment { .. } | GitPromptKind::EditComment { .. } => {
+                let input_h = if has_footer {
+                    ch.saturating_sub(2)
+                } else {
+                    ch.saturating_sub(1)
+                };
+                if input_h > 0 {
+                    let input_box = Rect::new(cx, cy + 1, cw, input_h);
+                    fill_rect(
+                        frame.buffer_mut(),
+                        input_box,
+                        Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+                    );
+                    let in_pad = u16::from(input_box.width >= 12);
+                    let text_rect = Rect::new(
+                        input_box.x + in_pad,
+                        input_box.y,
+                        input_box.width.saturating_sub(in_pad * 2),
+                        input_box.height,
+                    );
+                    if text_rect.width > 0 {
+                        let (wrapped_lines, wx, wy) = wrap_input_with_cursor(
+                            prompt.prompt.input(),
+                            prompt.prompt.cursor_display_width(),
+                            text_rect.width as usize,
+                        );
+                        let vis_rows = text_rect.height as usize;
+                        let scroll_y = if wy >= vis_rows { wy + 1 - vis_rows } else { 0 };
+                        let display_lines: Vec<Line> = wrapped_lines
+                            .iter()
+                            .skip(scroll_y)
+                            .take(vis_rows)
+                            .map(|s| {
+                                Line::from(Span::styled(
+                                    s.as_str(),
+                                    Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                                ))
+                            })
+                            .collect();
+                        frame.render_widget(Paragraph::new(display_lines), text_rect);
+                        frame.set_cursor_position(ratatui::layout::Position {
+                            x: text_rect.x + (wx as u16).min(text_rect.width.saturating_sub(1)),
+                            y: text_rect.y
+                                + ((wy - scroll_y) as u16).min(text_rect.height.saturating_sub(1)),
+                        });
+                    }
+                }
+            }
+            GitPromptKind::DeleteComment { .. } => {
+                let msg = truncate_to_width("Remove this review comment?", cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default()
+                            .fg(theme.fg_secondary)
+                            .bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, cy + 1, cw, 1),
+                );
+            }
+            GitPromptKind::Discard(target) => {
+                let desc = match target {
+                    GitDiscardTarget::File { path, .. } => path.to_string(),
+                    GitDiscardTarget::Hunk {
+                        path, hunk_header, ..
+                    } => format!("{path}: {hunk_header}"),
+                };
+                let msg = truncate_to_width(&format!("Discard changes in {desc}?"), cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, cy + 1, cw, 1),
+                );
+            }
         }
+    }
+}
+
+fn render_explorer_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(ref prompt) = state.explorer.prompt else {
+        return;
+    };
+    if state.mode != Mode::Explorer || area.width < 10 || area.height < 5 {
+        return;
+    }
+
+    use vix_core::ExplorerPromptKind;
+    let popup_width = 50u16
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(10));
+    let popup_height = 6u16
+        .min(area.height.saturating_sub(2))
+        .max(5u16.min(area.height));
+    let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+
+    dim_backdrop(frame.buffer_mut(), area, theme);
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        popup_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
+
+    let pad_x = if popup_rect.width >= 20 { 2u16 } else { 1u16 };
+    let pad_y = u16::from(popup_rect.height >= 6);
+    let cx = popup_rect.x + pad_x;
+    let cw = popup_rect.width.saturating_sub(pad_x * 2);
+    let cy = popup_rect.y + pad_y;
+    let ch = popup_rect.height.saturating_sub(pad_y * 2);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+
+    let (title_text, title_fg, hints): (&str, ratatui::style::Color, &[(&str, &str)]) =
+        match &prompt.kind {
+            ExplorerPromptKind::Create { .. } => (
+                "New File / Dir",
+                theme.fg_primary,
+                &[("↵", "create"), ("/", "dir"), ("esc", "cancel")],
+            ),
+            ExplorerPromptKind::Rename { .. } => (
+                "Rename",
+                theme.fg_primary,
+                &[("↵", "rename"), ("esc", "cancel")],
+            ),
+            ExplorerPromptKind::Delete { .. } => (
+                "Confirm Delete",
+                theme.error_fg,
+                &[("y", "delete"), ("n/esc", "cancel")],
+            ),
+        };
+
+    render_modal_header(
+        frame,
+        Rect::new(cx, cy, cw, 1),
+        vec![Span::styled(
+            title_text.to_string(),
+            Style::default()
+                .fg(title_fg)
+                .bg(theme.bg_elevated)
+                .add_modifier(Modifier::BOLD),
+        )],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    if ch >= 2 {
+        let input_y = cy + 1;
+        match &prompt.kind {
+            ExplorerPromptKind::Create { .. } | ExplorerPromptKind::Rename { .. } => {
+                let input_rect = Rect::new(cx, input_y, cw, 1);
+                fill_rect(
+                    frame.buffer_mut(),
+                    input_rect,
+                    Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+                );
+                let prefix = if cw >= 8 { "  > " } else { "> " };
+                let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+                let avail_w = (cw as usize).saturating_sub(prefix_w);
+                let (display_input, cursor_col) = prompt.prompt.horizontal_window(avail_w);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            prefix.to_string(),
+                            Style::default()
+                                .fg(theme.normal_accent)
+                                .bg(theme.bg_surface0)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            display_input,
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                        ),
+                    ])),
+                    input_rect,
+                );
+                frame.set_cursor_position(ratatui::layout::Position {
+                    x: input_rect.x
+                        + ((prefix_w + cursor_col) as u16).min(input_rect.width.saturating_sub(1)),
+                    y: input_y,
+                });
+            }
+            ExplorerPromptKind::Delete { name, is_dir, .. } => {
+                let dir_suffix = if *is_dir {
+                    " (directory & contents)"
+                } else {
+                    ""
+                };
+                let msg = truncate_to_width(&format!("Delete '{name}'?{dir_suffix}"), cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, input_y, cw, 1),
+                );
+            }
+        }
+    }
+
+    if ch >= 3 {
+        let spans = build_modal_footer_spans(hints, theme.bg_elevated, theme, cw as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(cx, cy + ch - 1, cw, 1),
+        );
     }
 }
 
 fn render_attention_toast(
     frame: &mut Frame<'_>,
-    area: Rect,
-    workspace_y: u16,
-    status_y: u16,
+    workspace: Rect,
     toast: &vix_core::AttentionToast,
     theme: &Theme,
 ) {
-    if area.width < 20 || area.height < 5 {
+    if workspace.width < 16 || workspace.height < 3 {
         return;
     }
-    let toast_h = 3u16;
-    let toast_y = workspace_y.saturating_add(1);
-    if toast_y.saturating_add(toast_h) > status_y {
+    let toast_h = 2u16;
+    let toast_y = workspace.y + 1;
+    if toast_y.saturating_add(toast_h) > workspace.bottom() {
         return;
     }
 
-    let raw = format!(" ⚠ {}: {} · <leader>a ", toast.title, toast.message);
-    let max_w = area.width.saturating_sub(2).min(64);
-    let content_w = unicode_width::UnicodeWidthStr::width(raw.as_str()) as u16;
-    let toast_w = content_w.saturating_add(2).clamp(18.min(max_w), max_w);
-    if toast_w < 6 {
+    let accent_fg = match toast.kind {
+        vix_core::AttentionKind::Auth => theme.error_fg,
+        _ => theme.command_accent,
+    };
+    let clean_title = sanitize_single_line(&toast.title);
+    let clean_msg = sanitize_single_line(&toast.message);
+
+    let right_inset = if workspace.width >= 20 { 2u16 } else { 0u16 };
+    let max_w = workspace
+        .width
+        .saturating_sub(right_inset + 2)
+        .min(56)
+        .max(workspace.width.saturating_sub(right_inset).min(16));
+    let title_w = unicode_width::UnicodeWidthStr::width(clean_title.as_str());
+    let msg_w = unicode_width::UnicodeWidthStr::width(clean_msg.as_str());
+    let desired_w = (2 + title_w + 9).max(2 + msg_w + 2) as u16;
+    let toast_w = desired_w.clamp(18.min(max_w), max_w);
+    if toast_w < 8 {
         return;
     }
-    let toast_x = area.x + area.width.saturating_sub(toast_w).saturating_sub(1);
+
+    let toast_x = workspace
+        .right()
+        .saturating_sub(toast_w + right_inset)
+        .max(workspace.x);
     let toast_rect = Rect::new(toast_x, toast_y, toast_w, toast_h);
 
     frame.render_widget(ratatui::widgets::Clear, toast_rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.command_accent));
-    let inner = block.inner(toast_rect);
-    frame.render_widget(block, toast_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        toast_rect,
+        Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+    );
 
-    if inner.width > 0 && inner.height > 0 {
-        let display = truncate_to_width(&raw, inner.width as usize);
+    let bar_style = Style::default()
+        .fg(accent_fg)
+        .bg(theme.bg_surface0)
+        .add_modifier(Modifier::BOLD);
+    let show_hint = toast_w >= 18;
+    let hint_reserve = if show_hint { 9usize } else { 2usize };
+    let title_budget = (toast_w as usize).saturating_sub(2 + hint_reserve);
+    let disp_title = truncate_to_width(&clean_title, title_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("▎ ".to_string(), bar_style),
+            Span::styled(
+                disp_title,
+                Style::default()
+                    .fg(theme.fg_primary)
+                    .bg(theme.bg_surface0)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        Rect::new(
+            toast_rect.x,
+            toast_rect.y,
+            toast_w.saturating_sub(if show_hint { 7 } else { 0 }),
+            1,
+        ),
+    );
+    if show_hint {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                display,
+                "spc a".to_string(),
                 Style::default()
-                    .fg(theme.command_accent)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(theme.fg_secondary)
+                    .bg(theme.bg_surface0),
             )),
-            inner,
+            Rect::new(toast_rect.right().saturating_sub(7), toast_rect.y, 5, 1),
         );
     }
+
+    let msg_budget = (toast_w as usize).saturating_sub(4);
+    let disp_msg = truncate_to_width(&clean_msg, msg_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("▎ ".to_string(), bar_style),
+            Span::styled(
+                disp_msg,
+                Style::default()
+                    .fg(theme.fg_secondary)
+                    .bg(theme.bg_surface0),
+            ),
+        ])),
+        Rect::new(toast_rect.x, toast_rect.y + 1, toast_w, 1),
+    );
 }
 
 fn render_hover_popup(
     frame: &mut Frame<'_>,
     pane_rect: Rect,
     cursor_screen_y: u16,
-    _cursor_screen_x: u16,
+    cursor_screen_x: u16,
     hover: &vix_core::lsp::ui_state::HoverPopupState,
     theme: &Theme,
 ) {
@@ -1532,13 +2115,16 @@ fn render_hover_popup(
     }
 
     let max_w = (pane_rect.width as usize).saturating_sub(2).min(100);
+    if max_w == 0 {
+        return;
+    }
     let wrapped = vix_core::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
-    let mut display_lines = Vec::new();
+    let mut display_lines = Vec::with_capacity(wrapped.len());
     for (line, is_code) in wrapped {
         let bg = if is_code {
             theme.hover_code_bg
         } else {
-            ratatui::style::Color::Reset
+            theme.bg_elevated
         };
         display_lines.push((line, bg));
     }
@@ -1570,67 +2156,74 @@ fn render_hover_popup(
         cursor_screen_y.saturating_sub(popup_h)
     };
 
-    // Clamp to pane rect to fix #3
     let actual_popup_w = popup_w.min(pane_rect.width);
     let max_x = pane_rect.x + pane_rect.width.saturating_sub(actual_popup_w);
-    let popup_x = _cursor_screen_x.clamp(pane_rect.x, max_x);
-
+    let popup_x = cursor_screen_x.clamp(pane_rect.x, max_x);
     let rect = Rect::new(popup_x, y, actual_popup_w, popup_h);
 
     frame.render_widget(ratatui::widgets::Clear, rect);
+    fill_rect(
+        frame.buffer_mut(),
+        rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
 
-    let border_style = Style::default().fg(theme.hover_border_fg);
-    let mut block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style);
-
-    let inner_h = (popup_h.saturating_sub(2)) as usize;
-    let max_scroll = display_lines.len().saturating_sub(inner_h);
-    let start = hover.scroll.min(max_scroll);
-    let end = (start + inner_h).min(display_lines.len());
-
-    let scroll_ind = if display_lines.len() > inner_h {
-        format!(" [{}-{}/{}] ", start + 1, end, display_lines.len())
-    } else {
-        String::new()
-    };
-
-    if hover.focused {
-        block = block.title_bottom(
-            Line::from(vec![
-                Span::styled(scroll_ind, Style::default().fg(theme.gutter_fg)),
-                Span::styled(
-                    " [j/k:scroll Esc:close] ",
-                    Style::default().fg(theme.gutter_fg),
-                ),
-            ])
-            .alignment(Alignment::Right),
-        );
-    } else {
-        block = block.title_bottom(
-            Line::from(vec![
-                Span::styled(scroll_ind, Style::default().fg(theme.gutter_fg)),
-                Span::styled(" [K:focus] ", Style::default().fg(theme.gutter_fg)),
-            ])
-            .alignment(Alignment::Right),
-        );
-    }
-
-    frame.render_widget(block.clone(), rect);
-
-    let inner = block.inner(rect);
+    let inner = Rect::new(
+        rect.x + 1,
+        rect.y + 1,
+        rect.width.saturating_sub(2),
+        rect.height.saturating_sub(2),
+    );
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
+    let inner_h = inner.height as usize;
+    let max_scroll = display_lines.len().saturating_sub(inner_h);
+    let start = hover.scroll.min(max_scroll);
+    let end = (start + inner_h).min(display_lines.len());
+
     for (i, (line, bg)) in display_lines[start..end].iter().enumerate() {
-        let style = Style::default().bg(*bg);
-        frame.render_widget(
-            Paragraph::new(Span::styled(line.clone(), style)),
-            Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
-        );
+        let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        let row_style = Style::default().bg(*bg).fg(theme.fg_primary);
+        fill_rect(frame.buffer_mut(), row_rect, row_style);
+        let disp = truncate_to_width(line, inner.width as usize);
+        frame.render_widget(Paragraph::new(Span::styled(disp, row_style)), row_rect);
     }
+
+    let footer_row = Rect::new(inner.x, rect.bottom().saturating_sub(1), inner.width, 1);
+    let scroll_ind = if display_lines.len() > inner_h {
+        format!("[{}-{}/{}] ", start + 1, end, display_lines.len())
+    } else {
+        String::new()
+    };
+    let muted = Style::default().fg(theme.fg_muted).bg(theme.bg_elevated);
+    let sec = Style::default()
+        .fg(theme.fg_secondary)
+        .bg(theme.bg_elevated);
+    let mut hint_spans = Vec::new();
+    if !scroll_ind.is_empty() {
+        hint_spans.push(Span::styled(scroll_ind, muted));
+    }
+    if hover.focused {
+        hint_spans.push(Span::styled("j/k".to_string(), sec));
+        hint_spans.push(Span::styled(" scroll  ".to_string(), muted));
+        hint_spans.push(Span::styled("esc".to_string(), sec));
+        hint_spans.push(Span::styled(" close".to_string(), muted));
+    } else {
+        hint_spans.push(Span::styled("K".to_string(), sec));
+        hint_spans.push(Span::styled(" focus".to_string(), muted));
+    }
+    let clipped_hints = truncate_spans_to_width(hint_spans, footer_row.width as usize);
+    let hints_w: usize = clipped_hints
+        .iter()
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref()))
+        .sum();
+    let hx = footer_row.right().saturating_sub(hints_w as u16);
+    frame.render_widget(
+        Paragraph::new(Line::from(clipped_hints)),
+        Rect::new(hx, footer_row.y, hints_w as u16, 1),
+    );
 }
 
 fn format_picker_path(path: &std::path::Path, cwd: Option<&std::path::Path>) -> String {
@@ -1640,6 +2233,30 @@ fn format_picker_path(path: &std::path::Path, cwd: Option<&std::path::Path>) -> 
         }
     }
     path.to_string_lossy().to_string()
+}
+
+fn tail_window_to_width(s: &str, max_w: usize) -> (String, usize) {
+    if max_w == 0 || s.is_empty() {
+        return (String::new(), 0);
+    }
+    let clusters = iter_display_clusters(s);
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for &(_, _, w, cl) in clusters.iter().rev() {
+        if w == 0 && cl.chars().all(char::is_control) {
+            continue;
+        }
+        if used + w > max_w {
+            break;
+        }
+        used += w;
+        kept.push(if cl == "\t" { " " } else { cl });
+    }
+    let mut out = String::with_capacity(s.len().min(max_w * 4));
+    for seg in kept.into_iter().rev() {
+        out.push_str(seg);
+    }
+    (out, used)
 }
 
 fn render_lsp_picker(
@@ -1663,10 +2280,33 @@ fn render_lsp_picker(
     let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
     let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
+    dim_backdrop(frame.buffer_mut(), area, theme);
     frame.render_widget(ratatui::widgets::Clear, modal_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        modal_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
 
-    let muted = Style::default().fg(theme.gutter_fg);
+    let pad_x = if modal_rect.width >= 24 {
+        2u16
+    } else if modal_rect.width >= 12 {
+        1u16
+    } else {
+        0u16
+    };
+    let pad_y = u16::from(modal_rect.height >= 8);
+    let content = Rect::new(
+        modal_rect.x + pad_x,
+        modal_rect.y + pad_y,
+        modal_rect.width.saturating_sub(pad_x * 2),
+        modal_rect.height.saturating_sub(pad_y * 2),
+    );
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
 
+    let muted = Style::default().fg(theme.fg_muted).bg(theme.bg_elevated);
     let (base_title, scope_pill) = match &picker.kind {
         vix_core::lsp::ui_state::LspPickerKind::Locations { title } => (title.clone(), None),
         vix_core::lsp::ui_state::LspPickerKind::Diagnostics { scope } => {
@@ -1679,74 +2319,90 @@ fn render_lsp_picker(
     };
 
     let mut title_spans = vec![Span::styled(
-        format!(" {} ", base_title),
-        Style::default().add_modifier(Modifier::BOLD),
+        base_title,
+        Style::default()
+            .fg(theme.fg_primary)
+            .bg(theme.bg_elevated)
+            .add_modifier(Modifier::BOLD),
     )];
     if let Some(s) = scope_pill {
-        title_spans.push(Span::styled(format!(" {} [Tab:scope] ", s), muted));
-    }
-
-    // Add preview title if not narrow
-    let narrow = modal_w < 60;
-    if !narrow {
-        let preview_title = if let Some(target) = picker.preview_target_line {
-            let path_str = picker
-                .selected_item()
-                .map(|it| format_picker_path(&it.path, cwd))
-                .unwrap_or_default();
-            format!(" Preview: {}:{} ", path_str, target)
-        } else {
-            " Preview ".to_string()
-        };
         title_spans.push(Span::styled(
-            " ".repeat(
-                ((modal_w as usize / 2)
-                    .saturating_sub(title_spans.iter().map(|s| s.width()).sum::<usize>()))
-                .max(1),
-            ),
-            Style::default(),
+            format!("  {s}"),
+            Style::default()
+                .fg(theme.fg_secondary)
+                .bg(theme.bg_elevated),
         ));
-        title_spans.push(Span::styled(preview_title, muted));
+    }
+    title_spans.push(Span::styled(format!("  ({})", picker.items.len()), muted));
+
+    render_modal_header(
+        frame,
+        Rect::new(content.x, content.y, content.width, 1),
+        title_spans,
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    let has_footer = content.height >= 4;
+    if has_footer {
+        let hints: &[(&str, &str)] = match &picker.kind {
+            vix_core::lsp::ui_state::LspPickerKind::Diagnostics { .. } => &[
+                ("j/k", "select"),
+                ("↵", "jump"),
+                ("tab", "scope"),
+                ("esc", "close"),
+            ],
+            vix_core::lsp::ui_state::LspPickerKind::Locations { .. } => {
+                &[("j/k", "select"), ("↵", "jump"), ("esc", "close")]
+            }
+        };
+        let footer_spans =
+            build_modal_footer_spans(hints, theme.bg_elevated, theme, content.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(footer_spans)),
+            Rect::new(content.x, content.bottom() - 1, content.width, 1),
+        );
     }
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme.border_style(Mode::LspPicker))
-        .title(Line::from(title_spans));
-
-    frame.render_widget(block.clone(), modal_rect);
-    let mut inner = block.inner(modal_rect);
-    if inner.width == 0 || inner.height == 0 {
+    let gap_top = u16::from(content.height >= 6);
+    let body_y = content.y + 1 + gap_top;
+    let body_end = if has_footer {
+        content.bottom() - 1
+    } else {
+        content.bottom()
+    };
+    if body_y >= body_end {
         return;
     }
+    let mut inner = Rect::new(content.x, body_y, content.width, body_end - body_y);
 
+    let narrow = inner.width < 56;
     let selected_item = picker.selected_item();
 
-    // Compute detail area
     let mut detail_rect = None;
-    if let Some(item) = selected_item {
-        if !item.detail.is_empty() {
-            let detail_lines = item
-                .detail
-                .lines()
-                .count()
-                .clamp(1, (inner.height as usize / 3).max(1));
-            let h = detail_lines as u16;
-            if inner.height > h + 2 {
-                if narrow {
-                    detail_rect = Some(Rect::new(
-                        inner.x,
-                        inner.y + inner.height - h,
-                        inner.width,
-                        h,
-                    ));
-                    inner.height -= h + 1;
-                } else {
-                    let lw = inner.width / 2;
-                    let pw = inner.width.saturating_sub(lw + 1);
-                    detail_rect = Some(Rect::new(inner.x + lw + 1, inner.y, pw, h));
-                }
+    if let Some(item) = selected_item
+        && !item.detail.is_empty()
+    {
+        let detail_lines = item
+            .detail
+            .lines()
+            .count()
+            .clamp(1, (inner.height as usize / 3).max(1));
+        let h = detail_lines as u16;
+        if inner.height > h + 2 {
+            if narrow {
+                detail_rect = Some(Rect::new(
+                    inner.x,
+                    inner.y + inner.height - h,
+                    inner.width,
+                    h,
+                ));
+                inner.height -= h + 1;
+            } else {
+                let lw = inner.width / 2;
+                let pw = inner.width.saturating_sub(lw + 1);
+                detail_rect = Some(Rect::new(inner.x + lw + 1, inner.y, pw, h));
             }
         }
     }
@@ -1757,16 +2413,17 @@ fn render_lsp_picker(
         let lw = inner.width / 2;
         let pw = inner.width.saturating_sub(lw + 1);
         let list_rect = Rect::new(inner.x, inner.y, lw, inner.height);
-        let div_rect = Rect::new(inner.x + lw, inner.y, 1, inner.height);
+        let div_x = inner.x + lw;
         let preview_rect = Rect::new(inner.x + lw + 1, inner.y, pw, inner.height);
 
+        let div_style = Style::default()
+            .fg(theme.border_subtle)
+            .bg(theme.bg_elevated);
         for y in 0..inner.height {
-            frame.render_widget(
-                ratatui::widgets::Block::default()
-                    .borders(Borders::LEFT)
-                    .border_style(Style::default().fg(theme.gutter_fg)),
-                Rect::new(div_rect.x, div_rect.y + y, 1, 1),
-            );
+            if let Some(cell) = frame.buffer_mut().cell_mut((div_x, inner.y + y)) {
+                cell.set_symbol("▏");
+                cell.set_style(div_style);
+            }
         }
         (list_rect, Some(preview_rect))
     };
@@ -1785,20 +2442,24 @@ fn render_lsp_picker(
             .take(d_rect.height as usize)
             .enumerate()
         {
+            let disp = truncate_to_width(&line, d_rect.width as usize);
             frame.render_widget(
-                Paragraph::new(line).style(Style::default().fg(ratatui::style::Color::Reset)),
+                Paragraph::new(Span::styled(
+                    disp,
+                    Style::default()
+                        .fg(theme.fg_secondary)
+                        .bg(theme.bg_elevated),
+                )),
                 Rect::new(d_rect.x, d_rect.y + i as u16, d_rect.width, 1),
             );
         }
-        if !narrow {
-            if let Some(p_rect) = preview_rect.as_mut() {
-                p_rect.y += d_rect.height + 1;
-                p_rect.height = p_rect.height.saturating_sub(d_rect.height + 1);
-            }
+        if !narrow && let Some(p_rect) = preview_rect.as_mut() {
+            p_rect.y += d_rect.height + 1;
+            p_rect.height = p_rect.height.saturating_sub(d_rect.height + 1);
         }
     }
 
-    if list_rect.width > 0 {
+    if list_rect.width > 0 && list_rect.height > 0 {
         let max_items = list_rect.height as usize;
         let start_idx = if picker.selected >= max_items / 2 {
             picker.selected.saturating_sub(max_items / 2)
@@ -1810,6 +2471,19 @@ fn render_lsp_picker(
         for (i, item_idx) in (start_idx..end_idx).enumerate() {
             let item = &picker.items[item_idx];
             let is_selected = item_idx == picker.selected;
+            let row_bg = if is_selected {
+                theme.selection_bg
+            } else {
+                theme.bg_elevated
+            };
+            let row_rect = Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1);
+            if is_selected {
+                fill_rect(
+                    frame.buffer_mut(),
+                    row_rect,
+                    Style::default().bg(row_bg).fg(theme.fg_primary),
+                );
+            }
 
             let (icon, fg) = if let Some(sev) = item.severity {
                 match sev {
@@ -1825,19 +2499,18 @@ fn render_lsp_picker(
                     vix_core::lsp::protocol::DiagnosticSeverity::Hint => ("H ", theme.diag_hint_fg),
                 }
             } else {
-                ("  ", ratatui::style::Color::Reset)
+                ("  ", theme.fg_muted)
             };
 
-            let prefix = if is_selected { "> " } else { "  " };
-
-            let mut spans = Vec::new();
-            let push_span = |s: &str, st: Style, sp: &mut Vec<Span>| {
-                if !s.is_empty() {
-                    sp.push(Span::styled(s.to_string(), st));
-                }
+            let bar = if is_selected { "▎ " } else { "  " };
+            let bar_style = if is_selected {
+                Style::default()
+                    .fg(theme.normal_accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg_muted).bg(row_bg)
             };
-            push_span(prefix, Style::default(), &mut spans);
-            push_span(icon, Style::default().fg(fg), &mut spans);
 
             let path_str =
                 if let vix_core::lsp::ui_state::LspPickerKind::Diagnostics { .. } = picker.kind {
@@ -1850,70 +2523,95 @@ fn render_lsp_picker(
                         item.col
                     )
                 };
-            push_span(
-                &path_str,
-                Style::default().fg(theme.command_accent),
-                &mut spans,
-            );
-            push_span(&item.label, Style::default(), &mut spans);
 
-            let line = Line::from(spans);
-            let style = if is_selected {
-                Style::default().bg(theme.selection_bg)
+            let label_fg = if is_selected {
+                theme.fg_primary
             } else {
-                Style::default()
+                theme.fg_secondary
             };
-
-            frame.render_widget(
-                Paragraph::new(line).style(style),
-                Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1),
+            let spans = truncate_spans_to_width(
+                vec![
+                    Span::styled(bar.to_string(), bar_style),
+                    Span::styled(icon.to_string(), Style::default().fg(fg).bg(row_bg)),
+                    Span::styled(
+                        path_str,
+                        Style::default().fg(theme.command_accent).bg(row_bg),
+                    ),
+                    Span::styled(item.label.clone(), Style::default().fg(label_fg).bg(row_bg)),
+                ],
+                list_rect.width as usize,
             );
+            frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
         }
     }
 
-    if let Some(p_rect) = preview_rect {
-        if p_rect.width > 0 && p_rect.height > 0 {
-            if picker.preview_lines.is_empty() {
-                let msg = "No preview available";
-                if p_rect.width as usize >= msg.len() {
-                    frame.render_widget(
-                        Paragraph::new(msg)
-                            .style(Style::default().fg(theme.gutter_fg))
-                            .alignment(Alignment::Center),
-                        Rect::new(p_rect.x, p_rect.y + p_rect.height / 2, p_rect.width, 1),
-                    );
-                }
-            } else {
-                let match_idx = picker
-                    .preview_lines
-                    .iter()
-                    .position(|l| l.is_match)
-                    .unwrap_or(0);
-                let p_height = p_rect.height as usize;
-                let half_height = p_height / 2;
-                let p_start = match_idx
-                    .saturating_sub(half_height)
-                    .min(picker.preview_lines.len().saturating_sub(p_height));
+    if let Some(p_rect) = preview_rect
+        && p_rect.width > 0
+        && p_rect.height > 0
+    {
+        if picker.preview_lines.is_empty() {
+            let msg = "No preview available";
+            if p_rect.width as usize >= msg.len() {
+                frame.render_widget(
+                    Paragraph::new(msg)
+                        .style(muted)
+                        .alignment(Alignment::Center),
+                    Rect::new(p_rect.x, p_rect.y + p_rect.height / 2, p_rect.width, 1),
+                );
+            }
+        } else {
+            let match_idx = picker
+                .preview_lines
+                .iter()
+                .position(|l| l.is_match)
+                .unwrap_or(0);
+            let p_height = p_rect.height as usize;
+            let half_height = p_height / 2;
+            let p_start = match_idx
+                .saturating_sub(half_height)
+                .min(picker.preview_lines.len().saturating_sub(p_height));
 
-                for (i, line) in picker
-                    .preview_lines
-                    .iter()
-                    .skip(p_start)
-                    .take(p_rect.height as usize)
-                    .enumerate()
-                {
-                    let y = p_rect.y + i as u16;
-                    let style = if line.is_match {
-                        Style::default().bg(theme.selection_bg)
-                    } else {
-                        Style::default()
-                    };
-                    let text = format!("{:>3} | {}", line.line_num, line.text);
-                    frame.render_widget(
-                        Paragraph::new(text).style(style),
-                        Rect::new(p_rect.x, y, p_rect.width, 1),
+            for (i, line) in picker
+                .preview_lines
+                .iter()
+                .skip(p_start)
+                .take(p_height)
+                .enumerate()
+            {
+                let row_rect = Rect::new(p_rect.x, p_rect.y + i as u16, p_rect.width, 1);
+                let row_bg = if line.is_match {
+                    theme.selection_bg
+                } else {
+                    theme.bg_elevated
+                };
+                if line.is_match {
+                    fill_rect(
+                        frame.buffer_mut(),
+                        row_rect,
+                        Style::default().bg(row_bg).fg(theme.fg_primary),
                     );
                 }
+                let num_fg = if line.is_match {
+                    theme.fg_primary
+                } else {
+                    theme.fg_muted
+                };
+                let text_fg = if line.is_match {
+                    theme.fg_primary
+                } else {
+                    theme.fg_secondary
+                };
+                let spans = truncate_spans_to_width(
+                    vec![
+                        Span::styled(
+                            format!(" {:>3}  ", line.line_num),
+                            Style::default().fg(num_fg).bg(row_bg),
+                        ),
+                        Span::styled(line.text.clone(), Style::default().fg(text_fg).bg(row_bg)),
+                    ],
+                    p_rect.width as usize,
+                );
+                frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
             }
         }
     }
@@ -1939,15 +2637,39 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
     let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
 
+    dim_backdrop(frame.buffer_mut(), area, theme);
     frame.render_widget(ratatui::widgets::Clear, modal_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        modal_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
 
-    let title_budget = modal_rect.width.saturating_sub(2) as usize;
-    let muted = Style::default().fg(theme.gutter_fg);
+    let pad_x = if modal_rect.width >= 24 {
+        2u16
+    } else if modal_rect.width >= 12 {
+        1u16
+    } else {
+        0u16
+    };
+    let pad_y = u16::from(modal_rect.height >= 10);
+    let inner = Rect::new(
+        modal_rect.x + pad_x,
+        modal_rect.y + pad_y,
+        modal_rect.width.saturating_sub(pad_x * 2),
+        modal_rect.height.saturating_sub(pad_y * 2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let muted = Style::default().fg(theme.fg_muted).bg(theme.bg_elevated);
     let active_pill_style = Style::default()
         .fg(theme.command_accent)
+        .bg(theme.bg_elevated)
         .add_modifier(Modifier::BOLD);
 
-    let mut top_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut top_spans: Vec<Span<'static>> = Vec::new();
     let filter_pills = [
         (GlobalSearchFilter::All, "All"),
         (GlobalSearchFilter::Files, "Files"),
@@ -1986,97 +2708,137 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     if gs.needs_poll() {
         top_spans.push(Span::styled(" [scanning…]".to_string(), active_pill_style));
     }
-    top_spans.push(Span::raw(" "));
-    let top_title = Line::from(truncate_spans_to_width(top_spans, title_budget));
 
-    let raw_bottom_hint = if gs.nav_mode {
-        " j/k:move · g/G:top/end · Enter:open · v/s:split · i:edit · Tab:filter · c/r/h:opts · Esc/q:close "
-    } else {
-        " Esc:nav · Enter:open · Ctrl+v/s:split · Tab:filter · Ctrl+t:case · Ctrl+r:regex · Alt+h:hidden "
-    };
-    let bottom_hint = truncate_to_width(raw_bottom_hint, title_budget);
-
-    let border_style = if gs.nav_mode {
-        theme.border_style(Mode::Normal)
-    } else {
-        theme.border_style(Mode::GlobalSearch)
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style)
-        .title(top_title)
-        .title_bottom(Line::from(Span::styled(bottom_hint, muted)));
-    frame.render_widget(block, modal_rect);
-
-    let inner = Rect::new(
-        modal_rect.x + 1,
-        modal_rect.y + 1,
-        modal_rect.width.saturating_sub(2),
-        modal_rect.height.saturating_sub(2),
+    render_modal_header(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        top_spans,
+        "esc",
+        theme.bg_elevated,
+        theme,
     );
-    if inner.width == 0 || inner.height == 0 {
+
+    if inner.height <= 1 {
         return;
     }
 
-    // Row 0: Prompt input bar (`> ` + grapheme-safe horizontal viewport + right-aligned [EDIT]/[NAV] badge)
+    // Prompt input bar on bg_surface0 (`  > ` + grapheme-safe horizontal viewport + right-aligned [EDIT]/[NAV] badge)
+    let prompt_y = inner.y + 1;
+    let prompt_rect = Rect::new(inner.x, prompt_y, inner.width, 1);
+    fill_rect(
+        frame.buffer_mut(),
+        prompt_rect,
+        Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+    );
     let prompt_prefix_style = if gs.nav_mode {
-        muted
+        Style::default().fg(theme.fg_muted).bg(theme.bg_surface0)
     } else {
-        active_pill_style
+        Style::default()
+            .fg(theme.command_accent)
+            .bg(theme.bg_surface0)
+            .add_modifier(Modifier::BOLD)
     };
     let mode_badge = if gs.nav_mode { "[NAV]" } else { "[EDIT]" };
     let mode_badge_style = if gs.nav_mode {
         Style::default()
             .fg(theme.normal_accent)
+            .bg(theme.bg_surface0)
             .add_modifier(Modifier::BOLD)
     } else {
-        active_pill_style
+        Style::default()
+            .fg(theme.command_accent)
+            .bg(theme.bg_surface0)
+            .add_modifier(Modifier::BOLD)
     };
-    let show_mode_badge = inner.width >= 18;
+    let show_mode_badge = inner.width >= 20;
     let badge_reserve = if show_mode_badge {
-        mode_badge.len() + 1
+        mode_badge.len() + 2
     } else {
         0
     };
-    if inner.width > 2 {
-        let avail_w = (inner.width as usize).saturating_sub(2 + badge_reserve);
+    let prefix = if inner.width >= 14 { "  > " } else { "> " };
+    let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+    if (inner.width as usize) > prefix_w {
+        let avail_w = (inner.width as usize).saturating_sub(prefix_w + badge_reserve);
         let (display_input, cursor_col) = gs.prompt.horizontal_window(avail_w);
         let prompt_line = Line::from(vec![
-            Span::styled("> ", prompt_prefix_style),
-            Span::raw(display_input),
+            Span::styled(prefix.to_string(), prompt_prefix_style),
+            Span::styled(
+                display_input,
+                Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+            ),
         ]);
         let prompt_w = inner.width.saturating_sub(badge_reserve as u16);
         frame.render_widget(
             Paragraph::new(prompt_line),
-            Rect::new(inner.x, inner.y, prompt_w, 1),
+            Rect::new(inner.x, prompt_y, prompt_w, 1),
         );
         if show_mode_badge {
             let badge_w = mode_badge.len() as u16;
-            let badge_x = inner.right().saturating_sub(badge_w);
+            let badge_x = inner.right().saturating_sub(badge_w + 1);
             frame.render_widget(
                 Paragraph::new(Span::styled(mode_badge, mode_badge_style)),
-                Rect::new(badge_x, inner.y, badge_w, 1),
+                Rect::new(badge_x, prompt_y, badge_w, 1),
             );
         }
         if !gs.nav_mode {
-            let cx = (inner.x + 2 + cursor_col as u16).min(inner.right().saturating_sub(1));
-            frame.set_cursor_position((cx, inner.y));
+            let cx = (inner.x + prefix_w as u16 + cursor_col as u16)
+                .min(inner.right().saturating_sub(1));
+            frame.set_cursor_position((cx, prompt_y));
         }
     } else {
         frame.render_widget(
             Paragraph::new(truncate_to_width(">", inner.width as usize)).style(prompt_prefix_style),
-            Rect::new(inner.x, inner.y, inner.width, 1),
+            prompt_rect,
         );
         if !gs.nav_mode {
-            frame.set_cursor_position((inner.x, inner.y));
+            frame.set_cursor_position((inner.x, prompt_y));
         }
     }
 
-    if inner.height <= 1 {
+    let has_footer = inner.height >= 4;
+    if has_footer {
+        let hints: &[(&str, &str)] = if gs.nav_mode {
+            &[
+                ("j/k", "move"),
+                ("g/G", "top/end"),
+                ("↵", "open"),
+                ("v/s", "split"),
+                ("i", "edit"),
+                ("tab", "filter"),
+                ("c/r/h", "opts"),
+                ("esc/q", "close"),
+            ]
+        } else {
+            &[
+                ("esc", "nav"),
+                ("↵", "open"),
+                ("ctrl+v/s", "split"),
+                ("tab", "filter"),
+                ("ctrl+t", "case"),
+                ("ctrl+r", "regex"),
+                ("alt+h", "hidden"),
+            ]
+        };
+        let footer_spans =
+            build_modal_footer_spans(hints, theme.bg_elevated, theme, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(footer_spans)),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
+
+    let gap_top = u16::from(inner.height >= 7);
+    let mut body_y = inner.y + 2 + gap_top;
+    let body_end = if has_footer {
+        inner.bottom() - 1
+    } else {
+        inner.bottom()
+    };
+    if body_y >= body_end {
         return;
     }
+    let mut body_h = body_end - body_y;
 
     let show_preview = inner.width >= 72 && !gs.hits.is_empty();
     let left_w = if show_preview {
@@ -2084,26 +2846,6 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     } else {
         inner.width
     };
-
-    // Row 1: Horizontal separator (with clean `┬` junction when side-by-side preview is active)
-    let sep = if show_preview && gs.error.is_none() {
-        let mut s = "─".repeat(left_w as usize);
-        s.push('┬');
-        s.push_str(&"─".repeat(inner.width.saturating_sub(left_w + 1) as usize));
-        s
-    } else {
-        "─".repeat(inner.width as usize)
-    };
-    frame.render_widget(
-        Paragraph::new(sep).style(muted),
-        Rect::new(inner.x, inner.y + 1, inner.width, 1),
-    );
-
-    let mut body_y = inner.y + 2;
-    let mut body_h = inner.height.saturating_sub(2);
-    if body_h == 0 {
-        return;
-    }
 
     // Optional error banner (e.g. invalid regex syntax)
     if let Some(ref err) = gs.error {
@@ -2113,6 +2855,7 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
             Paragraph::new(banner).style(
                 Style::default()
                     .fg(theme.error_fg)
+                    .bg(theme.bg_elevated)
                     .add_modifier(Modifier::BOLD),
             ),
             Rect::new(inner.x, body_y, inner.width, 1),
@@ -2127,11 +2870,14 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     let list_rect = Rect::new(inner.x, body_y, left_w, body_h);
     let preview_rect = if show_preview {
         let divider_x = inner.x + left_w;
+        let div_style = Style::default()
+            .fg(theme.border_subtle)
+            .bg(theme.bg_elevated);
         for row in 0..body_h {
-            frame.render_widget(
-                Paragraph::new("│").style(muted),
-                Rect::new(divider_x, body_y + row, 1, 1),
-            );
+            if let Some(cell) = frame.buffer_mut().cell_mut((divider_x, body_y + row)) {
+                cell.set_symbol("▏");
+                cell.set_style(div_style);
+            }
         }
         let right_w = inner.width.saturating_sub(left_w + 1);
         Some(Rect::new(divider_x + 1, body_y, right_w, body_h))
@@ -2148,11 +2894,11 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     if gs.hits.is_empty() {
         if gs.error.is_none() && list_rect.height > 0 && list_rect.width > 0 {
             let empty_msg = if gs.query().is_empty() {
-                "  Type to search files, open buffers, agents & terminals..."
+                "Type to search files, open buffers, agents & terminals..."
             } else if gs.needs_poll() {
-                "  Searching…"
+                "Searching…"
             } else {
-                "  No matches found"
+                "No matches found"
             };
             frame.render_widget(
                 Paragraph::new(truncate_to_width(empty_msg, list_rect.width as usize)).style(muted),
@@ -2170,13 +2916,25 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 break;
             };
             let is_selected = start_idx + i == selected;
-            let row_style = if is_selected {
-                Style::default().bg(theme.selection_bg)
+            let row_bg = if is_selected {
+                theme.selection_bg
             } else {
-                Style::default()
+                theme.bg_elevated
             };
+            let row_rect = Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1);
+            if is_selected {
+                fill_rect(
+                    frame.buffer_mut(),
+                    row_rect,
+                    Style::default().bg(row_bg).fg(theme.fg_primary),
+                );
+            }
 
-            let file_badge_style = if is_selected { Style::default() } else { muted };
+            let file_badge_style = if is_selected {
+                Style::default().fg(theme.fg_primary).bg(row_bg)
+            } else {
+                Style::default().fg(theme.fg_muted).bg(row_bg)
+            };
             let (badge, badge_style, target_label) = match &hit.target {
                 SearchTarget::DiskFile { rel_path, .. } => {
                     ("[FILE]", file_badge_style, rel_path.as_str())
@@ -2185,14 +2943,21 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     display_name,
                     is_dirty: true,
                     ..
-                } => ("[BUF+]", active_pill_style, display_name.as_str()),
+                } => (
+                    "[BUF+]",
+                    Style::default()
+                        .fg(theme.command_accent)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                    display_name.as_str(),
+                ),
                 SearchTarget::OpenBuffer {
                     display_name,
                     is_dirty: false,
                     ..
                 } => (
                     "[BUF]",
-                    Style::default().fg(theme.normal_accent),
+                    Style::default().fg(theme.normal_accent).bg(row_bg),
                     display_name.as_str(),
                 ),
                 SearchTarget::Terminal {
@@ -2203,6 +2968,7 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     "[AGNT]",
                     Style::default()
                         .fg(theme.agents_accent)
+                        .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                     title.as_str(),
                 ),
@@ -2210,22 +2976,26 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     "[TERM]",
                     Style::default()
                         .fg(theme.terminal_accent)
+                        .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                     title.as_str(),
                 ),
             };
 
-            let caret = if is_selected { "> " } else { "  " };
+            let caret = if is_selected { "▎ " } else { "  " };
             let caret_style = if is_selected {
-                active_pill_style
-            } else {
                 Style::default()
+                    .fg(theme.normal_accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg_muted).bg(row_bg)
             };
 
             let mut spans: Vec<Span<'static>> = vec![
                 Span::styled(caret.to_string(), caret_style),
                 Span::styled(badge.to_string(), badge_style),
-                Span::raw(" "),
+                Span::styled(" ".to_string(), Style::default().bg(row_bg)),
             ];
 
             let prefix_w = 2 + badge.len() + 1;
@@ -2281,17 +3051,24 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 let loc_disp = truncate_to_width(&loc_full, max_loc_w);
                 let loc_w = unicode_width::UnicodeWidthStr::width(loc_disp.as_str());
                 let loc_style = if is_selected {
-                    Style::default().add_modifier(Modifier::BOLD)
-                } else {
                     Style::default()
+                        .fg(theme.fg_primary)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg_primary).bg(row_bg)
                 };
                 spans.push(Span::styled(loc_disp, loc_style));
 
                 let after_loc = rem.saturating_sub(loc_w);
                 if !snippet.is_empty() && after_loc > 2 {
-                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled("  ".to_string(), Style::default().bg(row_bg)));
                     let snippet_w = after_loc - 2;
-                    let snippet_normal_style = if is_selected { Style::default() } else { muted };
+                    let snippet_normal_style = if is_selected {
+                        Style::default().fg(theme.fg_primary).bg(row_bg)
+                    } else {
+                        Style::default().fg(theme.fg_muted).bg(row_bg)
+                    };
                     push_highlighted_truncated_spans(
                         &mut spans,
                         snippet,
@@ -2304,10 +3081,7 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
             }
 
             let final_spans = truncate_spans_to_width(spans, row_w);
-            frame.render_widget(
-                Paragraph::new(Line::from(final_spans)).style(row_style),
-                Rect::new(list_rect.x, list_rect.y + i as u16, list_rect.width, 1),
-            );
+            frame.render_widget(Paragraph::new(Line::from(final_spans)), row_rect);
         }
     }
 
@@ -2320,15 +3094,16 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
         if let Some(ref preview) = gs.preview {
             let header = truncate_to_width(&format!(" {}", preview.title), pw);
             frame.render_widget(
-                Paragraph::new(header).style(active_pill_style),
+                Paragraph::new(header).style(
+                    Style::default()
+                        .fg(theme.fg_primary)
+                        .bg(theme.bg_elevated)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Rect::new(p_rect.x, p_rect.y, p_rect.width, 1),
             );
 
             let (lines_start_y, avail_lines) = if p_rect.height >= 4 {
-                frame.render_widget(
-                    Paragraph::new("─".repeat(pw)).style(muted),
-                    Rect::new(p_rect.x, p_rect.y + 1, p_rect.width, 1),
-                );
                 (p_rect.y + 2, (p_rect.height - 2) as usize)
             } else {
                 (p_rect.y + 1, p_rect.height.saturating_sub(1) as usize)
@@ -2353,23 +3128,43 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                     let Some(pl) = preview.lines.get(p_start + row) else {
                         break;
                     };
-                    let row_style = if pl.is_match {
-                        Style::default().bg(theme.selection_bg)
+                    let row_bg = if pl.is_match {
+                        theme.selection_bg
                     } else {
-                        Style::default()
+                        theme.bg_elevated
                     };
+                    let row_rect = Rect::new(p_rect.x, lines_start_y + row as u16, p_rect.width, 1);
+                    if pl.is_match {
+                        fill_rect(
+                            frame.buffer_mut(),
+                            row_rect,
+                            Style::default().bg(row_bg).fg(theme.fg_primary),
+                        );
+                    }
                     let ind = if pl.is_match { "▸" } else { " " };
                     let ind_style = if pl.is_match {
-                        active_pill_style
+                        Style::default()
+                            .fg(theme.command_accent)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        muted
+                        Style::default().fg(theme.fg_muted).bg(row_bg)
                     };
                     let num_str = format!("{:>width$} ", pl.line_num, width = num_w);
                     let prefix_w = 1 + 1 + num_str.len();
 
-                    let num_style = if pl.is_match { Style::default() } else { muted };
+                    let num_style = if pl.is_match {
+                        Style::default().fg(theme.fg_primary).bg(row_bg)
+                    } else {
+                        Style::default().fg(theme.fg_muted).bg(row_bg)
+                    };
+                    let text_style = if pl.is_match {
+                        Style::default().fg(theme.fg_primary).bg(row_bg)
+                    } else {
+                        Style::default().fg(theme.fg_secondary).bg(row_bg)
+                    };
                     let mut spans: Vec<Span<'static>> = vec![
-                        Span::raw(" "),
+                        Span::styled(" ".to_string(), Style::default().bg(row_bg)),
                         Span::styled(ind.to_string(), ind_style),
                         Span::styled(num_str, num_style),
                     ];
@@ -2380,15 +3175,12 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                             &pl.text,
                             pl.match_byte_range,
                             text_w,
-                            Style::default(),
+                            text_style,
                             match_style,
                         );
                     }
                     let final_spans = truncate_spans_to_width(spans, pw);
-                    frame.render_widget(
-                        Paragraph::new(Line::from(final_spans)).style(row_style),
-                        Rect::new(p_rect.x, lines_start_y + row as u16, p_rect.width, 1),
-                    );
+                    frame.render_widget(Paragraph::new(Line::from(final_spans)), row_rect);
                 }
             }
         } else if !gs.hits.is_empty() {
@@ -2396,6 +3188,247 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 Paragraph::new(truncate_to_width(" Preview unavailable", pw)).style(muted),
                 Rect::new(p_rect.x, p_rect.y, p_rect.width, 1),
             );
+        }
+    }
+}
+
+fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    if state.mode != Mode::Picker || area.width < 12 || area.height < 5 {
+        return;
+    }
+    let Some(picker) = state.picker() else {
+        return;
+    };
+
+    use vix_core::picker::PickerKind;
+
+    let modal_w = (area.width * 3 / 4).clamp(30, 80).min(area.width);
+    let modal_h = (area.height * 2 / 3).clamp(8, 22).min(area.height);
+    let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
+    let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
+    let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+    dim_backdrop(frame.buffer_mut(), area, theme);
+    frame.render_widget(ratatui::widgets::Clear, modal_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        modal_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
+
+    let pad_x = if modal_rect.width >= 24 {
+        2u16
+    } else if modal_rect.width >= 14 {
+        1u16
+    } else {
+        0u16
+    };
+    let pad_y = u16::from(modal_rect.height >= 8);
+    let inner = Rect::new(
+        modal_rect.x + pad_x,
+        modal_rect.y + pad_y,
+        modal_rect.width.saturating_sub(pad_x * 2),
+        modal_rect.height.saturating_sub(pad_y * 2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let title_str = match picker.kind {
+        PickerKind::Files => "Find Files".to_string(),
+        PickerKind::Buffers => {
+            let filter_tag = match picker.filter() {
+                vix_core::PickerBufferFilter::All => "All",
+                vix_core::PickerBufferFilter::Files => "Files",
+                vix_core::PickerBufferFilter::Agents => "Agents",
+                vix_core::PickerBufferFilter::Terminals => "Terms",
+            };
+            format!("Buffers [{filter_tag} · Tab:filter]")
+        }
+        PickerKind::Themes => "Themes".to_string(),
+        PickerKind::Languages => "Language / Syntax".to_string(),
+    };
+
+    render_modal_header(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, 1),
+        vec![
+            Span::styled(
+                title_str,
+                Style::default()
+                    .fg(theme.fg_primary)
+                    .bg(theme.bg_elevated)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({}/{})", picker.filtered().len(), picker.total_count()),
+                Style::default().fg(theme.fg_muted).bg(theme.bg_elevated),
+            ),
+        ],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    if inner.height <= 1 {
+        return;
+    }
+
+    let input_y = inner.y + 1;
+    let input_rect = Rect::new(inner.x, input_y, inner.width, 1);
+    fill_rect(
+        frame.buffer_mut(),
+        input_rect,
+        Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+    );
+    let prefix = if inner.width >= 10 { "  > " } else { "> " };
+    let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+    if (inner.width as usize) > prefix_w {
+        let avail_w = (inner.width as usize).saturating_sub(prefix_w + 1);
+        let (disp_query, cursor_col) = tail_window_to_width(picker.query(), avail_w);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    prefix.to_string(),
+                    Style::default()
+                        .fg(theme.normal_accent)
+                        .bg(theme.bg_surface0)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    disp_query,
+                    Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                ),
+            ])),
+            input_rect,
+        );
+        let cx = (input_rect.x + prefix_w as u16 + cursor_col as u16)
+            .min(input_rect.right().saturating_sub(1));
+        frame.set_cursor_position((cx, input_y));
+    } else {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(">", inner.width as usize),
+                Style::default()
+                    .fg(theme.normal_accent)
+                    .bg(theme.bg_surface0)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            input_rect,
+        );
+        frame.set_cursor_position((input_rect.x, input_y));
+    }
+
+    let has_footer = inner.height >= 4;
+    if has_footer {
+        let hints: &[(&str, &str)] = match picker.kind {
+            PickerKind::Files => &[
+                ("↵", "open"),
+                ("ctrl+v", "vsplit"),
+                ("ctrl+s", "split"),
+                ("esc", "cancel"),
+            ],
+            PickerKind::Buffers => &[
+                ("↵", "switch"),
+                ("tab", "filter"),
+                ("ctrl+v", "vsplit"),
+                ("ctrl+s", "split"),
+                ("esc", "cancel"),
+            ],
+            PickerKind::Themes => &[
+                ("↵", "apply"),
+                ("ctrl+s", "save to ~/.vixrc"),
+                ("esc", "cancel"),
+            ],
+            PickerKind::Languages => &[("↵", "apply"), ("esc", "cancel")],
+        };
+        let footer_spans =
+            build_modal_footer_spans(hints, theme.bg_elevated, theme, inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(footer_spans)),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
+
+    let gap_top = u16::from(inner.height >= 6);
+    let list_y = inner.y + 2 + gap_top;
+    let list_end = if has_footer {
+        inner.bottom() - 1
+    } else {
+        inner.bottom()
+    };
+    if list_y >= list_end {
+        return;
+    }
+
+    let list_rect = Rect::new(inner.x, list_y, inner.width, list_end - list_y);
+    let visible_items = list_rect.height as usize;
+    let selected = picker.selected_index();
+    let half = visible_items / 2;
+    let max_start = picker.filtered().len().saturating_sub(visible_items);
+    let start_idx = selected.saturating_sub(half).min(max_start);
+
+    for i in 0..visible_items {
+        let item_idx = start_idx + i;
+        if let Some(filtered_item) = picker.filtered().get(item_idx)
+            && let Some(item) = picker.item(filtered_item.item_idx)
+        {
+            let y = list_rect.y + i as u16;
+            let row_rect = Rect::new(list_rect.x, y, list_rect.width, 1);
+            let is_selected = item_idx == selected;
+            let row_bg = if is_selected {
+                theme.selection_bg
+            } else {
+                theme.bg_elevated
+            };
+            if is_selected {
+                fill_rect(
+                    frame.buffer_mut(),
+                    row_rect,
+                    Style::default().bg(row_bg).fg(theme.fg_primary),
+                );
+            }
+
+            let bar = if is_selected { "▎ " } else { "  " };
+            let bar_style = if is_selected {
+                Style::default()
+                    .fg(theme.normal_accent)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg_muted).bg(row_bg)
+            };
+            let base_fg = if is_selected {
+                theme.fg_primary
+            } else {
+                theme.fg_secondary
+            };
+
+            let mut spans = vec![Span::styled(bar.to_string(), bar_style)];
+            if !item.badge.is_empty() {
+                spans.push(Span::styled(
+                    format!("{} ", item.badge),
+                    Style::default().fg(theme.fg_muted).bg(row_bg),
+                ));
+            }
+
+            for (char_idx, c) in item.label.chars().enumerate() {
+                let s = c.to_string();
+                if filtered_item.matched_indices.contains(&char_idx) {
+                    spans.push(Span::styled(
+                        s,
+                        Style::default()
+                            .fg(theme.command_accent)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled(s, Style::default().fg(base_fg).bg(row_bg)));
+                }
+            }
+
+            let clipped = truncate_spans_to_width(spans, list_rect.width as usize);
+            frame.render_widget(Paragraph::new(Line::from(clipped)), row_rect);
         }
     }
 }
@@ -4204,357 +5237,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
     }
 
-    // Render floating attention toast BEFORE modal popups so active popups always paint on top.
-    if let Some(ref toast) = state.attention_toast {
-        render_attention_toast(frame, area, areas.workspace.y, areas.status.y, toast, theme);
-    }
-
-    if let Some(ref prompt) = state.git.prompt {
-        if (state.mode == Mode::GitSidebar || state.mode == Mode::GitDiff)
-            && area.width >= 10
-            && area.height >= 5
-        {
-            use vix_core::GitPromptKind;
-            let is_comment_prompt = matches!(
-                prompt.kind,
-                GitPromptKind::AddComment { .. } | GitPromptKind::EditComment { .. }
-            );
-            let popup_width = if is_comment_prompt {
-                72u16.min(area.width.saturating_sub(4))
-            } else {
-                60u16.min(area.width.saturating_sub(4))
-            };
-            let popup_height = if is_comment_prompt {
-                8u16.min(area.height.saturating_sub(2))
-            } else {
-                5u16.min(area.height.saturating_sub(2))
-            };
-            let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-            let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-            let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
-            let inner_rect = Rect::new(
-                popup_rect.x + 1,
-                popup_rect.y + 1,
-                popup_rect.width.saturating_sub(2),
-                popup_rect.height.saturating_sub(2),
-            );
-
-            frame.render_widget(ratatui::widgets::Clear, popup_rect);
-
-            match &prompt.kind {
-                GitPromptKind::Commit => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.border_style(state.mode))
-                        .title(" Git Commit ");
-                    frame.render_widget(block, popup_rect);
-
-                    let input = prompt.prompt.input();
-                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
-
-                    let max_w = inner_rect.width as usize;
-                    let display_input = if input.chars().count() > max_w {
-                        input.chars().take(max_w).collect::<String>()
-                    } else {
-                        input.to_string()
-                    };
-
-                    frame.render_widget(
-                        Paragraph::new(display_input),
-                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-                    );
-                    if inner_rect.height >= 3 {
-                        frame.render_widget(
-                            Paragraph::new("Enter: commit  Esc: cancel")
-                                .style(Style::default().fg(theme.gutter_fg)),
-                            Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                        );
-                    }
-                    frame.set_cursor_position(ratatui::layout::Position {
-                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                        y: inner_rect.y,
-                    });
-                }
-                GitPromptKind::AddComment {
-                    file,
-                    line,
-                    side: _,
-                    line_text: _,
-                } => {
-                    let title = truncate_to_width(
-                        &format!(" Add Review Comment ({}:{}) ", file, line),
-                        popup_rect.width.saturating_sub(2) as usize,
-                    );
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.border_style(state.mode))
-                        .title(title)
-                        .title_bottom(
-                            Line::from(" Enter: save · Esc: cancel ")
-                                .style(Style::default().fg(theme.gutter_fg)),
-                        );
-                    frame.render_widget(block, popup_rect);
-
-                    if inner_rect.width > 0 && inner_rect.height > 0 {
-                        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
-                            prompt.prompt.input(),
-                            prompt.prompt.cursor_display_width(),
-                            inner_rect.width as usize,
-                        );
-                        let vis_rows = inner_rect.height as usize;
-                        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
-                        let display_lines: Vec<Line> = wrapped_lines
-                            .iter()
-                            .skip(scroll_y)
-                            .take(vis_rows)
-                            .map(|s| {
-                                Line::from(Span::styled(
-                                    s.as_str(),
-                                    Style::default().fg(theme.command_accent),
-                                ))
-                            })
-                            .collect();
-                        frame.render_widget(Paragraph::new(display_lines), inner_rect);
-                        frame.set_cursor_position(ratatui::layout::Position {
-                            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
-                            y: inner_rect.y
-                                + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
-                        });
-                    }
-                }
-                GitPromptKind::EditComment { comment_id } => {
-                    let title = truncate_to_width(
-                        &format!(" Edit Review Comment #{} ", comment_id),
-                        popup_rect.width.saturating_sub(2) as usize,
-                    );
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.border_style(state.mode))
-                        .title(title)
-                        .title_bottom(
-                            Line::from(" Enter: save · Esc: cancel ")
-                                .style(Style::default().fg(theme.gutter_fg)),
-                        );
-                    frame.render_widget(block, popup_rect);
-
-                    if inner_rect.width > 0 && inner_rect.height > 0 {
-                        let (wrapped_lines, cx, cy) = wrap_input_with_cursor(
-                            prompt.prompt.input(),
-                            prompt.prompt.cursor_display_width(),
-                            inner_rect.width as usize,
-                        );
-                        let vis_rows = inner_rect.height as usize;
-                        let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
-                        let display_lines: Vec<Line> = wrapped_lines
-                            .iter()
-                            .skip(scroll_y)
-                            .take(vis_rows)
-                            .map(|s| {
-                                Line::from(Span::styled(
-                                    s.as_str(),
-                                    Style::default().fg(theme.command_accent),
-                                ))
-                            })
-                            .collect();
-                        frame.render_widget(Paragraph::new(display_lines), inner_rect);
-                        frame.set_cursor_position(ratatui::layout::Position {
-                            x: inner_rect.x + (cx as u16).min(inner_rect.width.saturating_sub(1)),
-                            y: inner_rect.y
-                                + ((cy - scroll_y) as u16).min(inner_rect.height.saturating_sub(1)),
-                        });
-                    }
-                }
-                GitPromptKind::DeleteComment { comment_id } => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(theme.error_fg))
-                        .title(format!(" Delete Comment #{}? ", comment_id));
-                    frame.render_widget(block, popup_rect);
-
-                    frame.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled("y:", Style::default().fg(theme.error_fg)),
-                            Span::raw(" delete  "),
-                            Span::styled("n/Esc:", Style::default().fg(theme.command_accent)),
-                            Span::raw(" cancel"),
-                        ]))
-                        .alignment(ratatui::layout::Alignment::Center),
-                        Rect::new(inner_rect.x, inner_rect.y + 1, inner_rect.width, 1),
-                    );
-                }
-                GitPromptKind::Discard(target) => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(theme.error_fg))
-                        .title(" Confirm Discard ");
-                    frame.render_widget(block, popup_rect);
-
-                    use vix_core::GitDiscardTarget;
-                    let desc = match target {
-                        GitDiscardTarget::File { path, section: _ } => path.to_string(),
-                        GitDiscardTarget::Hunk {
-                            path,
-                            hunk_header,
-                            patch: _,
-                        } => format!("{}: {}", path, hunk_header),
-                    };
-
-                    let msg = format!("Discard changes in {}?", desc);
-                    let max_w = inner_rect.width as usize;
-                    let display_msg = if msg.chars().count() > max_w {
-                        let mut tr = msg
-                            .chars()
-                            .take(max_w.saturating_sub(1))
-                            .collect::<String>();
-                        tr.push('…');
-                        tr
-                    } else {
-                        msg
-                    };
-
-                    frame.render_widget(
-                        Paragraph::new(display_msg),
-                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-                    );
-                    frame.render_widget(
-                        Paragraph::new("y: discard  n/Esc: cancel")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(ref prompt) = state.explorer.prompt {
-        if state.mode == Mode::Explorer && area.width >= 10 && area.height >= 5 {
-            use vix_core::ExplorerPromptKind;
-            let popup_width = 50u16.min(area.width.saturating_sub(4));
-            let popup_height = 5u16;
-            let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
-            let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
-            let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
-            let inner_rect = Rect::new(
-                popup_rect.x + 1,
-                popup_rect.y + 1,
-                popup_rect.width.saturating_sub(2),
-                popup_rect.height.saturating_sub(2),
-            );
-
-            // CLEAR first!
-            frame.render_widget(ratatui::widgets::Clear, popup_rect);
-
-            match &prompt.kind {
-                ExplorerPromptKind::Create { .. } => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.border_style(Mode::Explorer))
-                        .title(" New File / Dir ");
-                    frame.render_widget(block, popup_rect);
-
-                    let input = prompt.prompt.input();
-                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
-
-                    let max_w = inner_rect.width as usize;
-                    let display_input = if input.chars().count() > max_w {
-                        input.chars().take(max_w).collect::<String>()
-                    } else {
-                        input.to_string()
-                    };
-
-                    frame.render_widget(
-                        Paragraph::new(display_input),
-                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-                    );
-                    frame.render_widget(
-                        Paragraph::new("trailing / for dir  Enter: create  Esc: cancel")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                    );
-                    frame.set_cursor_position(ratatui::layout::Position {
-                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                        y: inner_rect.y,
-                    });
-                }
-                ExplorerPromptKind::Rename { .. } => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(theme.border_style(Mode::Explorer))
-                        .title(" Rename ");
-                    frame.render_widget(block, popup_rect);
-
-                    let input = prompt.prompt.input();
-                    let cursor_col = prompt.prompt.cursor_display_width() as u16;
-
-                    let max_w = inner_rect.width as usize;
-                    let display_input = if input.chars().count() > max_w {
-                        input.chars().take(max_w).collect::<String>()
-                    } else {
-                        input.to_string()
-                    };
-
-                    frame.render_widget(
-                        Paragraph::new(display_input),
-                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-                    );
-                    frame.render_widget(
-                        Paragraph::new("Enter: rename  Esc: cancel")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                    );
-                    frame.set_cursor_position(ratatui::layout::Position {
-                        x: inner_rect.x + cursor_col.min(inner_rect.width.saturating_sub(1)),
-                        y: inner_rect.y,
-                    });
-                }
-                ExplorerPromptKind::Delete { name, is_dir, .. } => {
-                    let block = Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(theme.error_fg))
-                        .title(" Confirm Delete ");
-                    frame.render_widget(block, popup_rect);
-
-                    let dir_suffix = if *is_dir {
-                        " (directory & contents)"
-                    } else {
-                        ""
-                    };
-                    let msg = format!("Delete '{}'?{}", name, dir_suffix);
-
-                    let max_w = inner_rect.width as usize;
-                    let display_msg = if msg.chars().count() > max_w {
-                        let mut tr = msg
-                            .chars()
-                            .take(max_w.saturating_sub(1))
-                            .collect::<String>();
-                        tr.push('…');
-                        tr
-                    } else {
-                        msg
-                    };
-
-                    frame.render_widget(
-                        Paragraph::new(display_msg),
-                        Rect::new(inner_rect.x, inner_rect.y, inner_rect.width, 1),
-                    );
-                    frame.render_widget(
-                        Paragraph::new("y: delete  n/Esc: cancel")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner_rect.x, inner_rect.y + 2, inner_rect.width, 1),
-                    );
-                }
-            }
-        }
-    }
-
     if areas.command.height > 0 && areas.command.width > 0 {
         let max_cmd_w = areas.command.width as usize;
         match state.mode {
@@ -4715,207 +5397,53 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         _ => {}
     }
 
+    if let Some(hover) = state.hover_popup()
+        && let Some(view) = state.pane_view(state.active_pane)
+    {
+        let pane_rects = state.layout.compute_rects(ws_layout_rect);
+        let show_hdr = pane_rects.len() > 1;
+        if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
+            let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
+            let inner = compute_pane_layout_with_header(pr, view.buffer.line_count(), show_hdr);
+            if let Some((cx, cy)) = state.pane_cursor_screen_pos(
+                state.active_pane,
+                inner.text.width as usize,
+                inner.text.height as usize,
+            ) {
+                render_hover_popup(
+                    frame,
+                    inner.content,
+                    inner.text.y + cy,
+                    inner.text.x + cx,
+                    hover,
+                    theme,
+                );
+            }
+        }
+    }
+
+    // Render floating attention toast BEFORE modal popups so active popups always dim & paint on top.
+    if let Some(ref toast) = state.attention_toast {
+        render_attention_toast(frame, areas.workspace, toast, theme);
+    }
+
+    render_git_prompt(frame, area, state, theme);
+    render_explorer_prompt(frame, area, state, theme);
     render_agents_prompt(frame, area, state, theme);
     render_term_comment_popup(frame, area, state, theme);
-
-    #[allow(clippy::collapsible_if)]
-    if state.mode == Mode::Picker {
-        if let Some(picker) = state.picker() {
-            let modal_w = (area.width * 3 / 4).clamp(30, 80).min(area.width);
-            let modal_h = (area.height * 2 / 3).clamp(8, 22).min(area.height);
-
-            if area.width >= 12 && area.height >= 5 {
-                let modal_x = area.x + (area.width.saturating_sub(modal_w)) / 2;
-                let modal_y = area.y + (area.height.saturating_sub(modal_h)) / 2;
-                let modal_rect = Rect::new(modal_x, modal_y, modal_w, modal_h);
-
-                frame.render_widget(ratatui::widgets::Clear, modal_rect);
-
-                let title_str = match picker.kind {
-                    vix_core::picker::PickerKind::Files => "Find Files",
-                    vix_core::picker::PickerKind::Buffers => "Buffers",
-                    vix_core::picker::PickerKind::Themes => "Themes",
-                    vix_core::picker::PickerKind::Languages => "Language / Syntax",
-                };
-
-                let modal_title = if picker.kind == vix_core::picker::PickerKind::Buffers {
-                    let filter_tag = match picker.filter() {
-                        vix_core::PickerBufferFilter::All => "All",
-                        vix_core::PickerBufferFilter::Files => "Files",
-                        vix_core::PickerBufferFilter::Agents => "Agents",
-                        vix_core::PickerBufferFilter::Terminals => "Terms",
-                    };
-                    truncate_to_width(
-                        &format!(
-                            " Buffers [{filter_tag} · Tab:filter] ({}/{}) ",
-                            picker.filtered().len(),
-                            picker.total_count()
-                        ),
-                        modal_rect.width.saturating_sub(2) as usize,
-                    )
-                } else {
-                    format!(
-                        " {} ({}/{}) ",
-                        title_str,
-                        picker.filtered().len(),
-                        picker.total_count()
-                    )
-                };
-
-                let mut block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(theme.border_style(Mode::Picker))
-                    .title(modal_title);
-
-                if picker.kind == vix_core::picker::PickerKind::Themes {
-                    block = block.title_bottom(
-                        Line::from(" Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel ")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                    );
-                }
-
-                frame.render_widget(block, modal_rect);
-
-                let inner = Rect::new(
-                    modal_rect.x + 1,
-                    modal_rect.y + 1,
-                    modal_rect.width.saturating_sub(2),
-                    modal_rect.height.saturating_sub(2),
-                );
-
-                if inner.height > 0 {
-                    let prompt = format!("> {}", picker.query());
-                    frame.render_widget(
-                        Paragraph::new(prompt),
-                        Rect::new(inner.x, inner.y, inner.width, 1),
-                    );
-
-                    let q_len = unicode_width::UnicodeWidthStr::width(picker.query()) as u16;
-                    let cx = (inner.x + 2 + q_len).min(inner.right().saturating_sub(1));
-                    frame.set_cursor_position((cx, inner.y));
-                }
-
-                if inner.height > 1 {
-                    let sep = "─".repeat(inner.width as usize);
-                    frame.render_widget(
-                        Paragraph::new(sep).style(Style::default().fg(theme.gutter_fg)),
-                        Rect::new(inner.x, inner.y + 1, inner.width, 1),
-                    );
-                }
-
-                if inner.height > 2 {
-                    let list_rect = Rect::new(
-                        inner.x,
-                        inner.y + 2,
-                        inner.width,
-                        inner.height.saturating_sub(2),
-                    );
-                    let visible_items = list_rect.height as usize;
-
-                    let selected = picker.selected_index();
-                    let half = visible_items / 2;
-                    let max_start = picker.filtered().len().saturating_sub(visible_items);
-                    let start_idx = selected.saturating_sub(half).min(max_start);
-
-                    for i in 0..visible_items {
-                        let item_idx = start_idx + i;
-                        #[allow(clippy::collapsible_if)]
-                        if let Some(filtered_item) = picker.filtered().get(item_idx) {
-                            if let Some(item) = picker.item(filtered_item.item_idx) {
-                                let y = list_rect.y + i as u16;
-                                let is_selected = item_idx == selected;
-
-                                let prefix = if is_selected { "> " } else { "  " };
-                                let mut spans = vec![Span::raw(prefix)];
-
-                                let badge_str = if !item.badge.is_empty() {
-                                    format!("{} ", item.badge)
-                                } else {
-                                    "".to_string()
-                                };
-                                if !badge_str.is_empty() {
-                                    spans.push(Span::raw(badge_str.clone()));
-                                }
-
-                                let mut current_width =
-                                    2 + unicode_width::UnicodeWidthStr::width(badge_str.as_str())
-                                        as u16;
-                                for (char_idx, c) in item.label.chars().enumerate() {
-                                    let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
-                                        as u16;
-                                    if current_width + w > list_rect.width {
-                                        break;
-                                    }
-                                    current_width += w;
-                                    let s = c.to_string();
-                                    if filtered_item.matched_indices.contains(&char_idx) {
-                                        spans.push(Span::styled(
-                                            s,
-                                            Style::default()
-                                                .fg(theme.command_accent)
-                                                .add_modifier(Modifier::BOLD),
-                                        ));
-                                    } else {
-                                        spans.push(Span::raw(s));
-                                    }
-                                }
-
-                                let line = Line::from(spans);
-                                let style = if is_selected {
-                                    Style::default().bg(theme.selection_bg)
-                                } else {
-                                    Style::default()
-                                };
-                                frame.render_widget(
-                                    Paragraph::new(line).style(style),
-                                    Rect::new(list_rect.x, y, list_rect.width, 1),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    render_picker_modal(frame, area, state, theme);
     render_global_search(frame, area, state, theme);
 
-    if let Some(hover) = state.hover_popup() {
-        if let Some(view) = state.pane_view(state.active_pane) {
-            let pane_rects = state.layout.compute_rects(ws_layout_rect);
-            let show_hdr = pane_rects.len() > 1;
-            if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
-                let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
-                let inner = compute_pane_layout_with_header(pr, view.buffer.line_count(), show_hdr);
-                if let Some((cx, cy)) = state.pane_cursor_screen_pos(
-                    state.active_pane,
-                    inner.text.width as usize,
-                    inner.text.height as usize,
-                ) {
-                    render_hover_popup(
-                        frame,
-                        inner.content,
-                        inner.text.y + cy,
-                        inner.text.x + cx,
-                        hover,
-                        theme,
-                    );
-                }
-            }
-        }
-    }
-
-    if state.mode == Mode::LspPicker {
-        if let Some(picker) = state.lsp_picker() {
-            render_lsp_picker(
-                frame,
-                area,
-                picker,
-                theme,
-                std::env::current_dir().ok().as_deref(),
-            );
-        }
+    if state.mode == Mode::LspPicker
+        && let Some(picker) = state.lsp_picker()
+    {
+        render_lsp_picker(
+            frame,
+            area,
+            picker,
+            theme,
+            std::env::current_dir().ok().as_deref(),
+        );
     }
 }
 #[cfg(test)]
@@ -5086,10 +5614,11 @@ mod tests {
         assert!(found_create_title);
         assert!(found_input);
 
-        // check cursor is on input string
         let (cx, cy) = cursor.unwrap();
-        assert_eq!(cy, 10); // it's at y + 1 where y is area.y + 24/2 - 5/2 = 12 - 2 = 10, so 11 is inner_y.
-        assert_eq!(cx, 16 + 7); // popup_width = 50, x = 15, inner_x = 16, cursor_col = 7
+        // popup_height = 6 -> popup_y = 9, pad_y = 1 -> header at y=10, input row at y=11;
+        // popup_width = 50 -> popup_x = 15, pad_x = 2 -> input_x = 17, prefix "  > " (4) + "test.rs" (7) = 28
+        assert_eq!(cy, 11);
+        assert_eq!(cx, 17 + 4 + 7);
     }
 
     #[test]
@@ -5817,16 +6346,14 @@ mod tests {
 
         for i in 0..24 {
             let l = get_line(&buffer, i);
-            if l.contains(" Buffers [All · Tab:filter] (1/1) ") {
+            if l.contains("Buffers [All · Tab:filter] (1/1)") {
                 found_title = true;
             }
             if l.contains("> main") {
                 found_prompt = true;
             }
-            if l.contains("main.rs") && i == 7 {
+            if l.contains("main.rs") && i == 8 {
                 found_item = true;
-                // find selected row
-
                 let mut found_selection_bg = false;
                 for col in 10..70 {
                     if buffer.cell((col, i)).unwrap().bg == theme.selection_bg {
@@ -5835,7 +6362,6 @@ mod tests {
                 }
                 assert!(found_selection_bg, "Expected selection bg in item line");
 
-                // matched character fg
                 let mut found_match_highlight = false;
                 for col in 10..70 {
                     let cell = buffer.cell((col, i)).unwrap();
@@ -5854,8 +6380,8 @@ mod tests {
         assert!(found_prompt, "Expected prompt line");
         assert!(found_item, "Expected item line");
 
-        // modal width 60, x 10, inner x 11, prompt "> main" width 6, cursor x 11 + 2 + 4 = 17
-        assert_eq!(cursor, Some((17, 5)));
+        // modal_w=60 (x=10), modal_h=16 (y=4), pad_x=2, pad_y=1 -> inner=(12, 5), input at y=6, "  > main" -> 12+4+4 = 20
+        assert_eq!(cursor, Some((20, 6)));
 
         // Push wide char
         state.dispatch(Command::PickerPushChar('界'));
@@ -6552,11 +7078,11 @@ mod tests {
             .collect();
         let joined = rows.join("\n");
         assert!(
-            joined.contains(" Themes (6/6) "),
+            joined.contains("Themes (6/6)"),
             "expected Themes title in rendered picker:\n{joined}"
         );
         assert!(
-            joined.contains(" Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel "),
+            joined.contains("↵ apply   ctrl+s save to ~/.vixrc   esc cancel"),
             "expected bottom hint in rendered theme picker:\n{joined}"
         );
     }
@@ -6714,7 +7240,7 @@ mod tests {
 
         // Bottom hint is rendered
         assert!(
-            rows.iter().any(|r| r.contains("Enter: save · Esc: cancel")),
+            rows.iter().any(|r| r.contains("↵ save   esc cancel")),
             "expected comment popup bottom hint in rows: {rows:?}"
         );
         // First part and final word both appear on distinct wrapped rows
@@ -7483,7 +8009,7 @@ mod tests {
             full_kill.contains("Confirm Kill Session"),
             "full={full_kill}"
         );
-        assert!(full_kill.contains("y: kill"), "full={full_kill}");
+        assert!(full_kill.contains("y kill"), "full={full_kill}");
     }
 
     #[test]
@@ -7573,8 +8099,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            full.contains("⚠ claude: Permission needed · <leader>a"),
-            "expected toast content, got:\n{full}"
+            full.contains("▎ claude")
+                && full.contains("spc a")
+                && full.contains("▎ Permission needed"),
+            "expected 2-row borderless toast content, got:\n{full}"
         );
         // Command bar at last row (y = 15) must remain unobstructed
         let cmd_row = get_line(&buf, 15);
@@ -7659,14 +8187,15 @@ mod tests {
         }
         let (buf_end, cursor_end) = render_to_buffer_and_cursor(&mut state, 80, 14);
         let popup_x = (80u16 - 52) / 2;
-        let popup_y = (14u16 - 5) / 2;
-        let input_row = get_line(&buf_end, popup_y + 1);
+        let popup_y = (14u16 - 6) / 2;
+        let input_y = popup_y + 2; // pad_y=1 -> header at popup_y+1, input at popup_y+2
+        let input_row = get_line(&buf_end, input_y);
         assert!(
             input_row.contains("sonnet-tail"),
             "expected horizontally scrolled tail in NewAgent popup, got: {input_row:?}"
         );
         let (cx_end, cy_end) = cursor_end.expect("NewAgent popup must position cursor");
-        assert_eq!(cy_end, popup_y + 1);
+        assert_eq!(cy_end, input_y);
         assert!(
             cx_end > popup_x && cx_end < popup_x + 51,
             "cursor_end=({cx_end}, {cy_end})"
@@ -7681,12 +8210,12 @@ mod tests {
             .prompt
             .move_home();
         let (buf_home, cursor_home) = render_to_buffer_and_cursor(&mut state, 80, 14);
-        let home_row = get_line(&buf_home, popup_y + 1);
+        let home_row = get_line(&buf_home, input_y);
         assert!(
             home_row.contains("claude --resume"),
             "expected start of command after Home, got: {home_row:?}"
         );
-        assert_eq!(cursor_home.unwrap().0, popup_x + 1);
+        assert_eq!(cursor_home.unwrap().0, popup_x + 2 + 4); // pad_x=2 + "  > " (4)
 
         // Rename popup with wide CJK, combining diacritics, and ZWJ emoji
         state.dispatch(Command::AgentsPromptCancel);
@@ -7694,8 +8223,8 @@ mod tests {
         let prompt_state = &mut state.agents_panel.prompt.as_mut().unwrap().prompt;
         prompt_state.open("前缀_e\u{0301}_👨‍👩‍👧‍👦_1234567890_SUFFIX");
         let (buf_ren, cursor_ren) = render_to_buffer_and_cursor(&mut state, 30, 12);
-        let ren_popup_y = (12u16 - 5) / 2;
-        let ren_row = get_line(&buf_ren, ren_popup_y + 1);
+        let ren_popup_y = (12u16 - 6) / 2;
+        let ren_row = get_line(&buf_ren, ren_popup_y + 2);
         assert!(
             ren_row.contains("SUFFIX"),
             "expected scrolled tail in narrow Unicode Rename popup, got: {ren_row:?}"
@@ -7727,16 +8256,16 @@ mod tests {
             kind: AttentionKind::Permission,
         });
 
-        // Compact 60x8 area: toast sits at y=1..4 on right; popup sits centered at x=4..56, y=1..6.
-        // They directly overlap, so the modal popup MUST paint cleanly on top of the toast!
+        // Compact 60x8 area: toast sits at y=2..4 on right; popup (h=6) sits centered at x=4..56, y=1..7.
+        // With pad_y=1, header is at popup_y+1 (y=2) and input is at popup_y+2 (y=3), directly overlapping toast!
         let (buf, _) = render_to_buffer_and_cursor(&mut state, 60, 8);
         let popup_x = (60u16 - 52) / 2;
-        let popup_y = (8u16 - 5) / 2;
+        let popup_y = (8u16 - 6) / 2;
         let popup_title_slice: String = (popup_x..popup_x + 52)
-            .map(|x| buf.cell((x, popup_y)).unwrap().symbol())
+            .map(|x| buf.cell((x, popup_y + 1)).unwrap().symbol())
             .collect();
         let popup_input_slice: String = (popup_x..popup_x + 52)
-            .map(|x| buf.cell((x, popup_y + 1)).unwrap().symbol())
+            .map(|x| buf.cell((x, popup_y + 2)).unwrap().symbol())
             .collect();
         assert!(
             popup_title_slice.contains("New Agent Session"),
@@ -7893,42 +8422,43 @@ mod tests {
             "expected SEARCH mode pill in status bar, got: {status_row:?}"
         );
 
-        // Modal geometry at 120x35: modal_w=108 (x=6..114), modal_h=28 (y=3..31)
+        // Modal geometry at 120x35: modal_w=108 (x=6..114), modal_h=28 (y=3..31), pad_x=2, pad_y=1
         let modal_x = (120u16 - 108) / 2;
         let modal_y = (35u16 - 28) / 2;
-        let top_border = get_line(&buf, modal_y);
+        let header_y = modal_y + 1;
+        let top_border = get_line(&buf, header_y);
         assert!(
             top_border.contains("All · Files · Buffers · Agents · Terms"),
-            "expected source filter pills in top border: {top_border:?}"
+            "expected source filter pills in modal header: {top_border:?}"
         );
         assert!(
-            top_border.contains("(5 hits · Smart · Literal)"),
-            "expected live count/status badge in top border: {top_border:?}"
+            top_border.contains("(5 hits · Smart · Literal)") && top_border.contains("esc"),
+            "expected live count/status badge and esc in modal header: {top_border:?}"
         );
 
         // Active filter pill ("Agents") highlighted in command_accent
         let agents_col = top_border.find("Agents").expect("Agents pill present");
         let agents_x = unicode_width::UnicodeWidthStr::width(&top_border[..agents_col]) as u16;
         assert_eq!(
-            buf.cell((agents_x, modal_y)).unwrap().fg,
+            buf.cell((agents_x, header_y)).unwrap().fg,
             theme.command_accent,
             "active filter pill must use theme.command_accent"
         );
 
-        // Bottom hint bar
-        let bottom_border = get_line(&buf, modal_y + 27);
+        // Two-tone footer hint bar at modal_y + modal_h - 2
+        let bottom_border = get_line(&buf, modal_y + 26);
         assert!(
-            bottom_border.contains("Enter:open")
-                && bottom_border.contains("Tab:filter")
-                && bottom_border.contains("Ctrl+t:case")
-                && bottom_border.contains("Ctrl+r:regex")
-                && bottom_border.contains("Alt+h:hidden")
-                && bottom_border.contains("Esc:nav"),
-            "expected bottom hint bar: {bottom_border:?}"
+            bottom_border.contains("↵ open")
+                && bottom_border.contains("tab filter")
+                && bottom_border.contains("ctrl+t case")
+                && bottom_border.contains("ctrl+r regex")
+                && bottom_border.contains("alt+h hidden")
+                && bottom_border.contains("esc nav"),
+            "expected two-tone footer hint bar: {bottom_border:?}"
         );
 
-        // Prompt bar, [EDIT] badge, & cursor position inside prompt
-        let prompt_y = modal_y + 1;
+        // Prompt bar on bg_surface0, [EDIT] badge, & cursor position inside prompt
+        let prompt_y = modal_y + 2;
         let prompt_row = get_line(&buf, prompt_y);
         assert!(
             prompt_row.contains("> needle") && prompt_row.contains("[EDIT]"),
@@ -7936,13 +8466,13 @@ mod tests {
         );
         let (cx, cy) = cursor.expect("global search must place cursor in prompt");
         assert_eq!(cy, prompt_y);
-        assert_eq!(cx, modal_x + 1 + 2 + 6); // inner.x + "> " + "needle"
+        assert_eq!(cx, modal_x + 2 + 4 + 6); // inner.x (modal_x + 2) + "  > " (4) + "needle" (6)
 
         // All 5 source badges present with distinct theme colors.
-        // Hit #0 ([FILE]) is selected (uses default terminal fg over selection_bg for contrast);
-        // unselected [FILE] rows use muted gutter_fg.
+        // Hit #0 ([FILE]) is selected (uses fg_primary over selection_bg);
+        // unselected [FILE] rows use muted fg_muted.
         for (badge, expected_fg) in [
-            ("[FILE]", ratatui::style::Color::Reset),
+            ("[FILE]", theme.fg_primary),
             ("[BUF+]", theme.command_accent),
             ("[BUF]", theme.normal_accent),
             ("[AGNT]", theme.agents_accent),
@@ -7953,7 +8483,7 @@ mod tests {
                 "expected badge {badge} in render:\n{full}"
             );
             let mut found_colored = false;
-            for y in (modal_y + 3)..(modal_y + 10) {
+            for y in (modal_y + 4)..(modal_y + 12) {
                 let row = get_line(&buf, y);
                 if let Some(byte_pos) = row.find(badge) {
                     let col = unicode_width::UnicodeWidthStr::width(&row[..byte_pos]) as u16;
@@ -7969,19 +8499,18 @@ mod tests {
             );
         }
 
-        // First hit (selected): non-match snippet text uses default fg (not muted gutter_fg) over
-        // selection_bg, while "needle" uses search_current_bg / search_current_fg
-        let first_hit_y = modal_y + 3;
+        // First hit (selected): non-match snippet text uses fg_primary over selection_bg,
+        // while "needle" uses search_current_bg / search_current_fg
+        let first_hit_y = modal_y + 4;
         let first_hit_row = get_line(&buf, first_hit_y);
-        assert!(first_hit_row.contains("> [FILE] src/main.rs:42"));
+        assert!(first_hit_row.contains("▎ [FILE] src/main.rs:42"));
         let let_byte = first_hit_row.find("let ").expect("let in hit snippet");
         let let_x = unicode_width::UnicodeWidthStr::width(&first_hit_row[..let_byte]) as u16;
         let let_cell = buf.cell((let_x, first_hit_y)).unwrap();
         assert_eq!(let_cell.bg, theme.selection_bg);
         assert_eq!(
-            let_cell.fg,
-            ratatui::style::Color::Reset,
-            "selected hit snippet non-match text must not use low-contrast gutter_fg on selection_bg"
+            let_cell.fg, theme.fg_primary,
+            "selected hit snippet non-match text must use high-contrast fg_primary on selection_bg"
         );
         let left_needle_byte = first_hit_row.find("needle").expect("needle in hit snippet");
         let left_needle_x =
@@ -7990,7 +8519,7 @@ mod tests {
         assert_eq!(hit_cell.bg, theme.search_current_bg);
         assert_eq!(hit_cell.fg, theme.search_current_fg);
 
-        // Moving selection off hit #0 restores muted gutter_fg on unselected [FILE] badge
+        // Moving selection off hit #0 restores muted fg_muted on unselected [FILE] badge
         state.global_search.as_mut().unwrap().selected = 1;
         let (buf_unsel, _) = render_to_buffer_and_cursor(&mut state, 120, 35);
         let unsel_file_row = get_line(&buf_unsel, first_hit_y);
@@ -7999,32 +8528,32 @@ mod tests {
             unicode_width::UnicodeWidthStr::width(&unsel_file_row[..file_badge_byte]) as u16;
         assert_eq!(
             buf_unsel.cell((file_badge_x, first_hit_y)).unwrap().fg,
-            theme.gutter_fg,
-            "unselected [FILE] badge should use muted gutter_fg"
+            theme.fg_muted,
+            "unselected [FILE] badge should use muted fg_muted"
         );
         state.global_search.as_mut().unwrap().selected = 0;
 
-        // Side-by-side preview pane (right side): title, ▸ match line (default fg line num over
-        // selection_bg), muted gutter_fg on context line numbers, and match highlight
+        // Side-by-side preview pane (right side): title, ▸ match line (fg_primary line num over
+        // selection_bg), muted fg_muted on context line numbers, and match highlight
         assert!(
             full.contains("▸42"),
             "expected preview ▸42 match indicator:\n{full}"
         );
         let mut found_preview_match_hl = false;
-        for y in (modal_y + 3)..(modal_y + 20) {
+        for y in (modal_y + 4)..(modal_y + 20) {
             let row = get_line(&buf, y);
             if let Some(ind_byte) = row.find("▸42") {
                 let ind_x = unicode_width::UnicodeWidthStr::width(&row[..ind_byte]) as u16;
                 assert_eq!(
                     buf.cell((ind_x + 1, y)).unwrap().fg,
-                    ratatui::style::Color::Reset,
-                    "preview match line number over selection_bg should use default fg for contrast"
+                    theme.fg_primary,
+                    "preview match line number over selection_bg should use fg_primary for contrast"
                 );
                 assert_eq!(buf.cell((ind_x + 1, y)).unwrap().bg, theme.selection_bg);
                 assert_eq!(
                     buf.cell((ind_x + 1, y - 1)).unwrap().fg,
-                    theme.gutter_fg,
-                    "non-match context preview line number should use muted gutter_fg"
+                    theme.fg_muted,
+                    "non-match context preview line number should use muted fg_muted"
                 );
                 let after = &row[ind_byte..];
                 let rel_needle = after.find("needle").expect("needle in preview match line");
@@ -8132,15 +8661,16 @@ mod tests {
         let modal_h = (16usize * 4 / 5).clamp(10, 34).min(16) as u16;
         let modal_x = (50 - modal_w) / 2;
         let modal_y = (16 - modal_h) / 2;
-        let prompt_row = get_line(&buf, modal_y + 1);
+        let prompt_y = modal_y + 2; // pad_y=1 -> header at modal_y+1, prompt at modal_y+2
+        let prompt_row = get_line(&buf, prompt_y);
         assert!(
             prompt_row.contains("TAIL_QUERY"),
             "expected horizontally scrolled tail in Unicode prompt, got: {prompt_row:?}"
         );
         let (cx, cy) = cursor.expect("cursor positioned");
-        assert_eq!(cy, modal_y + 1);
+        assert_eq!(cy, prompt_y);
         assert!(
-            cx >= modal_x + 3 && cx < modal_x + modal_w - 1,
+            cx >= modal_x + 4 && cx < modal_x + modal_w - 2,
             "cursor must stay clamped inside input rect: cx={cx}, modal_x={modal_x}, modal_w={modal_w}"
         );
 
@@ -8207,7 +8737,7 @@ mod tests {
         let (buf_err, _) = render_to_buffer_and_cursor(&mut state, 100, 24);
         let modal_h = (24usize * 4 / 5).clamp(10, 34).min(24) as u16;
         let modal_y = (24 - modal_h) / 2;
-        let err_y = modal_y + 3;
+        let err_y = modal_y + 4;
         let err_row = get_line(&buf_err, err_y);
         assert!(
             err_row.contains("regex parse error:") && err_row.contains("unclosed character class"),
@@ -8252,7 +8782,7 @@ mod tests {
 
         let (buf_busy, _) = render_to_buffer_and_cursor(&mut state, 120, 24);
         let busy_modal_y = (24 - (24usize * 4 / 5).clamp(10, 34).min(24) as u16) / 2;
-        let top_row = get_line(&buf_busy, busy_modal_y);
+        let top_row = get_line(&buf_busy, busy_modal_y + 1);
         assert!(
             top_row.contains("1000+ hits · truncated")
                 && top_row.contains("Regex")
@@ -8265,7 +8795,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            full_busy.contains("> [FILE] src/file_750.rs:751"),
+            full_busy.contains("▎ [FILE] src/file_750.rs:751"),
             "expected scrolled selected hit #750 visible:\n{full_busy}"
         );
         assert!(
@@ -8289,24 +8819,31 @@ mod tests {
             terminal.draw(|f| render(f, &state, &theme)).unwrap();
             let buf = terminal.backend().buffer();
 
-            // Status bar mode label uses bold theme.command_accent fg on theme.bg_mantle
+            // Status bar mode label uses theme.command_accent fg and dimmed bg_crust backdrop under modal
             let status_row = get_line(buf, 24);
             assert!(
                 status_row.contains(" SEARCH "),
                 "theme {name}: expected SEARCH mode label, got {status_row:?}"
             );
             assert_eq!(buf.cell((2, 24)).unwrap().fg, theme.command_accent);
-            assert_eq!(buf.cell((2, 24)).unwrap().bg, theme.bg_mantle);
+            assert_eq!(buf.cell((2, 24)).unwrap().bg, theme.bg_crust);
+            assert!(buf.cell((2, 24)).unwrap().modifier.contains(Modifier::DIM));
 
-            // Modal border uses theme.command_accent
+            // Borderless modal surface uses theme.bg_elevated without wireframe borders or dimming
             let modal_w = (100usize * 9 / 10).clamp(40, 140).min(100) as u16;
             let modal_h = (26usize * 4 / 5).clamp(10, 34).min(26) as u16;
             let modal_x = (100 - modal_w) / 2;
             let modal_y = (26 - modal_h) / 2;
             assert_eq!(
-                buf.cell((modal_x, modal_y)).unwrap().fg,
-                theme.command_accent,
-                "theme {name}: expected modal border in command_accent"
+                buf.cell((modal_x, modal_y)).unwrap().bg,
+                theme.bg_elevated,
+                "theme {name}: expected borderless modal surface in bg_elevated"
+            );
+            assert!(
+                !buf.cell((modal_x, modal_y))
+                    .unwrap()
+                    .modifier
+                    .contains(Modifier::DIM)
             );
         }
     }
@@ -8505,12 +9042,12 @@ mod tests {
         let (buf, _) = render_to_buffer_and_cursor(&mut state, 120, 35);
         let modal_h = (35usize * 4 / 5).clamp(10, 34).min(35) as u16;
         let modal_y = (35 - modal_h) / 2;
-        let hit_row = get_line(&buf, modal_y + 3);
+        let hit_row = get_line(&buf, modal_y + 4);
         assert!(
             hit_row.contains("…") && hit_row.contains("NEEDLE"),
             "expected windowed hit snippet with leading … and NEEDLE, got: {hit_row:?}"
         );
-        let preview_row = get_line(&buf, modal_y + 5);
+        let preview_row = get_line(&buf, modal_y + 6);
         assert!(
             preview_row.contains("▸ 1")
                 && preview_row.contains("…")
@@ -8521,7 +9058,7 @@ mod tests {
             &preview_row[..preview_row.find("NEEDLE").unwrap()],
         ) as u16;
         assert_eq!(
-            buf.cell((p_needle_col, modal_y + 5)).unwrap().bg,
+            buf.cell((p_needle_col, modal_y + 6)).unwrap().bg,
             theme.search_current_bg
         );
 
@@ -8587,7 +9124,7 @@ mod tests {
         let (buf_ind, _) = render_to_buffer_and_cursor(&mut indent_state, 100, 24);
         let modal_h = (24usize * 4 / 5).clamp(10, 34).min(24) as u16;
         let modal_y = (24 - modal_h) / 2;
-        let hit_y = modal_y + 3;
+        let hit_y = modal_y + 4;
         let hit_row = get_line(&buf_ind, hit_y);
         assert!(
             hit_row.contains("src/indent.rs:1      target"),
@@ -8620,7 +9157,7 @@ mod tests {
         let modal_h = (35usize * 4 / 5).clamp(10, 34).min(35) as u16;
         let modal_x = (120 - modal_w) / 2;
         let modal_y = (35 - modal_h) / 2;
-        let prompt_y = modal_y + 1;
+        let prompt_y = modal_y + 2;
 
         // NAV sub-mode must not place the cursor in the prompt bar (cursor remains hidden at default (0, 0))
         assert_eq!(
@@ -8634,20 +9171,28 @@ mod tests {
             prompt_row.contains("[NAV]"),
             "expected [NAV] badge in prompt row: {prompt_row:?}"
         );
+        let nav_badge_col = prompt_row.find("[NAV]").expect("[NAV] badge");
+        let nav_badge_x =
+            unicode_width::UnicodeWidthStr::width(&prompt_row[..nav_badge_col]) as u16;
         assert_eq!(
-            Some(buf.cell((modal_x, modal_y)).unwrap().fg),
-            theme.border_style(Mode::Normal).fg,
-            "NAV sub-mode should use Normal border cue"
+            buf.cell((nav_badge_x, prompt_y)).unwrap().fg,
+            theme.normal_accent,
+            "NAV sub-mode badge should use theme.normal_accent"
+        );
+        assert_eq!(
+            buf.cell((modal_x, modal_y)).unwrap().bg,
+            theme.bg_elevated,
+            "borderless modal surface should use theme.bg_elevated"
         );
 
-        let bottom_border = get_line(&buf, modal_y + modal_h - 1);
+        let bottom_border = get_line(&buf, modal_y + modal_h - 2);
         assert!(
-            bottom_border.contains("j/k:move")
-                && bottom_border.contains("Enter:open")
-                && bottom_border.contains("v/s:split")
-                && bottom_border.contains("i:edit")
-                && bottom_border.contains("Esc/q:close"),
-            "expected NAV footer hints, got: {bottom_border:?}"
+            bottom_border.contains("j/k move")
+                && bottom_border.contains("↵ open")
+                && bottom_border.contains("v/s split")
+                && bottom_border.contains("i edit")
+                && bottom_border.contains("esc/q close"),
+            "expected NAV two-tone footer hints, got: {bottom_border:?}"
         );
 
         // Zero panics on narrow/tiny terminals in both EDIT and NAV sub-modes
@@ -8787,10 +9332,10 @@ mod tests {
             "expected Edit Terminal Comment popup title:\n{full_popup}"
         );
         assert!(
-            full_popup.contains("Ctrl+s:paste to PTY")
-                && full_popup.contains("Ctrl+r:resolve")
-                && full_popup.contains("Ctrl+d:del"),
-            "expected Edit popup footer hints:\n{full_popup}"
+            full_popup.contains("ctrl+s paste to PTY")
+                && full_popup.contains("ctrl+r resolve")
+                && full_popup.contains("ctrl+d del"),
+            "expected Edit popup two-tone footer hints:\n{full_popup}"
         );
         assert!(
             cursor_popup.is_some(),
@@ -9134,9 +9679,9 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("");
                 if w == 100 {
-                    println!("content: {}", content);
                     assert!(content.contains("Buffer"));
-                    assert!(content.contains("Error: something went wron"));
+                    assert!(content.contains("Error: something went wr"));
+                    assert!(!content.contains('╭'));
                 }
             }
         }
@@ -9578,5 +10123,208 @@ mod tests {
             });
             let _ = render_to_buffer_and_cursor(&mut st_split, w, h);
         }
+    }
+
+    #[test]
+    fn picker_modal_dims_backdrop_and_renders_borderless_elevated_surface() {
+        use vix_core::picker::{PickerItem, PickerKind, PickerState};
+
+        let buf = VixBuffer::from_text(
+            "fn main() {\n    let x = 42;\n}\n",
+            Some(PathBuf::from("src/main.rs")),
+        );
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::new(buf, &config);
+        let items = vec![
+            PickerItem {
+                label: "src/main.rs".to_string(),
+                path: Some(PathBuf::from("src/main.rs")),
+                doc_id: None,
+                badge: String::new(),
+                kind_tag: None,
+            },
+            PickerItem {
+                label: "src/lib.rs".to_string(),
+                path: Some(PathBuf::from("src/lib.rs")),
+                doc_id: None,
+                badge: String::new(),
+                kind_tag: None,
+            },
+        ];
+        state.picker = Some(PickerState::new(PickerKind::Files, items));
+        state.mode = Mode::Picker;
+
+        let theme = Theme::opencode();
+        let (rendered, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        assert!(cursor.is_some());
+
+        // Modal geometry at 80x24: modal_w=60 (x=10..70), modal_h=16 (y=4..20)
+        let modal_rect = Rect::new(10, 4, 60, 16);
+
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let cell = rendered.cell((x, y)).unwrap();
+                let sym = cell.symbol();
+                assert!(
+                    !matches!(sym, "╭" | "╮" | "╰" | "╯"),
+                    "picker modal must render zero wireframe rounded corners at ({x}, {y}), got {sym:?}"
+                );
+                let inside = x >= modal_rect.x
+                    && x < modal_rect.right()
+                    && y >= modal_rect.y
+                    && y < modal_rect.bottom();
+                if !inside {
+                    assert!(
+                        cell.modifier.contains(Modifier::DIM),
+                        "backdrop cell ({x}, {y}) outside modal_rect must carry Modifier::DIM"
+                    );
+                    assert_eq!(
+                        cell.bg, theme.bg_crust,
+                        "opaque backdrop cell ({x}, {y}) must carry theme.bg_crust"
+                    );
+                } else {
+                    assert!(
+                        !cell.modifier.contains(Modifier::DIM),
+                        "cell ({x}, {y}) inside modal_rect must not be dimmed"
+                    );
+                    assert!(
+                        cell.bg == theme.bg_elevated
+                            || cell.bg == theme.bg_surface0
+                            || cell.bg == theme.selection_bg
+                            || cell.bg == theme.normal_accent,
+                        "modal cell ({x}, {y}) must use elevated/surface0/selection/accent bg, got {:?}",
+                        cell.bg
+                    );
+                }
+            }
+        }
+
+        // Header shows title + muted "esc" right; input row uses bg_surface0
+        let full: String = (0..24)
+            .map(|y| get_line(&rendered, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            full.contains("Find Files") && full.contains("esc"),
+            "expected Find Files title and esc hint in modal:\n{full}"
+        );
+        let has_surface0_input = (modal_rect.y..modal_rect.bottom()).any(|y| {
+            (modal_rect.x..modal_rect.right())
+                .any(|x| rendered.cell((x, y)).unwrap().bg == theme.bg_surface0)
+        });
+        assert!(
+            has_surface0_input,
+            "expected bg_surface0 query bar inside picker modal"
+        );
+
+        // Transparent mode preserves Color::Reset on backdrop while dimming foreground glyphs
+        state.transparent_bg = true;
+        let (trans_buf, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let backdrop_cell = trans_buf.cell((2, 1)).unwrap();
+        assert!(backdrop_cell.modifier.contains(Modifier::DIM));
+        assert_eq!(backdrop_cell.bg, ratatui::style::Color::Reset);
+        assert_eq!(
+            trans_buf.cell((modal_rect.x, modal_rect.y)).unwrap().bg,
+            theme.bg_elevated
+        );
+
+        // Narrow 14x6 and 12x5 + wide CJK/emoji queries never panic or overflow modal_rect
+        state.transparent_bg = false;
+        for ch in "日本語_👨‍👩‍👧‍👦_long_query_tail".chars() {
+            state.dispatch(Command::PickerPushChar(ch));
+        }
+        for &(w, h) in &[(14, 6), (12, 5), (8, 4)] {
+            let (_, tiny_cursor) = render_to_buffer_and_cursor(&mut state, w, h);
+            if let Some((cx, cy)) = tiny_cursor {
+                assert!(cx < w && cy < h, "cursor ({cx}, {cy}) overflowed {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_toast_renders_borderless_with_left_accent_inside_workspace() {
+        use vix_core::{AttentionKind, AttentionToast, DocId};
+
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::new(VixBuffer::from_text("fn main() {}\n", None), &config);
+        state.attention_toast = Some(AttentionToast {
+            doc_id: DocId(2),
+            title: "claude".to_string(),
+            message: "Permission needed".to_string(),
+            kind: AttentionKind::Permission,
+        });
+
+        let theme = Theme::opencode();
+        let areas = crate::compute_workspace_areas_full(Rect::new(0, 0, 80, 24), false, true);
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        // Zero box borders anywhere on the frame
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let sym = buf.cell((x, y)).unwrap().symbol();
+                assert!(
+                    !matches!(sym, "╭" | "╮" | "╰" | "╯" | "│"),
+                    "toast must not render wireframe border char {sym:?} at ({x}, {y})"
+                );
+            }
+        }
+
+        // Find all cells with bg_surface0: must form a 2-row rect inset inside top-right of areas.workspace
+        let mut surface_rows = Vec::new();
+        for y in 0..24u16 {
+            let xs: Vec<u16> = (0..80u16)
+                .filter(|&x| buf.cell((x, y)).unwrap().bg == theme.bg_surface0)
+                .collect();
+            if !xs.is_empty() {
+                surface_rows.push((y, *xs.first().unwrap(), *xs.last().unwrap()));
+            }
+        }
+        assert_eq!(
+            surface_rows.len(),
+            2,
+            "expected compact 2-row bg_surface0 attention banner, got rows: {surface_rows:?}"
+        );
+        let (y0, x_start, x_end) = surface_rows[0];
+        let (y1, x_start1, x_end1) = surface_rows[1];
+        assert_eq!(y1, y0 + 1);
+        assert_eq!(x_start, x_start1);
+        assert_eq!(x_end, x_end1);
+        assert!(
+            y0 >= areas.workspace.y && y1 < areas.workspace.bottom(),
+            "toast rows {y0}..={y1} must stay strictly inside workspace {:?}",
+            areas.workspace
+        );
+        assert_eq!(
+            x_end,
+            areas.workspace.right() - 3,
+            "toast right edge should be inset 2 columns from workspace right edge"
+        );
+
+        // Leftmost cell of both rows renders warm `▎` accent bar
+        for y in [y0, y1] {
+            let bar_cell = buf.cell((x_start, y)).unwrap();
+            assert_eq!(bar_cell.symbol(), "▎");
+            assert!(
+                bar_cell.fg == theme.command_accent || bar_cell.fg == theme.error_fg,
+                "expected warm accent bar fg on row {y}, got {:?}",
+                bar_cell.fg
+            );
+        }
+
+        let toast_text: String = [y0, y1]
+            .into_iter()
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            toast_text.contains("claude") && toast_text.contains("Permission needed"),
+            "expected toast title and message in banner:\n{toast_text}"
+        );
     }
 }

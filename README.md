@@ -59,14 +59,17 @@ relative_number = true
 # Toggle soft line wrapping (default is true)
 wrap = true
 
-# Show top buffer tabline (default is false; toggle with :set tabline)
+# Show top buffer tabline (default is true; toggle with :set tabline / :set notabline / :set tabline!)
 tabline = true
+
+# Preserve terminal background transparency on base surfaces (default is false; :set transparent_bg!)
+transparent_bg = false
 
 # Sync default yanks to the system clipboard via OSC 52 (default is ""; valid: "", "unnamed", "unnamedplus")
 clipboard = "unnamedplus"
 
-# Set color theme (default is "default")
-# Available: "default", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
+# Set color theme (default is "default" — Vix Obsidian)
+# Available: "default", "opencode", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
 theme = "default"
 
 # Enable Tree-sitter syntax highlighting (default is true)
@@ -178,7 +181,7 @@ formatter = ["black", "-"]
 | **Terminal** | Teal/cyan status, live PTY hardware cursor (block) |
 | **Agents Sidebar** | Magenta/violet/orange accent, docked left session manager |
 
-`vix` supports 5 built-in color themes: `default`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Run `:theme` (or `:colo` / `:colorscheme`) without arguments to open the interactive **Theme Picker** with live preview (`Enter` to apply, `Ctrl+s` to save to `~/.vixrc`, `Esc` to revert), pass a name directly with `Tab` completion (`:theme <name>` / `:colo <name>` / `:colorscheme <name>`), or configure `theme = "<name>"` in `~/.vixrc`.
+`vix` supports 6 built-in color themes: `default` (*Vix Obsidian*), `opencode`, `catppuccin-mocha`, `catppuccin-latte`, `tokyo-night`, and `gruvbox`. Run `:theme` (or `:colo` / `:colorscheme`) without arguments to open the interactive **Theme Picker** with live preview (`Enter` to apply, `Ctrl+s` to save to `~/.vixrc`, `Esc` to revert), pass a name directly with `Tab` completion (`:theme <name>` / `:colo <name>` / `:colorscheme <name>`), or configure `theme = "<name>"` and `transparent_bg = true` in `~/.vixrc`.
 
 ### Motions
 | Category | Keys |
@@ -303,7 +306,8 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:<line>` | Jump to line |
 | `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
-| `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; opt-in buffer tabline) |
+| `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; default: on) |
+| `:set transparent_bg` | `transparent_bg` / `notransparent_bg` / `transparent_bg!` (aliases `trans` / `notrans` / `trans!`; preserve terminal transparency) |
 | `:set clipboard=<mode>` | `unnamedplus` / `unnamed` / `` (empty disables; Tab completion supported; syncs default yanks via OSC 52) |
 | `:tabs all\|files\|agents\|terms` | Filter visible tabline buffers by kind (shows active filter pill & Agent/Terminal status badges) |
 | `:term [cmd]` | Open a PTY terminal buffer in the active pane (`:terminal` alias; defaults to `$SHELL`) |

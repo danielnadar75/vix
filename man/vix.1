@@ -13,8 +13,8 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
-soft line wrapping, automatic matching-bracket highlighting ((), [], {}), an opt-in
-buffer tabline, 5 built-in color themes with an interactive live-preview picker, and
+soft line wrapping, automatic matching-bracket highlighting ((), [], {}), a borderless
+buffer tabline, 6 built-in color themes with an interactive live-preview picker, and
 Tree-sitter syntax highlighting for 11 built-in languages (Rust, TypeScript/TSX,
 JavaScript/JSX, Go, JSON, Markdown, YAML, TOML including ~/.vixrc, Bash/Shell with
 shebang detection, C, and Python with shebang detection) with manual :lang/:ft override.
@@ -36,7 +36,7 @@ Update vix in-place to latest release or specified VERSION (e.g. 0.2.4) with pro
 Enable JSONL telemetry logging to PATH (or via VIX_LOG)
 .SH MODES
 Normal, Insert, Visual, Visual-Line, Visual-Block, Command, Search, Picker, Explorer, GitSidebar, GitDiff, AgentsSidebar, Terminal.
-Built-in themes include default, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
+Built-in themes include default (Vix Obsidian), opencode, catppuccin-mocha, catppuccin-latte, tokyo-night, and gruvbox.
 Run :theme (or :colo / :colorscheme) with no arguments for an interactive live-preview theme picker (Enter applies, Ctrl+s saves to ~/.vixrc, Esc reverts), or pass a theme name with Tab completion.
 .SH KEYBINDINGS
 .SS Motions
@@ -69,6 +69,7 @@ leader = " "
 relative_number = true
 wrap = true
 tabline = true
+transparent_bg = false
 theme = "default"
 icons = "nerd"
 syntax = true
