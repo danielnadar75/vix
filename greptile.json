@@ -1,4 +1,3 @@
 {
-  "ignorePatterns": "Cargo.lock",
-  "ignoreKeywords": "chore(release)\nWIP"
+  "ignorePatterns": "Cargo.lock"
 }

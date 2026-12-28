@@ -6,9 +6,9 @@ reviews:
   collapse_walkthrough: false
   auto_review:
     enabled: true
+    drafts: false
     ignore_title_keywords:
-      - "chore(release)"
-      - "WIP"
+      - "chore(release): v"
   path_filters:
     - "!Cargo.lock"
   path_instructions:
