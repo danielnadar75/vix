@@ -566,6 +566,7 @@ impl WorkspaceHub {
             self.active.explorer.prompt = None;
             self.active.git.active = false;
             self.active.git.prompt = None;
+            self.active.workspaces_sidebar.prompt = None;
             self.active.sidebar = SidebarKind::Agents;
             self.active.refresh_agents_panel();
             self.active.mode = Mode::AgentsSidebar;
@@ -573,6 +574,114 @@ impl WorkspaceHub {
             self.active.key_mapper.clear_pending();
         }
         Ok(id)
+    }
+
+    pub fn rename_workspace(&mut self, id: &WorkspaceId, name: &str) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Workspace name cannot be empty".to_string());
+        }
+        let Some(rec) = self.records.iter_mut().find(|r| &r.id == id) else {
+            return Err(format!("Unknown workspace '{}'", id.0));
+        };
+        rec.name = trimmed.to_string();
+        self.save_records_if_enabled();
+        self.sync_active_ui_snapshot();
+        Ok(())
+    }
+
+    pub fn toggle_pin_workspace(&mut self, id: &WorkspaceId) -> Result<bool, String> {
+        let Some(rec) = self.records.iter_mut().find(|r| &r.id == id) else {
+            return Err(format!("Unknown workspace '{}'", id.0));
+        };
+        rec.pinned = !rec.pinned;
+        let pinned = rec.pinned;
+        cap_records(&mut self.records);
+        self.save_records_if_enabled();
+        self.sync_active_ui_snapshot();
+        Ok(pinned)
+    }
+
+    pub fn unregister_workspace(&mut self, id: &WorkspaceId) -> Result<(), String> {
+        if self.records.len() <= 1 && &self.active_id == id {
+            return Err("Cannot remove the only remaining workspace".to_string());
+        }
+        if &self.active_id == id {
+            let next_id = self
+                .open_order
+                .iter()
+                .find(|wid| *wid != id)
+                .or_else(|| self.records.iter().map(|r| &r.id).find(|wid| *wid != id))
+                .cloned()
+                .ok_or_else(|| "No other workspace available".to_string())?;
+            self.switch_to_id(&next_id)?;
+        }
+        self.parked.remove(id);
+        self.open_order.retain(|wid| wid != id);
+        self.records.retain(|r| &r.id != id);
+        if self
+            .global_toast
+            .as_ref()
+            .is_some_and(|t| &t.workspace_id == id)
+        {
+            self.global_toast = None;
+        }
+        self.save_records_if_enabled();
+        self.sync_active_ui_snapshot();
+        Ok(())
+    }
+
+    pub fn remove_worktree_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        path: &Path,
+        force: bool,
+    ) -> Result<(), String> {
+        let parent_repo = self
+            .records
+            .iter()
+            .find(|r| &r.id == id)
+            .and_then(|r| match &r.kind {
+                WorkspaceKind::Worktree { parent_repo } => Some(parent_repo.clone()),
+                WorkspaceKind::Local => None,
+            })
+            .ok_or_else(|| "Selected workspace is not a git worktree".to_string())?;
+
+        if &self.active_id == id {
+            let fallback_id = self
+                .records
+                .iter()
+                .find(|r| r.root_dir == parent_repo && &r.id != id)
+                .map(|r| r.id.clone())
+                .or_else(|| self.open_order.iter().find(|wid| *wid != id).cloned())
+                .or_else(|| {
+                    self.records
+                        .iter()
+                        .map(|r| &r.id)
+                        .find(|wid| *wid != id)
+                        .cloned()
+                });
+            if let Some(next_id) = fallback_id {
+                self.switch_to_id(&next_id)?;
+            } else {
+                return Err("Cannot delete the only remaining workspace".to_string());
+            }
+        }
+
+        crate::worktree::remove_git_worktree(&parent_repo, path, force)?;
+        self.parked.remove(id);
+        self.open_order.retain(|wid| wid != id);
+        self.records.retain(|r| &r.id != id);
+        if self
+            .global_toast
+            .as_ref()
+            .is_some_and(|t| &t.workspace_id == id)
+        {
+            self.global_toast = None;
+        }
+        self.save_records_if_enabled();
+        self.sync_active_ui_snapshot();
+        Ok(())
     }
 
     pub fn switch_or_add(&mut self, target: &str) -> Result<WorkspaceId, String> {
@@ -858,6 +967,60 @@ impl WorkspaceHub {
                     Err(e) => {
                         self.active.set_message(MessageKind::Error, e.to_string());
                     }
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::SwitchById { id } => {
+                if let Err(err) = self.switch_to_id(&id) {
+                    self.active.set_message(MessageKind::Error, err);
+                } else {
+                    self.active.mode = Mode::Normal;
+                    self.active.key_mapper.clear_pending();
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::RenameWorkspace { id, name } => {
+                if let Err(err) = self.rename_workspace(&id, &name) {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::TogglePinWorkspace { id } => {
+                match self.toggle_pin_workspace(&id) {
+                    Ok(pinned) => {
+                        let msg = if pinned {
+                            "Pinned workspace"
+                        } else {
+                            "Unpinned workspace"
+                        };
+                        self.active.set_message(MessageKind::Info, msg);
+                    }
+                    Err(err) => {
+                        self.active.set_message(MessageKind::Error, err);
+                    }
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::RemoveLocalWorkspace { id } => {
+                if let Err(err) = self.unregister_workspace(&id) {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::RemoveWorktreeWorkspace { id, path, force } => {
+                if let Err(err) = self.remove_worktree_workspace(&id, &path, force) {
+                    let lower = err.to_ascii_lowercase();
+                    if !force
+                        && (lower.contains("modified or untracked")
+                            || lower.contains("--force")
+                            || lower.contains("dirty"))
+                    {
+                        let name = self.workspace_name_for(&id);
+                        self.active
+                            .workspaces_sidebar
+                            .start_confirm_remove_worktree(id, name, path, true);
+                    }
+                    self.active.set_message(MessageKind::Error, err);
                 }
                 DispatchOutcome::Continue
             }
@@ -1148,6 +1311,29 @@ impl WorkspaceHub {
                 }
             })
             .collect();
+
+        let mut live_ids: Vec<WorkspaceId> = Vec::with_capacity(self.parked.len() + 1);
+        live_ids.push(self.active_id.clone());
+        live_ids.extend(self.parked.keys().cloned());
+
+        let mut waiting_counts: Vec<(WorkspaceId, usize)> = Vec::new();
+        let active_wait = self.active.urgent_session_count(false);
+        if active_wait > 0 {
+            waiting_counts.push((self.active_id.clone(), active_wait));
+        }
+        for (id, state) in &self.parked {
+            let count = state.urgent_session_count(true);
+            if count > 0 {
+                waiting_counts.push((id.clone(), count));
+            }
+        }
+
+        self.active.workspaces_sidebar.rebuild(
+            &self.records,
+            &self.active_id,
+            &live_ids,
+            &waiting_counts,
+        );
     }
 }
 
@@ -1758,6 +1944,94 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        fs::write(dir.join("README.md"), "hello\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ]);
+    }
+
+    #[test]
+    fn symmetric_sidebar_switching_and_hl_cycling() {
+        let tmp = make_temp_dir("sidebar_cycle");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_git_repo(&repo);
+
+        let cfg = Config::default();
+        let state = AppState::new_in(repo.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state);
+
+        let ch = |c: char| KeyEvent::plain(KeyCode::Char(c));
+
+        // <leader>w opens WorkspacesSidebar
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // <leader>e switches directly to Explorer without closing
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('e'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Files);
+        assert_eq!(hub.active().mode, Mode::Explorer);
+        assert!(hub.active().explorer.visible);
+
+        // H cycles back to WorkspacesSidebar
+        hub.handle_key(ch('H'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // L cycles Workspaces -> Files -> Git -> Agents -> Workspaces
+        hub.handle_key(ch('L'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Files);
+        assert_eq!(hub.active().mode, Mode::Explorer);
+
+        hub.handle_key(ch('L'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Git);
+        assert_eq!(hub.active().mode, Mode::GitSidebar);
+
+        hub.handle_key(ch('L'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Agents);
+        assert_eq!(hub.active().mode, Mode::AgentsSidebar);
+
+        hub.handle_key(ch('L'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // <leader>w closes when already focused
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::None);
+        assert_eq!(hub.active().mode, Mode::Normal);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn single_workspace_quit_with_cold_records_and_live_terminal_quits() {
         let tmp = make_temp_dir("single_ws_q_cold");
@@ -1828,6 +2102,206 @@ mod tests {
         assert_eq!(hub.active().search.query, "bar");
         assert_eq!(hub.active().search.matches.len(), 1);
         assert_eq!(hub.active().search.matches[0].line, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspaces_sidebar_prompts_add_rename_pin_worktree_and_remove() {
+        let tmp = make_temp_dir("sidebar_prompts");
+        let repo = tmp.join("repo");
+        let extra = tmp.join("extra_proj");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        init_git_repo(&repo);
+
+        // Seed refs/remotes/origin/main so Tab can toggle Head <-> OriginMain
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let cfg = Config::default();
+        let state = AppState::new_in(repo.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state);
+        let repo_id = hub.active_id().clone();
+
+        let ch = |c: char| KeyEvent::plain(KeyCode::Char(c));
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        let tab = KeyEvent::plain(KeyCode::Tab);
+        let esc = KeyEvent::plain(KeyCode::Esc);
+        let backspace = KeyEvent::plain(KeyCode::Backspace);
+
+        // Open WorkspacesSidebar
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // 'a' -> AddFolder prompt (has_modal_prompt == true)
+        hub.handle_key(ch('a'));
+        assert!(hub.active().has_modal_prompt());
+        while !hub
+            .active()
+            .workspaces_sidebar
+            .prompt
+            .as_ref()
+            .unwrap()
+            .prompt
+            .input()
+            .is_empty()
+        {
+            hub.handle_key(backspace);
+        }
+        for c in extra.display().to_string().chars() {
+            hub.handle_key(ch(c));
+        }
+        hub.handle_key(enter);
+        assert!(!hub.active().has_modal_prompt());
+        assert_eq!(hub.records().len(), 2);
+        let extra_id = hub.active_id().clone();
+        assert_ne!(extra_id, repo_id);
+
+        // Re-open WorkspacesSidebar, rename extra_proj via 'r'
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        hub.active_mut().workspaces_sidebar.jump_top();
+        // Ensure extra_id is selected
+        if hub.active().workspaces_sidebar.selected_workspace_id() != Some(&extra_id) {
+            hub.handle_key(ch('j'));
+        }
+        assert_eq!(
+            hub.active().workspaces_sidebar.selected_workspace_id(),
+            Some(&extra_id)
+        );
+        hub.handle_key(ch('r'));
+        assert!(hub.active().has_modal_prompt());
+        while !hub
+            .active()
+            .workspaces_sidebar
+            .prompt
+            .as_ref()
+            .unwrap()
+            .prompt
+            .input()
+            .is_empty()
+        {
+            hub.handle_key(backspace);
+        }
+        for c in "renamed-extra".chars() {
+            hub.handle_key(ch(c));
+        }
+        hub.handle_key(enter);
+        assert_eq!(
+            hub.records()
+                .iter()
+                .find(|r| r.id == extra_id)
+                .unwrap()
+                .name,
+            "renamed-extra"
+        );
+
+        // 'p' toggles pin on selected workspace
+        hub.handle_key(ch('p'));
+        assert!(
+            hub.records()
+                .iter()
+                .find(|r| r.id == extra_id)
+                .unwrap()
+                .pinned
+        );
+
+        // Switch back to repo (still in WorkspacesSidebar from before we added extra)
+        hub.switch_to_id(&repo_id).unwrap();
+        if hub.active().mode != Mode::WorkspacesSidebar {
+            hub.handle_key(ch(' '));
+            hub.handle_key(ch('w'));
+        }
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // 'w' -> NewWorktree modal -> Tab toggles base_mode -> Ctrl+a creates & opens NewAgent prompt
+        hub.handle_key(ch('w'));
+        assert!(hub.active().has_modal_prompt());
+        match &hub
+            .active()
+            .workspaces_sidebar
+            .prompt
+            .as_ref()
+            .unwrap()
+            .kind
+        {
+            crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree {
+                base_mode,
+                has_origin_main,
+                ..
+            } => {
+                assert_eq!(*base_mode, crate::worktree::WorktreeBaseMode::Head);
+                assert!(*has_origin_main);
+            }
+            other => panic!("expected NewWorktree prompt, got {other:?}"),
+        }
+        hub.handle_key(tab);
+        match &hub
+            .active()
+            .workspaces_sidebar
+            .prompt
+            .as_ref()
+            .unwrap()
+            .kind
+        {
+            crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree { base_mode, .. } => {
+                assert_eq!(*base_mode, crate::worktree::WorktreeBaseMode::OriginMain);
+            }
+            other => panic!("expected NewWorktree prompt, got {other:?}"),
+        }
+        for c in "feat/sidebar-wt".chars() {
+            hub.handle_key(ch(c));
+        }
+        hub.handle_key(KeyEvent::new(KeyCode::Char('a'), Modifiers::CTRL));
+        assert_eq!(hub.active().sidebar, SidebarKind::Agents);
+        assert_eq!(hub.active().mode, Mode::AgentsSidebar);
+        assert_eq!(
+            hub.active().agents_panel.prompt.as_ref().map(|p| &p.kind),
+            Some(&crate::agents_panel::AgentsPanelPromptKind::NewAgent)
+        );
+        let wt_id = hub.active_id().clone();
+        let wt_path = hub
+            .records()
+            .iter()
+            .find(|r| r.id == wt_id)
+            .unwrap()
+            .root_dir
+            .clone();
+        assert!(wt_path.is_dir());
+
+        // Cancel NewAgent prompt and open WorkspacesSidebar
+        hub.handle_key(esc);
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+
+        // Select extra_id and unregister via 'x' then 'u' (or 'y')
+        hub.active_mut().workspaces_sidebar.jump_top();
+        while hub.active().workspaces_sidebar.selected_workspace_id() != Some(&extra_id) {
+            hub.handle_key(ch('j'));
+        }
+        hub.handle_key(ch('x'));
+        assert!(hub.active().has_modal_prompt());
+        hub.handle_key(ch('y'));
+        assert!(hub.records().iter().all(|r| r.id != extra_id));
+        assert!(extra.is_dir(), "unregister must keep local dir on disk");
+
+        // Select wt_id and delete worktree via 'x' then 'D'
+        hub.active_mut().workspaces_sidebar.jump_top();
+        while hub.active().workspaces_sidebar.selected_workspace_id() != Some(&wt_id) {
+            hub.handle_key(ch('j'));
+        }
+        hub.handle_key(ch('x'));
+        assert!(hub.active().has_modal_prompt());
+        hub.handle_key(ch('D'));
+        assert!(hub.records().iter().all(|r| r.id != wt_id));
+        assert!(!wt_path.exists(), "delete worktree should remove directory");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -26,11 +26,15 @@ pub mod search;
 pub mod syntax;
 pub mod workspace;
 pub mod workspace_hub;
+pub mod workspaces_sidebar;
 pub mod worktree;
 pub mod wrap;
 pub use workspace_hub::{
     GlobalAttentionToast, RecentWorkspaceEntry, WorkspaceHub, WorkspaceId, WorkspaceKind,
     WorkspaceRecord, default_workspaces_store_path,
+};
+pub use workspaces_sidebar::{
+    WorkspacesPrompt, WorkspacesPromptKind, WorkspacesSidebarItem, WorkspacesSidebarState,
 };
 pub use worktree::{
     WorktreeBaseMode, WorktreeRepoInfo, create_git_worktree, ensure_worktrees_excluded,

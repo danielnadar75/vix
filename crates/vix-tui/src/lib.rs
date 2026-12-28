@@ -76,9 +76,6 @@ fn handle_sidebar_tab_click(state: &mut AppState, target: vix_core::SidebarKind)
                 true
             } else {
                 exit_transient_mode_for_focus(state);
-                if state.sidebar != vix_core::SidebarKind::None || state.explorer.visible {
-                    let _ = state.dispatch(vix_core::Command::ToggleExplorer);
-                }
                 let _ = state.dispatch(vix_core::Command::ToggleExplorer);
                 true
             }
@@ -109,6 +106,21 @@ fn handle_sidebar_tab_click(state: &mut AppState, target: vix_core::SidebarKind)
             } else {
                 exit_transient_mode_for_focus(state);
                 let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
+                true
+            }
+        }
+        vix_core::SidebarKind::Workspaces => {
+            if state.sidebar == vix_core::SidebarKind::Workspaces {
+                if state.mode == vix_core::Mode::WorkspacesSidebar {
+                    return false;
+                }
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
+                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
+                true
+            } else {
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
                 true
             }
         }
@@ -184,6 +196,7 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
                 vix_core::Mode::Explorer
                     | vix_core::Mode::GitSidebar
                     | vix_core::Mode::AgentsSidebar
+                    | vix_core::Mode::WorkspacesSidebar
             );
             if pane_id == state.active_pane && !in_sidebar_mode {
                 return false;

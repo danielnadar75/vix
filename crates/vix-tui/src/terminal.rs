@@ -49,7 +49,7 @@ pub(crate) fn cursor_style_for_mode(mode: Mode) -> SetCursorStyle {
         Mode::Visual | Mode::VisualLine | Mode::VisualBlock => SetCursorStyle::SteadyBlock,
         Mode::Explorer => SetCursorStyle::SteadyBlock,
         Mode::GitSidebar | Mode::GitDiff => SetCursorStyle::SteadyBlock,
-        Mode::AgentsSidebar => SetCursorStyle::SteadyBlock,
+        Mode::AgentsSidebar | Mode::WorkspacesSidebar => SetCursorStyle::SteadyBlock,
         Mode::Terminal => SetCursorStyle::SteadyBlock,
         Mode::LspPicker => SetCursorStyle::SteadyBlock,
     }

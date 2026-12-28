@@ -4899,6 +4899,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
 
         let active_tab = match state.sidebar {
+            vix_core::SidebarKind::Workspaces => vix_core::SidebarKind::Workspaces,
             vix_core::SidebarKind::Git => vix_core::SidebarKind::Git,
             vix_core::SidebarKind::Agents => vix_core::SidebarKind::Agents,
             vix_core::SidebarKind::Files | vix_core::SidebarKind::None => {
@@ -5349,6 +5350,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     }
                 },
                 vix_core::SidebarKind::Agents => &[("a", "agent"), ("n", "term"), ("f", "filter")],
+                vix_core::SidebarKind::Workspaces => &[("a", "add"), ("w", "wt"), ("x", "rm")],
             };
             let hint_spans = build_two_tone_hint_spans(
                 footer_hints,
@@ -5375,6 +5377,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             Mode::GitSidebar => "  GIT  ",
             Mode::GitDiff => "  GIT DIFF  ",
             Mode::AgentsSidebar => "  AGENTS  ",
+            Mode::WorkspacesSidebar => "  WORKSPACES  ",
             Mode::Terminal => "  TERMINAL  ",
             Mode::LspPicker => "  LSP PICKER  ",
         };
@@ -5614,6 +5617,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             ("R", "restart"),
                             ("x", "kill"),
                             ("f", "filter"),
+                            ("q", "close"),
+                        ],
+                        Mode::WorkspacesSidebar => &[
+                            ("↵", "switch"),
+                            ("a", "add"),
+                            ("w", "worktree"),
+                            ("r", "rename"),
+                            ("p", "pin"),
+                            ("x", "rm"),
                             ("q", "close"),
                         ],
                         Mode::Terminal => {

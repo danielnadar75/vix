@@ -110,6 +110,7 @@ pub struct CompletionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarKind {
     None,
+    Workspaces,
     Files,
     Git,
     Agents,
@@ -338,6 +339,24 @@ pub enum PendingWorkspaceAction {
     ReloadConfig {
         path: Option<PathBuf>,
     },
+    SwitchById {
+        id: crate::workspace_hub::WorkspaceId,
+    },
+    RenameWorkspace {
+        id: crate::workspace_hub::WorkspaceId,
+        name: String,
+    },
+    TogglePinWorkspace {
+        id: crate::workspace_hub::WorkspaceId,
+    },
+    RemoveLocalWorkspace {
+        id: crate::workspace_hub::WorkspaceId,
+    },
+    RemoveWorktreeWorkspace {
+        id: crate::workspace_hub::WorkspaceId,
+        path: PathBuf,
+        force: bool,
+    },
 }
 
 pub struct AppState {
@@ -363,6 +382,7 @@ pub struct AppState {
     pub sidebar: SidebarKind,
     pub git: crate::git::GitState,
     pub agents_panel: crate::agents_panel::AgentsPanelState,
+    pub workspaces_sidebar: crate::workspaces_sidebar::WorkspacesSidebarState,
     pub syntax: Option<crate::syntax::SyntaxState>,
     pub language_override: Option<Option<crate::syntax::LanguageId>>,
     pub terminal: Option<crate::terminal_buf::TerminalSession>,
@@ -1173,9 +1193,14 @@ impl AppState {
         self.git.active = false;
         self.git.prompt = None;
         self.agents_panel.prompt = None;
+        self.workspaces_sidebar.prompt = None;
         if matches!(
             self.mode,
-            Mode::Explorer | Mode::GitSidebar | Mode::GitDiff | Mode::AgentsSidebar
+            Mode::Explorer
+                | Mode::GitSidebar
+                | Mode::GitDiff
+                | Mode::AgentsSidebar
+                | Mode::WorkspacesSidebar
         ) {
             self.mode = Mode::Normal;
         }
@@ -1265,6 +1290,7 @@ impl AppState {
             sidebar: SidebarKind::None,
             git: crate::git::GitState::default(),
             agents_panel: crate::agents_panel::AgentsPanelState::new(),
+            workspaces_sidebar: crate::workspaces_sidebar::WorkspacesSidebarState::new(),
             syntax: None,
             language_override: None,
             terminal: None,
@@ -2179,6 +2205,7 @@ impl AppState {
             self.mode,
             Mode::Picker | Mode::GlobalSearch | Mode::Command | Mode::Search | Mode::LspPicker
         ) || self.agents_panel.prompt.is_some()
+            || self.workspaces_sidebar.prompt.is_some()
             || self.explorer.prompt.is_some()
             || self.git.prompt.is_some()
             || self.term_comment_prompt.is_some()
@@ -3083,6 +3110,14 @@ impl AppState {
         };
 
         match self.sidebar {
+            SidebarKind::Workspaces => {
+                if down {
+                    self.workspaces_sidebar.move_down(3);
+                } else {
+                    self.workspaces_sidebar.move_up(3);
+                }
+                true
+            }
             SidebarKind::Files => {
                 if down {
                     self.explorer.move_down(3);
@@ -3390,7 +3425,9 @@ impl AppState {
                 }
             }
             Command::ToggleExplorer => {
-                if self.sidebar != SidebarKind::None || self.explorer.visible {
+                let is_explorer_open = self.sidebar == SidebarKind::Files
+                    || (self.sidebar == SidebarKind::None && self.explorer.visible);
+                if is_explorer_open && self.mode == Mode::Explorer {
                     self.close_active_sidebar();
                 } else {
                     if matches!(self.mode, Mode::Insert | Mode::Terminal) {
@@ -3402,9 +3439,57 @@ impl AppState {
                     self.git.active = false;
                     self.git.prompt = None;
                     self.agents_panel.prompt = None;
+                    self.workspaces_sidebar.prompt = None;
                     self.explorer.refresh();
                     self.mode = Mode::Explorer;
                     self.key_mapper.clear_pending();
+                }
+            }
+            Command::ToggleWorkspacesSidebar => {
+                if self.sidebar == SidebarKind::Workspaces {
+                    self.close_active_sidebar();
+                } else {
+                    if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                        self.commit_transient_modes();
+                    }
+                    self.sidebar = SidebarKind::Workspaces;
+                    self.explorer.visible = false;
+                    self.explorer.prompt = None;
+                    self.git.active = false;
+                    self.git.prompt = None;
+                    self.agents_panel.prompt = None;
+                    self.workspaces_sidebar.prompt = None;
+                    self.mode = Mode::WorkspacesSidebar;
+                    self.key_mapper.clear_pending();
+                }
+            }
+            Command::CycleSidebarTab { next } => {
+                const ORDER: [SidebarKind; 4] = [
+                    SidebarKind::Workspaces,
+                    SidebarKind::Files,
+                    SidebarKind::Git,
+                    SidebarKind::Agents,
+                ];
+                let current_idx = ORDER.iter().position(|k| *k == self.sidebar).unwrap_or(0);
+                let target_idx = if next {
+                    (current_idx + 1) % ORDER.len()
+                } else {
+                    (current_idx + ORDER.len() - 1) % ORDER.len()
+                };
+                match ORDER[target_idx] {
+                    SidebarKind::Workspaces => {
+                        let _ = self.dispatch(Command::ToggleWorkspacesSidebar);
+                    }
+                    SidebarKind::Files => {
+                        let _ = self.dispatch(Command::ToggleExplorer);
+                    }
+                    SidebarKind::Git => {
+                        let _ = self.dispatch(Command::ToggleGit);
+                    }
+                    SidebarKind::Agents => {
+                        let _ = self.dispatch(Command::ToggleAgentsPanel);
+                    }
+                    SidebarKind::None => {}
                 }
             }
             Command::ToggleGit => {
@@ -5898,7 +5983,10 @@ impl AppState {
                                 self.ensure_cursor_visible();
                             }
                         }
-                        Mode::AgentsSidebar | Mode::Terminal | Mode::LspPicker => {}
+                        Mode::AgentsSidebar
+                        | Mode::WorkspacesSidebar
+                        | Mode::Terminal
+                        | Mode::LspPicker => {}
                     }
                 }
             }
@@ -6251,6 +6339,8 @@ impl AppState {
                 } else if dir == Direction::Left && self.sidebar == SidebarKind::Agents {
                     self.refresh_agents_panel();
                     self.mode = Mode::AgentsSidebar;
+                } else if dir == Direction::Left && self.sidebar == SidebarKind::Workspaces {
+                    self.mode = Mode::WorkspacesSidebar;
                 }
             }
             Command::FocusNextPane => {
@@ -8921,10 +9011,252 @@ impl AppState {
                     self.git.prompt = None;
                     self.sidebar = SidebarKind::Agents;
                     self.agents_panel.prompt = None;
+                    self.workspaces_sidebar.prompt = None;
                     self.refresh_agents_panel();
                     self.mode = Mode::AgentsSidebar;
                     self.key_mapper.clear_pending();
                 }
+            }
+            Command::WorkspacesSidebarMove { down, count } => {
+                if down {
+                    self.workspaces_sidebar.move_down(count);
+                } else {
+                    self.workspaces_sidebar.move_up(count);
+                }
+            }
+            Command::WorkspacesSidebarJumpTop => {
+                self.workspaces_sidebar.jump_top();
+            }
+            Command::WorkspacesSidebarJumpBottom => {
+                self.workspaces_sidebar.jump_bottom();
+            }
+            Command::WorkspacesSidebarSelect => {
+                if let Some(id) = self.workspaces_sidebar.selected_workspace_id().cloned() {
+                    self.workspaces_sidebar.prompt = None;
+                    self.pending_workspace_action = Some(PendingWorkspaceAction::SwitchById { id });
+                }
+            }
+            Command::WorkspacesPromptAddFolder => {
+                let start_dir = self.root_dir.clone();
+                self.workspaces_sidebar.start_add_folder(&start_dir);
+            }
+            Command::WorkspacesPromptNewWorktree => {
+                let cwd = self.root_dir.clone();
+                match crate::worktree::inspect_worktree_repo(&cwd) {
+                    Ok(info) => {
+                        self.workspaces_sidebar.start_new_worktree(
+                            info.main_checkout,
+                            info.head_branch,
+                            info.has_origin_main,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_message(MessageKind::Error, err);
+                    }
+                }
+            }
+            Command::WorkspacesPromptRename => {
+                if let Some(crate::workspaces_sidebar::WorkspacesSidebarItem::WorkspaceRow {
+                    id,
+                    name,
+                    ..
+                }) = self.workspaces_sidebar.selected_row().cloned()
+                {
+                    self.workspaces_sidebar.start_rename(id, &name);
+                }
+            }
+            Command::WorkspacesTogglePin => {
+                if let Some(id) = self.workspaces_sidebar.selected_workspace_id().cloned() {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::TogglePinWorkspace { id });
+                }
+            }
+            Command::WorkspacesPromptRemove => {
+                if let Some(crate::workspaces_sidebar::WorkspacesSidebarItem::WorkspaceRow {
+                    id,
+                    name,
+                    root_dir,
+                    kind,
+                    ..
+                }) = self.workspaces_sidebar.selected_row().cloned()
+                {
+                    match kind {
+                        crate::workspace_hub::WorkspaceKind::Local => {
+                            self.workspaces_sidebar.start_confirm_remove_local(id, name);
+                        }
+                        crate::workspace_hub::WorkspaceKind::Worktree { .. } => {
+                            self.workspaces_sidebar
+                                .start_confirm_remove_worktree(id, name, root_dir, false);
+                        }
+                    }
+                }
+            }
+            Command::WorkspacesPromptChar(c) => {
+                if let Some(p) = self.workspaces_sidebar.prompt.as_mut() {
+                    p.prompt.push_char(c);
+                }
+            }
+            Command::WorkspacesPromptBackspace => {
+                if let Some(p) = self.workspaces_sidebar.prompt.as_mut() {
+                    p.prompt.backspace();
+                }
+            }
+            Command::WorkspacesPromptTab => {
+                if let Some(p) = self.workspaces_sidebar.prompt.as_mut() {
+                    match &mut p.kind {
+                        crate::workspaces_sidebar::WorkspacesPromptKind::AddFolder => {
+                            let input = p.prompt.input().to_string();
+                            let expanded = crate::buffer::expand_tilde(Path::new(&input));
+                            let (parent, prefix) = if input.ends_with('/') {
+                                (expanded.as_path(), "")
+                            } else {
+                                (
+                                    expanded.parent().unwrap_or_else(|| Path::new(".")),
+                                    expanded.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                                )
+                            };
+                            if let Ok(entries) = std::fs::read_dir(parent) {
+                                let mut dirs: Vec<String> = entries
+                                    .flatten()
+                                    .filter(|e| e.path().is_dir())
+                                    .filter_map(|e| e.file_name().into_string().ok())
+                                    .filter(|n| n.starts_with(prefix))
+                                    .collect();
+                                dirs.sort();
+                                if let Some(first) = dirs.first() {
+                                    let completed = parent.join(first);
+                                    p.prompt.open(&format!("{}/", completed.display()));
+                                }
+                            }
+                        }
+                        crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree {
+                            has_origin_main,
+                            base_mode,
+                            ..
+                        } if *has_origin_main => {
+                            *base_mode = match *base_mode {
+                                crate::worktree::WorktreeBaseMode::Head => {
+                                    crate::worktree::WorktreeBaseMode::OriginMain
+                                }
+                                crate::worktree::WorktreeBaseMode::OriginMain => {
+                                    crate::worktree::WorktreeBaseMode::Head
+                                }
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Command::WorkspacesPromptToggleBase => {
+                if let Some(p) = self.workspaces_sidebar.prompt.as_mut()
+                    && let crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree {
+                        has_origin_main,
+                        base_mode,
+                        ..
+                    } = &mut p.kind
+                    && *has_origin_main
+                {
+                    *base_mode = match *base_mode {
+                        crate::worktree::WorktreeBaseMode::Head => {
+                            crate::worktree::WorktreeBaseMode::OriginMain
+                        }
+                        crate::worktree::WorktreeBaseMode::OriginMain => {
+                            crate::worktree::WorktreeBaseMode::Head
+                        }
+                    };
+                }
+            }
+            Command::WorkspacesPromptSubmit { spawn_agent } => {
+                let Some(prompt_state) = self.workspaces_sidebar.prompt.take() else {
+                    return DispatchOutcome::Continue;
+                };
+                let value = prompt_state.prompt.input().trim().to_string();
+                match prompt_state.kind {
+                    crate::workspaces_sidebar::WorkspacesPromptKind::AddFolder => {
+                        if !value.is_empty() {
+                            let expanded = crate::buffer::expand_tilde(Path::new(&value));
+                            let path = if expanded.is_absolute() {
+                                expanded
+                            } else {
+                                self.root_dir.join(expanded)
+                            };
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::Add { path });
+                        }
+                    }
+                    crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree {
+                        base_mode,
+                        ..
+                    } => {
+                        if !value.is_empty() {
+                            let base = match base_mode {
+                                crate::worktree::WorktreeBaseMode::Head => None,
+                                crate::worktree::WorktreeBaseMode::OriginMain => {
+                                    Some("origin/main".to_string())
+                                }
+                            };
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::CreateWorktree {
+                                    branch: value,
+                                    base,
+                                    spawn_agent,
+                                });
+                        }
+                    }
+                    crate::workspaces_sidebar::WorkspacesPromptKind::Rename { id } => {
+                        if !value.is_empty() {
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::RenameWorkspace { id, name: value });
+                        }
+                    }
+                    crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
+                        id,
+                        ..
+                    } => {
+                        self.pending_workspace_action =
+                            Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                    }
+                    crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
+                        id,
+                        ..
+                    } => {
+                        self.pending_workspace_action =
+                            Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                    }
+                }
+            }
+            Command::WorkspacesPromptUnregister => {
+                if let Some(prompt_state) = self.workspaces_sidebar.prompt.take() {
+                    match prompt_state.kind {
+                        crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
+                            id,
+                            ..
+                        }
+                        | crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
+                            id,
+                            ..
+                        } => {
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Command::WorkspacesPromptDeleteWorktree { force } => {
+                if let Some(prompt_state) = self.workspaces_sidebar.prompt.take()
+                    && let crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
+                        id,
+                        path,
+                        ..
+                    } = prompt_state.kind
+                {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::RemoveWorktreeWorkspace { id, path, force });
+                }
+            }
+            Command::WorkspacesPromptCancel => {
+                self.workspaces_sidebar.cancel_prompt();
             }
             Command::AgentsMoveUp => {
                 self.agents_panel.move_up();
@@ -9676,6 +10008,101 @@ impl AppState {
                     return self.dispatch(c);
                 }
                 return DispatchOutcome::Continue;
+            }
+        }
+
+        if self.mode == Mode::WorkspacesSidebar && self.workspaces_sidebar.prompt.is_some() {
+            let p_kind = self
+                .workspaces_sidebar
+                .prompt
+                .as_ref()
+                .map(|p| p.kind.clone());
+            match p_kind {
+                Some(crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
+                    ..
+                }) => match key.code {
+                    crate::key::KeyCode::Enter => {
+                        return self.dispatch(Command::WorkspacesPromptUnregister);
+                    }
+                    crate::key::KeyCode::Char('y' | 'Y') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::WorkspacesPromptUnregister);
+                    }
+                    crate::key::KeyCode::Esc => {
+                        return self.dispatch(Command::WorkspacesPromptCancel);
+                    }
+                    crate::key::KeyCode::Char('n' | 'N') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::WorkspacesPromptCancel);
+                    }
+                    _ => return DispatchOutcome::Continue,
+                },
+                Some(crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
+                    confirm_dirty_delete,
+                    ..
+                }) => match key.code {
+                    crate::key::KeyCode::Char('u' | 'U') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::WorkspacesPromptUnregister);
+                    }
+                    crate::key::KeyCode::Char('d' | 'D') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::WorkspacesPromptDeleteWorktree {
+                            force: confirm_dirty_delete,
+                        });
+                    }
+                    crate::key::KeyCode::Esc => {
+                        return self.dispatch(Command::WorkspacesPromptCancel);
+                    }
+                    crate::key::KeyCode::Char('n' | 'N') if !key.modifiers.has_non_shift() => {
+                        return self.dispatch(Command::WorkspacesPromptCancel);
+                    }
+                    _ => return DispatchOutcome::Continue,
+                },
+                Some(crate::workspaces_sidebar::WorkspacesPromptKind::NewWorktree { .. }) => {
+                    if key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && !key.modifiers.super_key
+                        && matches!(key.code, crate::key::KeyCode::Char('a' | 'A'))
+                    {
+                        return self
+                            .dispatch(Command::WorkspacesPromptSubmit { spawn_agent: true });
+                    }
+                    let cmd = match key.code {
+                        crate::key::KeyCode::Enter => {
+                            Some(Command::WorkspacesPromptSubmit { spawn_agent: false })
+                        }
+                        crate::key::KeyCode::Esc => Some(Command::WorkspacesPromptCancel),
+                        crate::key::KeyCode::Tab => Some(Command::WorkspacesPromptToggleBase),
+                        crate::key::KeyCode::Backspace => Some(Command::WorkspacesPromptBackspace),
+                        crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                            Some(Command::WorkspacesPromptChar(c))
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = cmd {
+                        return self.dispatch(c);
+                    }
+                    return DispatchOutcome::Continue;
+                }
+                Some(
+                    crate::workspaces_sidebar::WorkspacesPromptKind::AddFolder
+                    | crate::workspaces_sidebar::WorkspacesPromptKind::Rename { .. },
+                ) => {
+                    let cmd = match key.code {
+                        crate::key::KeyCode::Enter => {
+                            Some(Command::WorkspacesPromptSubmit { spawn_agent: false })
+                        }
+                        crate::key::KeyCode::Esc => Some(Command::WorkspacesPromptCancel),
+                        crate::key::KeyCode::Tab => Some(Command::WorkspacesPromptTab),
+                        crate::key::KeyCode::Backspace => Some(Command::WorkspacesPromptBackspace),
+                        crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                            Some(Command::WorkspacesPromptChar(c))
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = cmd {
+                        return self.dispatch(c);
+                    }
+                    return DispatchOutcome::Continue;
+                }
+                None => {}
             }
         }
 
@@ -16035,7 +16462,8 @@ mod explorer_app_tests {
         assert_eq!(app.sidebar, SidebarKind::None);
         assert_eq!(app.mode, Mode::Normal);
 
-        // open, focus editor (unfocused sidebar), then ToggleExplorer closes immediately from editor!
+        // open, focus editor (unfocused sidebar), then ToggleExplorer focuses it per Spec §6.4.1;
+        // pressing ToggleExplorer again while focused closes it.
         app.dispatch(Command::ToggleExplorer);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Explorer);
@@ -16044,6 +16472,11 @@ mod explorer_app_tests {
         assert_eq!(app.mode, Mode::Normal);
         app.cursor.line = 0;
         app.cursor.col = 0;
+
+        app.dispatch(Command::ToggleExplorer);
+        assert!(app.explorer.visible);
+        assert_eq!(app.sidebar, SidebarKind::Files);
+        assert_eq!(app.mode, Mode::Explorer);
 
         app.dispatch(Command::ToggleExplorer);
         assert!(!app.explorer.visible);
@@ -16332,24 +16765,24 @@ mod task2_git_tests {
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('q')));
         assert_eq!(app.other_panes.len(), 1); // pane_count == 2
 
-        // <leader>e while in Git closes the active sidebar immediately (2-state Option 1);
-        // pressing <leader>e again opens SidebarKind::Files.
+        // <leader>e while in Git switches directly to SidebarKind::Files (symmetric per Spec §6.4.1);
+        // pressing <leader>e again while focused closes it.
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('g')));
         assert_eq!(app.sidebar, SidebarKind::Git);
-        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
-        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
-        assert_eq!(app.sidebar, SidebarKind::None);
-        assert!(!app.git.active);
-        assert!(!app.explorer.visible);
-        assert_eq!(app.mode, Mode::Normal);
-
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
         app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
         assert_eq!(app.sidebar, SidebarKind::Files);
         assert!(!app.git.active);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Explorer);
+
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char(' ')));
+        app.handle_key(crate::key::KeyEvent::plain(crate::key::KeyCode::Char('e')));
+        assert_eq!(app.sidebar, SidebarKind::None);
+        assert!(!app.git.active);
+        assert!(!app.explorer.visible);
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]
@@ -20889,20 +21322,15 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!((app.cursor.line, app.cursor.col), (1, 2));
 
-        // <leader>e closes Agents immediately when Agents is open
+        // <leader>e switches directly from Agents -> Files (symmetric per Spec §6.4.1)
         app.dispatch(Command::ToggleAgentsPanel);
         assert_eq!(app.sidebar, SidebarKind::Agents);
-        app.dispatch(Command::ToggleExplorer);
-        assert_eq!(app.sidebar, SidebarKind::None);
-        assert!(!app.explorer.visible);
-        assert_eq!(app.mode, Mode::Normal);
-
-        // <leader>e opens Files from None; <leader>a switches from Files -> Agents
         app.dispatch(Command::ToggleExplorer);
         assert_eq!(app.sidebar, SidebarKind::Files);
         assert!(app.explorer.visible);
         assert_eq!(app.mode, Mode::Explorer);
 
+        // <leader>a switches from Files -> Agents
         app.dispatch(Command::ToggleAgentsPanel);
         assert_eq!(app.sidebar, SidebarKind::Agents);
         assert!(!app.explorer.visible);
@@ -20921,18 +21349,16 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!((app.cursor.line, app.cursor.col), (1, 2));
 
-        // <leader>e from Git closes Git immediately
+        // <leader>e switches directly from Git -> Files (symmetric per Spec §6.4.1)
         app.dispatch(Command::ToggleGit);
         assert_eq!(app.sidebar, SidebarKind::Git);
         app.dispatch(Command::ToggleExplorer);
-        assert_eq!(app.sidebar, SidebarKind::None);
+        assert_eq!(app.sidebar, SidebarKind::Files);
         assert!(!app.git.active);
-        assert!(!app.explorer.visible);
-        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.explorer.visible);
+        assert_eq!(app.mode, Mode::Explorer);
 
         // <leader>g switches from Files -> Git
-        app.dispatch(Command::ToggleExplorer);
-        assert_eq!(app.sidebar, SidebarKind::Files);
         app.dispatch(Command::ToggleGit);
         assert_eq!(app.sidebar, SidebarKind::Git);
         assert!(!app.explorer.visible);

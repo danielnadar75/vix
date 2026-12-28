@@ -20,6 +20,7 @@ pub enum Mode {
     GlobalSearch,
     Explorer,
     AgentsSidebar,
+    WorkspacesSidebar,
     Terminal,
     LspPicker,
 }
@@ -679,13 +680,16 @@ impl KeyMapper {
                     PendingState::Leader => {
                         self.clear_pending();
                         if event.code == KeyCode::Char('g') {
-                            return Some(Command::CloseGit);
+                            return Some(Command::ToggleGit);
                         }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
                         }
                         if event.code == KeyCode::Char('a') {
                             return Some(Command::ToggleAgentsPanel);
+                        }
+                        if event.code == KeyCode::Char('w') {
+                            return Some(Command::ToggleWorkspacesSidebar);
                         }
                         return None;
                     }
@@ -697,6 +701,14 @@ impl KeyMapper {
                         self.pending_state = PendingState::Leader;
                         self.refresh_display();
                         None
+                    }
+                    KeyCode::Char('H') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: false })
+                    }
+                    KeyCode::Char('L') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: true })
                     }
                     KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
                         self.pending_state = PendingState::PrefixG;
@@ -858,13 +870,16 @@ impl KeyMapper {
                     PendingState::Leader => {
                         self.clear_pending();
                         if event.code == KeyCode::Char('g') {
-                            return Some(Command::CloseGit);
+                            return Some(Command::ToggleGit);
                         }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
                         }
                         if event.code == KeyCode::Char('a') {
                             return Some(Command::ToggleAgentsPanel);
+                        }
+                        if event.code == KeyCode::Char('w') {
+                            return Some(Command::ToggleWorkspacesSidebar);
                         }
                         return None;
                     }
@@ -1047,13 +1062,16 @@ impl KeyMapper {
                     PendingState::Leader => {
                         self.clear_pending();
                         if event.code == KeyCode::Char('e') {
-                            return Some(Command::CloseExplorer);
+                            return Some(Command::ToggleExplorer);
                         }
                         if event.code == KeyCode::Char('g') {
                             return Some(Command::ToggleGit);
                         }
                         if event.code == KeyCode::Char('a') {
                             return Some(Command::ToggleAgentsPanel);
+                        }
+                        if event.code == KeyCode::Char('w') {
+                            return Some(Command::ToggleWorkspacesSidebar);
                         }
                         return None;
                     }
@@ -1065,6 +1083,14 @@ impl KeyMapper {
                         self.pending_state = PendingState::Leader;
                         self.refresh_display();
                         None
+                    }
+                    KeyCode::Char('H') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: false })
+                    }
+                    KeyCode::Char('L') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: true })
                     }
                     KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
                         self.pending_state = PendingState::PrefixG;
@@ -1164,6 +1190,7 @@ impl KeyMapper {
                         KeyCode::Char('a') => Some(Command::ToggleAgentsPanel),
                         KeyCode::Char('e') => Some(Command::ToggleExplorer),
                         KeyCode::Char('g') => Some(Command::ToggleGit),
+                        KeyCode::Char('w') => Some(Command::ToggleWorkspacesSidebar),
                         _ => None,
                     };
                 }
@@ -1173,6 +1200,14 @@ impl KeyMapper {
                         self.pending_state = PendingState::Leader;
                         self.refresh_display();
                         None
+                    }
+                    KeyCode::Char('H') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: false })
+                    }
+                    KeyCode::Char('L') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: true })
                     }
                     KeyCode::Char('j') | KeyCode::Down if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
@@ -1221,6 +1256,121 @@ impl KeyMapper {
                     KeyCode::Esc => {
                         self.clear_pending();
                         Some(Command::ToggleAgentsPanel)
+                    }
+                    _ => {
+                        self.clear_pending();
+                        None
+                    }
+                }
+            }
+            Mode::WorkspacesSidebar => {
+                if let KeyCode::Char(c) = event.code
+                    && c.is_ascii_digit()
+                {
+                    if c == '0' && self.pre_count.is_none() {
+                        // nothing
+                    } else {
+                        let val = c.to_digit(10).unwrap() as usize;
+                        self.pre_count = Some(self.pre_count.unwrap_or(0) * 10 + val);
+                        self.refresh_display();
+                        return None;
+                    }
+                }
+                let count = self.pre_count.unwrap_or(1).max(1);
+
+                match self.pending_state {
+                    PendingState::PrefixG => {
+                        self.clear_pending();
+                        if event.code == KeyCode::Char('g') {
+                            return Some(Command::WorkspacesSidebarJumpTop);
+                        }
+                        return None;
+                    }
+                    PendingState::Leader => {
+                        self.clear_pending();
+                        return match event.code {
+                            KeyCode::Char('w') => Some(Command::ToggleWorkspacesSidebar),
+                            KeyCode::Char('e') => Some(Command::ToggleExplorer),
+                            KeyCode::Char('g') => Some(Command::ToggleGit),
+                            KeyCode::Char('a') => Some(Command::ToggleAgentsPanel),
+                            _ => None,
+                        };
+                    }
+                    _ => {}
+                }
+
+                match event.code {
+                    KeyCode::Char(c) if c == self.leader && !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::Leader;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('g') if !event.modifiers.has_non_shift() => {
+                        self.pending_state = PendingState::PrefixG;
+                        self.refresh_display();
+                        None
+                    }
+                    KeyCode::Char('G') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesSidebarJumpBottom)
+                    }
+                    KeyCode::Char('H') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: false })
+                    }
+                    KeyCode::Char('L') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::CycleSidebarTab { next: true })
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesSidebarMove { down: true, count })
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesSidebarMove { down: false, count })
+                    }
+                    KeyCode::Enter if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesSidebarSelect)
+                    }
+                    KeyCode::Char('l') => {
+                        self.clear_pending();
+                        if event.modifiers.ctrl {
+                            Some(Command::FocusEditor)
+                        } else if !event.modifiers.has_non_shift() {
+                            Some(Command::WorkspacesSidebarSelect)
+                        } else {
+                            None
+                        }
+                    }
+                    KeyCode::Char('a') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesPromptAddFolder)
+                    }
+                    KeyCode::Char('w') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesPromptNewWorktree)
+                    }
+                    KeyCode::Char('r') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesPromptRename)
+                    }
+                    KeyCode::Char('p') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesTogglePin)
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::WorkspacesPromptRemove)
+                    }
+                    KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ToggleWorkspacesSidebar)
+                    }
+                    KeyCode::Esc => {
+                        self.clear_pending();
+                        Some(Command::FocusEditor)
                     }
                     _ => {
                         self.clear_pending();
@@ -1560,6 +1710,10 @@ impl KeyMapper {
                         'g' => {
                             self.clear_pending();
                             return Some(Command::ToggleGit);
+                        }
+                        'w' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleWorkspacesSidebar);
                         }
                         't' => {
                             self.clear_pending();
@@ -4214,7 +4368,7 @@ mod new_tests {
         );
         assert_eq!(
             km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('e'))),
-            Some(Command::CloseExplorer)
+            Some(Command::ToggleExplorer)
         );
         assert_eq!(
             km.map(Mode::Explorer, KeyEvent::plain(KeyCode::Char('q'))),
