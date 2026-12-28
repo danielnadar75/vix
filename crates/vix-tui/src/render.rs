@@ -1,5 +1,9 @@
 #![allow(clippy::collapsible_if)]
-use crate::layout::{compute_pane_layout, compute_workspace_areas_full};
+#[cfg(test)]
+use crate::layout::compute_pane_layout;
+use crate::layout::{
+    compute_pane_layout_with_header, compute_sidebar_layout, compute_workspace_areas_full,
+};
 use crate::theme::Theme;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
@@ -576,6 +580,197 @@ fn wrap_comment_visual_lines(
     out
 }
 
+fn fill_rect(buf: &mut ratatui::buffer::Buffer, rect: Rect, style: Style) {
+    let x_end = rect.right().min(buf.area.right());
+    let y_end = rect.bottom().min(buf.area.bottom());
+    let x_start = rect.x.max(buf.area.x);
+    let y_start = rect.y.max(buf.area.y);
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.reset();
+                cell.set_symbol(" ");
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+fn build_two_tone_hint_spans(
+    hints: &[(&str, &str)],
+    bg: ratatui::style::Color,
+    theme: &Theme,
+    max_w: usize,
+) -> Vec<Span<'static>> {
+    if max_w == 0 || hints.is_empty() {
+        return Vec::new();
+    }
+    let key_style = Style::default().fg(theme.fg_secondary).bg(bg);
+    let desc_style = Style::default().fg(theme.fg_muted).bg(bg);
+    let mut spans = Vec::with_capacity(1 + hints.len() * 3);
+    spans.push(Span::styled("  ".to_string(), desc_style));
+    for (idx, (key, desc)) in hints.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("   ".to_string(), desc_style));
+        }
+        spans.push(Span::styled((*key).to_string(), key_style));
+        spans.push(Span::styled(format!(" {desc}"), desc_style));
+    }
+    truncate_spans_to_width(spans, max_w)
+}
+
+fn terminal_session_status_badges(
+    session: &vix_core::TerminalSession,
+    snap: &vix_core::TermSnapshot,
+    is_active: bool,
+    mode: Mode,
+) -> String {
+    let comment_count = session.comments().len();
+    let detached_count = session.detached_comment_count();
+    let comment_badge = if comment_count == 0 {
+        String::new()
+    } else if comment_count == 1 {
+        " [1 comment]".to_string()
+    } else {
+        format!(" [{comment_count} comments]")
+    };
+    let detached_badge = if detached_count > 0 && !(is_active && mode == Mode::Terminal) {
+        format!(" [{detached_count} detached]")
+    } else {
+        String::new()
+    };
+
+    let state_badge = if is_active && mode == Mode::Terminal {
+        if snap.display_offset > 0 {
+            format!(" [scrolled -{}]", snap.display_offset)
+        } else {
+            String::new()
+        }
+    } else if is_active {
+        if let Some(code) = session.meta.exited {
+            if session.meta.resume.is_some() {
+                format!(" [EXITED {code} · R:resume]")
+            } else {
+                format!(" [EXITED {code} · R:restart]")
+            }
+        } else if snap.in_alt_screen {
+            " [COPY · ALT SCREEN · i:live]".to_string()
+        } else if snap.display_offset > 0 {
+            format!(
+                " [SCROLLBACK · -{}/{} · i:live]",
+                snap.display_offset, snap.history_size
+            )
+        } else {
+            " [SCROLLBACK · i:live]".to_string()
+        }
+    } else if let Some(code) = session.meta.exited {
+        if session.meta.resume.is_some() {
+            format!(" [EXITED {code} · R:resume]")
+        } else {
+            format!(" [EXITED {code} · R:restart]")
+        }
+    } else {
+        String::new()
+    };
+
+    format!("{state_badge}{comment_badge}{detached_badge}")
+}
+
+struct PaneHeaderSpec<'a> {
+    left_label: &'a str,
+    dirty_suffix: Option<&'a str>,
+    right_label: &'a str,
+    is_active: bool,
+    mode: Mode,
+}
+
+fn render_pane_header(
+    frame: &mut Frame<'_>,
+    hdr_rect: Rect,
+    spec: PaneHeaderSpec<'_>,
+    theme: &Theme,
+) {
+    let PaneHeaderSpec {
+        left_label,
+        dirty_suffix,
+        right_label,
+        is_active,
+        mode,
+    } = spec;
+    if hdr_rect.width == 0 || hdr_rect.height == 0 {
+        return;
+    }
+    let hdr_bg = if is_active {
+        theme.bg_surface0
+    } else {
+        theme.bg_mantle
+    };
+    fill_rect(
+        frame.buffer_mut(),
+        hdr_rect,
+        Style::default().bg(hdr_bg).fg(theme.fg_muted),
+    );
+
+    let bar_style = if is_active {
+        Style::default()
+            .fg(theme.mode_accent(mode))
+            .bg(hdr_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg_muted).bg(hdr_bg)
+    };
+    let title_style = if is_active {
+        Style::default()
+            .fg(theme.fg_primary)
+            .bg(hdr_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg_muted).bg(hdr_bg)
+    };
+    let right_style = Style::default().fg(theme.fg_muted).bg(hdr_bg);
+
+    let total_w = hdr_rect.width as usize;
+    let right_full = if right_label.is_empty() {
+        String::new()
+    } else {
+        format!("{right_label}  ")
+    };
+    let right_w = unicode_width::UnicodeWidthStr::width(right_full.as_str());
+    let show_right = !right_full.is_empty() && total_w > right_w + 8;
+    let left_budget = if show_right {
+        total_w.saturating_sub(right_w + 1)
+    } else {
+        total_w
+    };
+
+    let mut left_spans = vec![
+        Span::styled(if is_active { "▎ " } else { "  " }.to_string(), bar_style),
+        Span::styled(left_label.to_string(), title_style),
+    ];
+    if let Some(dirty) = dirty_suffix {
+        left_spans.push(Span::styled(
+            dirty.to_string(),
+            Style::default()
+                .fg(theme.command_accent)
+                .bg(hdr_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let left_truncated = truncate_spans_to_width(left_spans, left_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(left_truncated)),
+        Rect::new(hdr_rect.x, hdr_rect.y, left_budget as u16, 1),
+    );
+
+    if show_right {
+        let rx = hdr_rect.right().saturating_sub(right_w as u16);
+        frame.render_widget(
+            Paragraph::new(Span::styled(right_full, right_style)),
+            Rect::new(rx, hdr_rect.y, right_w as u16, 1),
+        );
+    }
+}
+
 fn map_term_color(c: vix_core::TermColor) -> ratatui::style::Color {
     use ratatui::style::Color;
     use vix_core::TermColor;
@@ -736,9 +931,15 @@ fn render_terminal_snapshot(
                     };
                 let clip_wide = sym_width > 1 && col_idx + sym_width > max_w;
 
-                let mut style = Style::default()
-                    .fg(map_term_color(tcell.fg))
-                    .bg(map_term_color(tcell.bg));
+                let fg_color = match tcell.fg {
+                    vix_core::TermColor::Default => theme.fg_primary,
+                    other => map_term_color(other),
+                };
+                let bg_color = match tcell.bg {
+                    vix_core::TermColor::Default => theme.bg_base,
+                    other => map_term_color(other),
+                };
+                let mut style = Style::default().fg(fg_color).bg(bg_color);
                 if tcell.bold {
                     style = style.add_modifier(Modifier::BOLD);
                 }
@@ -902,56 +1103,32 @@ fn render_term_comment_popup(frame: &mut Frame<'_>, area: Rect, state: &AppState
     }
 }
 
-fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState, theme: &Theme) {
-    use vix_core::{AgentState, AttentionKind, BufferKind, SessionFilter};
+fn render_agents_sidebar_body(
+    frame: &mut Frame<'_>,
+    body_rect: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
+    use vix_core::{AgentState, AttentionKind, BufferKind};
 
-    let border_style = if state.mode == Mode::AgentsSidebar {
-        theme.border_style(Mode::AgentsSidebar)
-    } else {
-        Style::default().fg(theme.gutter_fg)
-    };
-    let filter_tag = match state.agents_panel.filter {
-        SessionFilter::All => "All",
-        SessionFilter::Agents => "Agents",
-        SessionFilter::Terminals => "Terms",
-    };
-    let max_title_w = exp_rect.width.saturating_sub(2) as usize;
-    let title = truncate_to_width(&format!(" Agents & Terms [{filter_tag}] "), max_title_w);
-    let bottom_hint =
-        truncate_to_width(" n:term a:agent r:ren R:rst x:kill f:filter ", max_title_w);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(border_style)
-        .title(title)
-        .title_bottom(Line::from(bottom_hint).style(Style::default().fg(theme.gutter_fg)));
-    let inner_rect = block.inner(exp_rect);
-    frame.render_widget(block, exp_rect);
-
-    if inner_rect.width == 0 || inner_rect.height == 0 {
+    if body_rect.width == 0 || body_rect.height == 0 {
         return;
     }
 
-    let max_w = inner_rect.width as usize;
+    let max_w = body_rect.width as usize;
 
     if state.agents_panel.entries.is_empty() {
-        let empty_lines = vec![
-            Line::from(Span::styled(
-                truncate_to_width(" No active sessions", max_w),
-                Style::default().fg(theme.gutter_fg),
-            )),
-            Line::from(Span::styled(
-                truncate_to_width(" n: term · a: agent", max_w),
-                Style::default().fg(theme.gutter_fg),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(empty_lines), inner_rect);
+        let empty_lines = vec![Line::from(Span::styled(
+            truncate_to_width("  no active sessions", max_w),
+            Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
+        ))];
+        frame.render_widget(Paragraph::new(empty_lines), body_rect);
         return;
     }
 
     let agent_count = state.agents_panel.agent_count();
     let term_count = state.agents_panel.terminal_count();
+    let sidebar_focused = state.mode == Mode::AgentsSidebar;
     let mut visual_rows: Vec<(Option<usize>, Line<'static>)> = Vec::new();
     let mut emitted_agents_hdr = false;
     let mut emitted_terms_hdr = false;
@@ -959,38 +1136,51 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
     for (entry_idx, entry) in state.agents_panel.entries.iter().enumerate() {
         if entry.kind == BufferKind::Agent && !emitted_agents_hdr {
             emitted_agents_hdr = true;
-            let hdr = truncate_to_width(&format!(" ── Agents ({agent_count}) ──"), max_w);
+            let hdr = truncate_to_width(&format!("  agents ({agent_count})"), max_w);
             visual_rows.push((
                 None,
                 Line::from(Span::styled(
                     hdr,
-                    Style::default()
-                        .fg(theme.agents_accent)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
                 )),
             ));
         } else if entry.kind == BufferKind::Terminal && !emitted_terms_hdr {
             emitted_terms_hdr = true;
-            let hdr = truncate_to_width(&format!(" ── Terminals ({term_count}) ──"), max_w);
+            let hdr = truncate_to_width(&format!("  terminals ({term_count})"), max_w);
             visual_rows.push((
                 None,
                 Line::from(Span::styled(
                     hdr,
-                    Style::default()
-                        .fg(theme.terminal_accent)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
                 )),
             ));
         }
 
         let is_selected = entry_idx == state.agents_panel.selected;
-        let mut row_style = Style::default();
-        if is_selected {
-            row_style = row_style.bg(theme.selection_bg);
-            if state.mode == Mode::AgentsSidebar {
-                row_style = row_style.add_modifier(Modifier::BOLD);
-            }
+        let row_bg = if is_selected {
+            theme.bg_surface0
+        } else {
+            theme.bg_mantle
+        };
+        let mut row_style = Style::default().bg(row_bg).fg(if is_selected {
+            theme.fg_primary
+        } else {
+            theme.fg_secondary
+        });
+        if is_selected && sidebar_focused {
+            row_style = row_style.add_modifier(Modifier::BOLD);
         }
+
+        let bar_glyph = if is_selected { "▎ " } else { "  " };
+        let bar_fg = if is_selected {
+            if sidebar_focused {
+                theme.border_focus
+            } else {
+                theme.fg_muted
+            }
+        } else {
+            theme.fg_muted
+        };
 
         let (icon, icon_color, mut badge, mut badge_color) = match entry.status {
             AgentState::Blocked => {
@@ -998,26 +1188,41 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
                     Some(AttentionKind::Permission) => "[perm]".to_string(),
                     Some(AttentionKind::Question) => "[ask]".to_string(),
                     Some(AttentionKind::Auth) => "[auth]".to_string(),
-                    Some(AttentionKind::Notification) | None => "[BLOCKED]".to_string(),
+                    Some(AttentionKind::Notification) | None => "[blocked]".to_string(),
                 };
-                ("!", theme.error_fg, kind_badge, theme.command_accent)
+                let glyph = if state.icon_style == "ascii" {
+                    "!"
+                } else {
+                    "•"
+                };
+                (
+                    glyph,
+                    theme.command_accent,
+                    kind_badge,
+                    theme.command_accent,
+                )
             }
-            AgentState::Error => ("✖", theme.error_fg, "[ERR]".to_string(), theme.error_fg),
+            AgentState::Error => ("✖", theme.error_fg, "[err]".to_string(), theme.error_fg),
             AgentState::Working => {
                 let pct_badge = entry.progress.map(|p| format!("{p}%")).unwrap_or_default();
                 ("◐", theme.terminal_accent, pct_badge, theme.terminal_accent)
             }
             AgentState::Done => ("✓", theme.diff_add_fg, String::new(), theme.diff_add_fg),
             AgentState::Idle => {
-                if entry.kind == BufferKind::Terminal && entry.needs_attention {
+                if entry.needs_attention {
+                    let glyph = if state.icon_style == "ascii" {
+                        "*"
+                    } else {
+                        "•"
+                    };
                     (
-                        "!",
+                        glyph,
                         theme.command_accent,
-                        "[ATTN]".to_string(),
+                        "[attn]".to_string(),
                         theme.command_accent,
                     )
                 } else {
-                    ("○", theme.gutter_fg, String::new(), theme.gutter_fg)
+                    ("○", theme.fg_muted, String::new(), theme.fg_muted)
                 }
             }
         };
@@ -1031,12 +1236,11 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
             badge_color = if entry.resumable {
                 theme.terminal_accent
             } else {
-                theme.gutter_fg
+                theme.fg_muted
             };
         }
 
-        let active_marker = if entry.is_active { "▸" } else { " " };
-        let prefix = format!("{active_marker}{icon} ");
+        let prefix = format!("{bar_glyph}{icon} ");
         let prefix_w = unicode_width::UnicodeWidthStr::width(prefix.as_str());
         let badge_part = if badge.is_empty() {
             String::new()
@@ -1046,10 +1250,16 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
         let badge_w = unicode_width::UnicodeWidthStr::width(badge_part.as_str());
 
         let mut spans = vec![
-            Span::styled(active_marker.to_string(), row_style),
+            Span::styled(
+                bar_glyph.to_string(),
+                Style::default().fg(bar_fg).bg(row_bg),
+            ),
             Span::styled(
                 icon.to_string(),
-                row_style.patch(Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
+                Style::default()
+                    .fg(icon_color)
+                    .bg(row_bg)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" ".to_string(), row_style),
         ];
@@ -1062,16 +1272,15 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
                 let title_w = unicode_width::UnicodeWidthStr::width(display_title.as_str());
                 let pad = " ".repeat(title_budget.saturating_sub(title_w));
                 let title_style = if entry.exited.is_some() {
-                    row_style.patch(
-                        Style::default()
-                            .fg(theme.gutter_fg)
-                            .add_modifier(Modifier::DIM),
-                    )
+                    Style::default()
+                        .fg(theme.fg_muted)
+                        .bg(row_bg)
+                        .add_modifier(Modifier::DIM)
                 } else {
                     row_style
                 };
                 spans.push(Span::styled(format!("{display_title}{pad}"), title_style));
-                let mut b_style = row_style.patch(Style::default().fg(badge_color));
+                let mut b_style = Style::default().fg(badge_color).bg(row_bg);
                 if entry.exited.is_some() {
                     b_style = b_style.add_modifier(Modifier::DIM);
                 }
@@ -1085,26 +1294,42 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
             }
         }
 
-        visual_rows.push((Some(entry_idx), Line::from(spans)));
+        visual_rows.push((
+            Some(entry_idx),
+            Line::from(truncate_spans_to_width(spans, max_w)),
+        ));
 
-        if let Some(msg) = entry.status_msg.as_deref().filter(|m| !m.trim().is_empty()) {
-            let preview_budget = max_w.saturating_sub(3);
-            if preview_budget > 0 {
+        let expand_subtitle = is_selected
+            || entry.needs_attention
+            || matches!(entry.status, AgentState::Blocked | AgentState::Error);
+        if expand_subtitle
+            && let Some(msg) = entry.status_msg.as_deref().filter(|m| !m.trim().is_empty())
+        {
+            let sub_prefix = if is_selected { "▎   " } else { "    " };
+            let sub_prefix_w = unicode_width::UnicodeWidthStr::width(sub_prefix);
+            if max_w > sub_prefix_w {
+                let preview_budget = max_w - sub_prefix_w;
                 let preview = truncate_to_width(msg.trim(), preview_budget);
                 let preview_w = unicode_width::UnicodeWidthStr::width(preview.as_str());
                 let pad = " ".repeat(preview_budget.saturating_sub(preview_w));
                 visual_rows.push((
                     Some(entry_idx),
-                    Line::from(Span::styled(
-                        format!("   {preview}{pad}"),
-                        row_style.patch(Style::default().fg(theme.gutter_fg)),
-                    )),
+                    Line::from(vec![
+                        Span::styled(
+                            sub_prefix.to_string(),
+                            Style::default().fg(bar_fg).bg(row_bg),
+                        ),
+                        Span::styled(
+                            format!("{preview}{pad}"),
+                            Style::default().fg(theme.fg_muted).bg(row_bg),
+                        ),
+                    ]),
                 ));
             }
         }
     }
 
-    let vis_h = inner_rect.height as usize;
+    let vis_h = body_rect.height as usize;
     let selected_idx = state.agents_panel.selected;
     let selected_first_row = visual_rows
         .iter()
@@ -1142,7 +1367,7 @@ fn render_agents_sidebar(frame: &mut Frame<'_>, exp_rect: Rect, state: &AppState
         .take(vis_h)
         .map(|(_, line)| line)
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner_rect);
+    frame.render_widget(Paragraph::new(lines), body_rect);
 }
 
 fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
@@ -2175,27 +2400,104 @@ fn render_global_search(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
     }
 }
 
-fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
+fn render_tabline(
+    frame: &mut Frame<'_>,
+    tab_rect: Rect,
+    sidebar_width: u16,
+    state: &AppState,
+    theme: &Theme,
+) {
     if tab_rect.width == 0 || tab_rect.height == 0 {
         return;
     }
 
     use vix_core::{AgentState, BufferKind, TablineFilter};
 
-    let active_style = Style::default()
-        .bg(theme.normal_accent)
-        .fg(theme.pill_fg)
-        .add_modifier(Modifier::BOLD);
-    let inactive_style = Style::default().fg(theme.gutter_fg);
-    let sep_style = Style::default().fg(theme.gutter_fg);
+    let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
+    fill_rect(frame.buffer_mut(), tab_rect, crust_muted);
 
-    let mut segments: Vec<(String, Style)> = Vec::new();
+    let max_w = tab_rect.width as usize;
+    let mut prefix_spans: Vec<Span<'static>> = Vec::new();
+
+    if max_w >= 36 {
+        let root_name = state
+            .explorer
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("vix");
+        let branch = state.git.branch.trim();
+        let all_summaries = state.buffer_summaries();
+        let bg_urgent = all_summaries
+            .iter()
+            .filter(|b| {
+                !b.is_active
+                    && (b.needs_attention
+                        || matches!(
+                            b.agent_status,
+                            Some(AgentState::Blocked | AgentState::Error)
+                        ))
+            })
+            .count();
+
+        let mut ws_spans = vec![Span::styled(
+            format!("  {root_name}"),
+            Style::default()
+                .bg(theme.bg_crust)
+                .fg(theme.fg_primary)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if !branch.is_empty() {
+            ws_spans.push(Span::styled(format!(" {branch}"), crust_muted));
+        }
+        if bg_urgent > 0 {
+            let dot = if state.icon_style == "ascii" {
+                "*"
+            } else {
+                "•"
+            };
+            ws_spans.push(Span::styled(
+                format!(" {dot}"),
+                Style::default()
+                    .bg(theme.bg_crust)
+                    .fg(theme.command_accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            ws_spans.push(Span::styled(
+                format!(" {bg_urgent}"),
+                Style::default().bg(theme.bg_crust).fg(theme.fg_secondary),
+            ));
+        }
+
+        if sidebar_width > 0 && (sidebar_width as usize) < max_w.saturating_sub(12) {
+            let target_w = sidebar_width as usize;
+            let clipped = truncate_spans_to_width(ws_spans, target_w.saturating_sub(1));
+            let used: usize = clipped
+                .iter()
+                .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+                .sum();
+            prefix_spans.extend(clipped);
+            if used < target_w {
+                prefix_spans.push(Span::styled(" ".repeat(target_w - used), crust_muted));
+            }
+        } else {
+            let cap = (max_w / 3).min(26);
+            let clipped = truncate_spans_to_width(ws_spans, cap.saturating_sub(2));
+            prefix_spans.extend(clipped);
+            prefix_spans.push(Span::styled("  ".to_string(), crust_muted));
+        }
+    }
+
     if state.tabline_filter != TablineFilter::All {
-        let pill_style = theme
-            .mode_pill_style(Mode::AgentsSidebar)
-            .add_modifier(Modifier::BOLD);
-        segments.push((format!(" [{}] ", state.tabline_filter.label()), pill_style));
-        segments.push(("│".to_string(), sep_style));
+        prefix_spans.push(Span::styled(
+            format!(" [{}] ", state.tabline_filter.label()),
+            Style::default()
+                .bg(theme.bg_crust)
+                .fg(theme.agents_accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        prefix_spans.push(Span::styled(" ".to_string(), crust_muted));
     }
 
     let visible_tabs = state.visible_tabline_summaries();
@@ -2205,16 +2507,17 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
         visible_tabs
     };
 
+    let mut rendered_tabs: Vec<(bool, Vec<Span<'static>>)> = Vec::new();
     if tab_summaries.is_empty() {
-        segments.push((" (none) ".to_string(), inactive_style));
+        rendered_tabs.push((
+            false,
+            vec![Span::styled("  (none)  ".to_string(), crust_muted)],
+        ));
     }
 
-    for (idx, summary) in tab_summaries.into_iter().enumerate() {
-        if idx > 0 {
-            segments.push(("│".to_string(), sep_style));
-        }
-
-        let basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
+    for summary in tab_summaries {
+        let raw_basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]"
+        {
             "[No Name]".to_string()
         } else if summary.kind == BufferKind::File {
             std::path::Path::new(&summary.display_name)
@@ -2226,12 +2529,23 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
         } else {
             summary.display_name.clone()
         };
+        let basename = sanitize_single_line(&raw_basename);
 
-        let style = if summary.is_active {
-            active_style
+        let tab_bg = if summary.is_active {
+            theme.bg_base
         } else {
-            inactive_style
+            theme.bg_crust
         };
+        let label_style = if summary.is_active {
+            Style::default()
+                .bg(tab_bg)
+                .fg(theme.fg_primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(tab_bg).fg(theme.fg_muted)
+        };
+
+        let mut tab_spans = vec![Span::styled("  ".to_string(), label_style)];
 
         match summary.kind {
             BufferKind::Agent => {
@@ -2244,19 +2558,19 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
                         if summary.needs_attention {
                             ("!", theme.command_accent)
                         } else {
-                            ("○", theme.gutter_fg)
+                            ("○", theme.fg_muted)
                         }
                     }
                 };
-                let badge_style = if summary.is_active {
-                    active_style
-                } else {
-                    Style::default().fg(dot_fg).add_modifier(Modifier::BOLD)
-                };
                 let exited = if summary.exited.is_some() { " [x]" } else { "" };
-                segments.push((format!(" {}: ", idx + 1), style));
-                segments.push((format!("{dot} "), badge_style));
-                segments.push((format!("{basename}{exited} "), style));
+                tab_spans.push(Span::styled(
+                    format!("{dot} "),
+                    Style::default()
+                        .bg(tab_bg)
+                        .fg(dot_fg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                tab_spans.push(Span::styled(format!("{basename}{exited}  "), label_style));
             }
             BufferKind::Terminal => {
                 let shell_icon = if state.icon_style == "ascii" {
@@ -2264,81 +2578,97 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
                 } else {
                     "\u{f489}"
                 };
-                let shell_style = if summary.is_active {
-                    active_style
-                } else if summary.needs_attention {
-                    Style::default()
-                        .fg(theme.command_accent)
-                        .add_modifier(Modifier::BOLD)
+                let shell_fg = if summary.needs_attention {
+                    theme.command_accent
                 } else {
-                    Style::default().fg(theme.terminal_accent)
+                    theme.terminal_accent
                 };
                 let attn = if summary.needs_attention { "!" } else { "" };
                 let exited = if summary.exited.is_some() { " [x]" } else { "" };
-                segments.push((format!(" {}: ", idx + 1), style));
-                segments.push((format!("{shell_icon}{attn} "), shell_style));
-                segments.push((format!("{basename}{exited} "), style));
+                tab_spans.push(Span::styled(
+                    format!("{shell_icon}{attn} "),
+                    Style::default()
+                        .bg(tab_bg)
+                        .fg(shell_fg)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                tab_spans.push(Span::styled(format!("{basename}{exited}  "), label_style));
             }
             BufferKind::File => {
-                let icon_prefix = if state.icon_style != "ascii" {
+                if state.icon_style != "ascii" {
                     let icon =
                         crate::icons::entry_icon(false, false, &basename, &state.icon_style, theme);
                     let glyph = icon.glyph.trim();
-                    if glyph.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{glyph} ")
+                    if !glyph.is_empty() {
+                        tab_spans.push(Span::styled(
+                            format!("{glyph} "),
+                            Style::default().bg(tab_bg).fg(icon.color),
+                        ));
                     }
-                } else {
-                    String::new()
-                };
-
-                let dirty = if summary.is_dirty { "[+]" } else { "" };
-                let label = format!(" {}: {icon_prefix}{basename}{dirty} ", idx + 1);
-                segments.push((label, style));
+                }
+                tab_spans.push(Span::styled(basename, label_style));
+                if summary.is_dirty {
+                    let dirty_mark = if state.icon_style == "ascii" {
+                        " *"
+                    } else {
+                        " •"
+                    };
+                    tab_spans.push(Span::styled(
+                        dirty_mark.to_string(),
+                        Style::default()
+                            .bg(tab_bg)
+                            .fg(theme.command_accent)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+                tab_spans.push(Span::styled("  ".to_string(), label_style));
             }
+        }
+
+        rendered_tabs.push((summary.is_active, tab_spans));
+    }
+
+    let span_list_width = |list: &[Span<'static>]| -> usize {
+        list.iter()
+            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+            .sum()
+    };
+
+    let prefix_w = span_list_width(&prefix_spans);
+    let active_tab_idx = rendered_tabs
+        .iter()
+        .position(|(active, _)| *active)
+        .unwrap_or(0);
+
+    let mut start_tab = 0usize;
+    if active_tab_idx > 0 && max_w > prefix_w + 4 {
+        let tab_budget = max_w - prefix_w;
+        while start_tab < active_tab_idx {
+            let lead_w = if start_tab > 0 { 2 } else { 0 };
+            let needed: usize = (start_tab..=active_tab_idx)
+                .map(|i| span_list_width(&rendered_tabs[i].1) + usize::from(i > start_tab))
+                .sum::<usize>()
+                + lead_w;
+            if needed <= tab_budget {
+                break;
+            }
+            start_tab += 1;
         }
     }
 
-    let max_w = tab_rect.width as usize;
-    let total_width: usize = segments
-        .iter()
-        .map(|(text, _)| unicode_width::UnicodeWidthStr::width(text.as_str()))
-        .sum();
-
-    let spans: Vec<Span<'static>> = if total_width <= max_w {
-        segments
-            .into_iter()
-            .map(|(text, style)| Span::styled(text, style))
-            .collect()
-    } else {
-        let budget = max_w.saturating_sub(1);
-        let mut used = 0usize;
-        let mut out = Vec::new();
-        if budget > 0 {
-            'outer: for (text, style) in segments {
-                let mut chunk = String::new();
-                for ch in text.chars() {
-                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                    if used + cw > budget {
-                        if !chunk.is_empty() {
-                            out.push(Span::styled(chunk, style));
-                        }
-                        break 'outer;
-                    }
-                    chunk.push(ch);
-                    used += cw;
-                }
-                if !chunk.is_empty() {
-                    out.push(Span::styled(chunk, style));
-                }
-            }
+    let mut all_spans = prefix_spans;
+    if start_tab > 0 {
+        all_spans.push(Span::styled("… ".to_string(), crust_muted));
+    }
+    for (offset, (_, tab_spans)) in rendered_tabs.into_iter().skip(start_tab).enumerate() {
+        if offset > 0 {
+            all_spans.push(Span::styled(" ".to_string(), crust_muted));
         }
-        out.push(Span::styled("…", sep_style));
-        out
-    };
+        all_spans.extend(tab_spans);
+    }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), tab_rect);
+    let final_spans = truncate_spans_to_width(all_spans, max_w);
+    frame.render_widget(Paragraph::new(Line::from(final_spans)), tab_rect);
 }
 
 fn push_segment_with_match_paren(
@@ -2407,29 +2737,44 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
     let areas = compute_workspace_areas_full(area, sidebar_visible, state.tabline);
 
-    if let Some(tab_rect) = areas.tabline {
-        render_tabline(frame, tab_rect, state, theme);
+    if areas.workspace.width > 0 && areas.workspace.height > 0 {
+        fill_rect(
+            frame.buffer_mut(),
+            areas.workspace,
+            Style::default().bg(theme.bg_base).fg(theme.fg_primary),
+        );
+    }
+    if areas.status.width > 0 && areas.status.height > 0 {
+        fill_rect(
+            frame.buffer_mut(),
+            areas.status,
+            Style::default().bg(theme.bg_mantle).fg(theme.fg_secondary),
+        );
+    }
+    if areas.command.width > 0 && areas.command.height > 0 {
+        fill_rect(
+            frame.buffer_mut(),
+            areas.command,
+            Style::default().bg(theme.bg_crust).fg(theme.fg_secondary),
+        );
     }
 
-    let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
+    if let Some(tab_rect) = areas.tabline {
+        let sidebar_w = areas.explorer.map_or(0, |r| r.width);
+        render_tabline(frame, tab_rect, sidebar_w, state, theme);
+    }
+
+    let ws_layout_rect = vix_core::LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,
         width: areas.workspace.width,
         height: areas.workspace.height,
-    });
+    };
+    let pane_rects = state.layout.compute_rects(ws_layout_rect);
     let multi_pane = pane_rects.len() > 1;
 
     if state.git.active {
         let diff_rect = areas.workspace;
-        let border_style = if state.mode == Mode::GitDiff {
-            theme.border_style(Mode::GitDiff)
-        } else {
-            Style::default().fg(theme.gutter_fg)
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(border_style);
         let open_comments = state.git.review.open_count_total();
         let comment_str = if open_comments == 1 {
             ", 1 comment".to_string()
@@ -2440,7 +2785,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         };
         let diff_title = match state.git.view_mode {
             vix_core::GitViewMode::WorkingTree => format!(
-                " Continuous Diff ({} files, +{} -{}){} ",
+                "Continuous Diff ({} files, +{} -{}){}",
                 state.git.diff_files.len(),
                 state.git.total_additions,
                 state.git.total_deletions,
@@ -2448,12 +2793,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             ),
             vix_core::GitViewMode::Commits => {
                 if let Some(commit) = state.git.selected_commit() {
-                    let prefix = format!(" Commit {}: ", commit.short_sha);
+                    let prefix = format!("Commit {}: ", commit.short_sha);
                     let suffix = format!(
-                        " (+{} -{}){} ",
+                        " (+{} -{}){}",
                         state.git.total_additions, state.git.total_deletions, comment_str
                     );
-                    let max_title_w = diff_rect.width.saturating_sub(2) as usize;
+                    let max_title_w = diff_rect.width.saturating_sub(3) as usize;
                     let fixed_w = unicode_width::UnicodeWidthStr::width(prefix.as_str())
                         + unicode_width::UnicodeWidthStr::width(suffix.as_str());
                     if fixed_w + unicode_width::UnicodeWidthStr::width(commit.subject.as_str())
@@ -2471,15 +2816,35 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         )
                     }
                 } else {
-                    " Commits (empty) ".to_string()
+                    "Commits (empty)".to_string()
                 }
             }
         };
-        let block = block.title(diff_title);
 
-        frame.render_widget(block.clone(), diff_rect);
+        let inner = if diff_rect.height >= 2 && diff_rect.width > 0 {
+            let hdr_rect = Rect::new(diff_rect.x, diff_rect.y, diff_rect.width, 1);
+            render_pane_header(
+                frame,
+                hdr_rect,
+                PaneHeaderSpec {
+                    left_label: &diff_title,
+                    dirty_suffix: None,
+                    right_label: state.git.branch.trim(),
+                    is_active: state.mode == Mode::GitDiff,
+                    mode: state.mode,
+                },
+                theme,
+            );
+            Rect::new(
+                diff_rect.x,
+                diff_rect.y + 1,
+                diff_rect.width,
+                diff_rect.height - 1,
+            )
+        } else {
+            diff_rect
+        };
 
-        let inner = block.inner(diff_rect);
         if state.git.diff_rows.is_empty() {
             let msg = match state.git.view_mode {
                 vix_core::GitViewMode::WorkingTree => "Working tree clean — nothing to diff",
@@ -2499,7 +2864,13 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     msg_w,
                     1,
                 );
-                frame.render_widget(Paragraph::new(msg), r);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_muted).bg(theme.bg_base),
+                    )),
+                    r,
+                );
             }
         } else if inner.width > 0 && inner.height > 0 {
             let comment_lines_for = |comment_id: u64, max_w: usize| -> Vec<String> {
@@ -2508,24 +2879,24 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     let (first_prefix, cont_prefix) = if is_nerd {
                         if comment.resolved {
                             (
-                                format!("       │  ▎ ✓ #{} [resolved] ", comment.id),
-                                "       │  ▎   ",
+                                format!("          ▎ ✓ #{} [resolved] ", comment.id),
+                                "          ▎   ",
                             )
                         } else {
                             (
-                                format!("       │  ▎ 💬 #{} [{}] ", comment.id, comment.author),
-                                "       │  ▎   ",
+                                format!("          ▎ 💬 #{} [{}] ", comment.id, comment.author),
+                                "          ▎   ",
                             )
                         }
                     } else if comment.resolved {
                         (
-                            format!("       │  | #{} [resolved] ", comment.id),
-                            "       │  |   ",
+                            format!("          | #{} [resolved] ", comment.id),
+                            "          |   ",
                         )
                     } else {
                         (
-                            format!("       │  | #{} [{}] ", comment.id, comment.author),
-                            "       │  |   ",
+                            format!("          | #{} [{}] ", comment.id, comment.author),
+                            "          |   ",
                         )
                     };
                     wrap_comment_visual_lines(&first_prefix, cont_prefix, &comment.body, max_w)
@@ -2567,11 +2938,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             while actual_idx < state.git.diff_rows.len() && y_offset < viewport_h {
                 let row = &state.git.diff_rows[actual_idx];
                 let is_cursor = actual_idx == cursor;
-
-                let mut style = Style::default();
-                if is_cursor {
-                    style = style.bg(theme.selection_bg);
-                }
+                let row_bg = if is_cursor {
+                    theme.selection_bg
+                } else {
+                    theme.bg_base
+                };
+                let style = Style::default().bg(row_bg);
 
                 use vix_core::{DiffDisplayRowKind, DiffLineKind, GitSection};
                 match &row.kind {
@@ -2598,17 +2970,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             }
                         };
                         let title = format!(" ━━ {} (+{} -{}) [{}] ", row.path, adds, dels, st);
-                        let fill =
-                            "━"
-                                .repeat(inner.width.saturating_sub(title.chars().count() as u16)
-                                    as usize);
-                        let full = format!("{}{}", title, fill);
-
-                        let display_full = if full.chars().count() > max_w {
-                            full.chars().take(max_w).collect::<String>()
-                        } else {
-                            full
-                        };
+                        let title_w = unicode_width::UnicodeWidthStr::width(title.as_str());
+                        let fill = "━".repeat(max_w.saturating_sub(title_w));
+                        let display_full = truncate_to_width(&format!("{}{}", title, fill), max_w);
                         frame.render_widget(
                             Paragraph::new(display_full)
                                 .style(style.fg(theme.normal_accent).add_modifier(Modifier::BOLD)),
@@ -2626,11 +2990,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         let txt = state.git.diff_files[*file_idx].hunks[*hunk_idx]
                             .header
                             .trim_end();
-                        let display_txt = if txt.chars().count() > max_w {
-                            txt.chars().take(max_w).collect::<String>()
-                        } else {
-                            txt.to_string()
-                        };
+                        let display_txt = truncate_to_width(txt, max_w);
                         frame.render_widget(
                             Paragraph::new(display_txt).style(style.fg(theme.diff_hunk_fg)),
                             row_rect,
@@ -2659,17 +3019,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             _ => " ",
                         };
 
-                        let gutter = format!("{:>4} {:>4} │ {}", old_s, new_s, sign);
-                        let gutter_w = gutter.chars().count() as u16;
+                        let gutter = format!("{:>4} {:>4}  {} ", old_s, new_s, sign);
+                        let gutter_w =
+                            unicode_width::UnicodeWidthStr::width(gutter.as_str()) as u16;
 
                         let text_w = inner.width.saturating_sub(gutter_w);
                         let txt = line_info.text.trim_end();
                         let scroll_x = state.git.diff_scroll_x;
 
                         let display_txt = if txt.chars().count() > scroll_x {
-                            let s: String =
-                                txt.chars().skip(scroll_x).take(text_w as usize).collect();
-                            s
+                            let skipped: String = txt.chars().skip(scroll_x).collect();
+                            truncate_to_width(&skipped, text_w as usize)
                         } else {
                             String::new()
                         };
@@ -2677,28 +3037,31 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         let fg = match line_info.kind {
                             DiffLineKind::Added => theme.diff_add_fg,
                             DiffLineKind::Removed => theme.diff_del_fg,
-                            _ => theme.gutter_fg,
+                            _ => theme.fg_secondary,
                         };
-                        let bg = match line_info.kind {
-                            DiffLineKind::Added => theme.diff_add_bg,
-                            DiffLineKind::Removed => theme.diff_del_bg,
-                            _ => style.bg.unwrap_or(ratatui::style::Color::Reset),
+                        let bg = if is_cursor {
+                            theme.selection_bg
+                        } else {
+                            match line_info.kind {
+                                DiffLineKind::Added => theme.diff_add_bg,
+                                DiffLineKind::Removed => theme.diff_del_bg,
+                                _ => theme.bg_base,
+                            }
                         };
 
-                        let mut line_style = Style::default().fg(fg);
-                        if bg != ratatui::style::Color::Reset {
-                            line_style = line_style.bg(bg);
-                        }
+                        let line_style = Style::default().fg(fg).bg(bg);
+                        fill_rect(frame.buffer_mut(), row_rect, Style::default().bg(bg));
 
-                        let spans = vec![
-                            Span::styled(
-                                gutter,
-                                Style::default()
-                                    .fg(theme.gutter_fg)
-                                    .bg(style.bg.unwrap_or(ratatui::style::Color::Reset)),
-                            ),
-                            Span::styled(display_txt, line_style),
-                        ];
+                        let spans = truncate_spans_to_width(
+                            vec![
+                                Span::styled(
+                                    gutter,
+                                    Style::default().fg(theme.gutter_fg).bg(row_bg),
+                                ),
+                                Span::styled(display_txt, line_style),
+                            ],
+                            max_w,
+                        );
                         frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
                         y_offset += 1;
                     }
@@ -2728,6 +3091,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                     inner.width,
                                     1,
                                 );
+                                fill_rect(frame.buffer_mut(), row_rect, row_style);
                                 frame.render_widget(
                                     Paragraph::new(Span::styled(line_text, row_style)),
                                     row_rect,
@@ -2743,7 +3107,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             inner.width,
                             1,
                         );
-                        frame.render_widget(Paragraph::new("").style(style), row_rect);
+                        fill_rect(frame.buffer_mut(), row_rect, style);
                         y_offset += 1;
                     }
                 }
@@ -2751,6 +3115,24 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
     } else {
+        let div_style = Style::default().fg(theme.border_subtle).bg(theme.bg_base);
+        for (axis, dr) in state.layout.compute_dividers(ws_layout_rect) {
+            if axis == vix_core::SplitAxis::Vertical && dr.width > 0 && dr.height > 0 {
+                let buf = frame.buffer_mut();
+                let x_end = dr.x.saturating_add(dr.width).min(buf.area.right());
+                let y_end = dr.y.saturating_add(dr.height).min(buf.area.bottom());
+                for y in dr.y.max(buf.area.y)..y_end {
+                    for x in dr.x.max(buf.area.x)..x_end {
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.reset();
+                            cell.set_symbol("▏");
+                            cell.set_style(div_style);
+                        }
+                    }
+                }
+            }
+        }
+
         for (pane_id, lr) in pane_rects {
             let Some(view) = state.pane_view(pane_id) else {
                 continue;
@@ -2761,91 +3143,40 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 continue;
             }
 
-            let inner = compute_pane_layout(pane_rect, view.buffer.line_count());
-            let border_style = if view.is_active {
-                theme.border_style(state.mode)
-            } else {
-                Style::default().fg(theme.gutter_fg)
-            };
-
-            let mut block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(border_style);
+            let inner =
+                compute_pane_layout_with_header(pane_rect, view.buffer.line_count(), multi_pane);
 
             if let Some(session) = view.terminal {
                 let snap = session.snapshot();
-                let base_title = session.meta.display_title();
-                let comment_count = session.comments().len();
-                let detached_count = session.detached_comment_count();
-                let comment_badge = if comment_count == 0 {
-                    String::new()
-                } else if comment_count == 1 {
-                    " [1 comment]".to_string()
-                } else {
-                    format!(" [{comment_count} comments]")
-                };
-                let detached_badge = if detached_count > 0 {
-                    format!(" [{detached_count} detached]")
-                } else {
-                    String::new()
-                };
-                let raw_title = if view.is_active && state.mode == Mode::Terminal {
-                    if snap.display_offset > 0 {
-                        format!(
-                            " {base_title} [scrolled -{}]{comment_badge} ",
-                            snap.display_offset
-                        )
+                if let Some(hdr_rect) = inner.header {
+                    let base_title = session.meta.display_title();
+                    let badges =
+                        terminal_session_status_badges(session, &snap, view.is_active, state.mode);
+                    let left_label = format!("{base_title}{badges}");
+                    let right_label = if session.meta.exited.is_none()
+                        && view.is_active
+                        && state.mode == Mode::Terminal
+                    {
+                        "live"
                     } else {
-                        format!(" {base_title}{comment_badge} ")
-                    }
-                } else if view.is_active {
-                    if let Some(code) = session.meta.exited {
-                        if session.meta.resume.is_some() {
-                            format!(
-                                " {base_title} [EXITED {code} · R:resume]{comment_badge}{detached_badge} "
-                            )
-                        } else {
-                            format!(
-                                " {base_title} [EXITED {code} · R:restart]{comment_badge}{detached_badge} "
-                            )
-                        }
-                    } else if snap.in_alt_screen {
-                        format!(
-                            " {base_title} [COPY · ALT SCREEN · i:live]{comment_badge}{detached_badge} "
-                        )
-                    } else if snap.display_offset > 0 {
-                        format!(
-                            " {base_title} [SCROLLBACK · -{}/{} · i:live]{comment_badge}{detached_badge} ",
-                            snap.display_offset, snap.history_size
-                        )
-                    } else {
-                        format!(
-                            " {base_title} [SCROLLBACK · i:live]{comment_badge}{detached_badge} "
-                        )
-                    }
-                } else if let Some(code) = session.meta.exited {
-                    if session.meta.resume.is_some() {
-                        format!(" {base_title} [EXITED {code} · R:resume]{comment_badge} ")
-                    } else {
-                        format!(" {base_title} [EXITED {code} · R:restart]{comment_badge} ")
-                    }
-                } else if multi_pane || comment_count > 0 {
-                    format!(" {base_title}{comment_badge} ")
-                } else {
-                    String::new()
-                };
-                if !raw_title.is_empty() {
-                    let title =
-                        truncate_to_width(&raw_title, pane_rect.width.saturating_sub(2) as usize);
-                    block = block.title(title);
+                        ""
+                    };
+                    render_pane_header(
+                        frame,
+                        hdr_rect,
+                        PaneHeaderSpec {
+                            left_label: &left_label,
+                            dirty_suffix: None,
+                            right_label,
+                            is_active: view.is_active,
+                            mode: state.mode,
+                        },
+                        theme,
+                    );
                 }
-
-                let term_inner = block.inner(pane_rect);
-                frame.render_widget(block, pane_rect);
                 render_terminal_snapshot(
                     frame,
-                    term_inner,
+                    inner.content,
                     session,
                     &snap,
                     state,
@@ -2855,16 +3186,57 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 continue;
             }
 
-            if multi_pane {
-                let title = format!(
-                    " {}{} ",
-                    view.buffer.display_name(),
-                    if view.is_dirty { " [+]" } else { "" }
+            if let Some(hdr_rect) = inner.header {
+                let disp_name = if view.buffer.display_name().is_empty() {
+                    "[No Name]".to_string()
+                } else {
+                    view.buffer.display_name()
+                };
+                let dirty_suffix = if view.is_dirty {
+                    Some(if state.icon_style == "ascii" {
+                        " *"
+                    } else {
+                        " •"
+                    })
+                } else {
+                    None
+                };
+                let right_diag = if state.lsp.config().diagnostics {
+                    let diags = state.diagnostics_for_doc(view.doc_id);
+                    let mut errs = 0usize;
+                    let mut warns = 0usize;
+                    for d in diags {
+                        match d
+                            .severity
+                            .unwrap_or(vix_core::lsp::protocol::DiagnosticSeverity::Error)
+                        {
+                            vix_core::lsp::protocol::DiagnosticSeverity::Error => errs += 1,
+                            vix_core::lsp::protocol::DiagnosticSeverity::Warning => warns += 1,
+                            _ => {}
+                        }
+                    }
+                    match (errs > 0, warns > 0) {
+                        (true, true) => format!("E:{errs} W:{warns}"),
+                        (true, false) => format!("E:{errs}"),
+                        (false, true) => format!("W:{warns}"),
+                        (false, false) => String::new(),
+                    }
+                } else {
+                    String::new()
+                };
+                render_pane_header(
+                    frame,
+                    hdr_rect,
+                    PaneHeaderSpec {
+                        left_label: &disp_name,
+                        dirty_suffix,
+                        right_label: &right_diag,
+                        is_active: view.is_active,
+                        mode: state.mode,
+                    },
+                    theme,
                 );
-                block = block.title(title);
             }
-
-            frame.render_widget(block, pane_rect);
 
             let visual_rows = state.render_pane_visual_rows(
                 pane_id,
@@ -2931,6 +3303,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     [None, None]
                 };
 
+            let show_cursorline =
+                view.is_active && matches!(state.mode, Mode::Normal | Mode::Insert);
+            let use_diag_dot = state.icon_style == "nerd";
+
             let mut curr_sub_row = 0usize;
             for i in 0..inner.text.height {
                 let y = inner.text.y + i;
@@ -2946,11 +3322,27 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         }
                     }
 
+                    let is_cursor_line = show_cursorline && row.line_idx == view.cursor.line;
+                    let row_bg = if is_cursor_line {
+                        theme.cursorline_bg
+                    } else {
+                        theme.bg_base
+                    };
+                    if is_cursor_line && inner.content.width > 0 {
+                        fill_rect(
+                            frame.buffer_mut(),
+                            Rect::new(inner.content.x, y, inner.content.width, 1),
+                            Style::default()
+                                .bg(theme.cursorline_bg)
+                                .fg(theme.fg_primary),
+                        );
+                    }
+
                     if inner.gutter.width > 0 {
                         let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
 
                         let mut diag_char = " ";
-                        let mut diag_style = Style::default();
+                        let mut diag_style = Style::default().bg(row_bg).fg(theme.gutter_fg);
 
                         if row.is_first_row {
                             if let Some(sev) =
@@ -2958,26 +3350,30 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             {
                                 match sev {
                                     vix_core::lsp::protocol::DiagnosticSeverity::Error => {
-                                        diag_char = "E";
-                                        diag_style = diag_style
+                                        diag_char = if use_diag_dot { "•" } else { "E" };
+                                        diag_style = Style::default()
+                                            .bg(row_bg)
                                             .fg(theme.diag_error_fg)
                                             .add_modifier(Modifier::BOLD);
                                     }
                                     vix_core::lsp::protocol::DiagnosticSeverity::Warning => {
-                                        diag_char = "W";
-                                        diag_style = diag_style
+                                        diag_char = if use_diag_dot { "•" } else { "W" };
+                                        diag_style = Style::default()
+                                            .bg(row_bg)
                                             .fg(theme.diag_warn_fg)
                                             .add_modifier(Modifier::BOLD);
                                     }
                                     vix_core::lsp::protocol::DiagnosticSeverity::Information => {
-                                        diag_char = "I";
-                                        diag_style = diag_style
+                                        diag_char = if use_diag_dot { "•" } else { "I" };
+                                        diag_style = Style::default()
+                                            .bg(row_bg)
                                             .fg(theme.diag_info_fg)
                                             .add_modifier(Modifier::BOLD);
                                     }
                                     vix_core::lsp::protocol::DiagnosticSeverity::Hint => {
-                                        diag_char = "H";
-                                        diag_style = diag_style
+                                        diag_char = if use_diag_dot { "•" } else { "H" };
+                                        diag_style = Style::default()
+                                            .bg(row_bg)
                                             .fg(theme.diag_hint_fg)
                                             .add_modifier(Modifier::BOLD);
                                     }
@@ -2987,34 +3383,45 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
                         if row.is_first_row {
                             let line_idx = row.line_idx;
-                            let mut base_style = Style::default().fg(theme.gutter_fg);
-                            let mut gutter_num =
-                                format!("{:>w$}", line_idx + 1, w = inner.gutter_digits);
-
-                            if state.relative_number && view.is_active {
-                                if line_idx == view.cursor.line {
-                                    base_style = Style::default()
-                                        .fg(theme.normal_accent)
-                                        .add_modifier(Modifier::BOLD);
-                                } else {
-                                    gutter_num = format!(
+                            let is_active_line = view.is_active && line_idx == view.cursor.line;
+                            let base_style = if is_active_line {
+                                Style::default()
+                                    .fg(theme.fg_primary)
+                                    .bg(row_bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.gutter_fg).bg(row_bg)
+                            };
+                            let gutter_num =
+                                if state.relative_number && view.is_active && !is_active_line {
+                                    format!(
                                         "{:>w$}",
                                         line_idx.abs_diff(view.cursor.line),
                                         w = inner.gutter_digits
-                                    );
-                                }
-                            }
+                                    )
+                                } else {
+                                    format!("{:>w$}", line_idx + 1, w = inner.gutter_digits)
+                                };
 
-                            let gutter_line = Line::from(vec![
-                                Span::styled(diag_char.to_string(), diag_style),
-                                Span::styled(format!("{} │ ", gutter_num), base_style),
-                            ]);
-                            frame.render_widget(Paragraph::new(gutter_line), gutter_rect);
+                            let gutter_spans = truncate_spans_to_width(
+                                vec![
+                                    Span::styled(diag_char.to_string(), diag_style),
+                                    Span::styled(format!("{gutter_num}  "), base_style),
+                                ],
+                                inner.gutter.width as usize,
+                            );
+                            frame.render_widget(
+                                Paragraph::new(Line::from(gutter_spans)),
+                                gutter_rect,
+                            );
                         } else {
-                            let gutter_text = format!(" {:>w$} │ ", "", w = inner.gutter_digits);
+                            let gutter_text = truncate_to_width(
+                                &format!(" {:>w$}  ", "", w = inner.gutter_digits),
+                                inner.gutter.width as usize,
+                            );
                             frame.render_widget(
                                 Paragraph::new(gutter_text)
-                                    .style(Style::default().fg(theme.gutter_fg)),
+                                    .style(Style::default().fg(theme.gutter_fg).bg(row_bg)),
                                 gutter_rect,
                             );
                         }
@@ -3036,13 +3443,17 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             Vec::with_capacity(row.segments.len() + row_target_len * 2);
                         let mut seg_x = 0usize;
                         for seg in &row.segments {
-                            let base_style = theme.segment_style(seg.syntax, seg.highlight);
+                            let mut base_style = theme.segment_style(seg.syntax, seg.highlight);
+                            if seg.syntax.is_none()
+                                && seg.highlight != Some(vix_core::HighlightKind::SearchCurrent)
+                            {
+                                base_style = base_style.fg(theme.fg_primary);
+                            }
+                            if seg.highlight.is_none() {
+                                base_style = base_style.bg(row_bg);
+                            }
                             if targets.is_empty() {
-                                if base_style == Style::default() {
-                                    spans.push(Span::raw(seg.text.clone()));
-                                } else {
-                                    spans.push(Span::styled(seg.text.clone(), base_style));
-                                }
+                                spans.push(Span::styled(seg.text.clone(), base_style));
                             } else {
                                 push_segment_with_match_paren(
                                     &mut spans,
@@ -3057,76 +3468,123 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         }
                         frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
                     }
-                } else {
-                    if inner.gutter.width > 0 {
-                        let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
-                        frame.render_widget(
-                            Paragraph::new(" ~").style(Style::default().fg(theme.gutter_fg)),
-                            gutter_rect,
-                        );
-                    }
+                } else if inner.gutter.width > 0 {
+                    let gutter_rect = Rect::new(inner.gutter.x, y, inner.gutter.width, 1);
+                    let tilde = truncate_to_width(" ~", inner.gutter.width as usize);
+                    frame.render_widget(
+                        Paragraph::new(tilde)
+                            .style(Style::default().fg(theme.gutter_fg).bg(theme.bg_base)),
+                        gutter_rect,
+                    );
                 }
             }
 
-            if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 8 {
-                let welcome_lines = [
-                    Line::from(vec![Span::styled(
-                        format!("Vi eXpress  v{}", env!("CARGO_PKG_VERSION")),
-                        Style::default()
-                            .fg(theme.normal_accent)
-                            .add_modifier(Modifier::BOLD),
-                    )]),
-                    Line::from(vec![Span::styled(
-                        "A modern Vim-native editor built in Rust",
-                        Style::default().fg(theme.gutter_fg),
-                    )]),
-                    Line::from(vec![]),
-                    Line::from(vec![
-                        Span::styled("i          ", Style::default().fg(theme.normal_accent)),
-                        Span::raw("Enter insert mode"),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(":e <file>  ", Style::default().fg(theme.normal_accent)),
-                        Span::raw("Open or create a file"),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(":set rnu   ", Style::default().fg(theme.normal_accent)),
-                        Span::raw("Toggle relative line numbers"),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(":help      ", Style::default().fg(theme.normal_accent)),
-                        Span::raw("Open built-in help"),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(":q         ", Style::default().fg(theme.normal_accent)),
-                        Span::raw("Quit vix"),
-                    ]),
-                ];
-                let w = 40u16.min(inner.text.width);
-                let h = (welcome_lines.len() as u16).min(inner.text.height);
+            if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 7 {
+                let w = 62u16.min(inner.text.width);
+                let h = 6u16.min(inner.text.height);
                 let start_x = inner.text.x + (inner.text.width.saturating_sub(w)) / 2;
                 let start_y = inner.text.y + (inner.text.height.saturating_sub(h)) / 2;
-                let welcome_rect = Rect::new(start_x, start_y, w, h);
+                let max_welcome_w = w as usize;
 
-                frame.render_widget(
-                    Paragraph::new(welcome_lines[0].clone()).alignment(Alignment::Center),
-                    Rect::new(welcome_rect.x, welcome_rect.y, welcome_rect.width, 1),
+                let hdr_spans = truncate_spans_to_width(
+                    vec![
+                        Span::styled(
+                            "vix".to_string(),
+                            Style::default()
+                                .fg(theme.fg_primary)
+                                .bg(theme.bg_base)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  vi express · v{}", env!("CARGO_PKG_VERSION")),
+                            Style::default().fg(theme.fg_muted).bg(theme.bg_base),
+                        ),
+                    ],
+                    max_welcome_w,
                 );
                 frame.render_widget(
-                    Paragraph::new(welcome_lines[1].clone()).alignment(Alignment::Center),
-                    Rect::new(welcome_rect.x, welcome_rect.y + 1, welcome_rect.width, 1),
+                    Paragraph::new(Line::from(hdr_spans)),
+                    Rect::new(start_x, start_y, w, 1),
                 );
 
-                let hints = vec![
-                    welcome_lines[3].clone(),
-                    welcome_lines[4].clone(),
-                    welcome_lines[5].clone(),
-                    welcome_lines[6].clone(),
-                    welcome_lines[7].clone(),
-                ];
-                let hint_rect =
-                    Rect::new(welcome_rect.x, welcome_rect.y + 3, welcome_rect.width, 5);
-                frame.render_widget(Paragraph::new(hints).alignment(Alignment::Left), hint_rect);
+                if h >= 4 {
+                    let card_rect = Rect::new(start_x, start_y + 2, w, 2);
+                    fill_rect(
+                        frame.buffer_mut(),
+                        card_rect,
+                        Style::default().bg(theme.bg_mantle).fg(theme.fg_secondary),
+                    );
+                    let root_str = state.explorer.root.display().to_string();
+                    let branch_str = state.git.branch.trim();
+                    let ctx_text = if branch_str.is_empty() {
+                        root_str
+                    } else {
+                        format!("{root_str} · {branch_str}")
+                    };
+                    let card_row0 = truncate_spans_to_width(
+                        vec![
+                            Span::styled(
+                                "▎ ".to_string(),
+                                Style::default()
+                                    .fg(theme.normal_accent)
+                                    .bg(theme.bg_mantle)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                ctx_text,
+                                Style::default().fg(theme.fg_secondary).bg(theme.bg_mantle),
+                            ),
+                        ],
+                        max_welcome_w,
+                    );
+                    let mut card_row1_spans = vec![Span::styled(
+                        "▎".to_string(),
+                        Style::default()
+                            .fg(theme.normal_accent)
+                            .bg(theme.bg_mantle)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    card_row1_spans.extend(build_two_tone_hint_spans(
+                        &[
+                            (":e <file>", "open"),
+                            ("i", "insert"),
+                            (":help", "docs"),
+                            (":q", "quit"),
+                        ],
+                        theme.bg_mantle,
+                        theme,
+                        max_welcome_w.saturating_sub(1),
+                    ));
+                    frame.render_widget(
+                        Paragraph::new(Line::from(card_row0)),
+                        Rect::new(start_x, start_y + 2, w, 1),
+                    );
+                    frame.render_widget(
+                        Paragraph::new(Line::from(truncate_spans_to_width(
+                            card_row1_spans,
+                            max_welcome_w,
+                        ))),
+                        Rect::new(start_x, start_y + 3, w, 1),
+                    );
+                }
+
+                if h >= 6 {
+                    let footer_hints = build_two_tone_hint_spans(
+                        &[
+                            ("spc ff", "files"),
+                            ("spc fg", "grep"),
+                            ("spc e", "explorer"),
+                            ("spc a", "inbox"),
+                        ],
+                        theme.bg_base,
+                        theme,
+                        max_welcome_w,
+                    );
+                    frame.render_widget(
+                        Paragraph::new(Line::from(footer_hints)),
+                        Rect::new(start_x, start_y + 5, w, 1),
+                    );
+                }
             }
 
             let hide_cursor_for_hover = state.hover_popup().is_some_and(|h| h.focused);
@@ -3155,64 +3613,216 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
     }
 
-    // Render Explorer
-    if let Some(exp_rect) = areas.explorer {
-        if exp_rect.width >= 4 && exp_rect.height >= 3 {
-            if state.sidebar == vix_core::SidebarKind::Git {
-                let border_style = if state.mode == Mode::GitSidebar {
-                    theme.border_style(Mode::GitSidebar)
+    // Render Borderless Docked Sidebar
+    if let Some(exp_rect) = areas.explorer
+        && exp_rect.width > 0
+        && exp_rect.height > 0
+    {
+        fill_rect(
+            frame.buffer_mut(),
+            exp_rect,
+            Style::default().bg(theme.bg_mantle).fg(theme.fg_secondary),
+        );
+
+        let sl = compute_sidebar_layout(exp_rect, state.transparent_bg);
+
+        if let Some(div_rect) = sl.divider {
+            let div_style = Style::default().fg(theme.border_subtle).bg(theme.bg_mantle);
+            let buf = frame.buffer_mut();
+            let x_end = div_rect.right().min(buf.area.right());
+            let y_end = div_rect.bottom().min(buf.area.bottom());
+            for y in div_rect.y.max(buf.area.y)..y_end {
+                for x in div_rect.x.max(buf.area.x)..x_end {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.reset();
+                        cell.set_symbol("▏");
+                        cell.set_style(div_style);
+                    }
+                }
+            }
+        }
+
+        let active_tab = match state.sidebar {
+            vix_core::SidebarKind::Git => vix_core::SidebarKind::Git,
+            vix_core::SidebarKind::Agents => vix_core::SidebarKind::Agents,
+            vix_core::SidebarKind::Files | vix_core::SidebarKind::None => {
+                vix_core::SidebarKind::Files
+            }
+        };
+
+        if let Some(tabs_rect) = sl.tabs_row
+            && tabs_rect.width > 0
+        {
+            let tabs_pad = u16::from(!state.transparent_bg && tabs_rect.width >= 4);
+            let tabs_draw_rect = Rect::new(
+                tabs_rect.x,
+                tabs_rect.y,
+                tabs_rect.width.saturating_sub(tabs_pad),
+                tabs_rect.height,
+            );
+            let tab_style = |is_active: bool| {
+                if is_active {
+                    Style::default()
+                        .bg(theme.bg_surface0)
+                        .fg(theme.fg_primary)
+                        .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(theme.gutter_fg)
-                };
-                let raw_sidebar_title = match state.git.view_mode {
-                    vix_core::GitViewMode::WorkingTree => " Git · Changes [Tab:Commits] ",
-                    vix_core::GitViewMode::Commits => " Git · Commits [Tab:Changes] ",
-                };
-                let sidebar_title =
-                    truncate_to_width(raw_sidebar_title, exp_rect.width.saturating_sub(2) as usize);
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(border_style)
-                    .title(sidebar_title);
-                frame.render_widget(block, exp_rect);
+                    Style::default().bg(theme.bg_mantle).fg(theme.fg_muted)
+                }
+            };
+            let sep_style = Style::default().bg(theme.bg_mantle).fg(theme.fg_muted);
+            let any_attn = state.agents_panel.entries.iter().any(|e| {
+                e.needs_attention
+                    || matches!(
+                        e.status,
+                        vix_core::AgentState::Blocked | vix_core::AgentState::Error
+                    )
+            }) || state.buffer_summaries().iter().any(|b| {
+                b.needs_attention
+                    || matches!(
+                        b.agent_status,
+                        Some(vix_core::AgentState::Blocked | vix_core::AgentState::Error)
+                    )
+            });
+            let inbox_active = active_tab == vix_core::SidebarKind::Agents;
+            let inbox_bg = if inbox_active {
+                theme.bg_surface0
+            } else {
+                theme.bg_mantle
+            };
 
-                let inner_rect = ratatui::layout::Rect::new(
-                    exp_rect.x + 1,
-                    exp_rect.y + 1,
-                    exp_rect.width.saturating_sub(2),
-                    exp_rect.height.saturating_sub(2),
+            // Column zones align with `sidebar_tab_at_col`: 0..9 Files, 9..15 Git, 15.. Inbox
+            let mut tab_spans = vec![
+                Span::styled(" ".to_string(), sep_style),
+                Span::styled(
+                    " files ".to_string(),
+                    tab_style(active_tab == vix_core::SidebarKind::Files),
+                ),
+                Span::styled(" ".to_string(), sep_style),
+                Span::styled(
+                    " git ".to_string(),
+                    tab_style(active_tab == vix_core::SidebarKind::Git),
+                ),
+                Span::styled(" ".to_string(), sep_style),
+                Span::styled(" inbox".to_string(), tab_style(inbox_active)),
+            ];
+            if any_attn {
+                let dot = if state.icon_style == "ascii" {
+                    "*"
+                } else {
+                    "•"
+                };
+                tab_spans.push(Span::styled(
+                    format!(" {dot}"),
+                    Style::default()
+                        .bg(inbox_bg)
+                        .fg(theme.command_accent)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            tab_spans.push(Span::styled(" ".to_string(), tab_style(inbox_active)));
+
+            frame.render_widget(
+                Paragraph::new(Line::from(truncate_spans_to_width(
+                    tab_spans,
+                    tabs_draw_rect.width as usize,
+                ))),
+                tabs_draw_rect,
+            );
+        }
+
+        let right_pad = u16::from(!state.transparent_bg && sl.body.width >= 4);
+        if exp_rect.height >= 3 && sl.body.width > 0 {
+            let sub_rect = Rect::new(
+                exp_rect.x,
+                exp_rect.y + 1,
+                sl.body.width.saturating_sub(right_pad),
+                1,
+            );
+            let sub_text = match active_tab {
+                vix_core::SidebarKind::Git => Some(match state.git.view_mode {
+                    vix_core::GitViewMode::WorkingTree => "  changes · tab commits".to_string(),
+                    vix_core::GitViewMode::Commits => "  commits · tab changes".to_string(),
+                }),
+                vix_core::SidebarKind::Agents
+                    if state.agents_panel.filter != vix_core::SessionFilter::All =>
+                {
+                    Some(format!(
+                        "  filter: {}",
+                        state.agents_panel.filter.label().to_lowercase()
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(sub) = sub_text {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_to_width(&sub, sub_rect.width as usize),
+                        Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
+                    )),
+                    sub_rect,
                 );
+            }
+        }
 
+        let inner_rect = Rect::new(
+            sl.body.x,
+            sl.body.y,
+            sl.body.width.saturating_sub(right_pad),
+            sl.body.height,
+        );
+        if inner_rect.width > 0 && inner_rect.height > 0 {
+            if active_tab == vix_core::SidebarKind::Git {
+                let max_w = inner_rect.width as usize;
+                let sidebar_focused = state.mode == Mode::GitSidebar;
                 let mut lines = Vec::new();
+
                 if state.git.view_mode == vix_core::GitViewMode::Commits {
                     if state.git.commits.is_empty() {
                         lines.push(Line::from(Span::styled(
-                            " No commits yet",
-                            Style::default().fg(theme.gutter_fg),
+                            truncate_to_width("  no commits yet", max_w),
+                            Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
                         )));
                     } else {
                         let start = state.git.commit_scroll;
                         let end = (start + inner_rect.height as usize).min(state.git.commits.len());
-                        let max_w = inner_rect.width as usize;
                         for actual_idx in start..end {
                             let commit = &state.git.commits[actual_idx];
                             let is_selected = actual_idx == state.git.commit_selected;
-                            let mut style = Style::default();
-                            if is_selected {
-                                style = style.bg(theme.selection_bg);
-                                if state.mode == Mode::GitSidebar {
-                                    style = style.add_modifier(Modifier::BOLD);
-                                }
+                            let row_bg = if is_selected {
+                                theme.bg_surface0
+                            } else {
+                                theme.bg_mantle
+                            };
+                            let mut style = Style::default().bg(row_bg).fg(if is_selected {
+                                theme.fg_primary
+                            } else {
+                                theme.fg_secondary
+                            });
+                            if is_selected && sidebar_focused {
+                                style = style.add_modifier(Modifier::BOLD);
                             }
-                            let sha_part = format!(" {} ", commit.short_sha);
-                            let sha_w = unicode_width::UnicodeWidthStr::width(sha_part.as_str());
-                            let mut spans = vec![Span::styled(
-                                sha_part,
-                                style.patch(Style::default().fg(theme.command_accent)),
-                            )];
-                            if max_w > sha_w {
-                                let subj_budget = max_w - sha_w;
+                            let bar = if is_selected { "▎ " } else { "  " };
+                            let bar_fg = if is_selected && sidebar_focused {
+                                theme.border_focus
+                            } else {
+                                theme.fg_muted
+                            };
+                            let sha_part = format!("{} ", commit.short_sha);
+                            let used_prefix =
+                                2 + unicode_width::UnicodeWidthStr::width(sha_part.as_str());
+                            let mut spans = vec![
+                                Span::styled(
+                                    bar.to_string(),
+                                    Style::default().fg(bar_fg).bg(row_bg),
+                                ),
+                                Span::styled(
+                                    sha_part,
+                                    Style::default().fg(theme.command_accent).bg(row_bg),
+                                ),
+                            ];
+                            if max_w > used_prefix {
+                                let subj_budget = max_w - used_prefix;
                                 let trunc_subj = truncate_to_width(&commit.subject, subj_budget);
                                 let subj_w =
                                     unicode_width::UnicodeWidthStr::width(trunc_subj.as_str());
@@ -3223,7 +3833,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 );
                                 spans.push(Span::styled(padded, style));
                             }
-                            lines.push(Line::from(spans));
+                            lines.push(Line::from(truncate_spans_to_width(spans, max_w)));
                         }
                     }
                 } else {
@@ -3231,18 +3841,28 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     let end =
                         (start + inner_rect.height as usize).min(state.git.sidebar_items.len());
 
-                    for i in 0..(end - start) {
-                        let actual_idx = start + i;
+                    for actual_idx in start..end {
                         let item = &state.git.sidebar_items[actual_idx];
                         let is_selected = actual_idx == state.git.sidebar_selected;
-
-                        let mut style = Style::default();
-                        if is_selected {
-                            style = style.bg(theme.selection_bg);
-                            if state.mode == Mode::GitSidebar {
-                                style = style.add_modifier(Modifier::BOLD);
-                            }
+                        let row_bg = if is_selected {
+                            theme.bg_surface0
+                        } else {
+                            theme.bg_mantle
+                        };
+                        let mut style = Style::default().bg(row_bg).fg(if is_selected {
+                            theme.fg_primary
+                        } else {
+                            theme.fg_secondary
+                        });
+                        if is_selected && sidebar_focused {
+                            style = style.add_modifier(Modifier::BOLD);
                         }
+                        let bar = if is_selected { "▎ " } else { "  " };
+                        let bar_fg = if is_selected && sidebar_focused {
+                            theme.border_focus
+                        } else {
+                            theme.fg_muted
+                        };
 
                         use vix_core::GitSidebarItem;
                         match item {
@@ -3251,27 +3871,42 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 count,
                                 section: _,
                             } => {
-                                let text = format!(" {} ({})", title, count);
-                                let max_w = inner_rect.width as usize;
-                                let disp = if text.chars().count() > max_w {
-                                    text.chars().take(max_w).collect::<String>()
+                                let text = format!("{title} ({count})");
+                                let disp = truncate_to_width(&text, max_w.saturating_sub(2));
+                                let disp_w = unicode_width::UnicodeWidthStr::width(disp.as_str());
+                                let pad = " ".repeat(max_w.saturating_sub(2 + disp_w));
+                                let hdr_fg = if is_selected {
+                                    theme.fg_primary
                                 } else {
-                                    text
+                                    theme.fg_muted
                                 };
-                                lines.push(Line::from(vec![Span::styled(
-                                    disp,
-                                    style.fg(theme.normal_accent).add_modifier(Modifier::BOLD),
-                                )]));
+                                let spans = truncate_spans_to_width(
+                                    vec![
+                                        Span::styled(
+                                            bar.to_string(),
+                                            Style::default().fg(bar_fg).bg(row_bg),
+                                        ),
+                                        Span::styled(
+                                            format!("{disp}{pad}"),
+                                            Style::default()
+                                                .fg(hdr_fg)
+                                                .bg(row_bg)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                    ],
+                                    max_w,
+                                );
+                                lines.push(Line::from(spans));
                             }
                             GitSidebarItem::File(f) => {
                                 let st_char = f.status_char.to_string();
                                 let st_color = match f.status_char {
-                                    'M' => theme.command_accent, // yellow
-                                    'A' => theme.diff_add_fg,    // green
-                                    'D' => theme.diff_del_fg,    // red
-                                    '?' => theme.syntax_type,    // cyan/teal
-                                    'R' => theme.normal_accent,  // blue
-                                    _ => theme.gutter_fg,
+                                    'M' => theme.command_accent,
+                                    'A' => theme.diff_add_fg,
+                                    'D' => theme.diff_del_fg,
+                                    '?' => theme.syntax_type,
+                                    'R' => theme.normal_accent,
+                                    _ => theme.fg_muted,
                                 };
 
                                 let name = std::path::Path::new(&f.path)
@@ -3287,97 +3922,66 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 );
 
                                 let mut spans = vec![
-                                    Span::styled("  ", style),
                                     Span::styled(
-                                        st_char.to_string(),
-                                        style.patch(Style::default().fg(st_color)),
+                                        bar.to_string(),
+                                        Style::default().fg(bar_fg).bg(row_bg),
                                     ),
-                                    Span::styled(" ", style),
+                                    Span::styled(st_char, Style::default().fg(st_color).bg(row_bg)),
+                                    Span::styled(" ".to_string(), style),
                                     Span::styled(
                                         icon.glyph.to_string(),
-                                        style.patch(Style::default().fg(icon.color)),
+                                        Style::default().fg(icon.color).bg(row_bg),
                                     ),
-                                    Span::styled(" ", style),
+                                    Span::styled(" ".to_string(), style),
                                 ];
 
                                 let count = state.git.review.open_count_for_file(&f.path);
                                 let count_badge = if count > 0 {
                                     if state.icon_style == "nerd" {
-                                        format!(" 💬{}", count)
+                                        format!(" 💬{count}")
                                     } else {
-                                        format!(" [{}]", count)
+                                        format!(" [{count}]")
                                     }
                                 } else {
                                     String::new()
                                 };
                                 let count_width =
                                     unicode_width::UnicodeWidthStr::width(count_badge.as_str());
-
                                 let prefix_len = 2
                                     + 1
                                     + 1
                                     + unicode_width::UnicodeWidthStr::width(icon.glyph)
                                     + 1
                                     + count_width;
-                                let max_len = inner_rect.width as usize;
-                                if max_len > prefix_len {
-                                    let max_name_width = max_len - prefix_len;
-                                    let name_width =
-                                        unicode_width::UnicodeWidthStr::width(name.as_str());
-                                    let display_name = if name_width > max_name_width {
-                                        let mut truncated = String::new();
-                                        let mut cur_w = 0;
-                                        for c in name.chars() {
-                                            let w = unicode_width::UnicodeWidthChar::width(c)
-                                                .unwrap_or(0);
-                                            if cur_w + w > max_name_width.saturating_sub(1) {
-                                                break;
-                                            }
-                                            cur_w += w;
-                                            truncated.push(c);
-                                        }
-                                        truncated.push('…');
-                                        truncated
-                                    } else {
-                                        let padding = " ".repeat(max_name_width - name_width);
-                                        format!("{}{}", name, padding)
-                                    };
-                                    spans.push(Span::styled(display_name, style));
+                                if max_w > prefix_len {
+                                    let max_name_width = max_w - prefix_len;
+                                    let display_name = truncate_to_width(&name, max_name_width);
+                                    let disp_w = unicode_width::UnicodeWidthStr::width(
+                                        display_name.as_str(),
+                                    );
+                                    let padding = " ".repeat(max_name_width.saturating_sub(disp_w));
+                                    spans.push(Span::styled(
+                                        format!("{display_name}{padding}"),
+                                        style,
+                                    ));
                                     if !count_badge.is_empty() {
                                         spans.push(Span::styled(
                                             count_badge,
-                                            style.fg(theme.command_accent),
+                                            Style::default().fg(theme.command_accent).bg(row_bg),
                                         ));
                                     }
                                 }
-                                lines.push(Line::from(spans));
+                                lines.push(Line::from(truncate_spans_to_width(spans, max_w)));
                             }
                         }
                     }
                 }
                 frame.render_widget(Paragraph::new(lines), inner_rect);
-            } else if state.sidebar == vix_core::SidebarKind::Agents {
-                render_agents_sidebar(frame, exp_rect, state, theme);
+            } else if active_tab == vix_core::SidebarKind::Agents {
+                render_agents_sidebar_body(frame, inner_rect, state, theme);
             } else {
-                let border_style = if state.mode == Mode::Explorer {
-                    theme.border_style(Mode::Explorer)
-                } else {
-                    Style::default().fg(theme.gutter_fg)
-                };
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(border_style)
-                    .title(" Files ");
-                frame.render_widget(block, exp_rect);
-
-                let inner_rect = Rect::new(
-                    exp_rect.x + 1,
-                    exp_rect.y + 1,
-                    exp_rect.width.saturating_sub(2),
-                    exp_rect.height.saturating_sub(2),
-                );
-
+                let max_w = inner_rect.width as usize;
+                let sidebar_focused = state.mode == Mode::Explorer;
                 let mut lines = Vec::new();
                 let start = state.explorer.scroll_top;
                 let end = (start + inner_rect.height as usize).min(state.explorer.entries.len());
@@ -3385,14 +3989,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 for (i, entry) in state.explorer.entries[start..end].iter().enumerate() {
                     let actual_idx = start + i;
                     let is_selected = actual_idx == state.explorer.selected;
-
-                    let mut style = Style::default();
-                    if is_selected {
-                        style = style.bg(theme.selection_bg);
-                        if state.mode == Mode::Explorer {
-                            style = style.add_modifier(Modifier::BOLD);
-                        }
+                    let row_bg = if is_selected {
+                        theme.bg_surface0
+                    } else {
+                        theme.bg_mantle
+                    };
+                    let mut style = Style::default().bg(row_bg).fg(if is_selected {
+                        theme.fg_primary
+                    } else {
+                        theme.fg_secondary
+                    });
+                    if is_selected && sidebar_focused {
+                        style = style.add_modifier(Modifier::BOLD);
                     }
+                    let bar = if is_selected { "▎ " } else { "  " };
+                    let bar_fg = if is_selected && sidebar_focused {
+                        theme.border_focus
+                    } else {
+                        theme.fg_muted
+                    };
 
                     let indent = " ".repeat(entry.depth * 2);
                     let icon = crate::icons::entry_icon(
@@ -3404,75 +4019,95 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
 
                     let name_style = if entry.is_dir {
-                        Style::default().fg(theme.normal_accent)
+                        style.fg(theme.normal_accent)
                     } else {
-                        Style::default()
+                        style
                     };
 
-                    let prefix_str = format!("{}{}", indent, icon.glyph);
-                    let prefix_len = unicode_width::UnicodeWidthStr::width(prefix_str.as_str());
+                    let prefix_len =
+                        2 + indent.len() + unicode_width::UnicodeWidthStr::width(icon.glyph);
 
-                    let mut spans = Vec::new();
-                    spans.push(Span::styled(indent, style));
-                    spans.push(Span::styled(
-                        icon.glyph.to_string(),
-                        style.patch(Style::default().fg(icon.color)),
-                    ));
+                    let mut spans = vec![
+                        Span::styled(bar.to_string(), Style::default().fg(bar_fg).bg(row_bg)),
+                        Span::styled(indent, style),
+                        Span::styled(
+                            icon.glyph.to_string(),
+                            Style::default().fg(icon.color).bg(row_bg),
+                        ),
+                    ];
 
-                    let max_len = inner_rect.width as usize;
-                    if max_len > prefix_len {
-                        let max_name_width = max_len - prefix_len;
-                        let name_width = unicode_width::UnicodeWidthStr::width(entry.name.as_str());
-
-                        let display_name = if name_width > max_name_width {
-                            let mut truncated = String::new();
-                            let mut cur_w = 0;
-                            for c in entry.name.chars() {
-                                let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                                if cur_w + w > max_name_width.saturating_sub(1) {
-                                    break;
-                                }
-                                cur_w += w;
-                                truncated.push(c);
-                            }
-                            truncated.push('…');
-                            truncated
-                        } else {
-                            let padding = " ".repeat(max_name_width - name_width);
-                            format!("{}{}", entry.name, padding)
-                        };
-
-                        spans.push(Span::styled(display_name, style.patch(name_style)));
+                    if max_w > prefix_len {
+                        let max_name_width = max_w - prefix_len;
+                        let display_name = truncate_to_width(&entry.name, max_name_width);
+                        let disp_w = unicode_width::UnicodeWidthStr::width(display_name.as_str());
+                        let padding = " ".repeat(max_name_width.saturating_sub(disp_w));
+                        spans.push(Span::styled(format!("{display_name}{padding}"), name_style));
                     }
 
-                    lines.push(Line::from(spans));
+                    lines.push(Line::from(truncate_spans_to_width(spans, max_w)));
                 }
                 frame.render_widget(Paragraph::new(lines), inner_rect);
             }
         }
+
+        if let Some(footer_rect) = sl.footer_row
+            && footer_rect.width > 0
+        {
+            let footer_draw_rect = Rect::new(
+                footer_rect.x,
+                footer_rect.y,
+                footer_rect.width.saturating_sub(right_pad),
+                footer_rect.height,
+            );
+            let footer_hints: &[(&str, &str)] = match active_tab {
+                vix_core::SidebarKind::Files | vix_core::SidebarKind::None => {
+                    &[("a", "new"), ("r", "rename"), ("d", "del"), ("v", "split")]
+                }
+                vix_core::SidebarKind::Git => match state.git.view_mode {
+                    vix_core::GitViewMode::WorkingTree => {
+                        &[("s", "stage"), ("c", "commit"), ("tab", "log")]
+                    }
+                    vix_core::GitViewMode::Commits => {
+                        &[("↵", "diff"), ("tab", "changes"), ("q", "close")]
+                    }
+                },
+                vix_core::SidebarKind::Agents => &[("a", "agent"), ("n", "term"), ("f", "filter")],
+            };
+            let hint_spans = build_two_tone_hint_spans(
+                footer_hints,
+                theme.bg_mantle,
+                theme,
+                footer_draw_rect.width as usize,
+            );
+            frame.render_widget(Paragraph::new(Line::from(hint_spans)), footer_draw_rect);
+        }
     }
 
-    if areas.status.height > 0 {
+    if areas.status.height > 0 && areas.status.width > 0 {
         let mode_str = match state.mode {
-            Mode::Normal => " NORMAL ",
-            Mode::Command => " COMMAND ",
-            Mode::Insert => " INSERT ",
-            Mode::Visual => " VISUAL ",
-            Mode::VisualLine => " V-LINE ",
-            Mode::VisualBlock => " V-BLOCK ",
-            Mode::Search => " SEARCH ",
-            Mode::Picker => " PICKER ",
-            Mode::GlobalSearch => " SEARCH ",
-            Mode::Explorer => " EXPLORER ",
-            Mode::GitSidebar => " GIT ",
-            Mode::GitDiff => " GIT DIFF ",
-            Mode::AgentsSidebar => " AGENTS ",
-            Mode::Terminal => " TERMINAL ",
-            Mode::LspPicker => " LSP PICKER ",
+            Mode::Normal => "  NORMAL  ",
+            Mode::Command => "  COMMAND  ",
+            Mode::Insert => "  INSERT  ",
+            Mode::Visual => "  VISUAL  ",
+            Mode::VisualLine => "  V-LINE  ",
+            Mode::VisualBlock => "  V-BLOCK  ",
+            Mode::Search => "  SEARCH  ",
+            Mode::Picker => "  PICKER  ",
+            Mode::GlobalSearch => "  SEARCH  ",
+            Mode::Explorer => "  EXPLORER  ",
+            Mode::GitSidebar => "  GIT  ",
+            Mode::GitDiff => "  GIT DIFF  ",
+            Mode::AgentsSidebar => "  AGENTS  ",
+            Mode::Terminal => "  TERMINAL  ",
+            Mode::LspPicker => "  LSP PICKER  ",
         };
         let file_name =
             if matches!(state.mode, Mode::GitSidebar | Mode::GitDiff) || state.git.active {
-                format!(" {}", state.git.branch)
+                state.git.branch.clone()
+            } else if let Some(term) = state.terminal.as_ref() {
+                let snap = term.snapshot();
+                let badges = terminal_session_status_badges(term, &snap, true, state.mode);
+                format!("{}{}", term.meta.display_title(), badges)
             } else if state.buffer.display_name().is_empty() {
                 "[No Name]".to_string()
             } else {
@@ -3493,7 +4128,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 .unwrap_or(1);
             format!(" [buf {}/{}]", pos, state.doc_count())
         } else {
-            "".to_string()
+            String::new()
         };
 
         let (cur_line_num, cur_col_num) = if let Some(term) = state.terminal.as_ref() {
@@ -3508,26 +4143,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         };
 
         let right_status = if let Some(pending) = state.key_mapper.pending_keys() {
-            format!("{}  {}:{} ", pending, cur_line_num, cur_col_num)
+            format!("{}  {}:{}  ", pending, cur_line_num, cur_col_num)
         } else {
-            format!("{}:{} ", cur_line_num, cur_col_num)
+            format!("{}:{}  ", cur_line_num, cur_col_num)
         };
 
+        let mantle_sec = Style::default().bg(theme.bg_mantle).fg(theme.fg_secondary);
+        let mantle_muted = Style::default().bg(theme.bg_mantle).fg(theme.fg_muted);
+
         let mut left_spans = vec![
-            Span::styled(
-                mode_str,
-                theme
-                    .mode_pill_style(state.mode)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(" {}{}{}{} ", file_name, dirty, ro, buf_pos)),
+            Span::styled(mode_str.to_string(), theme.mode_label_style(state.mode)),
+            Span::styled(format!("{file_name}{dirty}{ro}"), mantle_sec),
+            Span::styled(format!("{buf_pos} "), mantle_muted),
         ];
 
         if state.lsp.config().diagnostics {
             if let Some(label) = state.active_lsp_status_label() {
                 left_spans.push(Span::styled(
-                    format!("LSP:{} ", label),
-                    Style::default().fg(theme.command_accent),
+                    format!("LSP:{label} "),
+                    Style::default().bg(theme.bg_mantle).fg(theme.fg_muted),
                 ));
             }
 
@@ -3535,39 +4169,39 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
             if e > 0 {
                 left_spans.push(Span::styled(
-                    format!("E:{} ", e),
-                    Style::default().fg(theme.diag_error_fg),
+                    format!("E:{e} "),
+                    Style::default().bg(theme.bg_mantle).fg(theme.diag_error_fg),
                 ));
             }
             if w > 0 {
                 left_spans.push(Span::styled(
-                    format!("W:{} ", w),
-                    Style::default().fg(theme.diag_warn_fg),
+                    format!("W:{w} "),
+                    Style::default().bg(theme.bg_mantle).fg(theme.diag_warn_fg),
                 ));
             }
         }
 
         let total_width = areas.status.width as usize;
-        let right_width = right_status.chars().count();
+        let right_width = unicode_width::UnicodeWidthStr::width(right_status.as_str());
         let max_left_width = total_width.saturating_sub(right_width);
 
-        let truncated_left_spans = truncate_spans_to_width(
-            left_spans
-                .into_iter()
-                .map(|s| Span::styled(s.content.into_owned(), s.style))
-                .collect(),
-            max_left_width,
-        );
-
-        let status_line = Line::from(truncated_left_spans);
-
-        let right_line = Line::from(vec![Span::raw(right_status)]);
-
-        frame.render_widget(Paragraph::new(status_line), areas.status);
+        let truncated_left_spans = truncate_spans_to_width(left_spans, max_left_width);
         frame.render_widget(
-            Paragraph::new(right_line).alignment(Alignment::Right),
-            areas.status,
+            Paragraph::new(Line::from(truncated_left_spans)),
+            Rect::new(
+                areas.status.x,
+                areas.status.y,
+                max_left_width as u16,
+                areas.status.height,
+            ),
         );
+        if total_width >= right_width && right_width > 0 {
+            let rx = areas.status.right().saturating_sub(right_width as u16);
+            frame.render_widget(
+                Paragraph::new(Span::styled(right_status, mantle_muted)),
+                Rect::new(rx, areas.status.y, right_width as u16, areas.status.height),
+            );
+        }
     }
 
     // Render floating attention toast BEFORE modal popups so active popups always paint on top.
@@ -3921,114 +4555,154 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
     }
 
-    if areas.command.height > 0 {
+    if areas.command.height > 0 && areas.command.width > 0 {
+        let max_cmd_w = areas.command.width as usize;
         match state.mode {
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {}
             Mode::Command => {
                 let cmd = state.command_prompt.input();
-                frame.render_widget(Paragraph::new(format!(":{}", cmd)), areas.command);
+                let spans = truncate_spans_to_width(
+                    vec![
+                        Span::styled(
+                            ":".to_string(),
+                            Style::default()
+                                .bg(theme.bg_crust)
+                                .fg(theme.command_accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            cmd.to_string(),
+                            Style::default().bg(theme.bg_crust).fg(theme.fg_primary),
+                        ),
+                    ],
+                    max_cmd_w,
+                );
+                frame.render_widget(Paragraph::new(Line::from(spans)), areas.command);
             }
             Mode::Search => {
                 use vix_core::search::SearchDirection;
                 let prompt = if state.search.active_direction == SearchDirection::Forward {
-                    '/'
+                    "/"
                 } else {
-                    '?'
+                    "?"
                 };
-                frame.render_widget(
-                    Paragraph::new(format!("{}{}", prompt, state.search.input)),
-                    areas.command,
+                let spans = truncate_spans_to_width(
+                    vec![
+                        Span::styled(
+                            prompt.to_string(),
+                            Style::default()
+                                .bg(theme.bg_crust)
+                                .fg(theme.command_accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            state.search.input.clone(),
+                            Style::default().bg(theme.bg_crust).fg(theme.fg_primary),
+                        ),
+                    ],
+                    max_cmd_w,
                 );
-            }
-            Mode::Explorer => {
-                if let Some(msg) = &state.message {
-                    let style = match msg.kind {
-                        MessageKind::Error => Style::default().fg(theme.error_fg),
-                        MessageKind::Info => Style::default(),
-                    };
-                    frame.render_widget(
-                        Paragraph::new(msg.text.as_str()).style(style),
-                        areas.command,
-                    );
-                } else {
-                    frame.render_widget(
-                        Paragraph::new("(a:new r:rename d:del .:hidden v/s:split q:close)")
-                            .style(Style::default().fg(theme.gutter_fg)),
-                        areas.command,
-                    );
-                }
-            }
-            Mode::GitSidebar | Mode::GitDiff => {
-                if let Some(msg) = &state.message {
-                    let style = match msg.kind {
-                        MessageKind::Error => Style::default().fg(theme.error_fg),
-                        MessageKind::Info => Style::default(),
-                    };
-                    frame.render_widget(
-                        Paragraph::new(msg.text.as_str()).style(style),
-                        areas.command,
-                    );
-                } else if state.mode == Mode::GitDiff {
-                    let hint = match state.git.view_mode {
-                        vix_core::GitViewMode::WorkingTree => {
-                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit m:comment ]m/[m:notes t:resolve Tab:commits Enter:edit q:close)"
-                        }
-                        vix_core::GitViewMode::Commits => {
-                            "(]h/[h:hunk ]f/[f:file m:comment ]m/[m:notes t:resolve y:yank Tab:changes Enter:edit q:close)"
-                        }
-                    };
-                    frame.render_widget(
-                        Paragraph::new(hint).style(Style::default().fg(theme.gutter_fg)),
-                        areas.command,
-                    );
-                } else {
-                    let hint = match state.git.view_mode {
-                        vix_core::GitViewMode::WorkingTree => {
-                            "(]h/[h:hunk s:stage u:unstage x:discard c:commit Tab:commits Enter:open q:close)"
-                        }
-                        vix_core::GitViewMode::Commits => {
-                            "(j/k:select commit Enter:focus diff Tab:changes q:close)"
-                        }
-                    };
-                    frame.render_widget(
-                        Paragraph::new(hint).style(Style::default().fg(theme.gutter_fg)),
-                        areas.command,
-                    );
-                }
-            }
-            Mode::AgentsSidebar => {
-                if let Some(msg) = &state.message {
-                    let style = match msg.kind {
-                        MessageKind::Error => Style::default().fg(theme.error_fg),
-                        MessageKind::Info => Style::default(),
-                    };
-                    frame.render_widget(
-                        Paragraph::new(msg.text.as_str()).style(style),
-                        areas.command,
-                    );
-                } else {
-                    frame.render_widget(
-                        Paragraph::new(
-                            "(Enter:open n:term a:agent r:rename R:restart x:kill f:filter q:close)",
-                        )
-                        .style(Style::default().fg(theme.gutter_fg)),
-                        areas.command,
-                    );
-                }
-            }
-            Mode::Normal | Mode::Insert | Mode::Terminal => {
-                if let Some(msg) = &state.message {
-                    let style = match msg.kind {
-                        MessageKind::Error => Style::default().fg(theme.error_fg),
-                        MessageKind::Info => Style::default(),
-                    };
-                    frame.render_widget(
-                        Paragraph::new(msg.text.as_str()).style(style),
-                        areas.command,
-                    );
-                }
+                frame.render_widget(Paragraph::new(Line::from(spans)), areas.command);
             }
             Mode::Picker | Mode::GlobalSearch | Mode::LspPicker => {}
+            _ => {
+                if let Some(msg) = &state.message {
+                    let style = match msg.kind {
+                        MessageKind::Error => {
+                            Style::default().bg(theme.bg_crust).fg(theme.error_fg)
+                        }
+                        MessageKind::Info => {
+                            Style::default().bg(theme.bg_crust).fg(theme.fg_secondary)
+                        }
+                    };
+                    let disp = truncate_to_width(&msg.text, max_cmd_w);
+                    frame.render_widget(Paragraph::new(Span::styled(disp, style)), areas.command);
+                } else {
+                    let idle_hints: &[(&str, &str)] = match state.mode {
+                        Mode::Normal => &[
+                            ("spc ff", "files"),
+                            ("spc fg", "grep"),
+                            ("spc e", "explorer"),
+                            ("spc g", "git"),
+                            ("spc a", "inbox"),
+                        ],
+                        Mode::Insert => &[("esc", "normal"), ("ctrl+s", "save")],
+                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => &[
+                            ("y", "yank"),
+                            ("d", "delete"),
+                            ("c", "change"),
+                            ("esc", "normal"),
+                        ],
+                        Mode::Explorer => &[
+                            ("a", "new"),
+                            ("r", "rename"),
+                            ("d", "del"),
+                            (".", "hidden"),
+                            ("v/s", "split"),
+                            ("q", "close"),
+                        ],
+                        Mode::GitSidebar => match state.git.view_mode {
+                            vix_core::GitViewMode::WorkingTree => &[
+                                ("s", "stage"),
+                                ("u", "unstage"),
+                                ("x", "discard"),
+                                ("c", "commit"),
+                                ("tab", "commits"),
+                                ("↵", "open"),
+                                ("q", "close"),
+                            ],
+                            vix_core::GitViewMode::Commits => &[
+                                ("j/k", "select"),
+                                ("↵", "diff"),
+                                ("tab", "changes"),
+                                ("q", "close"),
+                            ],
+                        },
+                        Mode::GitDiff => match state.git.view_mode {
+                            vix_core::GitViewMode::WorkingTree => &[
+                                ("]h/[h", "hunk"),
+                                ("s", "stage"),
+                                ("u", "unstage"),
+                                ("x", "discard"),
+                                ("c", "commit"),
+                                ("m", "comment"),
+                                ("t", "resolve"),
+                                ("tab", "commits"),
+                                ("q", "close"),
+                            ],
+                            vix_core::GitViewMode::Commits => &[
+                                ("]h/[h", "hunk"),
+                                ("]f/[f", "file"),
+                                ("m", "comment"),
+                                ("t", "resolve"),
+                                ("y", "yank"),
+                                ("tab", "changes"),
+                                ("q", "close"),
+                            ],
+                        },
+                        Mode::AgentsSidebar => &[
+                            ("↵", "open"),
+                            ("n", "term"),
+                            ("a", "agent"),
+                            ("r", "rename"),
+                            ("R", "restart"),
+                            ("x", "kill"),
+                            ("f", "filter"),
+                            ("q", "close"),
+                        ],
+                        Mode::Terminal => &[("ctrl+\\", "scrollback"), ("spc a", "inbox")],
+                        Mode::Command
+                        | Mode::Search
+                        | Mode::Picker
+                        | Mode::GlobalSearch
+                        | Mode::LspPicker => &[],
+                    };
+                    if !idle_hints.is_empty() {
+                        let spans =
+                            build_two_tone_hint_spans(idle_hints, theme.bg_crust, theme, max_cmd_w);
+                        frame.render_widget(Paragraph::new(Line::from(spans)), areas.command);
+                    }
+                }
+            }
         }
     }
 
@@ -4209,15 +4883,11 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
     if let Some(hover) = state.hover_popup() {
         if let Some(view) = state.pane_view(state.active_pane) {
-            let pane_rects = state.layout.compute_rects(vix_core::LayoutRect {
-                x: areas.workspace.x,
-                y: areas.workspace.y,
-                width: areas.workspace.width,
-                height: areas.workspace.height,
-            });
+            let pane_rects = state.layout.compute_rects(ws_layout_rect);
+            let show_hdr = pane_rects.len() > 1;
             if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
                 let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
-                let inner = crate::layout::compute_pane_layout(pr, view.buffer.line_count());
+                let inner = compute_pane_layout_with_header(pr, view.buffer.line_count(), show_hdr);
                 if let Some((cx, cy)) = state.pane_cursor_screen_pos(
                     state.active_pane,
                     inner.text.width as usize,
@@ -4225,7 +4895,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 ) {
                     render_hover_popup(
                         frame,
-                        pr,
+                        inner.content,
                         inner.text.y + cy,
                         inner.text.x + cx,
                         hover,
@@ -4334,7 +5004,7 @@ mod tests {
             let row = (0..80)
                 .map(|x| buffer.cell((x, y)).unwrap().symbol())
                 .collect::<String>();
-            if row.contains(" Files ") {
+            if row.contains(" files ") {
                 found_files_title = true;
             }
             if row.contains("▾ \u{f07c} src") {
@@ -4504,7 +5174,7 @@ mod tests {
         crate::terminal::sync_viewport(state, ratatui::layout::Rect::new(0, 0, width, height));
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
-        let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
+        let theme = crate::resolve_theme(state);
         terminal.draw(|f| render(f, state, &theme)).unwrap();
         let pos = terminal.get_cursor_position().map(|p| (p.x, p.y)).ok();
         (terminal.backend().buffer().clone(), pos)
@@ -4532,10 +5202,10 @@ mod tests {
         let (buffer, cursor) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
         let l0 = get_line(&buffer, 0);
-        assert!(l0.starts_with('╭'));
+        assert!(l0.contains("test.rs") && !l0.contains('╭'));
 
         let l1 = get_line(&buffer, 1);
-        assert!(l1.contains(" 1 │ fn main() {}"), "Actual line 1: {:?}", l1);
+        assert!(l1.contains(" 1  fn main() {}"), "Actual line 1: {:?}", l1);
 
         let l2 = get_line(&buffer, 2);
         assert!(l2.contains("~"));
@@ -4616,7 +5286,8 @@ mod tests {
         assert!(status_line.contains("[+]"));
         assert!(!status_line.contains("[RO]"));
 
-        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.insert_accent);
+        assert_eq!(buffer.cell((2, 6)).unwrap().fg, theme.insert_accent);
+        assert_eq!(buffer.cell((2, 6)).unwrap().bg, theme.bg_mantle);
 
         let layout = compute_layout(
             ratatui::layout::Rect::new(0, 0, 40, 8),
@@ -4712,7 +5383,8 @@ mod tests {
         let theme = Theme::default();
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
-        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
+        assert_eq!(buffer.cell((2, 6)).unwrap().fg, theme.visual_accent);
+        assert_eq!(buffer.cell((2, 6)).unwrap().bg, theme.bg_mantle);
 
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains(" VISUAL "));
@@ -4861,8 +5533,9 @@ mod tests {
         let theme = Theme::default();
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 40, 8);
 
-        // Check border and pill
-        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.visual_accent);
+        // Check typographic mode label accent on mantle
+        assert_eq!(buffer.cell((2, 6)).unwrap().fg, theme.visual_accent);
+        assert_eq!(buffer.cell((2, 6)).unwrap().bg, theme.bg_mantle);
         let status_line = get_line(&buffer, 6);
         assert!(status_line.contains(" V-BLOCK "));
 
@@ -4935,11 +5608,19 @@ mod tests {
         let l4 = get_line(&buffer, 4);
         let l5 = get_line(&buffer, 5);
 
-        assert!(l1.starts_with("│  2 │ L1"));
-        assert!(l2.starts_with("│  1 │ L2"));
-        assert!(l3.starts_with("│  3 │ L3"));
-        assert!(l4.starts_with("│  1 │ L4"));
-        assert!(l5.starts_with("│  2 │ L5"));
+        assert!(l1.starts_with("  2  L1"), "got l1={l1:?}");
+        assert!(l2.starts_with("  1  L2"), "got l2={l2:?}");
+        assert!(l3.starts_with("  3  L3"), "got l3={l3:?}");
+        assert!(l4.starts_with("  1  L4"), "got l4={l4:?}");
+        assert!(l5.starts_with("  2  L5"), "got l5={l5:?}");
+        assert_eq!(buffer.cell((2, 3)).unwrap().fg, theme.fg_primary);
+        assert!(
+            buffer
+                .cell((2, 3))
+                .unwrap()
+                .modifier
+                .contains(Modifier::BOLD)
+        );
     }
 
     #[test]
@@ -4989,7 +5670,7 @@ mod tests {
             .map(|i| get_line(&buffer, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(screen.contains("Vi eXpress"));
+        assert!(screen.contains("vi express"));
         assert!(screen.contains(":e <file>"));
         assert!(screen.contains(":help"));
 
@@ -4998,21 +5679,21 @@ mod tests {
             .map(|i| get_line(&small_buffer, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!small_screen.contains("Vi eXpress"));
+        assert!(!small_screen.contains("vi express"));
 
         let (narrow_buf1, _) = render_to_buffer_and_cursor(&mut state, 38, 12);
         let narrow_screen1 = (0..12)
             .map(|i| get_line(&narrow_buf1, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(narrow_screen1.contains("Vi eXpress"));
+        assert!(narrow_screen1.contains("vi express"));
         for y in 1..9 {
-            assert_eq!(narrow_buf1.cell((37, y)).unwrap().symbol(), "│");
+            assert_ne!(narrow_buf1.cell((37, y)).unwrap().symbol(), "│");
         }
 
         let (narrow_buf2, _) = render_to_buffer_and_cursor(&mut state, 34, 10);
         for y in 1..7 {
-            assert_eq!(narrow_buf2.cell((33, y)).unwrap().symbol(), "│");
+            assert_ne!(narrow_buf2.cell((33, y)).unwrap().symbol(), "│");
         }
 
         state.dispatch(Command::EnterInsertMode(
@@ -5023,7 +5704,7 @@ mod tests {
             .map(|i| get_line(&buffer_ins, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!screen_ins.contains("Vi eXpress"));
+        assert!(!screen_ins.contains("vi express"));
 
         state.dispatch(Command::ExitInsertMode);
         let (buffer_norm, _) = render_to_buffer_and_cursor(&mut state, 60, 16);
@@ -5031,7 +5712,7 @@ mod tests {
             .map(|i| get_line(&buffer_norm, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!screen_norm.contains("Vi eXpress"));
+        assert!(!screen_norm.contains("vi express"));
 
         let buf2 = VixBuffer::from_text("", Some(PathBuf::from("empty.rs")));
         let mut state2 = AppState::new(buf2, &config);
@@ -5040,7 +5721,7 @@ mod tests {
             .map(|i| get_line(&buffer_file, i as u16))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!screen_file.contains("Vi eXpress"));
+        assert!(!screen_file.contains("vi express"));
     }
 
     #[test]
@@ -5062,27 +5743,26 @@ mod tests {
         let theme = Theme::default();
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 20);
 
-        // left pane border inactive
-        assert_eq!(buffer.cell((0, 0)).unwrap().fg, theme.gutter_fg);
-        // right pane border active
-        assert_eq!(buffer.cell((40, 0)).unwrap().fg, theme.normal_accent);
+        // Row 1 renders quiet 1-row split headers; x=40 is 1-cell vertical hairline `▏`
+        assert_eq!(buffer.cell((0, 1)).unwrap().bg, theme.bg_mantle);
+        assert_eq!(buffer.cell((40, 1)).unwrap().symbol(), "▏");
+        assert_eq!(buffer.cell((41, 1)).unwrap().fg, theme.normal_accent);
+        assert_eq!(buffer.cell((41, 1)).unwrap().bg, theme.bg_surface0);
 
-        let l0 = get_line(&buffer, 0);
-        let l0_chars: Vec<char> = l0.chars().collect();
-        let left_slice: String = l0_chars[0..40].iter().collect();
-        let right_slice: String = l0_chars[40..80].iter().collect();
+        let hdr_row = get_line(&buffer, 1);
+        let hdr_chars: Vec<char> = hdr_row.chars().collect();
+        let left_slice: String = hdr_chars[0..40].iter().collect();
+        let right_slice: String = hdr_chars[41..80].iter().collect();
         assert!(
-            left_slice.contains(" file1.rs "),
-            "Expected title for file1.rs in left pane"
+            left_slice.contains("file1.rs"),
+            "Expected title for file1.rs in left pane, got {left_slice:?}"
         );
         assert!(
-            right_slice.contains(" file1.rs "),
-            "Expected title for file1.rs in right pane"
+            right_slice.contains("file1.rs"),
+            "Expected title for file1.rs in right pane, got {right_slice:?}"
         );
 
         // Both panes show the LIVE text because they share the same buffer.
-        // We will make them share the same buffer by passing None for path.
-
         state.dispatch(Command::EnterInsertMode(
             vix_core::InsertPosition::BeforeCursor,
         ));
@@ -5091,12 +5771,12 @@ mod tests {
         }
 
         let (buffer2, _) = render_to_buffer_and_cursor(&mut state, 80, 20);
-        assert_eq!(buffer2.cell((40, 0)).unwrap().fg, theme.insert_accent);
+        assert_eq!(buffer2.cell((41, 1)).unwrap().fg, theme.insert_accent);
 
-        let l2 = get_line(&buffer2, 1);
+        let l2 = get_line(&buffer2, 2);
         let l2_chars: Vec<char> = l2.chars().collect();
         let left_slice: String = l2_chars[0..40].iter().collect();
-        let right_slice: String = l2_chars[40..80].iter().collect();
+        let right_slice: String = l2_chars[41..80].iter().collect();
         assert!(left_slice.contains("LIVE "), "Expected LIVE in left slice");
         assert!(
             right_slice.contains("LIVE "),
@@ -5345,7 +6025,7 @@ mod tests {
                 }
             }
             let cell_f = buffer.cell((x_f, 1)).unwrap(); // 'f'
-            assert_eq!(cell_f.fg, ratatui::style::Color::Reset);
+            assert_eq!(cell_f.fg, theme.fg_primary);
         }
     }
 
@@ -5371,7 +6051,7 @@ mod tests {
         let mut r1_gutter_1 = false;
         let mut r1_gutter_pipe = false;
         let mut r1_text_a = false;
-        for c in 0..6 {
+        for c in 0..5 {
             let sym = buffer.cell((c, 1)).unwrap().symbol();
             if sym.contains('1') {
                 r1_gutter_1 = true;
@@ -5380,20 +6060,20 @@ mod tests {
                 r1_gutter_pipe = true;
             }
         }
-        for c in 6..15 {
+        for c in 5..15 {
             if buffer.cell((c, 1)).unwrap().symbol() == "a" {
                 r1_text_a = true;
             }
         }
         assert!(r1_gutter_1, "Row 1 gutter contains '1'");
-        assert!(r1_gutter_pipe, "Row 1 gutter contains '│'");
+        assert!(!r1_gutter_pipe, "Row 1 gutter is pipe-free");
         assert!(r1_text_a, "Row 1 text starts with 'aaa...'");
 
         let mut r2_gutter_pipe = false;
         let mut r2_gutter_digit = false;
         let mut r2_gutter_tilde = false;
         let mut r2_text_wrapped = false;
-        for c in 0..6 {
+        for c in 0..5 {
             let sym = buffer.cell((c, 2)).unwrap().symbol();
             if sym == "│" {
                 r2_gutter_pipe = true;
@@ -5405,19 +6085,19 @@ mod tests {
                 r2_gutter_tilde = true;
             }
         }
-        for c in 6..15 {
+        for c in 5..15 {
             let sym = buffer.cell((c, 2)).unwrap().symbol();
             if sym == "a" || sym == "Z" {
                 r2_text_wrapped = true;
             }
         }
-        assert!(r2_gutter_pipe, "Row 2 gutter contains '│'");
+        assert!(!r2_gutter_pipe, "Row 2 continuation gutter is pipe-free");
         assert!(!r2_gutter_digit, "Row 2 gutter NO digit");
         assert!(!r2_gutter_tilde, "Row 2 gutter NO '~'");
         assert!(r2_text_wrapped, "Row 2 text contains wrapped chars");
 
         let mut r3_gutter_tilde = false;
-        for c in 0..6 {
+        for c in 0..5 {
             let sym = buffer.cell((c, 3)).unwrap().symbol();
             if sym == "~" {
                 r3_gutter_tilde = true;
@@ -5426,7 +6106,7 @@ mod tests {
         assert!(r3_gutter_tilde, "Row 3 gutter contains '~'");
 
         assert_eq!(cy, 2, "Returned cursor cy should be screen row 2");
-        assert_eq!(cx, 35, "Returned cursor cx should be exact expected_col");
+        assert_eq!(cx, 30, "Returned cursor cx should be exact expected_col");
     }
 
     #[test]
@@ -5443,18 +6123,18 @@ mod tests {
 
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 60, 10);
 
-        let mut found_lavender_border = false;
-        let expected_border_fg = ratatui::style::Color::Rgb(180, 190, 254);
+        let mut found_lavender_mode = false;
+        let expected_accent_fg = ratatui::style::Color::Rgb(180, 190, 254);
 
         for col in 0..60 {
-            if buffer.cell((col, 0)).unwrap().fg == expected_border_fg {
-                found_lavender_border = true;
+            if buffer.cell((col, 8)).unwrap().fg == expected_accent_fg {
+                found_lavender_mode = true;
                 break;
             }
         }
         assert!(
-            found_lavender_border,
-            "Expected Lavender border for catppuccin-mocha normal mode"
+            found_lavender_mode,
+            "Expected Lavender mode label for catppuccin-mocha normal mode"
         );
 
         #[cfg(feature = "syntax")]
@@ -5612,16 +6292,16 @@ mod tests {
             let row = (0..80)
                 .map(|x| buffer.cell((x, y)).unwrap().symbol())
                 .collect::<String>();
-            if row.contains(" Git · Changes [Tab:Commits]") {
+            if row.contains("changes · tab commits") {
                 found_sidebar_title = true;
             }
-            if row.contains(" Staged (1)") {
+            if row.contains("Staged (1)") {
                 found_staged = true;
             }
             if row.contains("M ") && row.contains("main.rs") {
                 found_file = true;
             }
-            if row.contains(" Continuous Diff ") {
+            if row.contains("Continuous Diff") {
                 found_diff_title = true;
             }
             if row.contains(" ━━ src/main.rs (+1 -1) [Staged] ━━") {
@@ -5630,16 +6310,16 @@ mod tests {
             if row.contains("@@ -1,1 +1,1 @@") {
                 found_hunk = true;
             }
-            if row.contains("   1      │ --old") {
+            if row.contains("   1       - -old") {
                 found_old = true;
             }
-            if row.contains("        1 │ ++new") {
+            if row.contains("        1  + +new") {
                 found_new = true;
             }
             if row.contains(" GIT ") || row.contains(" GIT DIFF ") {
                 found_status_pill = true;
             }
-            if row.contains(" main ") {
+            if row.contains("main") {
                 found_status_branch = true;
             }
         }
@@ -5872,7 +6552,7 @@ mod tests {
             .collect();
         let joined = rows.join("\n");
         assert!(
-            joined.contains(" Themes (5/5) "),
+            joined.contains(" Themes (6/6) "),
             "expected Themes title in rendered picker:\n{joined}"
         );
         assert!(
@@ -5917,15 +6597,15 @@ mod tests {
         let mut state = AppState::from_buffers(vec![buf1, buf2, buf3], &config);
         let theme = Theme::default();
 
-        // Default: tabline is OFF — row 0 is the pane top border, not tabline
-        assert!(!state.tabline);
+        // Default: tabline is ON (Spec §5.1) — toggling tabline OFF renders borderless code at row 0
+        assert!(state.tabline);
+        state.tabline = false;
         let (buf_off, _) = render_to_buffer_and_cursor(&mut state, 80, 12);
         let row0_off = get_line(&buf_off, 0);
         assert!(
-            row0_off.starts_with('╭'),
-            "expected pane border on row 0 when tabline is off, got: {row0_off:?}"
+            row0_off.starts_with("  1  fn main() {}"),
+            "expected borderless code on row 0 when tabline is off, got: {row0_off:?}"
         );
-        assert!(!row0_off.contains("main.rs"));
         assert!(!row0_off.contains("lib.rs"));
 
         // Enable tabline and mark active buffer dirty
@@ -5941,45 +6621,48 @@ mod tests {
         let row1_on = get_line(&buf_on, 1);
 
         assert!(
-            row0_on.contains("1: main.rs[+]"),
-            "expected 1-based indexed dirty active basename in tabline: {row0_on:?}"
+            row0_on.contains("main.rs *"),
+            "expected dirty active basename in tabline: {row0_on:?}"
         );
         assert!(
-            row0_on.contains("2: lib.rs"),
-            "expected 1-based indexed second buffer basename in tabline: {row0_on:?}"
+            row0_on.contains("lib.rs"),
+            "expected second buffer basename in tabline: {row0_on:?}"
         );
         assert!(
-            row0_on.contains("3: [No Name]"),
-            "expected 1-based indexed unnamed buffer label in tabline: {row0_on:?}"
+            row0_on.contains("[No Name]"),
+            "expected unnamed buffer label in tabline: {row0_on:?}"
         );
         assert!(
-            row0_on.contains('│'),
-            "expected separator between tabs: {row0_on:?}"
+            !row0_on.contains('│') && !row0_on.contains('|'),
+            "tabline must contain zero pipe separators: {row0_on:?}"
         );
         assert!(
             !row0_on.contains("src/"),
             "tabline should use compact basenames without directory prefix: {row0_on:?}"
         );
         assert!(
-            row1_on.starts_with('╭'),
-            "expected pane border shifted to row 1 when tabline is on, got: {row1_on:?}"
+            row1_on.starts_with("  1  xfn main() {}"),
+            "expected borderless code shifted to row 1 when tabline is on, got: {row1_on:?}"
         );
 
-        // Active tab styling: normal_accent background, pill_fg foreground, BOLD
-        let active_cell = buf_on.cell((1, 0)).unwrap();
-        assert_eq!(active_cell.bg, theme.normal_accent);
-        assert_eq!(active_cell.fg, theme.pill_fg);
+        // Active tab styling: flush bg_base surface fill, fg_primary foreground, BOLD
+        let active_x = (0..80u16)
+            .find(|&x| buf_on.cell((x, 0)).unwrap().bg == theme.bg_base)
+            .expect("active tab must use flush bg_base");
+        let active_cell = buf_on.cell((active_x + 2, 0)).unwrap();
+        assert_eq!(active_cell.bg, theme.bg_base);
+        assert_eq!(active_cell.fg, theme.fg_primary);
         assert!(active_cell.modifier.contains(Modifier::BOLD));
 
-        // Nerd icon style renders cleanly too
+        // Nerd icon style renders cleanly too (`•` dirty dot)
         state.icon_style = "nerd".to_string();
         let (buf_nerd, _) = render_to_buffer_and_cursor(&mut state, 80, 12);
         let row0_nerd = get_line(&buf_nerd, 0);
-        assert!(row0_nerd.contains("main.rs[+]"));
+        assert!(row0_nerd.contains("main.rs •"), "got {row0_nerd:?}");
         assert!(row0_nerd.contains("lib.rs"));
 
         // Narrow terminal truncates cleanly with ellipsis and never panics
-        let (buf_narrow, _) = render_to_buffer_and_cursor(&mut state, 16, 8);
+        let (buf_narrow, _) = render_to_buffer_and_cursor(&mut state, 12, 8);
         let row0_narrow = get_line(&buf_narrow, 0);
         assert!(
             row0_narrow.trim_end().ends_with('…'),
@@ -6197,9 +6880,10 @@ mod tests {
             .collect();
 
         // Comment wraps across multiple visual rows with continuation gutter and ZERO ellipsis truncation
-        let joined_diff: String = screen
+        // (28-col docked sidebar -> diff workspace starts at col 28; row 19 is command hint bar)
+        let joined_diff: String = screen[1..18]
             .iter()
-            .map(|r| r.chars().skip(30).collect::<String>())
+            .map(|r| r.chars().skip(28).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
@@ -6207,7 +6891,8 @@ mod tests {
             "missing comment header"
         );
         assert!(
-            joined_diff.contains("without truncation marker"),
+            joined_diff.contains("without truncation marker")
+                || (joined_diff.contains("without") && joined_diff.contains("truncation marker")),
             "missing tail of wrapped comment: {joined_diff}"
         );
         assert!(
@@ -6219,19 +6904,17 @@ mod tests {
             "comment must not be truncated with ellipsis: {joined_diff}"
         );
         assert!(
-            joined_diff.contains("│  |   "),
-            "continuation rows must align after gutter bar: {joined_diff}"
+            joined_diff.contains("          |   "),
+            "continuation rows must align after gutter margin: {joined_diff}"
         );
 
         // Now place cursor on the very last logical row (row 12 = line_marker_10) while diff_scroll stays 0!
-        // Because the preceding comment wraps to ~5 visual rows, total visual rows for 0..=12 is ~17 > inner height (10 on 80x14).
-        // render() MUST advance the effective viewport start so line_marker_10 stays visible!
         state.git.diff_scroll = 0;
         state.git.diff_cursor = state.git.diff_rows.len() - 1;
         crate::terminal::sync_viewport(&mut state, ratatui::layout::Rect::new(0, 0, 80, 14));
         let (buf2, _) = render_to_buffer_and_cursor(&mut state, 80, 14);
         let found_last_cursor_row = (0..14).any(|y| {
-            let row: String = (30..80)
+            let row: String = (28..80)
                 .map(|x| buf2.cell((x, y)).unwrap().symbol())
                 .collect();
             row.contains("line_marker_10")
@@ -6290,9 +6973,8 @@ mod tests {
             .collect();
 
         assert!(
-            rows.iter()
-                .any(|r| r.contains(" Git · Commits [Tab:Changes]")),
-            "expected Commits sidebar title: {rows:?}"
+            rows.iter().any(|r| r.contains("commits · tab changes")),
+            "expected Commits sidebar subheader: {rows:?}"
         );
         assert!(
             rows.iter().any(|r| r.contains("abc1234")),
@@ -6300,7 +6982,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|r| r.contains(" Commit abc1234: feat: add parser (+2 -1) ")),
+                .any(|r| r.contains("Commit abc1234: feat: add parser (+2 -1)")),
             "expected commit diff pane title: {rows:?}"
         );
         assert!(
@@ -6328,7 +7010,8 @@ mod tests {
         crate::terminal::sync_viewport(&mut state, area);
         let (rendered, _) = render_to_buffer_and_cursor(&mut state, 40, 12);
 
-        let pane_inner = compute_pane_layout(Rect::new(0, 0, 40, 10), 3);
+        let ws = compute_workspace_areas_full(area, false, state.tabline).workspace;
+        let pane_inner = compute_pane_layout(ws, 3);
         let tx = pane_inner.text.x;
         let ty = pane_inner.text.y;
 
@@ -6378,7 +7061,8 @@ mod tests {
         // Total width 20: border 2, gutter 6 (" 1 │ " -> 5 or 6), text width ~12 so 17 chars wrap onto 2 rows
         let area_w = Rect::new(0, 0, 20, 10);
         crate::terminal::sync_viewport(&mut state_w, area_w);
-        let pane_w = compute_pane_layout(Rect::new(0, 0, 20, 8), 1);
+        let ws_w = compute_workspace_areas_full(area_w, false, state_w.tabline).workspace;
+        let pane_w = compute_pane_layout(ws_w, 1);
         let text_w = pane_w.text.width as usize;
         assert!(
             text_w < wrapped_text.len(),
@@ -6486,32 +7170,32 @@ mod tests {
         let theme = Theme::default();
         let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 40, 10);
 
-        // Border uses terminal_accent
-        assert_eq!(buf.cell((0, 0)).unwrap().fg, theme.terminal_accent);
-        // Status bar shows TERMINAL pill
+        // Status bar shows typographic TERMINAL mode label in terminal_accent on bg_mantle
         let status = get_line(&buf, 8);
         assert!(status.contains(" TERMINAL "), "status={status:?}");
+        assert_eq!(buf.cell((2, 8)).unwrap().fg, theme.terminal_accent);
+        assert_eq!(buf.cell((2, 8)).unwrap().bg, theme.bg_mantle);
 
-        // Inner area starts at (1, 1)
-        let cell_a = buf.cell((1, 1)).unwrap();
+        // Borderless inner area starts at (0, 1)
+        let cell_a = buf.cell((0, 1)).unwrap();
         assert_eq!(cell_a.symbol(), "A");
         assert_eq!(cell_a.fg, Color::Rgb(12, 34, 56));
         assert!(cell_a.modifier.contains(Modifier::BOLD));
 
-        let cell_b = buf.cell((2, 1)).unwrap();
+        let cell_b = buf.cell((1, 1)).unwrap();
         assert_eq!(cell_b.symbol(), "B");
         assert_eq!(cell_b.fg, Color::Red);
         assert!(cell_b.modifier.contains(Modifier::REVERSED));
 
-        let cell_c = buf.cell((3, 1)).unwrap();
+        let cell_c = buf.cell((2, 1)).unwrap();
         assert_eq!(cell_c.symbol(), "C");
         assert_eq!(cell_c.fg, Color::Indexed(208));
 
-        let cell_wide = buf.cell((4, 1)).unwrap();
+        let cell_wide = buf.cell((3, 1)).unwrap();
         assert_eq!(cell_wide.symbol(), "界");
 
-        // Hardware cursor placed right after '界' (A=0, B=1, C=2, 界=3..4 -> col 5, row 0 -> screen x=1+5=6, y=1)
-        assert_eq!(cursor, Some((6, 1)));
+        // Hardware cursor placed right after '界' (A=0, B=1, C=2, 界=3..4 -> col 5, row 0 -> screen x=5, y=1)
+        assert_eq!(cursor, Some((5, 1)));
 
         // Tiny terminal safety (must not panic)
         let _ = render_to_buffer_and_cursor(&mut state, 4, 3);
@@ -6538,13 +7222,13 @@ mod tests {
         assert_eq!(state.mode, Mode::Terminal);
         crate::terminal::sync_viewport(&mut state, Rect::new(0, 0, 70, 12));
 
-        // Shift+PageUp in live Mode::Terminal shows [scrolled -N] badge
+        // Shift+PageUp in live Mode::Terminal shows [scrolled -N] badge in status bar
         state.handle_key(KeyEvent::new(KeyCode::PageUp, Modifiers::SHIFT));
         let (buf_live_scrolled, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let live_scrolled_border = get_line(&buf_live_scrolled, 0);
+        let live_scrolled_status = get_line(&buf_live_scrolled, 10);
         assert!(
-            live_scrolled_border.contains("[scrolled -"),
-            "expected [scrolled -N] badge in live Terminal mode, got: {live_scrolled_border:?}"
+            live_scrolled_status.contains("[scrolled -"),
+            "expected [scrolled -N] badge in live Terminal status, got: {live_scrolled_status:?}"
         );
 
         // Snap back to bottom and exit into Normal scrollback/copy mode
@@ -6553,19 +7237,19 @@ mod tests {
         assert_eq!(state.mode, Mode::Normal);
 
         let (buf_bottom, cursor_bottom) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let top_border = get_line(&buf_bottom, 0);
+        let status_bottom = get_line(&buf_bottom, 10);
         assert!(
-            top_border.contains("[SCROLLBACK · i:live]"),
-            "expected scrollback badge in border, got: {top_border:?}"
+            status_bottom.contains("[SCROLLBACK · i:live]"),
+            "expected scrollback badge in status, got: {status_bottom:?}"
         );
         assert!(
             cursor_bottom.is_some(),
             "expected Vi hardware cursor in Normal copy mode"
         );
-        // Must NOT render the 6-col file gutter inside the terminal pane
-        let inner_rows: String = (1..9)
+        // Must NOT render the file gutter inside the terminal pane
+        let inner_rows: String = (1..10)
             .map(|y| {
-                (1..69)
+                (0..70)
                     .map(|x| buf_bottom.cell((x, y)).unwrap().symbol())
                     .collect::<String>()
             })
@@ -6585,18 +7269,18 @@ mod tests {
         }
         state.handle_key(KeyEvent::plain(KeyCode::Enter));
         let (buf_search, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let scrolled_border = get_line(&buf_search, 0);
+        let scrolled_status = get_line(&buf_search, 10);
         assert!(
-            scrolled_border.contains("[SCROLLBACK · -"),
-            "expected scrolled offset badge, got: {scrolled_border:?}"
+            scrolled_status.contains("[SCROLLBACK · -"),
+            "expected scrolled offset badge, got: {scrolled_status:?}"
         );
-        // RGB color preserved at col 0 ('F' at x=1, y=1)
-        let f_cell = buf_search.cell((1, 1)).unwrap();
+        // RGB color preserved at col 0 ('F' at x=0, y=1)
+        let f_cell = buf_search.cell((0, 1)).unwrap();
         assert_eq!(f_cell.symbol(), "F");
         assert_eq!(f_cell.fg, Color::Rgb(255, 80, 40));
         assert!(f_cell.modifier.contains(Modifier::BOLD));
-        // Search match highlight applied on "findme" (starting at col 10 -> x=11, y=1)
-        let match_cell = buf_search.cell((12, 1)).unwrap();
+        // Search match highlight applied on "findme" (starting at col 10 -> 'i' at x=11, y=1)
+        let match_cell = buf_search.cell((11, 1)).unwrap();
         assert_eq!(match_cell.symbol(), "i");
         assert_eq!(match_cell.bg, theme.search_current_bg);
         assert_eq!(match_cell.fg, theme.search_current_fg);
@@ -6607,27 +7291,27 @@ mod tests {
         state.handle_key(KeyEvent::plain(KeyCode::Char('3')));
         state.handle_key(KeyEvent::plain(KeyCode::Char('l')));
         let (buf_sel, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        assert_eq!(buf_sel.cell((1, 1)).unwrap().bg, theme.selection_bg);
-        assert_eq!(buf_sel.cell((4, 1)).unwrap().bg, theme.selection_bg);
+        assert_eq!(buf_sel.cell((0, 1)).unwrap().bg, theme.selection_bg);
+        assert_eq!(buf_sel.cell((3, 1)).unwrap().bg, theme.selection_bg);
         state.handle_key(KeyEvent::plain(KeyCode::Esc));
 
         // Alt-screen copy mode shows [COPY · ALT SCREEN · i:live]
         state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049h");
         let (buf_alt, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let alt_border = get_line(&buf_alt, 0);
+        let alt_status = get_line(&buf_alt, 10);
         assert!(
-            alt_border.contains("[COPY · ALT SCREEN · i:live]"),
-            "expected alt-screen copy badge, got: {alt_border:?}"
+            alt_status.contains("[COPY · ALT SCREEN · i:live]"),
+            "expected alt-screen copy badge, got: {alt_status:?}"
         );
         state.terminal.as_mut().unwrap().feed_bytes(b"\x1b[?1049l");
 
         // Exited process shows [EXITED <code> · R:restart] without resume metadata
         state.terminal.as_mut().unwrap().meta.exited = Some(7);
         let (buf_exit, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let exit_border = get_line(&buf_exit, 0);
+        let exit_status = get_line(&buf_exit, 10);
         assert!(
-            exit_border.contains("[EXITED 7 · R:restart]"),
-            "expected exited restart badge, got: {exit_border:?}"
+            exit_status.contains("[EXITED 7 · R:restart]"),
+            "expected exited restart badge, got: {exit_status:?}"
         );
 
         // Exited process with authenticated OSC 7577 resume metadata shows [EXITED <code> · R:resume]
@@ -6639,10 +7323,10 @@ mod tests {
             updated_at: 1_700_000_000,
         });
         let (buf_resume, _) = render_to_buffer_and_cursor(&mut state, 70, 12);
-        let resume_border = get_line(&buf_resume, 0);
+        let resume_status = get_line(&buf_resume, 10);
         assert!(
-            resume_border.contains("[EXITED 7 · R:resume]"),
-            "expected exited resume badge, got: {resume_border:?}"
+            resume_status.contains("[EXITED 7 · R:resume]"),
+            "expected exited resume badge, got: {resume_status:?}"
         );
 
         // Narrow/tiny terminal dimensions never panic with resume badges
@@ -6737,22 +7421,24 @@ mod tests {
         let rows: Vec<String> = (0..24).map(|y| get_line(&buf, y)).collect();
         let full = rows.join("\n");
 
-        assert!(full.contains("Agents & Terms [All]"), "full={full}");
-        assert!(full.contains("── Agents (2) ──"), "full={full}");
-        assert!(full.contains("── Terminals (1) ──"), "full={full}");
+        assert!(full.contains("inbox"), "full={full}");
+        assert!(full.contains("agents (2)"), "full={full}");
+        assert!(full.contains("terminals (1)"), "full={full}");
         assert!(full.contains("42%"), "expected progress %, full={full}");
         assert!(full.contains("[perm]"), "full={full}");
         assert!(full.contains("Allow rm -rf?"), "full={full}");
 
-        // Verify blocked agent appears on an earlier row than working agent
-        let blocked_row = rows
+        // Verify blocked agent appears on an earlier sidebar row than working agent (skip row 0 tabline)
+        let blocked_row = rows[1..]
             .iter()
             .position(|r| r.contains("claude-auth"))
-            .expect("claude-auth row");
-        let work_row = rows
+            .expect("claude-auth row")
+            + 1;
+        let work_row = rows[1..]
             .iter()
             .position(|r| r.contains("agy-worker"))
-            .expect("agy-worker row");
+            .expect("agy-worker row")
+            + 1;
         assert!(
             blocked_row < work_row,
             "blocked ({blocked_row}) should render above working ({work_row})"
@@ -6909,18 +7595,17 @@ mod tests {
         state.attach_terminal_session(session, None);
 
         let (buf, _) = render_to_buffer_and_cursor(&mut state, 24, 8);
-        assert_eq!(buf.cell((1, 1)).unwrap().symbol(), "e\u{0301}");
-        assert_eq!(buf.cell((2, 1)).unwrap().symbol(), "x");
+        assert_eq!(buf.cell((0, 1)).unwrap().symbol(), "e\u{0301}");
+        assert_eq!(buf.cell((1, 1)).unwrap().symbol(), "x");
 
         // Complete symbol width (e.g. `#\u{FE0F}` = width 2) in last inner column must clip to " "
         let mut s2 = TerminalSession::new_headless(4, 2, "/bin/sh", BufferKind::Terminal);
         s2.feed_bytes("abc#\u{FE0F}".as_bytes());
         state.attach_terminal_session(s2, None);
-        // Width 6 -> inner width 4 (cols 1..=4), right border at x=5
-        let (buf2, _) = render_to_buffer_and_cursor(&mut state, 6, 6);
-        assert_eq!(buf2.cell((1, 1)).unwrap().symbol(), "a");
-        assert_eq!(buf2.cell((4, 1)).unwrap().symbol(), " ");
-        assert_eq!(buf2.cell((5, 1)).unwrap().symbol(), "│");
+        // Width 4 -> borderless inner width 4 (cols 0..=3)
+        let (buf2, _) = render_to_buffer_and_cursor(&mut state, 4, 6);
+        assert_eq!(buf2.cell((0, 1)).unwrap().symbol(), "a");
+        assert_eq!(buf2.cell((3, 1)).unwrap().symbol(), " ");
     }
 
     #[test]
@@ -6940,9 +7625,9 @@ mod tests {
         state.dispatch(Command::ToggleAgentsPanel);
         assert_eq!(state.mode, Mode::AgentsSidebar);
 
-        // Total height 5 => workspace height 3 => sidebar block inner height = 1 row!
+        // Total height 5 (tabline on row 0) => sidebar height 2 => tabs_row at y=1, 1-row body at y=2!
         let (buf, _) = render_to_buffer_and_cursor(&mut state, 80, 5);
-        let inner_row = get_line(&buf, 1);
+        let inner_row = get_line(&buf, 2);
         assert!(
             inner_row.contains("claude-one"),
             "expected selected session title in 1-row sidebar, got: {inner_row:?}"
@@ -7604,14 +8289,14 @@ mod tests {
             terminal.draw(|f| render(f, &state, &theme)).unwrap();
             let buf = terminal.backend().buffer();
 
-            // Status bar mode pill uses theme.command_accent bg and theme.pill_fg fg
+            // Status bar mode label uses bold theme.command_accent fg on theme.bg_mantle
             let status_row = get_line(buf, 24);
             assert!(
                 status_row.contains(" SEARCH "),
-                "theme {name}: expected SEARCH mode pill, got {status_row:?}"
+                "theme {name}: expected SEARCH mode label, got {status_row:?}"
             );
-            assert_eq!(buf.cell((0, 24)).unwrap().bg, theme.command_accent);
-            assert_eq!(buf.cell((0, 24)).unwrap().fg, theme.pill_fg);
+            assert_eq!(buf.cell((2, 24)).unwrap().fg, theme.command_accent);
+            assert_eq!(buf.cell((2, 24)).unwrap().bg, theme.bg_mantle);
 
             // Modal border uses theme.command_accent
             let modal_w = (100usize * 9 / 10).clamp(40, 140).min(100) as u16;
@@ -8025,12 +8710,12 @@ mod tests {
         state.attach_terminal_session(session, None);
         assert_eq!(state.mode, Mode::Terminal);
 
-        // 1. Live Mode::Terminal: 1:1 grid untouched (no inline comment strip) + [2 comments] badge
+        // 1. Live Mode::Terminal: 1:1 grid untouched (no inline comment strip) + [2 comments] badge in status bar
         let (buf_live, _) = render_to_buffer_and_cursor(&mut state, 80, 16);
-        let live_border = get_line(&buf_live, 0);
+        let live_status = get_line(&buf_live, 14);
         assert!(
-            live_border.contains("[2 comments]"),
-            "expected [2 comments] badge in live terminal title, got: {live_border:?}"
+            live_status.contains("[2 comments]"),
+            "expected [2 comments] badge in live terminal status, got: {live_status:?}"
         );
         // ROW_ZERO at y=1, ROW_ONE immediately below at y=2 (1:1 untouched!)
         assert!(get_line(&buf_live, 1).contains("ROW_ZERO"));
@@ -8047,10 +8732,12 @@ mod tests {
 
         // Render at width 50 so the comment strip on ROW_ZERO soft-wraps across >= 2 rows!
         let (buf_copy, cursor_copy) = render_to_buffer_and_cursor(&mut state, 50, 16);
-        let copy_border = get_line(&buf_copy, 0);
+        let copy_status = get_line(&buf_copy, 14);
         assert!(
-            copy_border.contains("[2 comments]") || copy_border.contains("[1 detached]"),
-            "expected comment/detached badges in copy mode title, got: {copy_border:?}"
+            copy_status.contains("[SCROLLBACK")
+                || copy_status.contains("[2 comments]")
+                || copy_status.contains("[1 detached]"),
+            "expected status badges in copy mode status, got: {copy_status:?}"
         );
         assert!(get_line(&buf_copy, 1).contains("ROW_ZERO"));
         let strip_line1 = get_line(&buf_copy, 2);
@@ -8073,16 +8760,16 @@ mod tests {
         );
         assert_eq!(
             cursor_copy,
-            Some((1, row_one_y)),
+            Some((0, row_one_y)),
             "Vi cursor must be offset by inline comment strips above it"
         );
 
-        // Wide title check for [1 detached]
+        // Wide status check for [1 detached]
         let (buf_wide, _) = render_to_buffer_and_cursor(&mut state, 100, 16);
-        let wide_border = get_line(&buf_wide, 0);
+        let wide_status = get_line(&buf_wide, 14);
         assert!(
-            wide_border.contains("[2 comments]") && wide_border.contains("[1 detached]"),
-            "expected both [2 comments] and [1 detached] badges, got: {wide_border:?}"
+            wide_status.contains("[2 comments]") && wide_status.contains("[1 detached]"),
+            "expected both [2 comments] and [1 detached] badges, got: {wide_status:?}"
         );
 
         // 3. Floating Add/Edit Terminal Comment popup + footer hints
@@ -8163,7 +8850,7 @@ mod tests {
         assert_eq!(state.terminal.as_ref().unwrap().vi_cursor_abs_pos().0, 7);
 
         let (buf, cursor) = render_to_buffer_and_cursor(&mut state, 62, 12);
-        let rendered_rows: Vec<String> = (1..9u16).map(|y| get_line(&buf, y)).collect();
+        let rendered_rows: Vec<String> = (1..10u16).map(|y| get_line(&buf, y)).collect();
         let bottom_row_pos = rendered_rows
             .iter()
             .position(|l| l.contains("BOTTOM_ROW"))
@@ -8184,7 +8871,7 @@ mod tests {
         );
         assert_eq!(
             cursor,
-            Some((1, 1 + bottom_row_pos as u16)),
+            Some((0, 1 + bottom_row_pos as u16)),
             "Vi cursor must remain accurately positioned on BOTTOM_ROW"
         );
 
@@ -8285,10 +8972,18 @@ mod tests {
 
         let (buffer, _) = render_to_buffer_and_cursor(&mut state, 80, 10);
         let l0 = get_line(&buffer, 1);
-        assert!(l0.contains("E 1 │ line1"), "Line 0 was: {}", l0);
+        assert!(l0.contains("• 1  line1"), "Line 0 was: {}", l0);
 
         let l1 = get_line(&buffer, 2);
-        assert!(l1.contains("W 2 │ line2"), "Line 1 was: {}", l1);
+        assert!(l1.contains("• 2  line2"), "Line 1 was: {}", l1);
+
+        // Verify ASCII fallback renders E / W signs without shifting text column
+        state.icon_style = "ascii".to_string();
+        let (buf_ascii, _) = render_to_buffer_and_cursor(&mut state, 80, 10);
+        let a0 = get_line(&buf_ascii, 1);
+        let a1 = get_line(&buf_ascii, 2);
+        assert!(a0.contains("E 1  line1"), "ASCII Line 0 was: {}", a0);
+        assert!(a1.contains("W 2  line2"), "ASCII Line 1 was: {}", a1);
 
         let status = get_line(&buffer, 8);
         assert!(
@@ -8585,5 +9280,303 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
 
         terminal.draw(|f| render(f, &state, &theme)).unwrap();
+    }
+
+    #[test]
+    fn single_pane_renders_borderless_pipe_free_gutter_and_cursorline() {
+        let buf = VixBuffer::from_text(
+            "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;",
+            Some(PathBuf::from("src/main.rs")),
+        );
+        let config = Config {
+            theme: "opencode".to_string(),
+            icons: "ascii".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::new(buf, &config);
+        let theme = crate::resolve_theme(&state);
+        let (rendered, cursor) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        // Row 0: quiet top bar on bg_crust, active tab flush on bg_base, zero `│` or `|` pipes
+        let row0 = get_line(&rendered, 0);
+        assert!(
+            !row0.contains('│') && !row0.contains('|'),
+            "top bar must contain zero pipe characters, got: {row0:?}"
+        );
+        assert!(
+            row0.contains("main.rs"),
+            "top bar must display active buffer title, got: {row0:?}"
+        );
+        assert_eq!(rendered.cell((0, 0)).unwrap().bg, theme.bg_crust);
+        let has_flush_active_tab =
+            (0..80).any(|x| rendered.cell((x, 0)).unwrap().bg == theme.bg_base);
+        assert!(
+            has_flush_active_tab,
+            "active tab on row 0 must use flush theme.bg_base"
+        );
+
+        // Row 1 (single pane, multi_pane == false): immediately renders line 1 without border or header
+        let row1 = get_line(&rendered, 1);
+        assert!(
+            !row1.contains('╭') && !row1.contains('╮') && !row1.contains('│'),
+            "single pane row 1 must have zero borders or gutter pipes, got: {row1:?}"
+        );
+        assert!(
+            row1.starts_with("  1  let alpha = 1;"),
+            "expected pipe-free gutter `  1  ` followed by text on row 1, got: {row1:?}"
+        );
+
+        // Active line number uses bold fg_primary, and cursorline_bg spans gutter + text on row 1
+        let line_num_cell = rendered.cell((2, 1)).unwrap();
+        assert_eq!(line_num_cell.symbol(), "1");
+        assert_eq!(line_num_cell.fg, theme.fg_primary);
+        assert!(line_num_cell.modifier.contains(Modifier::BOLD));
+
+        for x in 0..80 {
+            assert_eq!(
+                rendered.cell((x, 1)).unwrap().bg,
+                theme.cursorline_bg,
+                "cursor row cell ({x}, 1) must carry theme.cursorline_bg"
+            );
+            assert_eq!(
+                rendered.cell((x, 2)).unwrap().bg,
+                theme.bg_base,
+                "non-cursor row cell ({x}, 2) must carry theme.bg_base"
+            );
+        }
+
+        assert_eq!(cursor, Some((5, 1)));
+    }
+
+    #[test]
+    fn vertical_split_renders_hairline_divider_and_split_headers() {
+        let buf1 = VixBuffer::from_text("left_code_line", Some(PathBuf::from("src/left.rs")));
+        let buf2 = VixBuffer::from_text("right_code_line", Some(PathBuf::from("src/right.rs")));
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::from_buffers(vec![buf1, buf2], &config);
+        state.dispatch(Command::SplitPane {
+            axis: vix_core::SplitAxis::Vertical,
+            path: None,
+        });
+        state.dispatch(Command::NextBuffer);
+
+        let theme = crate::resolve_theme(&state);
+        let (rendered, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        let ws_rect = vix_core::LayoutRect {
+            x: 0,
+            y: 1,
+            width: 80,
+            height: 21,
+        };
+        let dividers = state.layout.compute_dividers(ws_rect);
+        assert_eq!(dividers.len(), 1);
+        let div_x = dividers[0].1.x;
+        assert_eq!(div_x, 40);
+
+        // Every cell in the 1-col vertical divider rect renders `▏` in border_subtle on bg_base
+        for y in ws_rect.y..ws_rect.bottom() {
+            let cell = rendered.cell((div_x, y)).unwrap();
+            assert_eq!(
+                cell.symbol(),
+                "▏",
+                "expected hairline `▏` at ({div_x}, {y}), got {:?}",
+                cell.symbol()
+            );
+            assert_eq!(cell.fg, theme.border_subtle);
+            assert_eq!(cell.bg, theme.bg_base);
+        }
+
+        // Row 1 renders quiet 1-row split headers on both panes (no rounded corners)
+        let row1 = get_line(&rendered, 1);
+        assert!(!row1.contains('╭') && !row1.contains('╮'));
+        let left_hdr: String = (0..div_x)
+            .map(|x| rendered.cell((x, 1)).unwrap().symbol())
+            .collect();
+        let right_hdr: String = ((div_x + 1)..80)
+            .map(|x| rendered.cell((x, 1)).unwrap().symbol())
+            .collect();
+        assert!(
+            left_hdr.contains("left.rs"),
+            "expected left split header to mention left.rs, got {left_hdr:?}"
+        );
+        assert!(
+            right_hdr.contains("right.rs"),
+            "expected right split header to mention right.rs, got {right_hdr:?}"
+        );
+
+        // Row 2 starts code content on both panes
+        let left_code: String = (0..div_x)
+            .map(|x| rendered.cell((x, 2)).unwrap().symbol())
+            .collect();
+        let right_code: String = ((div_x + 1)..80)
+            .map(|x| rendered.cell((x, 2)).unwrap().symbol())
+            .collect();
+        assert!(
+            left_code.contains("left_code_line"),
+            "expected left code on row 2, got {left_code:?}"
+        );
+        assert!(
+            right_code.contains("right_code_line"),
+            "expected right code on row 2, got {right_code:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_renders_borderless_surface_in_opaque_and_hairline_in_transparent() {
+        let buf = VixBuffer::from_text("fn main() {}", Some(PathBuf::from("src/main.rs")));
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::new(buf, &config);
+        state.mode = Mode::Explorer;
+        state.sidebar = vix_core::SidebarKind::Files;
+        state.explorer.visible = true;
+        state.explorer.entries = vec![vix_core::ExplorerEntry {
+            path: PathBuf::from("src/main.rs"),
+            name: "main.rs".to_string(),
+            is_dir: false,
+            depth: 0,
+            expanded: false,
+        }];
+
+        let areas = crate::compute_workspace_areas_full(Rect::new(0, 0, 80, 24), true, true);
+        let exp_rect = areas.explorer.expect("sidebar rect");
+        assert_eq!(exp_rect, Rect::new(0, 1, 28, 21));
+
+        // 1. Opaque mode: pure bg_mantle surface separation, zero box borders, right col is bg_mantle
+        state.transparent_bg = false;
+        let opaque_theme = crate::resolve_theme(&state);
+        let (opaque_buf, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+
+        for y in exp_rect.y..exp_rect.bottom() {
+            for x in exp_rect.x..exp_rect.right() {
+                let sym = opaque_buf.cell((x, y)).unwrap().symbol();
+                assert!(
+                    !matches!(sym, "│" | "╭" | "╮" | "╰" | "╯" | "─" | "▏"),
+                    "opaque sidebar must have zero wireframe/divider chars at ({x}, {y}), got {sym:?}"
+                );
+            }
+            assert_eq!(
+                opaque_buf.cell((exp_rect.right() - 1, y)).unwrap().bg,
+                opaque_theme.bg_mantle,
+                "opaque sidebar rightmost col at y={y} should use bg_mantle"
+            );
+        }
+
+        // Top switcher row (`y = 1`) has lowercase `files`, `git`, `inbox`
+        let tabs_line: String = (exp_rect.x..exp_rect.right())
+            .map(|x| opaque_buf.cell((x, exp_rect.y)).unwrap().symbol())
+            .collect();
+        assert!(
+            tabs_line.contains("files") && tabs_line.contains("git") && tabs_line.contains("inbox"),
+            "expected lowercase switcher tabs, got {tabs_line:?}"
+        );
+
+        // 2. Transparent mode: rightmost column of exp_rect renders faint `▏` hairline
+        state.transparent_bg = true;
+        let trans_theme = crate::resolve_theme(&state);
+        let (trans_buf, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let div_col = exp_rect.right() - 1;
+        for y in exp_rect.y..exp_rect.bottom() {
+            let cell = trans_buf.cell((div_col, y)).unwrap();
+            assert_eq!(
+                cell.symbol(),
+                "▏",
+                "transparent sidebar must render `▏` at ({div_col}, {y}), got {:?}",
+                cell.symbol()
+            );
+            assert_eq!(cell.fg, trans_theme.border_subtle);
+        }
+    }
+
+    #[test]
+    fn tiny_terminal_sizes_never_panic_across_modes() {
+        let sizes = [(0, 0), (1, 1), (4, 2), (19, 3), (20, 4)];
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+
+        for &(w, h) in &sizes {
+            // 1. Normal mode (with CJK + ZWJ emoji + combining accents)
+            let mut st_normal = AppState::new(
+                VixBuffer::from_text(
+                    "日本語 👨‍👩‍👧‍👦 cafe\u{0301}\nline 2",
+                    Some(PathBuf::from("main.rs")),
+                ),
+                &config,
+            );
+            let _ = render_to_buffer_and_cursor(&mut st_normal, w, h);
+
+            // 2. Explorer sidebar (opaque & transparent)
+            for transparent in [false, true] {
+                let mut st_exp = AppState::new(
+                    VixBuffer::from_text("code", Some(PathBuf::from("main.rs"))),
+                    &config,
+                );
+                st_exp.transparent_bg = transparent;
+                st_exp.mode = Mode::Explorer;
+                st_exp.sidebar = vix_core::SidebarKind::Files;
+                st_exp.explorer.visible = true;
+                st_exp.explorer.entries = vec![vix_core::ExplorerEntry {
+                    path: PathBuf::from("目录/👨‍👩‍👧‍👦.rs"),
+                    name: "👨‍👩‍👧‍👦.rs".to_string(),
+                    is_dir: false,
+                    depth: 1,
+                    expanded: false,
+                }];
+                let _ = render_to_buffer_and_cursor(&mut st_exp, w, h);
+            }
+
+            // 3. GitSidebar & GitDiff
+            let mut st_git = AppState::new(VixBuffer::empty(), &config);
+            st_git.sidebar = vix_core::SidebarKind::Git;
+            st_git.git.active = true;
+            st_git.git.branch = "feat/日本語".to_string();
+            st_git.mode = Mode::GitSidebar;
+            let _ = render_to_buffer_and_cursor(&mut st_git, w, h);
+            st_git.mode = Mode::GitDiff;
+            let _ = render_to_buffer_and_cursor(&mut st_git, w, h);
+
+            // 4. AgentsSidebar
+            let mut st_agents = AppState::new(VixBuffer::from_text("code", None), &config);
+            let s_agent = vix_core::TerminalSession::new_headless(
+                20,
+                4,
+                "claude",
+                vix_core::BufferKind::Agent,
+            );
+            st_agents.attach_terminal_session(s_agent, None);
+            st_agents.dispatch(Command::ToggleAgentsPanel);
+            let _ = render_to_buffer_and_cursor(&mut st_agents, w, h);
+
+            // 5. Terminal mode
+            let mut st_term = AppState::new(VixBuffer::empty(), &config);
+            let mut s_term = vix_core::TerminalSession::new_headless(
+                20,
+                4,
+                "/bin/sh",
+                vix_core::BufferKind::Terminal,
+            );
+            s_term.feed_bytes("日本語 👨‍👩‍👧‍👦".as_bytes());
+            st_term.attach_terminal_session(s_term, None);
+            let _ = render_to_buffer_and_cursor(&mut st_term, w, h);
+
+            // 6. Vertical splits
+            let mut st_split = AppState::new(
+                VixBuffer::from_text("left\nline2", Some(PathBuf::from("a.rs"))),
+                &config,
+            );
+            st_split.dispatch(Command::SplitPane {
+                axis: vix_core::SplitAxis::Vertical,
+                path: None,
+            });
+            let _ = render_to_buffer_and_cursor(&mut st_split, w, h);
+        }
     }
 }
