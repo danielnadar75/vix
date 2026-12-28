@@ -8,7 +8,34 @@ use crate::layout_tree::DocId;
 use crate::osc::{AgentState, AttentionKind};
 use crate::prompt::PromptState;
 use crate::terminal_buf::BufferKind;
+use crate::workspace_hub::WorkspaceId;
 use serde::{Deserialize, Serialize};
+
+/// Scope for the unified Global Agent Inbox (`<leader>a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InboxScope {
+    #[default]
+    AllWorkspaces,
+    CurrentWorkspace,
+}
+
+impl InboxScope {
+    /// Toggle `AllWorkspaces <-> CurrentWorkspace`.
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::AllWorkspaces => Self::CurrentWorkspace,
+            Self::CurrentWorkspace => Self::AllWorkspaces,
+        }
+    }
+
+    /// Human-readable label for sidebar headers and status hints.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AllWorkspaces => "All WS",
+            Self::CurrentWorkspace => "This WS",
+        }
+    }
+}
 
 /// Filter mode for the unified `Agents & Terminals` sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,6 +78,9 @@ impl SessionFilter {
 /// Snapshot of a single agent or terminal session displayed in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionEntry {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub is_current_workspace: bool,
     pub doc_id: DocId,
     pub kind: BufferKind,
     pub title: String,
@@ -68,8 +98,15 @@ pub struct SessionEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentsPanelPromptKind {
     NewAgent,
-    Rename { doc_id: DocId },
-    ConfirmKill { doc_id: DocId, title: String },
+    Rename {
+        workspace_id: WorkspaceId,
+        doc_id: DocId,
+    },
+    ConfirmKill {
+        workspace_id: WorkspaceId,
+        doc_id: DocId,
+        title: String,
+    },
 }
 
 /// Active prompt state inside the `Agents & Terminals` sidebar.
@@ -83,6 +120,7 @@ pub struct AgentsPanelPrompt {
 #[derive(Debug, Clone)]
 pub struct AgentsPanelState {
     pub filter: SessionFilter,
+    pub scope: InboxScope,
     pub entries: Vec<SessionEntry>,
     pub selected: usize,
     pub scroll: usize,
@@ -100,6 +138,7 @@ impl AgentsPanelState {
     pub fn new() -> Self {
         Self {
             filter: SessionFilter::All,
+            scope: InboxScope::AllWorkspaces,
             entries: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -109,17 +148,24 @@ impl AgentsPanelState {
     }
 
     /// Rebuild `entries` from all live/exited session summaries, applying
-    /// `self.filter` and blocked-first urgency sorting:
+    /// `self.scope`, `self.filter`, and blocked-first urgency sorting:
     ///
-    /// - Agents section FIRST: `(status.sort_rank(), !needs_attention, doc_id.0)`
-    /// - Terminals section SECOND: `(!needs_attention, doc_id.0)`
+    /// - Agents section FIRST:
+    ///   `(status.sort_rank(), !needs_attention, !is_current_workspace, workspace_name, doc_id.0)`
+    /// - Terminals section SECOND:
+    ///   `(!needs_attention, !is_current_workspace, workspace_name, doc_id.0)`
     pub fn rebuild(&mut self, summaries: &[SessionEntry]) {
-        let previous_doc_id = self.selected_entry().map(|e| e.doc_id);
+        let previous_key = self
+            .selected_entry()
+            .map(|e| (e.workspace_id.clone(), e.doc_id));
 
         let mut agents: Vec<SessionEntry> = Vec::new();
         let mut terminals: Vec<SessionEntry> = Vec::new();
 
         for entry in summaries {
+            if self.scope == InboxScope::CurrentWorkspace && !entry.is_current_workspace {
+                continue;
+            }
             if !self.filter.matches(entry.kind) {
                 continue;
             }
@@ -130,8 +176,36 @@ impl AgentsPanelState {
             }
         }
 
-        agents.sort_by_key(|a| (a.status.sort_rank(), !a.needs_attention, a.doc_id.0));
-        terminals.sort_by_key(|t| (!t.needs_attention, t.doc_id.0));
+        agents.sort_by(|a, b| {
+            (
+                a.status.sort_rank(),
+                !a.needs_attention,
+                !a.is_current_workspace,
+                a.workspace_name.as_str(),
+                a.doc_id.0,
+            )
+                .cmp(&(
+                    b.status.sort_rank(),
+                    !b.needs_attention,
+                    !b.is_current_workspace,
+                    b.workspace_name.as_str(),
+                    b.doc_id.0,
+                ))
+        });
+        terminals.sort_by(|a, b| {
+            (
+                !a.needs_attention,
+                !a.is_current_workspace,
+                a.workspace_name.as_str(),
+                a.doc_id.0,
+            )
+                .cmp(&(
+                    !b.needs_attention,
+                    !b.is_current_workspace,
+                    b.workspace_name.as_str(),
+                    b.doc_id.0,
+                ))
+        });
 
         self.entries.clear();
         self.entries.reserve(agents.len() + terminals.len());
@@ -140,8 +214,12 @@ impl AgentsPanelState {
 
         if self.entries.is_empty() {
             self.selected = 0;
-        } else if let Some(prev_id) = previous_doc_id {
-            if let Some(pos) = self.entries.iter().position(|e| e.doc_id == prev_id) {
+        } else if let Some((prev_ws, prev_id)) = previous_key {
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| e.workspace_id == prev_ws && e.doc_id == prev_id)
+            {
                 self.selected = pos;
             } else {
                 self.selected = self.selected.min(self.entries.len() - 1);
@@ -196,6 +274,10 @@ impl AgentsPanelState {
         self.filter = self.filter.cycle();
     }
 
+    pub fn toggle_scope(&mut self) {
+        self.scope = self.scope.toggle();
+    }
+
     pub fn start_new_agent(&mut self) {
         self.prompt = Some(AgentsPanelPrompt {
             kind: AgentsPanelPromptKind::NewAgent,
@@ -209,6 +291,7 @@ impl AgentsPanelState {
             prompt.open(&entry.title);
             self.prompt = Some(AgentsPanelPrompt {
                 kind: AgentsPanelPromptKind::Rename {
+                    workspace_id: entry.workspace_id.clone(),
                     doc_id: entry.doc_id,
                 },
                 prompt,
@@ -220,6 +303,7 @@ impl AgentsPanelState {
         if let Some(entry) = self.selected_entry() {
             self.prompt = Some(AgentsPanelPrompt {
                 kind: AgentsPanelPromptKind::ConfirmKill {
+                    workspace_id: entry.workspace_id.clone(),
                     doc_id: entry.doc_id,
                     title: entry.title.clone(),
                 },
@@ -258,6 +342,9 @@ mod tests {
         needs_attention: bool,
     ) -> SessionEntry {
         SessionEntry {
+            workspace_id: WorkspaceId("ws_default1".to_string()),
+            workspace_name: "default".to_string(),
+            is_current_workspace: true,
             doc_id: DocId(id),
             kind,
             title: format!("session-{id}"),
@@ -396,7 +483,10 @@ mod tests {
         let rename = panel.prompt.as_ref().unwrap();
         assert_eq!(
             rename.kind,
-            AgentsPanelPromptKind::Rename { doc_id: DocId(5) }
+            AgentsPanelPromptKind::Rename {
+                workspace_id: WorkspaceId("ws_default1".to_string()),
+                doc_id: DocId(5),
+            }
         );
         assert_eq!(rename.prompt.input(), "session-5");
 
@@ -404,9 +494,151 @@ mod tests {
         assert_eq!(
             panel.prompt.as_ref().unwrap().kind,
             AgentsPanelPromptKind::ConfirmKill {
+                workspace_id: WorkspaceId("ws_default1".to_string()),
                 doc_id: DocId(5),
                 title: "session-5".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn global_inbox_sorting_and_scope_toggle_preserves_workspace_doc_selection() {
+        let ws_a = WorkspaceId("ws_aaaaaaaa".to_string());
+        let ws_b = WorkspaceId("ws_bbbbbbbb".to_string());
+
+        let mk = |ws: &WorkspaceId,
+                  name: &str,
+                  is_current: bool,
+                  id: usize,
+                  kind: BufferKind,
+                  status: AgentState,
+                  needs_attention: bool| SessionEntry {
+            workspace_id: ws.clone(),
+            workspace_name: name.to_string(),
+            is_current_workspace: is_current,
+            doc_id: DocId(id),
+            kind,
+            title: format!("{name}-{id}"),
+            status,
+            attention_kind: None,
+            status_msg: None,
+            progress: None,
+            needs_attention,
+            exited: None,
+            resumable: false,
+            is_active: false,
+        };
+
+        let summaries = vec![
+            mk(
+                &ws_b,
+                "beta",
+                false,
+                1,
+                BufferKind::Agent,
+                AgentState::Blocked,
+                true,
+            ),
+            mk(
+                &ws_a,
+                "alpha",
+                true,
+                2,
+                BufferKind::Agent,
+                AgentState::Blocked,
+                true,
+            ),
+            mk(
+                &ws_b,
+                "beta",
+                false,
+                3,
+                BufferKind::Agent,
+                AgentState::Working,
+                false,
+            ),
+            mk(
+                &ws_a,
+                "alpha",
+                true,
+                1,
+                BufferKind::Agent,
+                AgentState::Working,
+                false,
+            ),
+            mk(
+                &ws_b,
+                "beta",
+                false,
+                4,
+                BufferKind::Terminal,
+                AgentState::Idle,
+                false,
+            ),
+            mk(
+                &ws_a,
+                "alpha",
+                true,
+                5,
+                BufferKind::Terminal,
+                AgentState::Idle,
+                false,
+            ),
+        ];
+
+        let mut panel = AgentsPanelState::new();
+        assert_eq!(panel.scope, InboxScope::AllWorkspaces);
+        panel.rebuild(&summaries);
+
+        // Agents sorted by (status.sort_rank(), !needs_attention, !is_current_workspace, workspace_name, doc_id.0)
+        // Terminals after Agents.
+        let keys: Vec<(&str, usize)> = panel
+            .entries
+            .iter()
+            .map(|e| (e.workspace_name.as_str(), e.doc_id.0))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("alpha", 2),
+                ("beta", 1),
+                ("alpha", 1),
+                ("beta", 3),
+                ("alpha", 5),
+                ("beta", 4),
+            ]
+        );
+
+        // Select ("alpha", 1) — index 2 — then toggle scope to CurrentWorkspace.
+        panel.move_down();
+        panel.move_down();
+        assert_eq!(
+            panel.selected_entry().map(|e| (&e.workspace_id, e.doc_id)),
+            Some((&ws_a, DocId(1)))
+        );
+
+        panel.toggle_scope();
+        assert_eq!(panel.scope, InboxScope::CurrentWorkspace);
+        panel.rebuild(&summaries);
+
+        let cur_keys: Vec<(&str, usize)> = panel
+            .entries
+            .iter()
+            .map(|e| (e.workspace_name.as_str(), e.doc_id.0))
+            .collect();
+        assert_eq!(cur_keys, vec![("alpha", 2), ("alpha", 1), ("alpha", 5)]);
+        assert_eq!(
+            panel.selected_entry().map(|e| (&e.workspace_id, e.doc_id)),
+            Some((&ws_a, DocId(1)))
+        );
+
+        // Toggle back to AllWorkspaces; selection stays on ("alpha", 1).
+        panel.toggle_scope();
+        assert_eq!(panel.scope, InboxScope::AllWorkspaces);
+        panel.rebuild(&summaries);
+        assert_eq!(
+            panel.selected_entry().map(|e| (&e.workspace_id, e.doc_id)),
+            Some((&ws_a, DocId(1)))
         );
     }
 }
