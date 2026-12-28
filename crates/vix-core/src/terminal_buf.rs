@@ -1216,6 +1216,7 @@ impl TerminalSession {
         }
 
         let mut logical = String::new();
+        let mut last_char_start: Option<usize> = None;
         let mut target_byte: Option<usize> = None;
         for line_idx in start_line..=end_line {
             let grid_row = &grid[Line(line_idx)];
@@ -1225,10 +1226,11 @@ impl TerminalSession {
                     || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
                 {
                     if line_idx == pt.line.0 && col_idx == pt.column.0 && target_byte.is_none() {
-                        target_byte = Some(logical.len().saturating_sub(1));
+                        target_byte = last_char_start;
                     }
                     continue;
                 }
+                last_char_start = Some(logical.len());
                 if line_idx == pt.line.0 && col_idx == pt.column.0 {
                     target_byte = Some(logical.len());
                 }
@@ -1243,7 +1245,7 @@ impl TerminalSession {
         }
 
         let byte_pos = target_byte?;
-        if byte_pos >= logical.len() {
+        if byte_pos >= logical.len() || !logical.is_char_boundary(byte_pos) {
             return None;
         }
 
@@ -3892,6 +3894,11 @@ fn parse_markdown_link_at(
             break;
         };
         let mid = open + mid_rel;
+        // Skip false-positive spans where `[` is closed by an earlier `]` (e.g. `[INFO] see [file](...)`).
+        if logical[open + 1..mid].contains(']') || logical[open + 1..mid].contains('[') {
+            search_from = open + 1;
+            continue;
+        }
         let target_start = mid + 2;
         let Some(close_rel) = logical[target_start..].find(')') else {
             break;
@@ -6572,6 +6579,62 @@ mod tests {
         assert_eq!(w_top.line, Some(17));
         assert_eq!(w_top.col, None);
         assert_eq!(w_bot, w_top);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_target_handles_wide_char_spacer_cells_without_panic_and_skips_false_markdown_spans() {
+        let base = std::env::temp_dir().join(format!(
+            "vix_file_target_wide_md_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cjk_main = base.join("日本語/main.rs");
+        let plain_main = base.join("src/main.rs");
+        for p in [&cjk_main, &plain_main] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "fn main() {}\n").unwrap();
+        }
+        let cjk_canon = std::fs::canonicalize(&cjk_main).unwrap();
+        let plain_canon = std::fs::canonicalize(&plain_main).unwrap();
+        let roots: [&Path; 1] = [base.as_path()];
+
+        let mut session = TerminalSession::new_headless(120, 8, "agent", BufferKind::Agent);
+        session.feed_bytes("日本語/main.rs:7\r\n".as_bytes());
+        session.feed_bytes("🔥 prose\r\n".as_bytes());
+        let line = format!(
+            "[INFO] see [src/main.rs](file://{}#L18)\r\n",
+            plain_canon.display()
+        );
+        session.feed_bytes(line.as_bytes());
+
+        // Wide CJK cells occupy cols 1..=2, 3..=4, 5..=6 (1-based)
+        for col in 1..=6u16 {
+            let t = session
+                .file_target_at_viewport(col, 1, &roots)
+                .expect("both lead and spacer cells of wide CJK path should resolve");
+            assert_eq!(t.path, cjk_canon);
+            assert_eq!(t.line, Some(7));
+            assert_eq!(t.col, None);
+        }
+
+        // Wide emoji lead (col 1) and spacer (col 2) must not panic
+        assert_eq!(session.file_target_at_viewport(1, 2, &roots), None);
+        assert_eq!(session.file_target_at_viewport(2, 2, &roots), None);
+
+        // False-positive earlier `[INFO]` and `see` must return None; actual link resolves
+        assert_eq!(session.file_target_at_viewport(3, 3, &roots), None); // inside `[INFO]`
+        assert_eq!(session.file_target_at_viewport(9, 3, &roots), None); // inside `see`
+        let linked = session
+            .file_target_at_viewport(15, 3, &roots)
+            .expect("clicking inside real markdown link should resolve");
+        assert_eq!(linked.path, plain_canon);
+        assert_eq!(linked.line, Some(18));
+        assert_eq!(linked.col, None);
 
         let _ = std::fs::remove_dir_all(&base);
     }
