@@ -2,7 +2,7 @@ use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::global_search::{GlobalSearchState, OpenBufferInput, SearchTarget, TerminalInput};
 use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
 use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
-use crate::prompt::{PromptState, complete_ex_command};
+use crate::prompt::{PromptState, complete_ex_command_in};
 use crate::workspace::{BufferSummary, Document, Pane, PaneView};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
@@ -237,7 +237,78 @@ fn format_yank_message(
     }
 }
 
+pub fn discover_git_workspace_root(start: &Path) -> Option<PathBuf> {
+    if start
+        .components()
+        .any(|c| c == std::path::Component::Normal(std::ffi::OsStr::new(".git")))
+    {
+        return None;
+    }
+    let mut cur = if start.is_dir() {
+        start.to_path_buf()
+    } else {
+        start.parent()?.to_path_buf()
+    };
+    loop {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(cur);
+        }
+        if dot_git.is_file()
+            && let Ok(content) = std::fs::read_to_string(&dot_git)
+            && let Some(first_line) = content.lines().next()
+            && let Some(rest) = first_line.trim().strip_prefix("gitdir:")
+            && !rest.trim().is_empty()
+        {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+pub fn read_git_head_branch(root: &Path) -> Option<String> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = content
+            .lines()
+            .next()?
+            .trim()
+            .strip_prefix("gitdir:")?
+            .trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let target = PathBuf::from(rest);
+        if target.is_absolute() {
+            target
+        } else {
+            root.join(target)
+        }
+    } else {
+        return None;
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ref_name) = trimmed.strip_prefix("ref: ") {
+        let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+        return Some(branch.to_string());
+    }
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(trimmed[..7].to_string());
+    }
+    None
+}
+
 pub struct AppState {
+    pub root_dir: PathBuf,
     pub buffer: Buffer,
     pub buffer_generation: u64,
     pub cursor: Cursor,
@@ -807,9 +878,7 @@ impl AppState {
                         self.record_jump();
                         let loc = &locations[0];
                         let path = loc.path.clone();
-                        let current_dir = std::env::current_dir()
-                            .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                        let is_external = !path.starts_with(&current_dir);
+                        let is_external = !path.starts_with(&self.root_dir);
                         let origin_pool_key = self
                             .lsp
                             .server_key_for_doc(self.active_doc)
@@ -1093,8 +1162,16 @@ impl AppState {
     }
 
     pub fn new(buffer: Buffer, config: &Config) -> Self {
-        Self {
-            buffer,
+        let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::new_in(root_dir, vec![buffer], config)
+    }
+
+    pub fn new_in(root_dir: PathBuf, buffers: Vec<Buffer>, config: &Config) -> Self {
+        let mut it = buffers.into_iter();
+        let first = it.next().unwrap_or_else(Buffer::empty);
+        let mut app = Self {
+            root_dir: root_dir.clone(),
+            buffer: first,
             buffer_generation: 0,
             cursor: Cursor::default(),
             viewport: Viewport::default(),
@@ -1155,22 +1232,23 @@ impl AppState {
             global_search: None,
             global_search_history: Vec::new(),
             theme_picker_original: None,
-            explorer: crate::explorer::ExplorerState::new(
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            ),
+            explorer: crate::explorer::ExplorerState::new(root_dir.clone()),
             perf: crate::telemetry::PerfRecorder::new(),
             log_path: None,
-            lsp: crate::lsp::manager::LspManager::new(
-                config.lsp.clone(),
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
-            ),
+            lsp: crate::lsp::manager::LspManager::new(config.lsp.clone(), root_dir),
             hover_popup: None,
             lsp_picker: None,
             lsp_attached_server: None,
             pending_cli_format: None,
             pending_lsp_format_snapshots: std::collections::HashMap::new(),
             dispatch_depth: 0,
+        };
+        for buf in it {
+            let id = DocId(app.next_doc_id);
+            app.next_doc_id += 1;
+            app.other_docs.insert(id, Document::new(id, buf));
         }
+        app
     }
 
     pub fn record_jump(&mut self) {
@@ -1292,14 +1370,16 @@ impl AppState {
         Self::resolve_language(self.language_override, &self.buffer)
     }
 
-    fn resolve_abs_path(path: &Path) -> PathBuf {
+    pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        Self::resolve_abs_path_in(&self.root_dir, path)
+    }
+
+    fn resolve_abs_path_in(root_dir: &Path, path: &Path) -> PathBuf {
         let expanded = crate::buffer::expand_tilde(path);
         if expanded.is_absolute() {
             expanded
         } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(expanded)
+            root_dir.join(expanded)
         }
     }
 
@@ -1326,7 +1406,7 @@ impl AppState {
             && self.lsp.config().is_enabled(lang)
             && let Some(path) = self.buffer.path()
         {
-            let abs_path = Self::resolve_abs_path(path);
+            let abs_path = self.resolve_path(path);
             if !self
                 .lsp
                 .is_document_open_for(self.active_doc, &abs_path, lang)
@@ -1368,7 +1448,7 @@ impl AppState {
                     && self.lsp.config().is_enabled(lang)
                     && let Some(path) = doc.buffer.path()
                 {
-                    let abs_path = Self::resolve_abs_path(path);
+                    let abs_path = Self::resolve_abs_path_in(&self.root_dir, path);
                     if !self.lsp.is_document_open_for(doc_id, &abs_path, lang) {
                         let text = doc.buffer.rope().to_string();
                         self.lsp.ensure_document_open(
@@ -1891,19 +1971,8 @@ impl AppState {
     }
 
     pub fn from_buffers(buffers: Vec<Buffer>, config: &Config) -> Self {
-        if buffers.is_empty() {
-            Self::new(Buffer::empty(), config)
-        } else {
-            let mut it = buffers.into_iter();
-            let first = it.next().unwrap();
-            let mut app = Self::new(first, config);
-            for buf in it {
-                let id = DocId(app.next_doc_id);
-                app.next_doc_id += 1;
-                app.other_docs.insert(id, Document::new(id, buf));
-            }
-            app
-        }
+        let root_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::new_in(root_dir, buffers, config)
     }
 
     fn save_active_doc(&mut self) {
@@ -1986,10 +2055,7 @@ impl AppState {
         {
             return Some(path);
         }
-        if !explorer_is_dir
-            && let Ok(cwd) = std::env::current_dir()
-            && let Ok(path) = crate::resolve_review_store_path(&cwd)
-        {
+        if !explorer_is_dir && let Ok(path) = crate::resolve_review_store_path(&self.root_dir) {
             return Some(path);
         }
         None
@@ -2160,7 +2226,7 @@ impl AppState {
         &mut self,
         dest: &Path,
     ) -> Result<(PathBuf, usize, usize), String> {
-        let target_path = crate::buffer::expand_tilde(dest);
+        let target_path = self.resolve_path(dest);
         let text = if let Some(session) = self.terminal.as_ref() {
             session.scrollback_text()
         } else {
@@ -3168,8 +3234,7 @@ impl AppState {
                 if self.sidebar == SidebarKind::Git {
                     self.close_active_sidebar();
                 } else {
-                    let mut start_dir =
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                    let mut start_dir = self.root_dir.clone();
                     if let Some(p) = self.buffer.path().as_ref() {
                         if let Some(parent) = p.parent() {
                             start_dir = parent.to_path_buf();
@@ -4578,8 +4643,9 @@ impl AppState {
                 }
             },
             Command::OpenFile { path, force } => {
-                let canon_path = std::fs::canonicalize(&path)
-                    .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&path));
+                let resolved = self.resolve_path(&path);
+                let canon_path =
+                    std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
                 let mut existing_id = None;
                 if let Some(_path_str) = canon_path.to_str() {
                     if self.buffer.path().is_some() && self.buffer.path().unwrap() == canon_path {
@@ -4603,7 +4669,7 @@ impl AppState {
                         self.switch_to_doc(id);
                     }
                 } else {
-                    match Buffer::open_or_new(&path) {
+                    match Buffer::open_or_new(&resolved) {
                         Ok((buf, is_new)) => {
                             let mut is_scratch = false;
                             if self.terminal.is_none()
@@ -4766,7 +4832,7 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
-                let dest_path = save_path.map(crate::buffer::expand_tilde);
+                let dest_path = save_path.map(|p| self.resolve_path(p));
                 let lang = Self::resolve_language_for_path(
                     self.language_override,
                     &self.buffer,
@@ -4791,13 +4857,13 @@ impl AppState {
                     }
                 }
 
-                match self.buffer.save(save_path) {
+                match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
                         if save_path.is_some() {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
-                        let saved_abs = Self::resolve_abs_path(&info.path);
+                        let saved_abs = self.resolve_path(&info.path);
                         if save_path.is_some()
                             && self
                                 .lsp
@@ -4881,7 +4947,7 @@ impl AppState {
                     return DispatchOutcome::Continue;
                 }
 
-                let dest_path = save_path.map(crate::buffer::expand_tilde);
+                let dest_path = save_path.map(|p| self.resolve_path(p));
                 let lang = Self::resolve_language_for_path(
                     self.language_override,
                     &self.buffer,
@@ -4906,13 +4972,13 @@ impl AppState {
                     }
                 }
 
-                match self.buffer.save(save_path) {
+                match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
                         if save_path.is_some() {
                             self.syntax = None;
                         }
                         self.history.mark_saved();
-                        let saved_abs = Self::resolve_abs_path(&info.path);
+                        let saved_abs = self.resolve_path(&info.path);
                         if save_path.is_some()
                             && self
                                 .lsp
@@ -5892,8 +5958,9 @@ impl AppState {
             }
             Command::SplitPane { axis, path } => {
                 if let Some(p) = path {
-                    let canon_path = std::fs::canonicalize(&p)
-                        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&p));
+                    let resolved = self.resolve_path(&p);
+                    let canon_path =
+                        std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
                     let mut existing_id = None;
                     if let Some(_path_str) = canon_path.to_str() {
                         if self.buffer.path().is_some() && self.buffer.path().unwrap() == canon_path
@@ -5914,7 +5981,7 @@ impl AppState {
                     let target_doc_id = if let Some(id) = existing_id {
                         id
                     } else {
-                        match Buffer::open_or_new(&p) {
+                        match Buffer::open_or_new(&resolved) {
                             Ok((buf, is_new)) => {
                                 let new_id = DocId(self.next_doc_id);
                                 self.next_doc_id += 1;
@@ -6259,9 +6326,8 @@ impl AppState {
                 }
                 match kind {
                     PickerKind::Files => {
-                        let current_dir =
-                            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                        self.open_file_picker_in(&current_dir);
+                        let root = self.root_dir.clone();
+                        self.open_file_picker_in(&root);
                     }
                     PickerKind::Buffers => {
                         let summaries = self.buffer_summaries();
@@ -6471,7 +6537,7 @@ impl AppState {
                 }
             }
             Command::OpenGlobalSearch { initial_query } => {
-                let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let root = self.root_dir.clone();
                 self.open_global_search_in(root, initial_query);
             }
             Command::CloseGlobalSearch => {
@@ -6887,7 +6953,7 @@ impl AppState {
                                 .set_input_end(&comp.candidates[comp.index].clone());
                         }
                     } else if let Some(candidates) =
-                        complete_ex_command(self.command_prompt.input())
+                        complete_ex_command_in(self.command_prompt.input(), &self.root_dir)
                         && !candidates.is_empty()
                     {
                         let idx = if reverse { candidates.len() - 1 } else { 0 };
@@ -7958,6 +8024,8 @@ impl AppState {
                 };
                 let cwd = if self.explorer.root.is_dir() {
                     Some(self.explorer.root.as_path())
+                } else if self.root_dir.is_dir() {
+                    Some(self.root_dir.as_path())
                 } else {
                     None
                 };
@@ -10799,7 +10867,7 @@ impl AppState {
         let file_path = target_path_override
             .map(|p| p.to_path_buf())
             .or_else(|| self.buffer.path().map(|p| p.to_path_buf()));
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cwd = self.root_dir.clone();
         let timeout_ms = config.format_timeout_ms.min(1500);
         let timeout = std::time::Duration::from_millis(timeout_ms);
         let text = self.buffer.rope().to_string();
@@ -10854,7 +10922,7 @@ impl AppState {
         // 2. Active LSP formatting (only when binding matches target path if save-as)
         let lsp_binding_matches_target = match target_path_override {
             Some(dest) => {
-                let abs_dest = Self::resolve_abs_path(dest);
+                let abs_dest = self.resolve_path(dest);
                 self.lsp
                     .document_path(self.active_doc)
                     .map(|p| p == abs_dest)
@@ -21608,5 +21676,128 @@ mod theme_picker_and_write_tests {
             app3.registers.unnamed().map(|e| e.text.as_str()),
             Some("keep_me")
         );
+    }
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{}_{}_{}", tag, std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn app_root_dir_isolates_open_save_split_picker_and_completion() {
+        let dir_a = make_temp_dir("vix_root_iso_a");
+        let dir_b = make_temp_dir("vix_root_iso_b");
+
+        let mut app_a = AppState::new_in(dir_a.clone(), vec![Buffer::empty()], &Config::default());
+        let mut app_b = AppState::new_in(dir_b.clone(), vec![Buffer::empty()], &Config::default());
+
+        assert_eq!(app_a.root_dir, dir_a);
+        assert_eq!(app_b.root_dir, dir_b);
+
+        app_a.dispatch(Command::OpenFile {
+            path: PathBuf::from("alpha.txt"),
+            force: false,
+        });
+        app_a.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        for ch in "from A".chars() {
+            app_a.dispatch(Command::InsertChar(ch));
+        }
+        app_a.dispatch(Command::ExitInsertMode);
+        app_a.dispatch(Command::SaveFile { path: None });
+
+        assert_eq!(
+            std::fs::read_to_string(dir_a.join("alpha.txt")).unwrap(),
+            "from A\n"
+        );
+        assert!(!dir_b.join("alpha.txt").exists());
+
+        app_b.dispatch(Command::SaveFile {
+            path: Some(PathBuf::from("saved_rel.txt")),
+        });
+        assert!(dir_b.join("saved_rel.txt").exists());
+        assert!(!dir_a.join("saved_rel.txt").exists());
+
+        app_b.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(PathBuf::from("split_b.txt")),
+        });
+        assert_eq!(
+            app_b.buffer.path(),
+            Some(dir_b.join("split_b.txt").as_path())
+        );
+
+        app_a.dispatch(Command::OpenPicker(PickerKind::Files));
+        let picker_labels: Vec<String> = app_a
+            .picker
+            .as_ref()
+            .unwrap()
+            .all_items
+            .iter()
+            .map(|i| i.label.clone())
+            .collect();
+        assert!(picker_labels.contains(&"alpha.txt".to_string()));
+        assert!(!picker_labels.contains(&"saved_rel.txt".to_string()));
+        app_a.dispatch(Command::ClosePicker);
+
+        app_a.mode = Mode::Command;
+        app_a.command_prompt.open("e al");
+        app_a.dispatch(Command::PromptComplete { reverse: false });
+        assert_eq!(app_a.command_prompt.input(), "e alpha.txt");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn git_workspace_root_and_head_branch_pure_fs() {
+        let base = make_temp_dir("vix_git_ws_root");
+
+        // Standard .git directory repo
+        let repo = base.join("repo");
+        let nested = repo.join("crates").join("foo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            repo.join(".git").join("HEAD"),
+            "ref: refs/heads/feat/m10a\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".git").join("COMMIT_EDITMSG"), "msg\n").unwrap();
+
+        assert_eq!(discover_git_workspace_root(&nested), Some(repo.clone()));
+        assert_eq!(
+            discover_git_workspace_root(&repo.join(".git").join("COMMIT_EDITMSG")),
+            None
+        );
+        assert_eq!(read_git_head_branch(&repo), Some("feat/m10a".to_string()));
+
+        // Detached HEAD
+        std::fs::write(
+            repo.join(".git").join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(read_git_head_branch(&repo), Some("0123456".to_string()));
+
+        // Linked worktree (.git file with gitdir:)
+        let wt_gitdir = repo.join(".git").join("worktrees").join("wt");
+        let wt_dir = base.join("wt");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        std::fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/wt-branch\n").unwrap();
+
+        assert_eq!(discover_git_workspace_root(&wt_dir), Some(wt_dir.clone()));
+        assert_eq!(read_git_head_branch(&wt_dir), Some("wt-branch".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
