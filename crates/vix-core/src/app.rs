@@ -1541,14 +1541,24 @@ impl AppState {
 
     pub fn first_dirty_buffer_name(&self) -> Option<String> {
         if self.is_dirty() {
-            return Some(self.buffer.display_name().to_string());
+            return Some(self.workspace_relative_buffer_name(&self.buffer));
         }
         for doc in self.other_docs.values() {
             if doc.is_dirty() {
-                return Some(doc.buffer.display_name().to_string());
+                return Some(self.workspace_relative_buffer_name(&doc.buffer));
             }
         }
         None
+    }
+
+    fn workspace_relative_buffer_name(&self, buffer: &Buffer) -> String {
+        if let Some(p) = buffer.path()
+            && let Ok(rel) = p.strip_prefix(&self.root_dir)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.to_string_lossy().into_owned();
+        }
+        buffer.display_name()
     }
 
     pub fn urgent_session_count(&self, include_active_doc: bool) -> usize {
@@ -1590,7 +1600,7 @@ impl AppState {
                 )
             } else {
                 (
-                    self.buffer.display_name(),
+                    self.workspace_relative_buffer_name(&self.buffer),
                     crate::terminal_buf::BufferKind::File,
                     None,
                     false,
@@ -1626,7 +1636,7 @@ impl AppState {
                     )
                 } else {
                     (
-                        doc.buffer.display_name(),
+                        self.workspace_relative_buffer_name(&doc.buffer),
                         crate::terminal_buf::BufferKind::File,
                         None,
                         false,
@@ -15026,6 +15036,44 @@ mod task4_workspace_tests {
         assert_eq!(app.mode, Mode::Normal);
         assert!(app.picker().is_none());
         assert_eq!(app.active_doc, doc_id);
+    }
+
+    #[test]
+    fn test_picker_buffer_picker_ignores_parent_os_dirs() {
+        use crate::picker::PickerKind;
+
+        let root_dir = std::env::temp_dir()
+            .join("vix_test_picker_parent_dirs")
+            .join("runner")
+            .join("work")
+            .join("project");
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let mut app = AppState::new_in(root_dir.clone(), vec![Buffer::empty()], &Config::default());
+        app.dispatch(Command::EnterInsertMode(
+            crate::InsertPosition::BeforeCursor,
+        ));
+        app.dispatch(Command::InsertChar('x'));
+        app.mode = Mode::Normal;
+        app.dispatch(Command::OpenFile {
+            path: std::path::PathBuf::from("buf2.rs"),
+            force: false,
+        });
+
+        let summaries = app.buffer_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().any(|s| s.display_name == "[No Name]"));
+        assert!(summaries.iter().any(|s| s.display_name == "buf2.rs"));
+
+        app.dispatch(Command::OpenPicker(PickerKind::Buffers));
+        app.dispatch(Command::PickerPushChar('N'));
+        app.dispatch(Command::PickerPushChar('o'));
+        let picker = app.picker().unwrap();
+        assert_eq!(picker.filtered().len(), 1);
+        assert!(picker.selected_item().unwrap().label.contains("[No Name]"));
+
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("vix_test_picker_parent_dirs"));
     }
 
     #[test]
