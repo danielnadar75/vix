@@ -139,6 +139,83 @@ impl SplitNode {
         rects
     }
 
+    pub fn compute_dividers(&self, area: LayoutRect) -> Vec<(SplitAxis, LayoutRect)> {
+        let mut dividers = Vec::new();
+        self.collect_dividers(area, &mut dividers);
+        dividers
+    }
+
+    fn split_geometry(
+        axis: SplitAxis,
+        ratio: f32,
+        area: LayoutRect,
+    ) -> (LayoutRect, Option<(SplitAxis, LayoutRect)>, LayoutRect) {
+        match axis {
+            SplitAxis::Vertical => {
+                if area.width >= 3 {
+                    let avail = area.width - 1;
+                    let first_w = ((avail as f32 * ratio).round() as u16).clamp(1, avail - 1);
+                    let first_area = LayoutRect {
+                        x: area.x,
+                        y: area.y,
+                        width: first_w,
+                        height: area.height,
+                    };
+                    let divider = LayoutRect {
+                        x: area.x.saturating_add(first_w),
+                        y: area.y,
+                        width: 1,
+                        height: area.height,
+                    };
+                    let second_area = LayoutRect {
+                        x: area.x.saturating_add(first_w).saturating_add(1),
+                        y: area.y,
+                        width: avail - first_w,
+                        height: area.height,
+                    };
+                    (
+                        first_area,
+                        Some((SplitAxis::Vertical, divider)),
+                        second_area,
+                    )
+                } else {
+                    let first_width = ((area.width as f32 * ratio).round() as u16).min(area.width);
+                    let second_width = area.width - first_width;
+                    let first_area = LayoutRect {
+                        x: area.x,
+                        y: area.y,
+                        width: first_width,
+                        height: area.height,
+                    };
+                    let second_area = LayoutRect {
+                        x: area.x.saturating_add(first_width),
+                        y: area.y,
+                        width: second_width,
+                        height: area.height,
+                    };
+                    (first_area, None, second_area)
+                }
+            }
+            SplitAxis::Horizontal => {
+                let first_height = ((area.height as f32 * ratio).round() as u16).min(area.height);
+                let second_height = area.height - first_height;
+                let first_area = LayoutRect {
+                    x: area.x,
+                    y: area.y,
+                    width: area.width,
+                    height: first_height,
+                };
+                let second_area = LayoutRect {
+                    x: area.x,
+                    y: area.y.saturating_add(first_height),
+                    width: area.width,
+                    height: second_height,
+                };
+                (first_area, None, second_area)
+            }
+        }
+    }
+
     fn collect_rects(&self, area: LayoutRect, rects: &mut Vec<(PaneId, LayoutRect)>) {
         match self {
             SplitNode::Leaf(p) => rects.push((*p, area)),
@@ -147,32 +224,28 @@ impl SplitNode {
                 ratio,
                 first,
                 second,
-            } => match axis {
-                SplitAxis::Vertical => {
-                    let first_width = (area.width as f32 * ratio).round() as u16;
-                    let first_width = first_width.min(area.width);
-                    let second_width = area.width - first_width;
-                    let mut first_area = area;
-                    first_area.width = first_width;
-                    let mut second_area = area;
-                    second_area.x += first_width;
-                    second_area.width = second_width;
-                    first.collect_rects(first_area, rects);
-                    second.collect_rects(second_area, rects);
-                }
-                SplitAxis::Horizontal => {
-                    let first_height = (area.height as f32 * ratio).round() as u16;
-                    let first_height = first_height.min(area.height);
-                    let second_height = area.height - first_height;
-                    let mut first_area = area;
-                    first_area.height = first_height;
-                    let mut second_area = area;
-                    second_area.y += first_height;
-                    second_area.height = second_height;
-                    first.collect_rects(first_area, rects);
-                    second.collect_rects(second_area, rects);
-                }
-            },
+            } => {
+                let (first_area, _divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+                first.collect_rects(first_area, rects);
+                second.collect_rects(second_area, rects);
+            }
+        }
+    }
+
+    fn collect_dividers(&self, area: LayoutRect, dividers: &mut Vec<(SplitAxis, LayoutRect)>) {
+        if let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        {
+            let (first_area, divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+            if let Some(div) = divider {
+                dividers.push(div);
+            }
+            first.collect_dividers(first_area, dividers);
+            second.collect_dividers(second_area, dividers);
         }
     }
 
@@ -331,7 +404,109 @@ mod tests {
         });
         assert_eq!(rects.len(), 2);
         assert_eq!(rects[0].1.width, 50);
-        assert_eq!(rects[1].1.width, 50);
+        assert_eq!(rects[1].1.x, 51);
+        assert_eq!(rects[1].1.width, 49);
+    }
+
+    #[test]
+    fn vertical_split_reserves_one_col_divider_and_clamps_tiny_widths() {
+        let mut root = SplitNode::Leaf(PaneId(1));
+        assert!(root.split(PaneId(1), SplitAxis::Vertical, PaneId(2)));
+
+        let area = LayoutRect {
+            x: 0,
+            y: 1,
+            width: 81,
+            height: 20,
+        };
+        let rects = root.compute_rects(area);
+        assert_eq!(
+            rects,
+            vec![
+                (
+                    PaneId(1),
+                    LayoutRect {
+                        x: 0,
+                        y: 1,
+                        width: 40,
+                        height: 20,
+                    }
+                ),
+                (
+                    PaneId(2),
+                    LayoutRect {
+                        x: 41,
+                        y: 1,
+                        width: 40,
+                        height: 20,
+                    }
+                ),
+            ]
+        );
+        assert_eq!(
+            root.compute_dividers(area),
+            vec![(
+                SplitAxis::Vertical,
+                LayoutRect {
+                    x: 40,
+                    y: 1,
+                    width: 1,
+                    height: 20,
+                }
+            )]
+        );
+
+        for tiny_w in [0u16, 1, 2] {
+            let tiny_area = LayoutRect {
+                x: 3,
+                y: 2,
+                width: tiny_w,
+                height: 10,
+            };
+            let tiny_rects = root.compute_rects(tiny_area);
+            let total_w: u16 = tiny_rects.iter().map(|(_, r)| r.width).sum();
+            assert_eq!(total_w, tiny_w);
+            assert!(root.compute_dividers(tiny_area).is_empty());
+        }
+
+        // Pure horizontal split emits 0 dividers
+        let mut horiz = SplitNode::Leaf(PaneId(1));
+        assert!(horiz.split(PaneId(1), SplitAxis::Horizontal, PaneId(2)));
+        assert!(horiz.compute_dividers(area).is_empty());
+
+        // Nested vertical + horizontal splits: Horizontal emits 0 dividers, Vertical emits 1
+        let mut nested = SplitNode::Leaf(PaneId(1));
+        assert!(nested.split(PaneId(1), SplitAxis::Vertical, PaneId(2)));
+        assert!(nested.split(PaneId(2), SplitAxis::Horizontal, PaneId(3)));
+        assert_eq!(
+            nested.compute_dividers(area),
+            vec![(
+                SplitAxis::Vertical,
+                LayoutRect {
+                    x: 40,
+                    y: 1,
+                    width: 1,
+                    height: 20,
+                }
+            )]
+        );
+
+        // Horizontal outer + Vertical inner emits divider scoped to top half
+        let mut outer_h = SplitNode::Leaf(PaneId(1));
+        assert!(outer_h.split(PaneId(1), SplitAxis::Horizontal, PaneId(2)));
+        assert!(outer_h.split(PaneId(1), SplitAxis::Vertical, PaneId(3)));
+        assert_eq!(
+            outer_h.compute_dividers(area),
+            vec![(
+                SplitAxis::Vertical,
+                LayoutRect {
+                    x: 40,
+                    y: 1,
+                    width: 1,
+                    height: 10,
+                }
+            )]
+        );
     }
 }
 
@@ -358,7 +533,18 @@ mod additional_tests {
             .filter(|(_, r)| r.y == 0)
             .map(|(_, r)| r.width)
             .sum::<u16>();
-        assert_eq!(sum_width_top, 81);
+        let divider_width = root
+            .compute_dividers(LayoutRect {
+                x: 0,
+                y: 0,
+                width: 81,
+                height: 25,
+            })
+            .iter()
+            .map(|(_, r)| r.width)
+            .sum::<u16>();
+        assert_eq!(sum_width_top, 80);
+        assert_eq!(sum_width_top + divider_width, 81);
 
         let sum_height_left = rects
             .iter()
