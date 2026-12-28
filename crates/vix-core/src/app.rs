@@ -3420,7 +3420,11 @@ impl AppState {
             Command::FocusEditor => {
                 self.explorer.prompt = None;
                 self.agents_panel.prompt = None;
-                if matches!(self.mode, Mode::Explorer | Mode::AgentsSidebar) {
+                self.workspaces_sidebar.prompt = None;
+                if matches!(
+                    self.mode,
+                    Mode::Explorer | Mode::AgentsSidebar | Mode::WorkspacesSidebar
+                ) {
                     self.mode = Mode::Normal;
                 }
             }

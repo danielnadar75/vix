@@ -2023,7 +2023,26 @@ mod tests {
         assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
         assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
 
-        // <leader>w closes when already focused
+        // Esc focuses editor while keeping Workspaces sidebar open
+        hub.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::Normal);
+
+        // Re-focus via <leader>w -> closes (or open again and test Ctrl+l)
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::None);
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+
+        // Ctrl+l focuses editor while keeping Workspaces sidebar open
+        hub.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::Normal);
+
+        // <leader>w closes when already open
         hub.handle_key(ch(' '));
         hub.handle_key(ch('w'));
         assert_eq!(hub.active().sidebar, SidebarKind::None);
