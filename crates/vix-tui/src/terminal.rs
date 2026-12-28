@@ -148,6 +148,8 @@ impl Drop for TerminalGuard {
     }
 }
 
+const HOVER_POPUP_CHROME_ROWS: usize = 2;
+
 pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     use vix_core::LayoutRect;
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
@@ -157,18 +159,24 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         state.sidebar == vix_core::SidebarKind::Files || state.explorer.visible,
         areas.explorer,
     ) {
-        state
-            .explorer
-            .set_viewport_height(r.height.saturating_sub(2) as usize);
+        let sl = crate::compute_sidebar_layout(r, state.transparent_bg);
+        state.explorer.set_viewport_height(sl.body.height as usize);
     }
 
     if state.sidebar == vix_core::SidebarKind::Git || state.git.active {
         let sidebar_h = areas
             .explorer
-            .map(|r| r.height.saturating_sub(2) as usize)
+            .map(|r| {
+                crate::compute_sidebar_layout(r, state.transparent_bg)
+                    .body
+                    .height as usize
+            })
             .unwrap_or(0);
-        let diff_w = areas.workspace.width.saturating_sub(2) as usize;
-        let diff_h = areas.workspace.height.saturating_sub(2) as usize;
+        let diff_w = areas.workspace.width as usize;
+        let diff_h = areas
+            .workspace
+            .height
+            .saturating_sub(u16::from(areas.workspace.height >= 2)) as usize;
         state.git.set_viewport_sizes(sidebar_h, diff_w, diff_h);
     }
 
@@ -176,9 +184,10 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         state.sidebar == vix_core::SidebarKind::Agents,
         areas.explorer,
     ) {
+        let sl = crate::compute_sidebar_layout(r, state.transparent_bg);
         state
             .agents_panel
-            .set_viewport_height(r.height.saturating_sub(2) as usize);
+            .set_viewport_height(sl.body.height as usize);
     }
 
     let ws_rect = LayoutRect {
@@ -190,20 +199,20 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     state.set_workspace_area(ws_rect);
 
     let pane_rects = state.layout.compute_rects(ws_rect);
+    let show_header = pane_rects.len() > 1;
     let mut pane_inner_sizes = Vec::with_capacity(pane_rects.len());
     for &(pane_id, lr) in &pane_rects {
         let line_count = state
             .pane_view(pane_id)
             .map(|v| v.buffer.line_count())
             .unwrap_or(1);
-        let inner =
-            crate::compute_pane_layout(Rect::new(lr.x, lr.y, lr.width, lr.height), line_count);
+        let inner = crate::compute_pane_layout_with_header(
+            Rect::new(lr.x, lr.y, lr.width, lr.height),
+            line_count,
+            show_header,
+        );
         state.set_pane_viewport_size(pane_id, inner.text.width, inner.text.height);
-        pane_inner_sizes.push((
-            pane_id,
-            lr.width.saturating_sub(2),
-            lr.height.saturating_sub(2),
-        ));
+        pane_inner_sizes.push((pane_id, inner.content.width, inner.content.height));
     }
 
     state.sync_terminal_sizes(&pane_inner_sizes);
@@ -216,7 +225,11 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
             let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
             if let Some(view) = state.pane_view(state.active_pane) {
-                let inner = crate::layout::compute_pane_layout(pr, view.buffer.line_count());
+                let inner = crate::compute_pane_layout_with_header(
+                    pr,
+                    view.buffer.line_count(),
+                    show_header,
+                );
                 if let Some((_, cy)) = state.pane_cursor_screen_pos(
                     state.active_pane,
                     inner.text.width as usize,
@@ -229,9 +242,9 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
                     let wrapped = vix_core::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
                     hover_lines_len = wrapped.len();
 
-                    let desired_h = (hover_lines_len + 2) as u16;
-                    let space_above = cursor_screen_y.saturating_sub(pr.y);
-                    let space_below = (pr.y + pr.height).saturating_sub(cursor_screen_y + 1);
+                    let desired_h = (hover_lines_len + HOVER_POPUP_CHROME_ROWS) as u16;
+                    let space_above = cursor_screen_y.saturating_sub(inner.content.y);
+                    let space_below = inner.content.bottom().saturating_sub(cursor_screen_y + 1);
 
                     best_space = if space_below >= desired_h {
                         space_below
@@ -247,8 +260,8 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
         }
 
         if let Some(hover) = state.hover_popup.as_mut() {
-            let popup_h = (hover_lines_len + 2).min(best_space);
-            let content_h = popup_h.saturating_sub(2);
+            let popup_h = (hover_lines_len + HOVER_POPUP_CHROME_ROWS).min(best_space);
+            let content_h = popup_h.saturating_sub(HOVER_POPUP_CHROME_ROWS);
             hover.max_scroll = Some(hover_lines_len.saturating_sub(content_h));
         }
     }
@@ -266,12 +279,16 @@ mod tests {
         let config = Config::default();
         let mut state = AppState::new(buffer, &config);
 
+        // tabline = true by default -> workspace 80x21; gutter = 2 + 3 = 5 -> text 75x21
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
-        assert_eq!(state.viewport.width, 72);
-        assert_eq!(state.viewport.height, 20);
+        assert_eq!(state.viewport.width, 75);
+        assert_eq!(state.viewport.height, 21);
 
-        let dir = std::env::temp_dir();
-        let path = dir.join("vix_test_file.txt");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("vix_test_file_{ts}.txt"));
         let mut f = std::fs::File::create(&path).unwrap();
         for _ in 0..1000 {
             writeln!(f, "a").unwrap();
@@ -282,10 +299,12 @@ mod tests {
             path: path.clone(),
             force: false,
         });
+        let _ = std::fs::remove_file(&path);
 
+        // 1000 lines -> gutter = 4 + 3 = 7 -> text 73x21
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
-        assert_eq!(state.viewport.width, 70);
-        assert_eq!(state.viewport.height, 20);
+        assert_eq!(state.viewport.width, 73);
+        assert_eq!(state.viewport.height, 21);
     }
 
     #[test]
@@ -293,23 +312,24 @@ mod tests {
         let buffer = Buffer::empty();
         let config = Config::default();
         let mut state = AppState::new(buffer, &config);
+        assert!(state.tabline);
 
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
-        assert_eq!(state.viewport.height, 20);
-        assert_eq!(state.workspace_area.y, 0);
-        assert_eq!(state.workspace_area.height, 22);
-
-        state.tabline = true;
-        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
-        assert_eq!(state.viewport.height, 19);
+        assert_eq!(state.viewport.height, 21);
         assert_eq!(state.workspace_area.y, 1);
         assert_eq!(state.workspace_area.height, 21);
 
         state.tabline = false;
         sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
-        assert_eq!(state.viewport.height, 20);
+        assert_eq!(state.viewport.height, 22);
         assert_eq!(state.workspace_area.y, 0);
         assert_eq!(state.workspace_area.height, 22);
+
+        state.tabline = true;
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        assert_eq!(state.viewport.height, 21);
+        assert_eq!(state.workspace_area.y, 1);
+        assert_eq!(state.workspace_area.height, 21);
     }
 
     #[test]
@@ -326,19 +346,19 @@ mod tests {
         );
         state.attach_terminal_session(session, None);
 
-        // Full 100x30 terminal: workspace is 100x28, pane inner is 98x26
+        // Full 100x30 terminal (tabline = true): workspace & borderless single pane are 100x27
         sync_viewport(&mut state, Rect::new(0, 0, 100, 30));
         let term = state.terminal.as_ref().unwrap();
-        assert_eq!(term.cols(), 98);
-        assert_eq!(term.rows(), 26);
+        assert_eq!(term.cols(), 100);
+        assert_eq!(term.rows(), 27);
 
-        // Open Agents sidebar (30 cols wide): workspace becomes 70x28, pane inner is 68x26
+        // Open Agents sidebar (28 cols wide, height 27 -> body height 23): workspace becomes 72x27
         state.dispatch(Command::ToggleAgentsPanel);
         sync_viewport(&mut state, Rect::new(0, 0, 100, 30));
-        assert_eq!(state.agents_panel.viewport_height, 26);
+        assert_eq!(state.agents_panel.viewport_height, 23);
         let term = state.terminal.as_ref().unwrap();
-        assert_eq!(term.cols(), 68);
-        assert_eq!(term.rows(), 26);
+        assert_eq!(term.cols(), 72);
+        assert_eq!(term.rows(), 27);
     }
 
     #[test]
@@ -377,5 +397,39 @@ mod tests {
         assert_eq!(cursor_style_for_state(&state), SetCursorStyle::SteadyBlock);
         state.dispatch(Command::GlobalSearchSetNavMode(false));
         assert_eq!(cursor_style_for_state(&state), SetCursorStyle::SteadyBar);
+    }
+
+    #[test]
+    fn sync_viewport_borderless_single_and_split_terminal_sizes() {
+        let mut state = AppState::new(Buffer::empty(), &Config::default());
+        assert!(state.tabline);
+
+        let s1 = vix_core::TerminalSession::new_headless(
+            20,
+            10,
+            "/bin/sh",
+            vix_core::BufferKind::Terminal,
+        );
+        state.attach_terminal_session(s1, None);
+
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        let term = state.terminal.as_ref().unwrap();
+        assert_eq!((term.cols(), term.rows()), (80, 21));
+
+        let s2 = vix_core::TerminalSession::new_headless(
+            20,
+            10,
+            "/bin/sh",
+            vix_core::BufferKind::Terminal,
+        );
+        state.attach_terminal_session(s2, Some(vix_core::SplitAxis::Vertical));
+
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        let ids = state.layout.pane_ids();
+        assert_eq!(ids.len(), 2);
+        let left = state.pane_view(ids[0]).unwrap().terminal.unwrap();
+        let right = state.pane_view(ids[1]).unwrap().terminal.unwrap();
+        assert_eq!((left.cols(), left.rows()), (40, 20));
+        assert_eq!((right.cols(), right.rows()), (39, 20));
     }
 }

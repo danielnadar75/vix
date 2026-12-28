@@ -10,8 +10,10 @@ pub mod theme;
 pub use clipboard::{encode_base64, format_osc52, write_osc52};
 pub use input::{TuiInput, map_crossterm_event, map_crossterm_event_with_kitty};
 pub use layout::{
-    PaneInnerLayout, PaneLayout, WorkspaceAreas, compute_layout, compute_pane_layout,
+    PaneInnerLayout, PaneLayout, SidebarLayout, WorkspaceAreas, compute_layout,
+    compute_pane_layout, compute_pane_layout_with_header, compute_sidebar_layout,
     compute_workspace_areas, compute_workspace_areas_full, compute_workspace_areas_with_explorer,
+    sidebar_tab_at_col,
 };
 pub use render::render;
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
@@ -39,6 +41,87 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
+fn exit_transient_mode_for_focus(state: &mut AppState) {
+    match state.mode {
+        vix_core::Mode::Insert => {
+            let _ = state.dispatch(vix_core::Command::ExitInsertMode);
+        }
+        vix_core::Mode::Terminal => {
+            let _ = state.dispatch(vix_core::Command::ExitTerminalMode);
+        }
+        vix_core::Mode::Visual | vix_core::Mode::VisualLine | vix_core::Mode::VisualBlock => {
+            let _ = state.dispatch(vix_core::Command::ExitVisual);
+        }
+        vix_core::Mode::Command => {
+            let _ = state.dispatch(vix_core::Command::CancelCommandMode);
+        }
+        vix_core::Mode::Search => {
+            let _ = state.dispatch(vix_core::Command::CancelSearch);
+        }
+        _ => {}
+    }
+}
+
+fn handle_sidebar_tab_click(state: &mut AppState, target: vix_core::SidebarKind) -> bool {
+    match target {
+        vix_core::SidebarKind::Files => {
+            let files_active = state.sidebar == vix_core::SidebarKind::Files
+                || (state.sidebar == vix_core::SidebarKind::None && state.explorer.visible);
+            if files_active {
+                if state.mode == vix_core::Mode::Explorer {
+                    return false;
+                }
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::FocusExplorer);
+                true
+            } else {
+                exit_transient_mode_for_focus(state);
+                if state.sidebar != vix_core::SidebarKind::None || state.explorer.visible {
+                    let _ = state.dispatch(vix_core::Command::ToggleExplorer);
+                }
+                let _ = state.dispatch(vix_core::Command::ToggleExplorer);
+                true
+            }
+        }
+        vix_core::SidebarKind::Git => {
+            if state.sidebar == vix_core::SidebarKind::Git {
+                if state.mode == vix_core::Mode::GitSidebar {
+                    return false;
+                }
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::FocusGitSidebar);
+                true
+            } else {
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::ToggleGit);
+                true
+            }
+        }
+        vix_core::SidebarKind::Agents => {
+            if state.sidebar == vix_core::SidebarKind::Agents {
+                if state.mode == vix_core::Mode::AgentsSidebar {
+                    return false;
+                }
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
+                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
+                true
+            } else {
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
+                true
+            }
+        }
+        vix_core::SidebarKind::None => false,
+    }
+}
+
+pub(crate) fn resolve_theme(state: &AppState) -> Theme {
+    Theme::by_name(&state.theme_name)
+        .unwrap_or_default()
+        .with_transparency(state.transparent_bg)
+}
+
 fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_area: Rect) -> bool {
     if state.has_modal_prompt() {
         return false;
@@ -50,6 +133,18 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
     if let Some(exp_rect) = areas.explorer
         && rect_contains(exp_rect, m.col, m.row)
     {
+        let sl = compute_sidebar_layout(exp_rect, state.transparent_bg);
+        if matches!(
+            m.kind,
+            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
+        ) && let Some(tabs_row) = sl.tabs_row
+            && rect_contains(tabs_row, m.col, m.row)
+        {
+            if let Some(target) = sidebar_tab_at_col(tabs_row, m.col) {
+                return handle_sidebar_tab_click(state, target);
+            }
+            return false;
+        }
         return state.handle_sidebar_mouse(m.kind);
     }
 
@@ -63,16 +158,54 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
         width: areas.workspace.width,
         height: areas.workspace.height,
     };
-    for (pane_id, lr) in state.layout.compute_rects(ws_rect) {
-        let inner = Rect::new(
-            lr.x.saturating_add(1),
-            lr.y.saturating_add(1),
-            lr.width.saturating_sub(2),
-            lr.height.saturating_sub(2),
+    let pane_rects = state.layout.compute_rects(ws_rect);
+    let show_header = pane_rects.len() > 1;
+    for (pane_id, lr) in pane_rects {
+        let line_count = state
+            .pane_view(pane_id)
+            .map(|v| v.buffer.line_count())
+            .unwrap_or(1);
+        let inner = compute_pane_layout_with_header(
+            Rect::new(lr.x, lr.y, lr.width, lr.height),
+            line_count,
+            show_header,
         );
-        if rect_contains(inner, m.col, m.row) {
-            let rel_col = m.col.saturating_sub(inner.x).saturating_add(1);
-            let rel_row = m.row.saturating_sub(inner.y).saturating_add(1);
+        if let Some(header) = inner.header
+            && rect_contains(header, m.col, m.row)
+        {
+            if !matches!(
+                m.kind,
+                vix_core::MouseKind::Down(vix_core::MouseButton::Left)
+            ) {
+                return false;
+            }
+            let in_sidebar_mode = matches!(
+                state.mode,
+                vix_core::Mode::Explorer
+                    | vix_core::Mode::GitSidebar
+                    | vix_core::Mode::AgentsSidebar
+            );
+            if pane_id == state.active_pane && !in_sidebar_mode {
+                return false;
+            }
+            if pane_id != state.active_pane {
+                state.focus_pane(pane_id);
+            }
+            if state
+                .terminal
+                .as_ref()
+                .is_some_and(|t| t.meta.exited.is_none())
+            {
+                let _ = state.dispatch(vix_core::Command::EnterTerminalMode);
+            } else if in_sidebar_mode || state.mode == vix_core::Mode::Terminal {
+                exit_transient_mode_for_focus(state);
+                let _ = state.dispatch(vix_core::Command::FocusEditor);
+            }
+            return true;
+        }
+        if rect_contains(inner.content, m.col, m.row) {
+            let rel_col = m.col.saturating_sub(inner.content.x).saturating_add(1);
+            let rel_row = m.row.saturating_sub(inner.content.y).saturating_add(1);
             return state.handle_pane_mouse(pane_id, m.kind, rel_col, rel_row, m.modifiers);
         }
     }
@@ -226,7 +359,7 @@ pub fn run_with_log(
 
             let t0 = Instant::now();
             state.ensure_syntax_ready();
-            let theme = Theme::by_name(&state.theme_name).unwrap_or_default();
+            let theme = resolve_theme(&state);
             guard.draw_sync_with_style(terminal::cursor_style_for_state(&state), |frame| {
                 render(frame, &state, &theme)
             })?;
@@ -366,7 +499,7 @@ mod tests {
             Buffer::from_text("a\nb\nc\nd\ne\nf", None),
             &Config::default(),
         );
-        let mut session = TerminalSession::new_headless(78, 20, "pi", BufferKind::Agent);
+        let mut session = TerminalSession::new_headless(80, 21, "pi", BufferKind::Agent);
         session.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
         state.attach_terminal_session(session, None);
 
@@ -388,7 +521,7 @@ mod tests {
         assert!(!status_hit.quit);
         assert!(!status_hit.redraw);
 
-        // Pane inner starts at (1, 1); screen (col=10, row=5) -> 1-based inner (10, 5)
+        // Borderless single pane content starts at (0, 1); screen (col=10, row=5) -> 1-based inner (11, 5)
         let pane_hit = handle_tui_input(
             &mut state,
             TuiInput::Mouse(vix_core::MouseEvent {
@@ -404,7 +537,7 @@ mod tests {
         assert!(pane_hit.redraw);
         assert_eq!(
             state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
-            vec![b"\x1b[<64;10;5M".to_vec()]
+            vec![b"\x1b[<64;11;5M".to_vec()]
         );
 
         // Open Agents sidebar + New Agent modal prompt -> mouse clicks must NOT leak to underlying pane
@@ -491,5 +624,216 @@ mod tests {
             gs.preview.is_some(),
             "poll_background() should refresh cached preview"
         );
+    }
+
+    #[test]
+    fn route_mouse_event_split_header_focuses_pane_and_content_maps_1based() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo_dir = std::env::temp_dir().join(format!("vix_tui_mouse_split_tabs_{ts}"));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let init_status = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(init_status.status.success());
+
+        let mut state = AppState::new(
+            Buffer::from_text("hello\nworld\n", Some(repo_dir.join("main.rs"))),
+            &Config::default(),
+        );
+        assert!(state.tabline);
+
+        let mut s1 = TerminalSession::new_headless(80, 21, "agent-1", BufferKind::Agent);
+        s1.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s1, None);
+
+        let area = Rect::new(0, 0, 80, 24);
+        sync_viewport(&mut state, area);
+
+        // Single borderless pane: content starts at (0, 1) -> maps to 1-based (1, 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 0,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(
+            state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;1;1M".to_vec()]
+        );
+
+        // Split vertically: left (0..40), divider (40), right (41..80), active is right (ids[1])
+        let mut s2 = TerminalSession::new_headless(39, 20, "agent-2", BufferKind::Agent);
+        s2.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s2, Some(vix_core::SplitAxis::Vertical));
+        sync_viewport(&mut state, area);
+
+        let ids = state.layout.pane_ids();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(state.active_pane, ids[1]);
+
+        let ws_rect = vix_core::LayoutRect {
+            x: 0,
+            y: 1,
+            width: 80,
+            height: 21,
+        };
+        let rects = state.layout.compute_rects(ws_rect);
+        let left_inner = compute_pane_layout_with_header(
+            Rect::new(
+                rects[0].1.x,
+                rects[0].1.y,
+                rects[0].1.width,
+                rects[0].1.height,
+            ),
+            1,
+            true,
+        );
+        let right_inner = compute_pane_layout_with_header(
+            Rect::new(
+                rects[1].1.x,
+                rects[1].1.y,
+                rects[1].1.width,
+                rects[1].1.height,
+            ),
+            1,
+            true,
+        );
+        let left_hdr = left_inner.header.unwrap();
+
+        // Clicking header row of inactive left split focuses left pane WITHOUT forwarding click into PTY
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: left_hdr.x + 2,
+                row: left_hdr.y,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.active_pane, ids[0]);
+        assert_eq!(state.mode, Mode::Terminal);
+        assert!(
+            state
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty(),
+            "clicking split header must not forward mouse event into PTY"
+        );
+
+        // Clicking (left_inner.content.x, left_inner.content.y) maps to 1-based (1, 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: left_inner.content.x,
+                row: left_inner.content.y,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(
+            state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;1;1M".to_vec()]
+        );
+
+        // Clicking (right_inner.content.x, right_inner.content.y) focuses right split AND maps to (1, 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: right_inner.content.x,
+                row: right_inner.content.y,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.active_pane, ids[1]);
+        assert_eq!(
+            state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;1;1M".to_vec()]
+        );
+
+        // Open sidebar (Files) and click tabs_row segments: Files -> Git -> Inbox -> Files
+        state.open_explorer_at(repo_dir.clone());
+        sync_viewport(&mut state, area);
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Files);
+
+        // Click "git" segment (col 11, row 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 11,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Git);
+
+        // Click "inbox" segment (col 17, row 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 17,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Agents);
+        assert_eq!(state.mode, Mode::AgentsSidebar);
+
+        // Click "files" segment (col 3, row 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 3,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Files);
+        assert_eq!(state.mode, Mode::Explorer);
+
+        // Unfocus sidebar to Normal mode, then click active "files" tab -> focuses Explorer instead of closing
+        state.dispatch(vix_core::Command::FocusEditor);
+        assert_eq!(state.mode, Mode::Normal);
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 3,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Files);
+        assert_eq!(state.mode, Mode::Explorer);
+
+        // Verify resolve_theme applies transparent_bg
+        state.theme_name = "opencode".to_string();
+        state.transparent_bg = false;
+        assert_ne!(resolve_theme(&state).bg_base, ratatui::style::Color::Reset);
+        state.transparent_bg = true;
+        assert_eq!(resolve_theme(&state).bg_base, ratatui::style::Color::Reset);
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

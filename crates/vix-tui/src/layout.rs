@@ -10,8 +10,19 @@ pub struct WorkspaceAreas {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarLayout {
+    pub full: Rect,
+    pub tabs_row: Option<Rect>,
+    pub body: Rect,
+    pub footer_row: Option<Rect>,
+    pub divider: Option<Rect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneInnerLayout {
     pub pane: Rect,
+    pub header: Option<Rect>,
+    pub content: Rect,
     pub gutter: Rect,
     pub text: Rect,
     pub gutter_digits: usize,
@@ -46,7 +57,7 @@ pub fn compute_workspace_areas_full(
     };
 
     let (explorer, workspace) = if explorer_visible && area.width >= 20 {
-        let explorer_width = 30.min(area.width / 2);
+        let explorer_width = 28.min(area.width / 2);
         (
             Some(Rect::new(
                 area.x,
@@ -85,27 +96,120 @@ pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
     compute_workspace_areas_full(area, false, false)
 }
 
-pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
-    let inner_width = pane_rect.width.saturating_sub(2);
-    let inner_height = pane_rect.height.saturating_sub(2);
-    let inner_x = pane_rect.x.saturating_add(1);
-    let inner_y = pane_rect.y.saturating_add(1);
+pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLayout {
+    let (usable_w, divider) = if transparent_bg && exp_rect.width >= 2 && exp_rect.height > 0 {
+        (
+            exp_rect.width - 1,
+            Some(Rect::new(
+                exp_rect.right() - 1,
+                exp_rect.y,
+                1,
+                exp_rect.height,
+            )),
+        )
+    } else {
+        (exp_rect.width, None)
+    };
+
+    if exp_rect.width == 0 || exp_rect.height == 0 {
+        return SidebarLayout {
+            full: exp_rect,
+            tabs_row: None,
+            body: Rect::new(exp_rect.x, exp_rect.y, usable_w, 0),
+            footer_row: None,
+            divider,
+        };
+    }
+
+    let (tabs_row, body, footer_row) = match exp_rect.height {
+        1 => (None, Rect::new(exp_rect.x, exp_rect.y, usable_w, 1), None),
+        2 => (
+            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
+            Rect::new(exp_rect.x, exp_rect.y + 1, usable_w, 1),
+            None,
+        ),
+        3 => (
+            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
+            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, 1),
+            None,
+        ),
+        4 => (
+            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
+            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, 1),
+            Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
+        ),
+        h => (
+            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
+            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, h - 4),
+            Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
+        ),
+    };
+
+    SidebarLayout {
+        full: exp_rect,
+        tabs_row,
+        body,
+        footer_row,
+        divider,
+    }
+}
+
+pub fn sidebar_tab_at_col(tabs_row: Rect, col: u16) -> Option<vix_core::SidebarKind> {
+    if tabs_row.width == 0
+        || tabs_row.height == 0
+        || col < tabs_row.x
+        || col >= tabs_row.x.saturating_add(tabs_row.width)
+    {
+        return None;
+    }
+    match col - tabs_row.x {
+        0..9 => Some(vix_core::SidebarKind::Files),
+        9..15 => Some(vix_core::SidebarKind::Git),
+        _ => Some(vix_core::SidebarKind::Agents),
+    }
+}
+
+pub fn compute_pane_layout_with_header(
+    pane_rect: Rect,
+    line_count: usize,
+    show_header: bool,
+) -> PaneInnerLayout {
+    let (header, content) = if show_header && pane_rect.height >= 2 && pane_rect.width > 0 {
+        (
+            Some(Rect::new(pane_rect.x, pane_rect.y, pane_rect.width, 1)),
+            Rect::new(
+                pane_rect.x,
+                pane_rect.y.saturating_add(1),
+                pane_rect.width,
+                pane_rect.height.saturating_sub(1),
+            ),
+        )
+    } else {
+        (None, pane_rect)
+    };
 
     let gutter_digits = line_count.to_string().len().max(2);
-    let gutter_width = (gutter_digits as u16 + 4).min(inner_width);
-
-    let gutter = Rect::new(inner_x, inner_y, gutter_width, inner_height);
-
-    let text_x = inner_x + gutter_width;
-    let text_width = inner_width.saturating_sub(gutter_width);
-    let text = Rect::new(text_x, inner_y, text_width, inner_height);
+    let gutter_width = (gutter_digits as u16 + 3).min(content.width);
+    let gutter = Rect::new(content.x, content.y, gutter_width, content.height);
+    let text = Rect::new(
+        content.x.saturating_add(gutter_width),
+        content.y,
+        content.width.saturating_sub(gutter_width),
+        content.height,
+    );
 
     PaneInnerLayout {
         pane: pane_rect,
+        header,
+        content,
         gutter,
         text,
         gutter_digits,
     }
+}
+
+pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
+    compute_pane_layout_with_header(pane_rect, line_count, false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,43 +223,15 @@ pub struct PaneLayout {
 }
 
 pub fn compute_layout(area: Rect, line_count: usize) -> PaneLayout {
-    let mut command = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-    let mut status = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
-
-    if area.height == 0 {
-        command.height = 0;
-        status.height = 0;
-        status.y = area.y;
-        command.y = area.y;
-    } else if area.height == 1 {
-        status.height = 0;
-        status.y = area.y;
-    }
-
-    let pane_height = area.height.saturating_sub(2);
-    let pane = Rect::new(area.x, area.y, area.width, pane_height);
-
-    let inner_width = pane.width.saturating_sub(2);
-    let inner_height = pane.height.saturating_sub(2);
-    let inner_x = pane.x.saturating_add(1);
-    let inner_y = pane.y.saturating_add(1);
-
-    let gutter_digits = line_count.to_string().len().max(2);
-    let gutter_width = (gutter_digits as u16 + 4).min(inner_width);
-
-    let gutter = Rect::new(inner_x, inner_y, gutter_width, inner_height);
-
-    let text_x = inner_x + gutter_width;
-    let text_width = inner_width.saturating_sub(gutter_width);
-    let text = Rect::new(text_x, inner_y, text_width, inner_height);
-
+    let areas = compute_workspace_areas_full(area, false, true);
+    let inner = compute_pane_layout(areas.workspace, line_count);
     PaneLayout {
-        pane,
-        gutter,
-        text,
-        status,
-        command,
-        gutter_digits,
+        pane: inner.pane,
+        gutter: inner.gutter,
+        text: inner.text,
+        status: areas.status,
+        command: areas.command,
+        gutter_digits: inner.gutter_digits,
     }
 }
 
@@ -166,14 +242,13 @@ mod tests {
     #[test]
     fn compute_layout_subtracts_border_gutter_and_bars() {
         let l = compute_layout(Rect::new(0, 0, 80, 24), 50);
-        assert_eq!(l.pane, Rect::new(0, 0, 80, 22));
+        assert_eq!(l.pane, Rect::new(0, 1, 80, 21));
         assert_eq!(l.status, Rect::new(0, 22, 80, 1));
         assert_eq!(l.command, Rect::new(0, 23, 80, 1));
         assert_eq!(l.gutter_digits, 2);
-        // inner width = 78; gutter = " NN │ " (digits + 4 = 6 cols), text = 72 cols, height = 20
-        assert_eq!(l.gutter.width, 6);
-        assert_eq!(l.text.width, 72);
-        assert_eq!(l.text.height, 20);
+        // Borderless single pane (width 80, height 21); pipe-free gutter = " NN  " (digits + 3 = 5 cols), text = 75 cols
+        assert_eq!(l.gutter, Rect::new(0, 1, 5, 21));
+        assert_eq!(l.text, Rect::new(5, 1, 75, 21));
     }
 
     #[test]
@@ -197,17 +272,19 @@ mod tests {
         let pane = Rect::new(0, 0, 40, 22);
         let pl = compute_pane_layout(pane, 50);
         assert_eq!(pl.pane, Rect::new(0, 0, 40, 22));
-        assert_eq!(pl.gutter, Rect::new(1, 1, 6, 20));
-        assert_eq!(pl.text, Rect::new(7, 1, 32, 20));
+        assert_eq!(pl.header, None);
+        assert_eq!(pl.content, Rect::new(0, 0, 40, 22));
+        assert_eq!(pl.gutter, Rect::new(0, 0, 5, 22));
+        assert_eq!(pl.text, Rect::new(5, 0, 35, 22));
         assert_eq!(pl.gutter_digits, 2);
     }
 
     #[test]
     fn compute_workspace_areas_with_explorer_tests() {
-        // Normal
+        // Normal (28-col sidebar per Spec §5.2.A)
         let w = compute_workspace_areas_with_explorer(Rect::new(0, 0, 100, 24), true);
-        assert_eq!(w.explorer, Some(Rect::new(0, 0, 30, 22)));
-        assert_eq!(w.workspace, Rect::new(30, 0, 70, 22));
+        assert_eq!(w.explorer, Some(Rect::new(0, 0, 28, 22)));
+        assert_eq!(w.workspace, Rect::new(28, 0, 72, 22));
 
         // Narrow
         let w = compute_workspace_areas_with_explorer(Rect::new(0, 0, 40, 24), true);
@@ -238,11 +315,11 @@ mod tests {
         assert_eq!(on.status, Rect::new(0, 22, 80, 1));
         assert_eq!(on.command, Rect::new(0, 23, 80, 1));
 
-        // Tabline on + sidebar
+        // Tabline on + 28-col sidebar
         let with_sidebar = compute_workspace_areas_full(Rect::new(0, 0, 100, 24), true, true);
         assert_eq!(with_sidebar.tabline, Some(Rect::new(0, 0, 100, 1)));
-        assert_eq!(with_sidebar.explorer, Some(Rect::new(0, 1, 30, 21)));
-        assert_eq!(with_sidebar.workspace, Rect::new(30, 1, 70, 21));
+        assert_eq!(with_sidebar.explorer, Some(Rect::new(0, 1, 28, 21)));
+        assert_eq!(with_sidebar.workspace, Rect::new(28, 1, 72, 21));
         assert_eq!(with_sidebar.status, Rect::new(0, 22, 100, 1));
         assert_eq!(with_sidebar.command, Rect::new(0, 23, 100, 1));
 
@@ -263,5 +340,106 @@ mod tests {
         let tiny_0 = compute_workspace_areas_full(Rect::new(0, 0, 80, 0), true, true);
         assert_eq!(tiny_0.tabline, None);
         assert_eq!(tiny_0.workspace.height, 0);
+    }
+
+    #[test]
+    fn compute_pane_layout_borderless_single_vs_split_header_and_tiny() {
+        let single = compute_pane_layout_with_header(Rect::new(0, 1, 80, 21), 50, false);
+        assert_eq!(single, compute_pane_layout(Rect::new(0, 1, 80, 21), 50));
+        assert_eq!(single.pane, Rect::new(0, 1, 80, 21));
+        assert_eq!(single.header, None);
+        assert_eq!(single.content, Rect::new(0, 1, 80, 21));
+        assert_eq!(single.gutter_digits, 2);
+        assert_eq!(single.gutter, Rect::new(0, 1, 5, 21));
+        assert_eq!(single.text, Rect::new(5, 1, 75, 21));
+
+        let split = compute_pane_layout_with_header(Rect::new(0, 1, 40, 21), 50, true);
+        assert_eq!(split.pane, Rect::new(0, 1, 40, 21));
+        assert_eq!(split.header, Some(Rect::new(0, 1, 40, 1)));
+        assert_eq!(split.content, Rect::new(0, 2, 40, 20));
+        assert_eq!(split.gutter_digits, 2);
+        assert_eq!(split.gutter, Rect::new(0, 2, 5, 20));
+        assert_eq!(split.text, Rect::new(5, 2, 35, 20));
+
+        for tiny_rect in [
+            Rect::new(0, 0, 1, 1),
+            Rect::new(0, 0, 0, 0),
+            Rect::new(0, 0, 4, 1),
+            Rect::new(0, 0, 0, 5),
+        ] {
+            let t = compute_pane_layout_with_header(tiny_rect, 50, true);
+            if tiny_rect.height < 2 || tiny_rect.width == 0 {
+                assert_eq!(t.header, None);
+                assert_eq!(t.content, tiny_rect);
+            }
+            assert_eq!(t.gutter.width + t.text.width, t.content.width);
+            assert_eq!(t.gutter.height, t.content.height);
+            assert_eq!(t.text.height, t.content.height);
+        }
+    }
+
+    #[test]
+    fn compute_sidebar_layout_opaque_vs_transparent_and_tiny() {
+        let exp = Rect::new(0, 1, 28, 21);
+        let opaque = compute_sidebar_layout(exp, false);
+        assert_eq!(opaque.full, exp);
+        assert_eq!(opaque.divider, None);
+        assert_eq!(opaque.tabs_row, Some(Rect::new(0, 1, 28, 1)));
+        assert_eq!(opaque.body, Rect::new(0, 3, 28, 17));
+        assert_eq!(opaque.footer_row, Some(Rect::new(0, 21, 28, 1)));
+
+        let transparent = compute_sidebar_layout(exp, true);
+        assert_eq!(transparent.full, exp);
+        assert_eq!(transparent.divider, Some(Rect::new(27, 1, 1, 21)));
+        assert_eq!(transparent.tabs_row, Some(Rect::new(0, 1, 27, 1)));
+        assert_eq!(transparent.body.width, 27);
+        assert_eq!(transparent.body, Rect::new(0, 3, 27, 17));
+        assert_eq!(transparent.footer_row, Some(Rect::new(0, 21, 27, 1)));
+
+        for transparent_bg in [false, true] {
+            let h0 = compute_sidebar_layout(Rect::new(0, 0, 28, 0), transparent_bg);
+            assert_eq!(h0.tabs_row, None);
+            assert_eq!(h0.footer_row, None);
+            assert_eq!(h0.body.height, 0);
+
+            for h in [1u16, 2, 3, 4] {
+                let sl = compute_sidebar_layout(Rect::new(0, 0, 28, h), transparent_bg);
+                assert!(sl.body.height >= 1, "height {h} must not starve body");
+                if h <= 3 {
+                    assert_eq!(sl.footer_row, None);
+                } else {
+                    assert!(sl.footer_row.is_some());
+                }
+            }
+
+            let w1 = compute_sidebar_layout(Rect::new(0, 0, 1, 5), transparent_bg);
+            assert_eq!(w1.divider, None);
+            assert_eq!(w1.body.width, 1);
+
+            let w0 = compute_sidebar_layout(Rect::new(0, 0, 0, 5), transparent_bg);
+            assert_eq!(w0.divider, None);
+            assert_eq!(w0.body.width, 0);
+        }
+
+        let tr = Rect::new(0, 1, 28, 1);
+        assert_eq!(
+            sidebar_tab_at_col(tr, 0),
+            Some(vix_core::SidebarKind::Files)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, 8),
+            Some(vix_core::SidebarKind::Files)
+        );
+        assert_eq!(sidebar_tab_at_col(tr, 9), Some(vix_core::SidebarKind::Git));
+        assert_eq!(sidebar_tab_at_col(tr, 14), Some(vix_core::SidebarKind::Git));
+        assert_eq!(
+            sidebar_tab_at_col(tr, 15),
+            Some(vix_core::SidebarKind::Agents)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, 27),
+            Some(vix_core::SidebarKind::Agents)
+        );
+        assert_eq!(sidebar_tab_at_col(tr, 28), None);
     }
 }
