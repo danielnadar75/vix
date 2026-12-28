@@ -25,7 +25,12 @@ pub mod register;
 pub mod search;
 pub mod syntax;
 pub mod workspace;
+pub mod workspace_hub;
 pub mod wrap;
+pub use workspace_hub::{
+    GlobalAttentionToast, RecentWorkspaceEntry, WorkspaceHub, WorkspaceId, WorkspaceKind,
+    WorkspaceRecord, default_workspaces_store_path,
+};
 pub use wrap::VisualRow;
 
 pub use agents_panel::{

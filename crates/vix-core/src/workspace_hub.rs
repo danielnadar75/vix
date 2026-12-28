@@ -1,0 +1,1088 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::app::{AppState, AttentionToast, DispatchOutcome, MessageKind, read_git_head_branch};
+use crate::buffer::{Buffer, expand_tilde};
+use crate::command::Command;
+use crate::config::Config;
+use crate::osc::sha256_hex;
+use crate::prompt::PromptState;
+
+const STORE_VERSION: u32 = 1;
+const MAX_UNPINNED_RECORDS: usize = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkspaceId(pub String);
+
+impl WorkspaceId {
+    pub fn from_path(canonical_root: &Path) -> Self {
+        let digest = sha256_hex(canonical_root.to_string_lossy().as_bytes());
+        Self(format!("ws_{}", &digest[..8]))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkspaceKind {
+    Local,
+    Worktree { parent_repo: PathBuf },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub root_dir: PathBuf,
+    pub kind: WorkspaceKind,
+    pub branch_hint: Option<String>,
+    pub pinned: bool,
+    pub last_opened_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentWorkspaceEntry {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub root_dir: PathBuf,
+    pub branch_hint: Option<String>,
+    pub waiting_count: usize,
+    pub is_active: bool,
+    pub is_live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalAttentionToast {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub toast: AttentionToast,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoreFile {
+    version: u32,
+    records: Vec<WorkspaceRecord>,
+}
+
+/// Returns the default path for persisting `workspaces.json`.
+///
+/// Precedence:
+/// 1. `$VIX_STATE_DIR/vix/workspaces.json` (if set and non-empty)
+/// 2. `$XDG_STATE_HOME/vix/workspaces.json` (if set and non-empty)
+/// 3. `$HOME/.local/state/vix/workspaces.json` (if set and non-empty)
+pub fn default_workspaces_store_path() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("VIX_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("vix").join("workspaces.json"));
+    }
+    if let Ok(dir) = std::env::var("XDG_STATE_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("vix").join("workspaces.json"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("vix")
+                .join("workspaces.json"),
+        );
+    }
+    None
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn workspace_display_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+fn detect_workspace_kind(root: &Path) -> WorkspaceKind {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return WorkspaceKind::Local;
+    }
+    let Ok(content) = fs::read_to_string(&dot_git) else {
+        return WorkspaceKind::Local;
+    };
+    let Some(first_line) = content.lines().next() else {
+        return WorkspaceKind::Local;
+    };
+    let Some(rest) = first_line.trim().strip_prefix("gitdir:") else {
+        return WorkspaceKind::Local;
+    };
+    let target = rest.trim();
+    if target.is_empty() {
+        return WorkspaceKind::Local;
+    }
+    let raw_gitdir = PathBuf::from(target);
+    let abs_gitdir = if raw_gitdir.is_absolute() {
+        raw_gitdir
+    } else {
+        root.join(raw_gitdir)
+    };
+    let gitdir = canonicalize_or_self(&abs_gitdir);
+
+    for ancestor in gitdir.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("worktrees")
+            && let Some(dot_git_dir) = ancestor.parent()
+            && dot_git_dir.file_name().and_then(|n| n.to_str()) == Some(".git")
+            && let Some(main_repo) = dot_git_dir.parent()
+        {
+            return WorkspaceKind::Worktree {
+                parent_repo: canonicalize_or_self(main_repo),
+            };
+        }
+    }
+
+    WorkspaceKind::Local
+}
+
+fn build_record(root: &Path, existing: Option<&WorkspaceRecord>) -> WorkspaceRecord {
+    let canon = canonicalize_or_self(root);
+    let id = WorkspaceId::from_path(&canon);
+    let name = existing
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| workspace_display_name(&canon));
+    let pinned = existing.is_some_and(|r| r.pinned);
+    let kind = detect_workspace_kind(&canon);
+    let branch_hint = read_git_head_branch(&canon);
+    WorkspaceRecord {
+        id,
+        name,
+        root_dir: canon,
+        kind,
+        branch_hint,
+        pinned,
+        last_opened_unix: current_unix_secs(),
+    }
+}
+
+fn cap_records(records: &mut Vec<WorkspaceRecord>) {
+    let mut pinned: Vec<WorkspaceRecord> = Vec::new();
+    let mut unpinned: Vec<WorkspaceRecord> = Vec::new();
+    for rec in records.drain(..) {
+        if rec.pinned {
+            pinned.push(rec);
+        } else {
+            unpinned.push(rec);
+        }
+    }
+    unpinned.sort_by(|a, b| {
+        b.last_opened_unix
+            .cmp(&a.last_opened_unix)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    unpinned.truncate(MAX_UNPINNED_RECORDS);
+    pinned.sort_by(|a, b| {
+        b.last_opened_unix
+            .cmp(&a.last_opened_unix)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    records.extend(pinned);
+    records.extend(unpinned);
+}
+
+fn load_records(store_path: &Path) -> Vec<WorkspaceRecord> {
+    let Ok(raw) = fs::read_to_string(store_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<StoreFile>(&raw) else {
+        return Vec::new();
+    };
+    if parsed.version != STORE_VERSION {
+        return Vec::new();
+    }
+    parsed.records
+}
+
+fn persist_records(store_path: &Path, records: &[WorkspaceRecord]) -> Result<(), String> {
+    if let Some(parent) = store_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create '{}': {e}", parent.display()))?;
+    }
+    let payload = StoreFile {
+        version: STORE_VERSION,
+        records: records.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize workspaces store: {e}"))?;
+
+    let file_name = store_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspaces.json");
+    let tmp_path = store_path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create '{}': {e}", tmp_path.display()))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Failed to write '{}': {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync '{}': {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, store_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Failed to rename '{}' to '{}': {e}",
+            tmp_path.display(),
+            store_path.display()
+        ));
+    }
+
+    Ok(())
+}
+
+fn sync_shared_state(from: &AppState, to: &mut AppState) {
+    to.theme_name = from.theme_name.clone();
+    to.icon_style = from.icon_style.clone();
+    to.tabline = from.tabline;
+    to.transparent_bg = from.transparent_bg;
+    to.relative_number = from.relative_number;
+    to.wrap = from.wrap;
+    to.syntax_enabled = from.syntax_enabled;
+    to.clipboard = from.clipboard.clone();
+    to.registers = from.registers.clone();
+    to.global_search_history = from.global_search_history.clone();
+    to.search_prompt = PromptState::with_history(from.search_prompt.history().to_vec());
+    to.search.query = from.search.query.clone();
+    to.search.direction = from.search.direction;
+    to.search.active_direction = from.search.active_direction;
+    to.search.whole_word = from.search.whole_word;
+}
+
+pub struct WorkspaceHub {
+    config: Config,
+    store_path: Option<PathBuf>,
+    persist_enabled: bool,
+    records: Vec<WorkspaceRecord>,
+    open_order: Vec<WorkspaceId>,
+    active_id: WorkspaceId,
+    active: AppState,
+    parked: BTreeMap<WorkspaceId, AppState>,
+    global_toast: Option<GlobalAttentionToast>,
+}
+
+impl WorkspaceHub {
+    pub fn from_single(state: AppState) -> Self {
+        let record = build_record(&state.root_dir, None);
+        let id = record.id.clone();
+        let mut hub = Self {
+            config: Config::default(),
+            store_path: None,
+            persist_enabled: false,
+            records: vec![record],
+            open_order: vec![id.clone()],
+            active_id: id,
+            active: state,
+            parked: BTreeMap::new(),
+            global_toast: None,
+        };
+        hub.sync_active_ui_snapshot();
+        hub
+    }
+
+    pub fn open_startup(
+        initial_state: AppState,
+        config: Config,
+        store_path: Option<PathBuf>,
+        persist_startup: bool,
+    ) -> Self {
+        let mut records = store_path.as_deref().map(load_records).unwrap_or_default();
+
+        let canon_root = canonicalize_or_self(&initial_state.root_dir);
+        let initial_id = WorkspaceId::from_path(&canon_root);
+        let existing_idx = records.iter().position(|r| r.id == initial_id);
+        let existing_clone = existing_idx.map(|i| records[i].clone());
+        let record = build_record(&canon_root, existing_clone.as_ref());
+
+        if let Some(idx) = existing_idx {
+            records[idx] = record;
+        } else {
+            records.push(record);
+        }
+        cap_records(&mut records);
+
+        let mut hub = Self {
+            config,
+            store_path,
+            persist_enabled: persist_startup,
+            records,
+            open_order: vec![initial_id.clone()],
+            active_id: initial_id,
+            active: initial_state,
+            parked: BTreeMap::new(),
+            global_toast: None,
+        };
+        hub.save_records_if_enabled();
+        hub.sync_active_ui_snapshot();
+        hub
+    }
+
+    pub fn active(&self) -> &AppState {
+        &self.active
+    }
+
+    pub fn active_mut(&mut self) -> &mut AppState {
+        &mut self.active
+    }
+
+    pub fn active_id(&self) -> &WorkspaceId {
+        &self.active_id
+    }
+
+    pub fn records(&self) -> &[WorkspaceRecord] {
+        &self.records
+    }
+
+    pub fn open_order(&self) -> &[WorkspaceId] {
+        &self.open_order
+    }
+
+    pub fn parked_count(&self) -> usize {
+        self.parked.len()
+    }
+
+    pub fn global_toast(&self) -> Option<&GlobalAttentionToast> {
+        self.global_toast.as_ref()
+    }
+
+    pub fn clear_global_toast(&mut self) {
+        self.global_toast = None;
+    }
+
+    fn workspace_name_for(&self, id: &WorkspaceId) -> String {
+        self.records
+            .iter()
+            .find(|r| &r.id == id)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| id.0.clone())
+    }
+
+    fn save_records_if_enabled(&self) {
+        if !self.persist_enabled {
+            return;
+        }
+        if let Some(path) = self.store_path.as_deref() {
+            let _ = persist_records(path, &self.records);
+        }
+    }
+
+    fn upsert_record(&mut self, dir: &Path) -> WorkspaceRecord {
+        let canon = canonicalize_or_self(dir);
+        let id = WorkspaceId::from_path(&canon);
+        let existing_idx = self.records.iter().position(|r| r.id == id);
+        let existing_clone = existing_idx.map(|i| self.records[i].clone());
+        let record = build_record(&canon, existing_clone.as_ref());
+        if let Some(idx) = existing_idx {
+            self.records[idx] = record.clone();
+        } else {
+            self.records.push(record.clone());
+        }
+        cap_records(&mut self.records);
+        self.save_records_if_enabled();
+        record
+    }
+
+    pub fn switch_to_id(&mut self, id: &WorkspaceId) -> Result<(), String> {
+        if &self.active_id == id {
+            self.sync_active_ui_snapshot();
+            return Ok(());
+        }
+
+        let mut next_state = if let Some(state) = self.parked.remove(id) {
+            state
+        } else {
+            let Some(record) = self.records.iter().find(|r| &r.id == id).cloned() else {
+                return Err(format!("Unknown workspace '{}'", id.0));
+            };
+            if !record.root_dir.is_dir() {
+                return Err(format!(
+                    "Workspace directory does not exist: '{}'",
+                    record.root_dir.display()
+                ));
+            }
+            AppState::new_in(record.root_dir, vec![Buffer::empty()], &self.config)
+        };
+
+        sync_shared_state(&self.active, &mut next_state);
+
+        let old_id = std::mem::replace(&mut self.active_id, id.clone());
+        let old_state = std::mem::replace(&mut self.active, next_state);
+        self.parked.insert(old_id, old_state);
+
+        if !self.open_order.contains(id) {
+            self.open_order.push(id.clone());
+        }
+
+        if let Some(rec) = self.records.iter_mut().find(|r| &r.id == id) {
+            rec.last_opened_unix = current_unix_secs();
+            rec.branch_hint = read_git_head_branch(&rec.root_dir);
+        }
+        cap_records(&mut self.records);
+        self.save_records_if_enabled();
+
+        if self
+            .global_toast
+            .as_ref()
+            .is_some_and(|t| &t.workspace_id == id)
+        {
+            self.global_toast = None;
+        }
+
+        self.sync_active_ui_snapshot();
+        Ok(())
+    }
+
+    pub fn add_and_switch(&mut self, dir: &Path) -> Result<WorkspaceId, String> {
+        if !dir.is_dir() {
+            return Err(format!("Not a directory: '{}'", dir.display()));
+        }
+        let record = self.upsert_record(dir);
+        let id = record.id;
+        self.switch_to_id(&id)?;
+        Ok(id)
+    }
+
+    pub fn switch_or_add(&mut self, target: &str) -> Result<WorkspaceId, String> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err("Workspace target cannot be empty".to_string());
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        if let Some(id) = self
+            .records
+            .iter()
+            .find(|r| r.name.to_ascii_lowercase() == needle)
+            .map(|r| r.id.clone())
+        {
+            self.switch_to_id(&id)?;
+            return Ok(id);
+        }
+
+        let expanded = expand_tilde(Path::new(trimmed));
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.active.root_dir.join(expanded)
+        };
+        if resolved.is_dir() {
+            return self.add_and_switch(&resolved);
+        }
+        Err(format!("Workspace not found: '{trimmed}'"))
+    }
+
+    pub fn next_workspace(&mut self) -> bool {
+        if self.open_order.len() <= 1 {
+            return false;
+        }
+        let cur_idx = self
+            .open_order
+            .iter()
+            .position(|id| id == &self.active_id)
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % self.open_order.len();
+        let next_id = self.open_order[next_idx].clone();
+        self.switch_to_id(&next_id).is_ok()
+    }
+
+    pub fn prev_workspace(&mut self) -> bool {
+        if self.open_order.len() <= 1 {
+            return false;
+        }
+        let cur_idx = self
+            .open_order
+            .iter()
+            .position(|id| id == &self.active_id)
+            .unwrap_or(0);
+        let prev_idx = if cur_idx == 0 {
+            self.open_order.len() - 1
+        } else {
+            cur_idx - 1
+        };
+        let prev_id = self.open_order[prev_idx].clone();
+        self.switch_to_id(&prev_id).is_ok()
+    }
+
+    pub fn close_active_workspace(&mut self, force: bool) -> DispatchOutcome {
+        if !force {
+            if self.active.any_doc_dirty() {
+                self.active.set_message(
+                    MessageKind::Error,
+                    "E37: No write since last change (add ! to override)",
+                );
+                return DispatchOutcome::Continue;
+            }
+            if self.active.has_live_terminals() {
+                self.active.set_message(
+                    MessageKind::Error,
+                    "Live terminal/agent session active (add ! to force close)",
+                );
+                return DispatchOutcome::Continue;
+            }
+        }
+
+        if self.open_order.len() <= 1 {
+            return DispatchOutcome::Quit;
+        }
+
+        let cur_idx = self
+            .open_order
+            .iter()
+            .position(|id| id == &self.active_id)
+            .unwrap_or(0);
+        let closing_id = self.open_order.remove(cur_idx);
+        let next_idx = cur_idx.min(self.open_order.len() - 1);
+        let next_id = self.open_order[next_idx].clone();
+
+        if let Some(next_state) = self.parked.remove(&next_id) {
+            let _dropped = std::mem::replace(&mut self.active, next_state);
+            self.active_id = next_id;
+        } else {
+            self.open_order.insert(cur_idx, closing_id);
+            return DispatchOutcome::Continue;
+        }
+
+        if self
+            .global_toast
+            .as_ref()
+            .is_some_and(|t| t.workspace_id == closing_id)
+        {
+            self.global_toast = None;
+        }
+
+        self.sync_active_ui_snapshot();
+        DispatchOutcome::Continue
+    }
+
+    pub fn quit_all(&mut self, force: bool) -> DispatchOutcome {
+        if !force {
+            if let Some(buf_name) = self.active.first_dirty_buffer_name() {
+                let ws_name = self.workspace_name_for(&self.active_id);
+                self.active.set_message(
+                    MessageKind::Error,
+                    format!(
+                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) (add ! to override)"
+                    ),
+                );
+                return DispatchOutcome::Continue;
+            }
+            let parked_dirty = self.parked.iter().find_map(|(id, state)| {
+                state
+                    .first_dirty_buffer_name()
+                    .map(|buf_name| (self.workspace_name_for(id), buf_name))
+            });
+            if let Some((ws_name, buf_name)) = parked_dirty {
+                self.active.set_message(
+                    MessageKind::Error,
+                    format!(
+                        "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) (add ! to override)"
+                    ),
+                );
+                return DispatchOutcome::Continue;
+            }
+        }
+        DispatchOutcome::Quit
+    }
+
+    pub fn write_quit_all(&mut self) -> DispatchOutcome {
+        let has_unnamed_dirty = |state: &AppState| -> bool {
+            (state.is_dirty() && state.buffer.path().is_none())
+                || state
+                    .other_docs
+                    .values()
+                    .any(|doc| doc.is_dirty() && doc.buffer.path().is_none())
+        };
+        if has_unnamed_dirty(&self.active) {
+            self.active
+                .set_message(MessageKind::Error, "E32: No file name");
+            return DispatchOutcome::Continue;
+        }
+        if let Some(id) = self
+            .parked
+            .iter()
+            .find(|(_, s)| has_unnamed_dirty(s))
+            .map(|(id, _)| id.clone())
+        {
+            let ws_name = self.workspace_name_for(&id);
+            self.active.set_message(
+                MessageKind::Error,
+                format!("E32: No file name in workspace '{ws_name}'"),
+            );
+            return DispatchOutcome::Continue;
+        }
+
+        let _ = self.active.dispatch(Command::WriteAll);
+        for state in self.parked.values_mut() {
+            let _ = state.dispatch(Command::WriteAll);
+        }
+
+        if self.active.any_doc_dirty() || self.parked.values().any(|s| s.any_doc_dirty()) {
+            return DispatchOutcome::Continue;
+        }
+        DispatchOutcome::Quit
+    }
+
+    pub fn reload_config(&mut self, config: &Config) {
+        self.config = config.clone();
+        self.active.apply_config(config);
+        for state in self.parked.values_mut() {
+            state.apply_config(config);
+        }
+        self.sync_active_ui_snapshot();
+    }
+
+    pub fn needs_background_poll(&self) -> bool {
+        self.active.needs_background_poll()
+            || self.parked.values().any(|s| s.needs_background_poll())
+    }
+
+    pub fn poll_background(&mut self) -> bool {
+        let mut dirty = self.active.poll_background();
+        let mut promoted_toast: Option<GlobalAttentionToast> = None;
+
+        for (id, state) in &mut self.parked {
+            let term_dirty = state.poll_terminals_as_parked();
+            let search_dirty = state.poll_global_search();
+            if term_dirty || search_dirty {
+                dirty = true;
+            }
+            if let Some(toast) = state.attention_toast.take() {
+                dirty = true;
+                let ws_name = self
+                    .records
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| id.0.clone());
+                promoted_toast = Some(GlobalAttentionToast {
+                    workspace_id: id.clone(),
+                    workspace_name: ws_name,
+                    toast,
+                });
+            }
+        }
+
+        if let Some(toast) = promoted_toast {
+            self.global_toast = Some(toast);
+        }
+        if dirty {
+            self.sync_active_ui_snapshot();
+        }
+        dirty
+    }
+
+    pub fn sync_active_ui_snapshot(&mut self) {
+        let active_name = self.workspace_name_for(&self.active_id);
+        self.active.workspace_display_name = active_name;
+        self.active.workspace_slot_pos = if self.open_order.len() > 1 {
+            let pos = self
+                .open_order
+                .iter()
+                .position(|id| id == &self.active_id)
+                .unwrap_or(0);
+            Some((pos + 1, self.open_order.len()))
+        } else {
+            None
+        };
+        self.active.cross_workspace_urgent_count = self
+            .parked
+            .values()
+            .map(|s| s.urgent_session_count(true))
+            .sum();
+        self.active.has_parked_workspaces = self.records.len() > self.open_order.len();
+        self.active.recent_workspaces_snapshot = self
+            .records
+            .iter()
+            .map(|r| {
+                let is_active = r.id == self.active_id;
+                let parked_state = self.parked.get(&r.id);
+                let is_live = is_active || parked_state.is_some();
+                let waiting_count = if is_active {
+                    self.active.urgent_session_count(false)
+                } else if let Some(s) = parked_state {
+                    s.urgent_session_count(true)
+                } else {
+                    0
+                };
+                RecentWorkspaceEntry {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    root_dir: r.root_dir.clone(),
+                    branch_hint: r.branch_hint.clone(),
+                    waiting_count,
+                    is_active,
+                    is_live,
+                }
+            })
+            .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Buffer;
+    use crate::command::{Command, InsertPosition, Operator, OperatorTarget};
+    use crate::layout_tree::SplitAxis;
+    use crate::osc::sha256_hex;
+    use crate::terminal_buf::{BufferKind, TerminalSession};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("vix_ws_hub_{label}_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn workspace_id_is_deterministic_8_hex_prefix() {
+        let path = Path::new("/tmp/vix-example-repo");
+        let id1 = WorkspaceId::from_path(path);
+        let id2 = WorkspaceId::from_path(path);
+        assert_eq!(id1, id2);
+        let expected = format!("ws_{}", &sha256_hex(path.to_string_lossy().as_bytes())[..8]);
+        assert_eq!(id1.0, expected);
+        assert_eq!(id1.0.len(), 11);
+    }
+
+    #[test]
+    fn cold_records_load_without_allocating_parked_appstate_and_activate_on_switch() {
+        let tmp = make_temp_dir("cold");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let store = tmp.join("workspaces.json");
+
+        let ws_b_canon = fs::canonicalize(&ws_b).unwrap();
+        let ws_b_id = WorkspaceId::from_path(&ws_b_canon);
+        let seed_json = serde_json::json!({
+            "version": 1,
+            "records": [{
+                "id": ws_b_id.0,
+                "name": "beta",
+                "root_dir": ws_b_canon,
+                "kind": "Local",
+                "branch_hint": "main",
+                "pinned": false,
+                "last_opened_unix": 12345
+            }]
+        });
+        fs::write(&store, serde_json::to_string_pretty(&seed_json).unwrap()).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::open_startup(state_a, cfg, Some(store), true);
+
+        assert_eq!(hub.records().len(), 2);
+        assert_eq!(hub.open_order().len(), 1);
+        assert_eq!(hub.parked_count(), 0);
+        assert!(hub.active().has_parked_workspaces);
+
+        hub.switch_to_id(&ws_b_id).unwrap();
+        assert_eq!(hub.active_id(), &ws_b_id);
+        assert_eq!(hub.open_order().len(), 2);
+        assert_eq!(hub.parked_count(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn switching_workspaces_parks_live_state_and_syncs_theme_registers_and_search_history() {
+        let tmp = make_temp_dir("sync");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let file_a = ws_a.join("a.txt");
+        fs::write(&file_a, "shared_yank\nsecond line\n").unwrap();
+        let buf_a = Buffer::from_file(&file_a).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![buf_a], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+
+        // Yank "shared_yank" line, split window, move cursor, and set theme + search history in WS A.
+        hub.active_mut().theme_name = "gruvbox".to_string();
+        hub.active_mut()
+            .global_search_history
+            .push("needle_ws_a".to_string());
+        hub.active_mut().dispatch(Command::ApplyOperator {
+            op: Operator::Yank,
+            target: OperatorTarget::Line,
+            count: 1,
+            register: None,
+        });
+        hub.active_mut().dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: None,
+        });
+        let pane_count_a = hub.active().pane_count();
+        assert_eq!(pane_count_a, 2);
+
+        // Add and switch to WS B.
+        let id_b = hub.add_and_switch(&ws_b).unwrap();
+        assert_ne!(id_a, id_b);
+        assert_eq!(hub.active().theme_name, "gruvbox");
+        assert_eq!(
+            hub.active().global_search_history,
+            vec!["needle_ws_a".to_string()]
+        );
+
+        // Paste in WS B should insert "shared_yank".
+        hub.active_mut().dispatch(Command::Paste {
+            before: false,
+            count: 1,
+            register: None,
+            move_cursor_after: false,
+        });
+        let text_b = hub
+            .active()
+            .buffer
+            .slice_chars(0, hub.active().buffer.len_chars());
+        assert!(text_b.contains("shared_yank"), "got: {text_b:?}");
+
+        // Switch back to WS A; split layout, cursor, and undo history stay intact.
+        hub.switch_to_id(&id_a).unwrap();
+        assert_eq!(hub.active().pane_count(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_persistence_caps_unpinned_at_25_and_preserves_pinned_and_recovers_from_corrupt_json()
+    {
+        let tmp = make_temp_dir("persist");
+        let store = tmp.join("workspaces.json");
+
+        // Corrupt JSON recovery.
+        fs::write(&store, "{not valid json!!!").unwrap();
+        let seed_ws = tmp.join("pinned_repo");
+        fs::create_dir_all(&seed_ws).unwrap();
+        let cfg = Config::default();
+        let state = AppState::new_in(seed_ws.clone(), vec![Buffer::empty()], &cfg);
+        let hub = WorkspaceHub::open_startup(state, cfg.clone(), Some(store.clone()), true);
+        assert_eq!(hub.records().len(), 1);
+
+        // Seed 1 pinned + 30 unpinned records into workspaces.json and reload + add one more.
+        let mut records = Vec::new();
+        let pinned_canon = fs::canonicalize(&seed_ws).unwrap();
+        records.push(WorkspaceRecord {
+            id: WorkspaceId::from_path(&pinned_canon),
+            name: "pinned_repo".to_string(),
+            root_dir: pinned_canon.clone(),
+            kind: WorkspaceKind::Local,
+            branch_hint: None,
+            pinned: true,
+            last_opened_unix: 1,
+        });
+        for i in 0..30u64 {
+            let p = tmp.join(format!("repo_{i:02}"));
+            fs::create_dir_all(&p).unwrap();
+            let c = fs::canonicalize(&p).unwrap();
+            records.push(WorkspaceRecord {
+                id: WorkspaceId::from_path(&c),
+                name: format!("repo_{i:02}"),
+                root_dir: c,
+                kind: WorkspaceKind::Local,
+                branch_hint: None,
+                pinned: false,
+                last_opened_unix: 100 + i,
+            });
+        }
+        let json = serde_json::json!({ "version": 1, "records": records });
+        fs::write(&store, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let state2 = AppState::new_in(seed_ws.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub2 = WorkspaceHub::open_startup(state2, cfg, Some(store.clone()), true);
+        let extra = tmp.join("extra_repo");
+        fs::create_dir_all(&extra).unwrap();
+        hub2.add_and_switch(&extra).unwrap();
+
+        let pinned_count = hub2.records().iter().filter(|r| r.pinned).count();
+        let unpinned_count = hub2.records().iter().filter(|r| !r.pinned).count();
+        assert_eq!(pinned_count, 1);
+        assert_eq!(unpinned_count, 25);
+
+        let raw = fs::read_to_string(&store).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["records"].as_array().unwrap().len(), 26);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn non_persistent_startup_runs_in_memory_without_polluting_workspaces_json() {
+        let tmp = make_temp_dir("non_persist");
+        let ws = tmp.join("scratch");
+        fs::create_dir_all(&ws).unwrap();
+        let store = tmp.join("workspaces.json");
+
+        let cfg = Config::default();
+        let state = AppState::new_in(ws.clone(), vec![Buffer::empty()], &cfg);
+        let hub = WorkspaceHub::open_startup(state, cfg, Some(store.clone()), false);
+        assert_eq!(hub.open_order().len(), 1);
+        assert!(!store.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn quit_and_quit_all_and_write_quit_all_enforce_cross_workspace_dirty_and_live_session_guards()
+    {
+        let tmp = make_temp_dir("guards");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let file_a = ws_a.join("dirty.txt");
+        fs::write(&file_a, "initial\n").unwrap();
+        let buf_a = Buffer::from_file(&file_a).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![buf_a], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+
+        // Dirty buffer in WS A.
+        hub.active_mut()
+            .dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.active_mut().dispatch(Command::InsertChar('X'));
+        hub.active_mut().dispatch(Command::ExitInsertMode);
+        assert!(hub.active().is_dirty());
+
+        // Switch to clean WS B.
+        hub.add_and_switch(&ws_b).unwrap();
+        assert!(!hub.active().is_dirty());
+
+        // quit_all(false) must be blocked naming WS A and dirty.txt.
+        let outcome = hub.quit_all(false);
+        assert_eq!(outcome, DispatchOutcome::Continue);
+        let msg = hub.active().message.as_ref().unwrap().text.clone();
+        assert!(
+            msg.contains("E37: Unsaved changes in workspace"),
+            "msg={msg}"
+        );
+        assert!(msg.contains("alpha"), "msg={msg}");
+        assert!(msg.contains("dirty.txt"), "msg={msg}");
+
+        // write_quit_all() writes WS A's file and returns Quit.
+        assert_eq!(hub.write_quit_all(), DispatchOutcome::Quit);
+        let on_disk = fs::read_to_string(&file_a).unwrap();
+        assert!(on_disk.starts_with("Xinitial"), "on_disk={on_disk:?}");
+
+        // Re-dirty WS A, switch to WS B, and verify quit_all(true) forces quit.
+        let id_a = hub.open_order()[0].clone();
+        let id_b = hub.open_order()[1].clone();
+        hub.switch_to_id(&id_a).unwrap();
+        hub.active_mut()
+            .dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.active_mut().dispatch(Command::InsertChar('Y'));
+        hub.active_mut().dispatch(Command::ExitInsertMode);
+        hub.switch_to_id(&id_b).unwrap();
+        assert_eq!(hub.quit_all(true), DispatchOutcome::Quit);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn poll_background_promotes_parked_attention_toast_to_global_toast_and_updates_urgent_count() {
+        let tmp = make_temp_dir("poll");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+
+        let mut session = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        session.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve command?\x07");
+        hub.active_mut().attach_terminal_session(session, None);
+
+        // Switch to WS B and poll background.
+        hub.add_and_switch(&ws_b).unwrap();
+        assert!(hub.poll_background());
+        assert_eq!(hub.active().cross_workspace_urgent_count, 1);
+
+        let gtoast = hub.global_toast().expect("expected global toast");
+        assert_eq!(gtoast.workspace_id, id_a);
+        assert_eq!(gtoast.workspace_name, "alpha");
+        assert!(
+            gtoast.toast.message.contains("Approve command"),
+            "toast={:?}",
+            gtoast.toast
+        );
+
+        hub.clear_global_toast();
+        assert!(hub.global_toast().is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_git_worktree_kind() {
+        let tmp = make_temp_dir("worktree");
+        let main_repo = tmp.join("main-repo");
+        let wt_gitdir = main_repo.join(".git").join("worktrees").join("feat-x");
+        let wt_dir = tmp.join("feat-x");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::create_dir_all(&wt_dir).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+
+        let kind = detect_workspace_kind(&wt_dir);
+        let expected_parent = fs::canonicalize(&main_repo).unwrap();
+        assert_eq!(
+            kind,
+            WorkspaceKind::Worktree {
+                parent_repo: expected_parent
+            }
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

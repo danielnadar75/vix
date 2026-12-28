@@ -377,6 +377,11 @@ pub struct AppState {
         crate::lsp::manager::LspRequestHandle,
         (DocId, (u64, u64), std::time::Instant),
     >,
+    pub workspace_display_name: String,
+    pub workspace_slot_pos: Option<(usize, usize)>,
+    pub cross_workspace_urgent_count: usize,
+    pub recent_workspaces_snapshot: Vec<crate::workspace_hub::RecentWorkspaceEntry>,
+    pub has_parked_workspaces: bool,
     dispatch_depth: usize,
 }
 
@@ -1235,12 +1240,22 @@ impl AppState {
             explorer: crate::explorer::ExplorerState::new(root_dir.clone()),
             perf: crate::telemetry::PerfRecorder::new(),
             log_path: None,
-            lsp: crate::lsp::manager::LspManager::new(config.lsp.clone(), root_dir),
+            lsp: crate::lsp::manager::LspManager::new(config.lsp.clone(), root_dir.clone()),
             hover_popup: None,
             lsp_picker: None,
             lsp_attached_server: None,
             pending_cli_format: None,
             pending_lsp_format_snapshots: std::collections::HashMap::new(),
+            workspace_display_name: root_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| root_dir.display().to_string()),
+            workspace_slot_pos: None,
+            cross_workspace_urgent_count: 0,
+            recent_workspaces_snapshot: Vec::new(),
+            has_parked_workspaces: false,
             dispatch_depth: 0,
         };
         for buf in it {
@@ -1498,6 +1513,38 @@ impl AppState {
 
     pub fn any_doc_dirty(&self) -> bool {
         self.is_dirty() || self.other_docs.values().any(|d| d.is_dirty())
+    }
+
+    pub fn first_dirty_buffer_name(&self) -> Option<String> {
+        if self.is_dirty() {
+            return Some(self.buffer.display_name().to_string());
+        }
+        for doc in self.other_docs.values() {
+            if doc.is_dirty() {
+                return Some(doc.buffer.display_name().to_string());
+            }
+        }
+        None
+    }
+
+    pub fn urgent_session_count(&self, include_active_doc: bool) -> usize {
+        fn is_urgent(meta: &crate::terminal_buf::TerminalMeta) -> bool {
+            meta.needs_attention
+                || matches!(
+                    meta.status,
+                    crate::osc::AgentState::Blocked | crate::osc::AgentState::Error
+                )
+        }
+        let mut count = 0;
+        if include_active_doc && self.terminal.as_ref().is_some_and(|s| is_urgent(&s.meta)) {
+            count += 1;
+        }
+        count += self
+            .other_docs
+            .values()
+            .filter(|doc| doc.terminal.as_ref().is_some_and(|s| is_urgent(&s.meta)))
+            .count();
+        count
     }
 
     pub fn buffer_summaries(&self) -> Vec<BufferSummary> {
@@ -2368,11 +2415,35 @@ impl AppState {
     ///
     /// Returns `true` if any terminal produced new output or state changes requiring a redraw.
     pub fn poll_terminals(&mut self) -> bool {
+        self.poll_terminals_inner(false)
+    }
+
+    /// Poll all terminals including emitting an `attention_toast` for the workspace's active doc
+    /// (used when this workspace is parked in the background inside `WorkspaceHub`).
+    pub fn poll_terminals_as_parked(&mut self) -> bool {
+        self.poll_terminals_inner(true)
+    }
+
+    fn poll_terminals_inner(&mut self, emit_active_doc_toast: bool) -> bool {
         let mut any_dirty = false;
+        let mut new_toast: Option<AttentionToast> = None;
 
         if let Some(session) = self.terminal.as_mut() {
             let outcome = session.poll();
             let is_exited = session.meta.exited.is_some();
+            let active_toast = if emit_active_doc_toast {
+                outcome.attention_toast.map(|msg| AttentionToast {
+                    doc_id: self.active_doc,
+                    title: session.meta.display_title(),
+                    message: msg,
+                    kind: session
+                        .meta
+                        .attention_kind
+                        .unwrap_or(crate::osc::AttentionKind::Notification),
+                })
+            } else {
+                None
+            };
             if outcome.dirty {
                 any_dirty = true;
                 let title = session.meta.display_title();
@@ -2405,9 +2476,12 @@ impl AppState {
                 let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
                 self.sync_terminal_scrollback_buffer(was_at_bottom);
             }
+            if let Some(toast) = active_toast {
+                any_dirty = true;
+                new_toast = Some(toast);
+            }
         }
 
-        let mut new_toast: Option<AttentionToast> = None;
         for (&doc_id, doc) in &mut self.other_docs {
             if let Some(session) = doc.terminal.as_mut() {
                 let outcome = session.poll();
