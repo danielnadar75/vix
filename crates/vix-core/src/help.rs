@@ -23,9 +23,11 @@ pub const HELP_TOPICS: &[&str] = &[
     "splits",
     "substitute",
     "syntax",
+    "tabline",
     "telemetry",
     "terminal",
     "theme",
+    "transparent_bg",
     "visual",
     "vixrc",
     "windows",
@@ -41,7 +43,8 @@ Modes & Color Themes:
     Enter: apply · Ctrl+s: save to ~/.vixrc · Esc: cancel
   :theme <name> / :colorscheme <name> / :colo <name>
     Apply theme directly (supports Tab completion)
-  Built-in themes: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox
+  Built-in themes: default (Vix Obsidian), opencode, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox
+  Terminal transparency: :set transparent_bg (:set trans) preserves terminal background on base layers
 
 *motions*
 Navigation: h/j/k/l, w/b/e/ge, {}/H/M/L/g_, f/F/t/T/;/,, %, Jump List, Marks, :42
@@ -188,21 +191,24 @@ Fuzzy Picker:
   Themes: Enter (apply), Ctrl+s (save to ~/.vixrc), Esc (revert & close)
   Languages: Enter (apply language override for current buffer), Esc (cancel)
 
-*options* *wrap* *rnu* *relativenumber* *config* *vixrc*
+*options* *wrap* *rnu* *relativenumber* *tabline* *transparent_bg* *config* *vixrc*
 Options:
   :set wrap, :set nowrap, :set wrap!   Toggle soft line wrapping
   :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
   :set tabline (:set tl), :set notabline (:set notl), :set tabline! (:set tl!)
-                                       Toggle top buffer tabline (default: off)
+                                       Toggle top buffer tabline (default: on)
+  :set transparent_bg (:set trans), :set notransparent_bg (:set notrans), :set transparent_bg! (:set trans!)
+                                       Preserve terminal emulator transparency on base surfaces (default: off)
   :set clipboard=unnamedplus|unnamed|  Sync default yanks to system clipboard (Tab completion)
   :source [file] (or :so [file], :reload) Reload ~/.vixrc configuration
   Configuration (~/.vixrc):
     leader = " "
     relative_number = true
     wrap = true
-    tabline = false
+    tabline = true
+    transparent_bg = false
     clipboard = "unnamedplus"
-    theme = "default"
+    theme = "default"        # or "opencode", "catppuccin-mocha", "catppuccin-latte", "tokyo-night", "gruvbox"
     syntax = true
     icons = "nerd"
     log_path = "..."
@@ -217,6 +223,7 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :lang (:ft, :filetype) [name|none|auto]
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
   :set tabline|notabline|tabline! (or tl|notl|tl!)
+  :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!)
   :set clipboard=unnamedplus|unnamed|
   :syntax on|off|toggle, :set syntax|nosyntax
   Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo), language names (:lang/:ft/:filetype)
@@ -426,9 +433,12 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "leader" => "config",
         "ff" | "fb" | "fuzzy" => "picker",
         "rg" | "grep" | "fg" | "global-search" => "search",
-        "colo" => "colorscheme",
+        "colo" | "opencode" => "colorscheme",
         "nowrap" => "wrap",
-        "tabline" | "tl" | "notabline" | "notl" => "options",
+        "tabline" | "tl" | "notabline" | "notl" => "tabline",
+        "transparent" | "transparency" | "trans" | "notrans" | "notransparent_bg" => {
+            "transparent_bg"
+        }
         "reload" | "so" => "config",
         "ex" | "filetree" => "explorer",
         "diff" | "g" | "review" | "commits" => "git",
@@ -464,7 +474,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 31);
+        assert_eq!(HELP_TOPICS.len(), 33);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -574,5 +584,21 @@ mod tests {
         for key in keys {
             assert!(HELP_TEXT.contains(key), "HELP_TEXT missing key {}", key);
         }
+    }
+
+    #[test]
+    fn help_documents_opencode_theme_and_transparent_bg() {
+        assert!(
+            HELP_TEXT.contains("opencode"),
+            "HELP_TEXT must document opencode theme"
+        );
+        assert!(
+            HELP_TEXT.contains("transparent_bg"),
+            "HELP_TEXT must document transparent_bg option"
+        );
+        assert!(
+            find_help_topic_line("transparent_bg").is_some(),
+            "find_help_topic_line(\"transparent_bg\") must resolve"
+        );
     }
 }
