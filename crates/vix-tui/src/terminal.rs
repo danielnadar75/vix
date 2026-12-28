@@ -190,6 +190,16 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
             .set_viewport_height(sl.body.height as usize);
     }
 
+    if let (true, Some(r)) = (
+        state.sidebar == vix_core::SidebarKind::Workspaces,
+        areas.explorer,
+    ) {
+        let sl = crate::compute_sidebar_layout(r, state.transparent_bg);
+        state
+            .workspaces_sidebar
+            .set_viewport_height(sl.body.height as usize);
+    }
+
     let ws_rect = LayoutRect {
         x: areas.workspace.x,
         y: areas.workspace.y,

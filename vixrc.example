@@ -24,7 +24,9 @@
 
 # Tip: Terminal & Agent buffers are built-in:
 #   <leader>t / :term / :vterm / :sterm / :agent   Spawn PTY terminal or AI agent buffers
-#   <leader>a / :Agents                            Toggle unified Agents & Terminals sidebar
+#   <leader>a / :Agents                            Toggle Global Agent Inbox (Tab toggles all/current WS)
+#   <leader>w / <leader>fw / :ws wt <branch>       Workspaces dock, picker, and 1-key Git worktrees
+#   Click file link or gf in copy mode             Open transient right-side preview split (q closes)
 #   Ctrl+Space or Ctrl+\ Ctrl+n                    Switch to Vim Normal scrollback (i/Enter returns live)
 #   ]c / [c                                        Jump between OSC 133 prompt zones in scrollback
 #   <leader>fb + Tab                               Filter buffers by All / Files / Agents / Terms

@@ -116,7 +116,6 @@ fn handle_sidebar_tab_click(state: &mut AppState, target: vix_core::SidebarKind)
                 }
                 exit_transient_mode_for_focus(state);
                 let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
-                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
                 true
             } else {
                 exit_transient_mode_for_focus(state);
@@ -807,17 +806,18 @@ mod tests {
             vec![b"\x1b[<0;1;1M".to_vec()]
         );
 
-        // Open sidebar (Files) and click tabs_row segments: Files -> Git -> Inbox -> Files
+        // Open sidebar (Files) and click tabs_row segments: Files -> Git -> Inbox -> Ws -> Files
+        // Columns for "  ws   files   git   inbox": 0..6 Ws, 6..14 Files, 14..20 Git, 20.. Agents
         state.open_explorer_at(repo_dir.clone());
         sync_viewport(&mut state, area);
         assert_eq!(state.sidebar, vix_core::SidebarKind::Files);
 
-        // Click "git" segment (col 11, row 1)
+        // Click "git" segment (col 16, row 1)
         assert!(route_mouse_event(
             &mut state,
             vix_core::MouseEvent {
                 kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
-                col: 11,
+                col: 16,
                 row: 1,
                 modifiers: vix_core::Modifiers::NONE,
             },
@@ -825,12 +825,12 @@ mod tests {
         ));
         assert_eq!(state.sidebar, vix_core::SidebarKind::Git);
 
-        // Click "inbox" segment (col 17, row 1)
+        // Click "inbox" segment (col 22, row 1)
         assert!(route_mouse_event(
             &mut state,
             vix_core::MouseEvent {
                 kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
-                col: 17,
+                col: 22,
                 row: 1,
                 modifiers: vix_core::Modifiers::NONE,
             },
@@ -839,12 +839,26 @@ mod tests {
         assert_eq!(state.sidebar, vix_core::SidebarKind::Agents);
         assert_eq!(state.mode, Mode::AgentsSidebar);
 
-        // Click "files" segment (col 3, row 1)
+        // Click "ws" segment (col 2, row 1)
         assert!(route_mouse_event(
             &mut state,
             vix_core::MouseEvent {
                 kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
-                col: 3,
+                col: 2,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Workspaces);
+        assert_eq!(state.mode, Mode::WorkspacesSidebar);
+
+        // Click "files" segment (col 8, row 1)
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 8,
                 row: 1,
                 modifiers: vix_core::Modifiers::NONE,
             },
@@ -860,7 +874,7 @@ mod tests {
             &mut state,
             vix_core::MouseEvent {
                 kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
-                col: 3,
+                col: 8,
                 row: 1,
                 modifiers: vix_core::Modifiers::NONE,
             },

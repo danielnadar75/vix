@@ -31,6 +31,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "visual",
     "vixrc",
     "windows",
+    "workspaces",
     "wrap",
 ];
 
@@ -156,6 +157,33 @@ Tabline / Buffer Switching:
 
 *splits* *windows*
 :sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w ..., <leader>v/s/q
+
+*workspaces*
+Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
+  <leader>w             2-state toggle for Workspaces sidebar (ws | files | git | inbox)
+  <leader>fw            Open workspace switcher fuzzy picker
+  ]w / [w               Switch to next / previous workspace
+  :ws [add|wt|rm|pin|rename]
+                        Manage registered folders and linked Git worktrees
+  Workspaces sidebar keys:
+    j / k, gg / G       Navigate workspaces
+    Enter               Switch to selected workspace
+    a                   Add folder to workspace list
+    w                   Create new Git worktree (Tab: HEAD / origin/main, Ctrl+a: +agent)
+    r / p / x           Rename / toggle pin / remove or delete worktree
+    q / Esc             Close sidebar
+
+  Global Agent Inbox (<leader>a, :Agents):
+    Tab                 Toggle scope between all workspaces and current workspace
+    ]a / [a             Jump to next / previous waiting agent session
+    f                   Cycle filter (All / Agents / Terminals)
+    Enter, n, a, r, R, x, q
+                        Open, new terminal, new agent, rename, restart, kill, close
+
+  Terminal File-Link Preview:
+    Click / gf          Open referenced file path in a transient right-side preview
+                        split (italic tab label + 'preview  q:close' header badge)
+    q                   Dismiss clean preview split and return focus
 
 *explorer*
 File Explorer:
@@ -474,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 33);
+        assert_eq!(HELP_TOPICS.len(), 34);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -600,5 +628,23 @@ mod tests {
             find_help_topic_line("transparent_bg").is_some(),
             "find_help_topic_line(\"transparent_bg\") must resolve"
         );
+    }
+
+    #[test]
+    fn help_topics_include_workspaces_and_resolve_line() {
+        assert!(
+            HELP_TOPICS.contains(&"workspaces"),
+            "HELP_TOPICS must include workspaces"
+        );
+        assert!(
+            find_help_topic_line("workspaces").is_some(),
+            "find_help_topic_line(\"workspaces\") must resolve"
+        );
+        for needle in ["<leader>w", "<leader>fw", "]w", ":ws", "Ctrl+a", "gf"] {
+            assert!(
+                HELP_TEXT.contains(needle),
+                "HELP_TEXT missing workspace/preview key {needle}"
+            );
+        }
     }
 }

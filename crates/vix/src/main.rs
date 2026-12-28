@@ -47,8 +47,9 @@ BUFFERS, SPLITS & PICKER:
     <leader>g, :Git  Open Git Paired Workbench
     <leader>t, :term / :vterm / :sterm / :agent
                      Open PTY terminal or AI agent buffer (Ctrl+Space: copy mode, c: comment)
+    <leader>w, :ws   Toggle Workspaces sidebar (a: add, w: worktree, ]w/[w: cycle)
     <leader>a, :Agents
-                     Toggle unified Agents & Terminals sidebar
+                     Toggle Global Agent Inbox (Tab: all/current WS scope)
     :tabs all|files|agents|terms
                      Filter tabline by buffer kind (Tab filters <leader>fb picker)
 
