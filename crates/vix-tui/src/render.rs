@@ -3361,7 +3361,42 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
         return;
     }
 
-    let list_rect = Rect::new(inner.x, list_y, inner.width, list_end - list_y);
+    let full_list_rect = Rect::new(inner.x, list_y, inner.width, list_end - list_y);
+    let split_preview = picker.kind == PickerKind::Workspaces && inner.width >= 68;
+    let (list_rect, preview_rect) = if split_preview {
+        let left_w = (inner.width * 58 / 100).max(20);
+        let div_x = inner.x + left_w;
+        let right_x = div_x + 1;
+        let right_w = inner.right().saturating_sub(right_x);
+        if right_w >= 12 {
+            let div_style = Style::default()
+                .fg(theme.border_subtle)
+                .bg(theme.bg_elevated);
+            for y in full_list_rect.y..full_list_rect.bottom() {
+                if let Some(cell) = frame.buffer_mut().cell_mut((div_x, y)) {
+                    cell.set_symbol("▏").set_style(div_style);
+                }
+            }
+            (
+                Rect::new(
+                    full_list_rect.x,
+                    full_list_rect.y,
+                    left_w,
+                    full_list_rect.height,
+                ),
+                Some(Rect::new(
+                    right_x,
+                    full_list_rect.y,
+                    right_w,
+                    full_list_rect.height,
+                )),
+            )
+        } else {
+            (full_list_rect, None)
+        }
+    } else {
+        (full_list_rect, None)
+    };
     let visible_items = list_rect.height as usize;
     let selected = picker.selected_index();
     let half = visible_items / 2;
@@ -3461,6 +3496,49 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
             frame.render_widget(Paragraph::new(Line::from(clipped)), row_rect);
         }
     }
+
+    if let Some(prev) = preview_rect
+        && let Some(filtered_item) = picker.filtered().get(selected)
+        && let Some(item) = picker.item(filtered_item.item_idx)
+        && let Some(detail) = item.detail.as_deref()
+    {
+        let pad = u16::from(prev.width >= 16);
+        let text_x = prev.x + pad;
+        let text_w = prev.width.saturating_sub(pad);
+        if text_w > 0 {
+            for (row_idx, raw_line) in detail.lines().enumerate() {
+                let y = prev.y + row_idx as u16;
+                if y >= prev.bottom() {
+                    break;
+                }
+                let clean = sanitize_single_line(raw_line);
+                let line_spans = if let Some((k, v)) = clean.split_once(':') {
+                    vec![
+                        Span::styled(
+                            format!("{k}:"),
+                            Style::default().fg(theme.fg_muted).bg(theme.bg_elevated),
+                        ),
+                        Span::styled(
+                            v.to_string(),
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                        ),
+                    ]
+                } else {
+                    vec![Span::styled(
+                        clean,
+                        Style::default()
+                            .fg(theme.fg_secondary)
+                            .bg(theme.bg_elevated),
+                    )]
+                };
+                let clipped = truncate_spans_to_width(line_spans, text_w as usize);
+                frame.render_widget(
+                    Paragraph::new(Line::from(clipped)),
+                    Rect::new(text_x, y, text_w, 1),
+                );
+            }
+        }
+    }
 }
 
 fn render_tabline(
@@ -3483,13 +3561,7 @@ fn render_tabline(
     let mut prefix_spans: Vec<Span<'static>> = Vec::new();
 
     if max_w >= 36 {
-        let root_name = state
-            .explorer
-            .root
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("vix");
+        let root_name = state.effective_workspace_name();
         let branch = state.git.branch.trim();
         let all_summaries = state.buffer_summaries();
         let bg_urgent = all_summaries
@@ -3502,17 +3574,14 @@ fn render_tabline(
                             Some(AgentState::Blocked | AgentState::Error)
                         ))
             })
-            .count();
+            .count()
+            + state.cross_workspace_urgent_count;
 
-        let mut ws_spans = vec![Span::styled(
-            format!("  {root_name}"),
-            Style::default()
-                .bg(theme.bg_crust)
-                .fg(theme.fg_primary)
-                .add_modifier(Modifier::BOLD),
-        )];
-        if !branch.is_empty() {
-            ws_spans.push(Span::styled(format!(" {branch}"), crust_muted));
+        let mut suffix_spans: Vec<Span<'static>> = Vec::new();
+        if let Some((idx, total)) = state.workspace_slot_pos
+            && total > 1
+        {
+            suffix_spans.push(Span::styled(format!(" [{idx}/{total}]"), crust_muted));
         }
         if bg_urgent > 0 {
             let dot = if state.icon_style == "ascii" {
@@ -3520,18 +3589,53 @@ fn render_tabline(
             } else {
                 "•"
             };
-            ws_spans.push(Span::styled(
+            suffix_spans.push(Span::styled(
                 format!(" {dot}"),
                 Style::default()
                     .bg(theme.bg_crust)
                     .fg(theme.command_accent)
                     .add_modifier(Modifier::BOLD),
             ));
-            ws_spans.push(Span::styled(
+            suffix_spans.push(Span::styled(
                 format!(" {bg_urgent}"),
                 Style::default().bg(theme.bg_crust).fg(theme.fg_secondary),
             ));
         }
+
+        let name_spans = vec![Span::styled(
+            format!("  {root_name}"),
+            Style::default()
+                .bg(theme.bg_crust)
+                .fg(theme.fg_primary)
+                .add_modifier(Modifier::BOLD),
+        )];
+        let branch_spans = if !branch.is_empty() {
+            vec![Span::styled(format!(" {branch}"), crust_muted)]
+        } else {
+            Vec::new()
+        };
+
+        let target_cap = if sidebar_width > 0 && (sidebar_width as usize) < max_w.saturating_sub(12)
+        {
+            (sidebar_width as usize).saturating_sub(1)
+        } else {
+            (max_w / 3).max(26).min(max_w.saturating_sub(12))
+        };
+        let suffix_w: usize = suffix_spans
+            .iter()
+            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+            .sum();
+        let name_budget = target_cap.saturating_sub(suffix_w).max(6);
+        let mut ws_spans = truncate_spans_to_width(name_spans, name_budget);
+        let used_name: usize = ws_spans
+            .iter()
+            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+            .sum();
+        if !branch_spans.is_empty() && used_name + suffix_w + 3 < target_cap {
+            let branch_budget = target_cap.saturating_sub(used_name + suffix_w);
+            ws_spans.extend(truncate_spans_to_width(branch_spans, branch_budget));
+        }
+        ws_spans.extend(suffix_spans);
 
         if sidebar_width > 0 && (sidebar_width as usize) < max_w.saturating_sub(12) {
             let target_w = sidebar_width as usize;
@@ -3545,8 +3649,7 @@ fn render_tabline(
                 prefix_spans.push(Span::styled(" ".repeat(target_w - used), crust_muted));
             }
         } else {
-            let cap = (max_w / 3).min(26);
-            let clipped = truncate_spans_to_width(ws_spans, cap.saturating_sub(2));
+            let clipped = truncate_spans_to_width(ws_spans, target_cap);
             prefix_spans.extend(clipped);
             prefix_spans.push(Span::styled("  ".to_string(), crust_muted));
         }
@@ -4551,7 +4654,20 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
             if view.show_welcome && inner.text.width >= 28 && inner.text.height >= 7 {
                 let w = 62u16.min(inner.text.width);
-                let h = 6u16.min(inner.text.height);
+                let recent = &state.recent_workspaces_snapshot;
+                let max_recent_rows = if !recent.is_empty() && inner.text.height >= 9 {
+                    (inner.text.height.saturating_sub(8) as usize)
+                        .min(recent.len())
+                        .min(5)
+                } else {
+                    0
+                };
+                let extra_h = if max_recent_rows > 0 {
+                    (max_recent_rows as u16) + 2
+                } else {
+                    0
+                };
+                let h = (6u16 + extra_h).min(inner.text.height);
                 let start_x = inner.text.x + (inner.text.width.saturating_sub(w)) / 2;
                 let start_y = inner.text.y + (inner.text.height.saturating_sub(h)) / 2;
                 let max_welcome_w = w as usize;
@@ -4584,7 +4700,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         card_rect,
                         Style::default().bg(theme.bg_mantle).fg(theme.fg_secondary),
                     );
-                    let root_str = state.explorer.root.display().to_string();
+                    let root_str = vix_core::workspace_hub::short_tilde_path(&state.root_dir);
                     let branch_str = state.git.branch.trim();
                     let ctx_text = if branch_str.is_empty() {
                         root_str
@@ -4638,12 +4754,82 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                 }
 
-                if h >= 6 {
+                let mut footer_offset = 5u16;
+                if max_recent_rows > 0 {
+                    let section_y = start_y + 5;
+                    if section_y < start_y + h {
+                        frame.render_widget(
+                            Paragraph::new(Span::styled(
+                                "recent workspaces".to_string(),
+                                Style::default().fg(theme.fg_muted).bg(theme.bg_base),
+                            )),
+                            Rect::new(start_x, section_y, w, 1),
+                        );
+                    }
+                    let dot = if state.icon_style == "ascii" {
+                        "*"
+                    } else {
+                        "•"
+                    };
+                    for (idx, entry) in recent.iter().take(max_recent_rows).enumerate() {
+                        let row_y = section_y + 1 + idx as u16;
+                        if row_y >= start_y + h {
+                            break;
+                        }
+                        let short_path = vix_core::workspace_hub::short_tilde_path(&entry.root_dir);
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("{}  ", idx + 1),
+                                Style::default()
+                                    .fg(theme.normal_accent)
+                                    .bg(theme.bg_base)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                sanitize_single_line(&entry.name),
+                                Style::default().fg(theme.fg_primary).bg(theme.bg_base),
+                            ),
+                            Span::styled(
+                                format!("   {}", sanitize_single_line(&short_path)),
+                                Style::default().fg(theme.fg_muted).bg(theme.bg_base),
+                            ),
+                        ];
+                        if let Some(branch) = entry.branch_hint.as_deref()
+                            && !branch.is_empty()
+                        {
+                            spans.push(Span::styled(
+                                format!("   {}", sanitize_single_line(branch)),
+                                Style::default().fg(theme.fg_secondary).bg(theme.bg_base),
+                            ));
+                        }
+                        if entry.waiting_count > 0 {
+                            spans.push(Span::styled(
+                                format!("  {dot}"),
+                                Style::default()
+                                    .fg(theme.command_accent)
+                                    .bg(theme.bg_base)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            spans.push(Span::styled(
+                                format!(" {} waiting", entry.waiting_count),
+                                Style::default().fg(theme.fg_secondary).bg(theme.bg_base),
+                            ));
+                        }
+                        let clipped = truncate_spans_to_width(spans, max_welcome_w);
+                        frame.render_widget(
+                            Paragraph::new(Line::from(clipped)),
+                            Rect::new(start_x, row_y, w, 1),
+                        );
+                    }
+                    footer_offset = 5 + extra_h;
+                }
+
+                if h > footer_offset {
                     let footer_hints = build_two_tone_hint_spans(
                         &[
                             ("spc ff", "files"),
                             ("spc fg", "grep"),
-                            ("spc e", "explorer"),
+                            ("spc fw", "workspaces"),
                             ("spc a", "inbox"),
                         ],
                         theme.bg_base,
@@ -4652,7 +4838,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     );
                     frame.render_widget(
                         Paragraph::new(Line::from(footer_hints)),
-                        Rect::new(start_x, start_y + 5, w, 1),
+                        Rect::new(start_x, start_y + footer_offset, w, 1),
                     );
                 }
             }
@@ -5499,6 +5685,137 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         && let Some(picker) = state.lsp_picker()
     {
         render_lsp_picker(frame, area, picker, theme, Some(state.root_dir.as_path()));
+    }
+}
+
+fn render_global_attention_toast(
+    frame: &mut Frame<'_>,
+    workspace: Rect,
+    gtoast: &vix_core::GlobalAttentionToast,
+    theme: &Theme,
+) {
+    if workspace.width < 16 || workspace.height < 3 {
+        return;
+    }
+    let toast_h = 2u16;
+    let toast_y = workspace.y + 1;
+    if toast_y.saturating_add(toast_h) > workspace.bottom() {
+        return;
+    }
+
+    let accent_fg = match gtoast.toast.kind {
+        vix_core::AttentionKind::Auth => theme.error_fg,
+        _ => theme.command_accent,
+    };
+    let clean_ws = sanitize_single_line(&gtoast.workspace_name);
+    let clean_title = format!("[{clean_ws}] {}", sanitize_single_line(&gtoast.toast.title));
+    let clean_msg = sanitize_single_line(&gtoast.toast.message);
+    let hint = "<leader>fw:switch";
+
+    let right_inset = if workspace.width >= 20 { 2u16 } else { 0u16 };
+    let max_w = workspace
+        .width
+        .saturating_sub(right_inset + 2)
+        .min(64)
+        .max(workspace.width.saturating_sub(right_inset).min(16));
+    let title_w = unicode_width::UnicodeWidthStr::width(clean_title.as_str());
+    let msg_w = unicode_width::UnicodeWidthStr::width(clean_msg.as_str());
+    let hint_w = unicode_width::UnicodeWidthStr::width(hint);
+    let desired_w = (2 + title_w + 2 + hint_w + 2).max(2 + msg_w + 2) as u16;
+    let toast_w = desired_w.clamp(18.min(max_w), max_w);
+    if toast_w < 8 {
+        return;
+    }
+
+    let toast_x = workspace
+        .right()
+        .saturating_sub(toast_w + right_inset)
+        .max(workspace.x);
+    let toast_rect = Rect::new(toast_x, toast_y, toast_w, toast_h);
+
+    frame.render_widget(ratatui::widgets::Clear, toast_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        toast_rect,
+        Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+    );
+
+    let bar_style = Style::default()
+        .fg(accent_fg)
+        .bg(theme.bg_surface0)
+        .add_modifier(Modifier::BOLD);
+    let show_hint = toast_w as usize >= hint_w + 10;
+    let hint_reserve = if show_hint { hint_w + 3 } else { 2 };
+    let title_budget = (toast_w as usize).saturating_sub(2 + hint_reserve);
+    let disp_title = truncate_to_width(&clean_title, title_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("▎ ".to_string(), bar_style),
+            Span::styled(
+                disp_title,
+                Style::default()
+                    .fg(theme.fg_primary)
+                    .bg(theme.bg_surface0)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        Rect::new(
+            toast_rect.x,
+            toast_rect.y,
+            toast_w.saturating_sub(if show_hint { (hint_w + 1) as u16 } else { 0 }),
+            1,
+        ),
+    );
+    if show_hint {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                hint.to_string(),
+                Style::default()
+                    .fg(theme.fg_secondary)
+                    .bg(theme.bg_surface0),
+            )),
+            Rect::new(
+                toast_rect.right().saturating_sub((hint_w + 1) as u16),
+                toast_rect.y,
+                (hint_w + 1) as u16,
+                1,
+            ),
+        );
+    }
+
+    let msg_budget = (toast_w as usize).saturating_sub(3);
+    let disp_msg = truncate_to_width(&clean_msg, msg_budget);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("▎ ".to_string(), bar_style),
+            Span::styled(
+                disp_msg,
+                Style::default()
+                    .fg(theme.fg_secondary)
+                    .bg(theme.bg_surface0),
+            ),
+        ])),
+        Rect::new(toast_rect.x, toast_rect.y + 1, toast_w, 1),
+    );
+}
+
+pub fn render_hub(frame: &mut Frame<'_>, hub: &vix_core::WorkspaceHub, theme: &Theme) {
+    let state = hub.active();
+    render(frame, state, theme);
+
+    if let Some(gtoast) = hub.global_toast()
+        && state.attention_toast.is_none()
+        && !state.has_modal_prompt()
+        && !matches!(
+            state.mode,
+            Mode::Picker | Mode::GlobalSearch | Mode::LspPicker
+        )
+    {
+        let area = frame.area();
+        let sidebar_visible =
+            state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
+        let areas = compute_workspace_areas_full(area, sidebar_visible, state.tabline);
+        render_global_attention_toast(frame, areas.workspace, gtoast, theme);
     }
 }
 #[cfg(test)]
@@ -10635,5 +10952,217 @@ mod tests {
             !footer_term.contains("spc a"),
             "Terminal footer must not advertise spc a: {footer_term:?}"
         );
+    }
+
+    fn render_hub_to_buffer(
+        hub: &vix_core::WorkspaceHub,
+        width: u16,
+        height: u16,
+    ) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|frame| {
+                render_hub(frame, hub, &theme);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn render_tabline_shows_workspace_name_slot_count_and_cross_workspace_urgent_dot() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("vix_render_ws_{ts}"));
+        let root1 = base.join("alpha");
+        let root2 = base.join("beta");
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+
+        let mut ws1 = AppState::new_in(root1.clone(), vec![VixBuffer::empty()], &Config::default());
+        let mut s1 =
+            vix_core::TerminalSession::new_headless(80, 24, "claude", vix_core::BufferKind::Agent);
+        s1.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Allow?\x07");
+        ws1.attach_terminal_session(s1, None);
+
+        let mut hub = vix_core::WorkspaceHub::from_single(ws1);
+        hub.dispatch(Command::AddWorkspace {
+            path: root2.clone(),
+        });
+        hub.sync_active_ui_snapshot();
+
+        let buf = render_hub_to_buffer(&hub, 100, 24);
+        let top_row = get_line(&buf, 0);
+        let ws2_name = root2.file_name().unwrap().to_string_lossy();
+        assert!(
+            top_row.contains(ws2_name.as_ref()),
+            "expected WS2 name {ws2_name:?} in top row: {top_row:?}"
+        );
+        assert!(
+            top_row.contains("[2/2]") || top_row.contains("2/2"),
+            "expected 2/2 slot indicator in top row: {top_row:?}"
+        );
+        assert!(
+            top_row.contains("• 1") || top_row.contains("* 1"),
+            "expected cross-workspace urgent badge in top row: {top_row:?}"
+        );
+
+        let theme = Theme::default();
+        let dot_col = top_row.find('•').or_else(|| top_row.find('*')).unwrap() as u16;
+        let dot_cell = buf.cell((dot_col, 0)).unwrap();
+        assert_eq!(dot_cell.fg, theme.command_accent);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn render_workspace_picker_modal_and_wide_summary_preview() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_cjk = std::env::temp_dir().join(format!("vix_ws_日本語_👨‍👩‍👧_{ts}"));
+        std::fs::create_dir_all(&root_cjk).unwrap();
+        let ws = AppState::new_in(
+            root_cjk.clone(),
+            vec![VixBuffer::empty()],
+            &Config::default(),
+        );
+        let mut hub = vix_core::WorkspaceHub::from_single(ws);
+        hub.dispatch(Command::OpenPicker(vix_core::PickerKind::Workspaces));
+
+        let wide = render_hub_to_buffer(&hub, 100, 26);
+        let wide_screen = (0..26)
+            .map(|y| get_line(&wide, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide_screen.contains("Workspaces"),
+            "expected Workspaces title: {wide_screen}"
+        );
+        assert!(
+            wide_screen.contains("switch") && wide_screen.contains("cancel"),
+            "expected two-tone footer hints: {wide_screen}"
+        );
+        assert!(
+            wide_screen.contains("Path:") && wide_screen.contains("Open buffers:"),
+            "expected right-hand summary preview on wide terminal: {wide_screen}"
+        );
+        assert!(
+            wide_screen.contains('▏'),
+            "expected subtle divider between list and preview: {wide_screen}"
+        );
+
+        // Must never panic on tiny terminals with CJK/ZWJ workspace names.
+        for (w, h) in [(0, 0), (1, 1), (4, 2), (15, 5), (24, 8)] {
+            let _ = render_hub_to_buffer(&hub, w, h);
+        }
+
+        let _ = std::fs::remove_dir_all(&root_cjk);
+    }
+
+    #[test]
+    fn render_welcome_screen_lists_recent_workspaces_1_to_5() {
+        let mut state = AppState::new(VixBuffer::empty(), &Config::default());
+        state.wrap = false;
+        state.recent_workspaces_snapshot = vec![
+            vix_core::workspace_hub::RecentWorkspaceEntry {
+                id: vix_core::workspace_hub::WorkspaceId("1".into()),
+                name: "vix".into(),
+                root_dir: std::path::PathBuf::from("/tmp/dev/vix"),
+                branch_hint: Some("main".into()),
+                waiting_count: 1,
+                is_active: true,
+                is_live: true,
+            },
+            vix_core::workspace_hub::RecentWorkspaceEntry {
+                id: vix_core::workspace_hub::WorkspaceId("2".into()),
+                name: "docs".into(),
+                root_dir: std::path::PathBuf::from("/tmp/dev/docs"),
+                branch_hint: None,
+                waiting_count: 0,
+                is_active: false,
+                is_live: false,
+            },
+        ];
+
+        let (buf, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let screen = (0..24)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("1") && screen.contains("vix") && screen.contains("main"),
+            "expected recent workspace row 1: {screen}"
+        );
+        assert!(
+            screen.contains("waiting"),
+            "expected waiting badge on recent workspace row: {screen}"
+        );
+        assert!(
+            screen.contains("2") && screen.contains("docs"),
+            "expected recent workspace row 2: {screen}"
+        );
+        assert!(
+            screen.contains("spc fw") && screen.contains("workspaces"),
+            "expected spc fw workspaces hint on welcome footer: {screen}"
+        );
+
+        // Short terminal gracefully collapses without panicking.
+        let (short_buf, _) = render_to_buffer_and_cursor(&mut state, 60, 9);
+        let _ = short_buf;
+    }
+
+    #[test]
+    fn render_hub_displays_cross_workspace_global_toast_banner() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root1 = std::env::temp_dir().join(format!("vix_gtoast_ws1_{ts}"));
+        let root2 = std::env::temp_dir().join(format!("vix_gtoast_ws2_{ts}"));
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+
+        let mut ws1 = AppState::new_in(root1.clone(), vec![VixBuffer::empty()], &Config::default());
+        let mut s1 =
+            vix_core::TerminalSession::new_headless(80, 24, "claude", vix_core::BufferKind::Agent);
+        s1.feed_bytes(b"\x1b]7501;state=blocked;app=claude;msg=Approve tool\x07");
+        ws1.attach_terminal_session(s1, None);
+        ws1.attention_toast = Some(vix_core::AttentionToast {
+            doc_id: vix_core::DocId(1),
+            kind: vix_core::AttentionKind::Permission,
+            title: "claude".into(),
+            message: "Approve tool".into(),
+        });
+
+        let mut hub = vix_core::WorkspaceHub::from_single(ws1);
+        hub.dispatch(Command::AddWorkspace {
+            path: root2.clone(),
+        });
+        assert!(hub.active().attention_toast.is_none());
+        let _ = hub.poll_background();
+        assert!(hub.global_toast().is_some());
+
+        let buf = render_hub_to_buffer(&hub, 100, 24);
+        let screen = (0..24)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ws1_name = root1.file_name().unwrap().to_string_lossy();
+        assert!(
+            screen.contains(&format!("[{ws1_name}]")),
+            "expected global toast [<ws_name>] prefix: {screen}"
+        );
+        assert!(
+            screen.contains("<leader>fw:switch"),
+            "expected <leader>fw:switch hint in global toast: {screen}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root1);
+        let _ = std::fs::remove_dir_all(&root2);
     }
 }

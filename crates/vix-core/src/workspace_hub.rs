@@ -122,7 +122,7 @@ fn workspace_display_name(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
-fn short_tilde_path(path: &Path) -> String {
+pub fn short_tilde_path(path: &Path) -> String {
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
         && let Ok(rel) = path.strip_prefix(Path::new(&home))
@@ -623,7 +623,19 @@ impl WorkspaceHub {
                 return self.dispatch(Command::OpenRecentWorkspace { index });
             }
         }
+        let prev_mode = self.active.mode;
         let outcome = self.active.handle_key(key);
+        if prev_mode != Mode::Picker
+            && self.active.mode == Mode::Picker
+            && self
+                .active
+                .picker()
+                .is_some_and(|p| p.kind == PickerKind::Workspaces)
+        {
+            self.sync_active_ui_snapshot();
+            let items = self.active.workspace_picker_entries.clone();
+            self.active.refresh_workspaces_picker(items);
+        }
         self.resolve_pending_workspace_action(outcome)
     }
 

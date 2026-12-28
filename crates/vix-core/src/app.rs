@@ -2095,6 +2095,28 @@ impl AppState {
 
     /// Returns `true` when any modal picker, command/search prompt, or sidebar popup prompt is open
     /// and should block mouse clicks/scrolls from leaking into underlying panes.
+    pub fn effective_workspace_name(&self) -> &str {
+        if !self.workspace_display_name.is_empty() {
+            return &self.workspace_display_name;
+        }
+        self.root_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("vix")
+    }
+
+    pub fn refresh_workspaces_picker(&mut self, items: Vec<PickerItem>) {
+        if self.mode == Mode::Picker
+            && self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.kind == PickerKind::Workspaces)
+        {
+            self.picker = Some(PickerState::new(PickerKind::Workspaces, items));
+        }
+    }
+
     pub fn has_modal_prompt(&self) -> bool {
         matches!(
             self.mode,

@@ -8,7 +8,9 @@ use vix_core::{
 };
 
 fn get_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_vix"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vix"));
+    cmd.env("VIX_STATE_DIR", env::temp_dir().join("vix-cli-test-state"));
+    cmd
 }
 
 #[test]

@@ -1,7 +1,10 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
-use vix_core::{AppState, Buffer, Config, MessageKind, expand_tilde};
+use vix_core::{
+    AppState, Buffer, Config, MessageKind, WorkspaceHub, default_workspaces_store_path,
+    discover_git_workspace_root, expand_tilde,
+};
 
 mod hook_cli;
 mod review_cli;
@@ -37,8 +40,8 @@ BUFFERS, SPLITS & PICKER:
                      Buffer management
     :sp, :vsp, Ctrl+h/j/k/l, Ctrl+w ...
                      Split creation and navigation
-    <leader>v / s / q, <leader>ff / fb
-                     Split shortcuts and Fuzzy Picker
+    <leader>v / s / q, <leader>ff / fb / fw
+                     Split shortcuts and Fuzzy Picker (files / buffers / workspaces)
     <leader>e, :Ex, vix <dir>
                      Open file explorer
     <leader>g, :Git  Open Git Paired Workbench
@@ -87,6 +90,107 @@ fn print_usage() {
     eprintln!("  --log <PATH>    Write JSONL telemetry to PATH");
 }
 
+fn is_ephemeral_git_file(path: &Path) -> bool {
+    let mut in_git_dir = false;
+    for comp in path.components() {
+        if comp.as_os_str() == ".git" {
+            in_git_dir = true;
+            break;
+        }
+    }
+    if in_git_dir {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("COMMIT_EDITMSG" | "MERGE_MSG" | "SQUASH_MSG" | "TAG_EDITMSG" | "git-rebase-todo")
+    )
+}
+
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_against_cwd(arg: &str, cwd: &Path) -> PathBuf {
+    let p = Path::new(arg);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn build_startup_hub_in(
+    file_args: &[String],
+    cwd: &Path,
+    config: &Config,
+    store_path: Option<PathBuf>,
+) -> Result<(WorkspaceHub, usize), String> {
+    if file_args.len() == 1 {
+        let resolved = resolve_against_cwd(&file_args[0], cwd);
+        if resolved.is_dir() {
+            let canon_dir = canonicalize_or_self(&resolved);
+            let root_dir =
+                discover_git_workspace_root(&canon_dir).unwrap_or_else(|| canon_dir.clone());
+            let mut state = AppState::new_in(root_dir, vec![Buffer::empty()], config);
+            state.open_explorer_at(canon_dir);
+            return Ok((
+                WorkspaceHub::open_startup(state, config.clone(), store_path, true),
+                0,
+            ));
+        }
+    }
+
+    let mut buffers = Vec::new();
+    let mut new_buffers_count = 0usize;
+    let mut resolved_paths = Vec::new();
+
+    if file_args.is_empty() {
+        buffers.push(Buffer::empty());
+    } else {
+        for arg in file_args {
+            let resolved = resolve_against_cwd(arg, cwd);
+            match Buffer::open_or_new(&resolved) {
+                Ok((buf, is_new)) => {
+                    if is_new && file_args.len() == 1 {
+                        new_buffers_count += 1;
+                    }
+                    buffers.push(buf);
+                    resolved_paths.push(resolved);
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    let anchor_dir = resolved_paths
+        .first()
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(canonicalize_or_self)
+        .unwrap_or_else(|| canonicalize_or_self(cwd));
+    let root_dir = discover_git_workspace_root(&anchor_dir)
+        .or_else(|| discover_git_workspace_root(cwd))
+        .unwrap_or_else(|| canonicalize_or_self(cwd));
+    let persist_startup = !resolved_paths.iter().any(|p| is_ephemeral_git_file(p));
+
+    let state = AppState::new_in(root_dir, buffers, config);
+    Ok((
+        WorkspaceHub::open_startup(state, config.clone(), store_path, persist_startup),
+        new_buffers_count,
+    ))
+}
+
+fn build_startup_hub(
+    file_args: &[String],
+    config: &Config,
+    store_path: Option<PathBuf>,
+) -> Result<(WorkspaceHub, usize), String> {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    build_startup_hub_in(file_args, &cwd, config, store_path)
+}
+
+#[cfg(test)]
 fn build_startup_state(file_args: &[String], config: &Config) -> Result<AppState, String> {
     if file_args.len() == 1 {
         let path = Path::new(&file_args[0]);
@@ -243,41 +347,33 @@ fn main() {
         log_path = config.log_path.clone();
     }
 
-    let mut new_buffers_count = 0;
-    #[allow(clippy::collapsible_if)]
-    if file_args.len() == 1 && !Path::new(&file_args[0]).is_dir() {
-        if let Ok((_, true)) = Buffer::open_or_new(Path::new(&file_args[0])) {
-            new_buffers_count += 1;
-        }
-    }
-
-    let mut state = match build_startup_state(&file_args, &config) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("vix: {}", e);
-            process::exit(1);
-        }
-    };
-    state.log_path = log_path.as_ref().map(|p| p.display().to_string());
+    let (mut hub, new_buffers_count) =
+        match build_startup_hub(&file_args, &config, default_workspaces_store_path()) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("vix: {}", e);
+                process::exit(1);
+            }
+        };
+    hub.active_mut().log_path = log_path.as_ref().map(|p| p.display().to_string());
 
     if let Err(e) = config_res {
-        state.set_message(
+        hub.active_mut().set_message(
             MessageKind::Error,
             format!("~/.vixrc error (using default leader): {e}"),
         );
     } else if file_args.len() > 1 {
-        state.set_message(
+        hub.active_mut().set_message(
             MessageKind::Info,
             format!("{} files loaded", file_args.len()),
         );
     } else if file_args.len() == 1 && new_buffers_count == 1 {
-        state.set_message(
-            MessageKind::Info,
-            format!("\"{}\" [New]", state.buffer.display_name()),
-        );
+        let name = hub.active().buffer.display_name();
+        hub.active_mut()
+            .set_message(MessageKind::Info, format!("\"{}\" [New]", name));
     }
 
-    if let Err(e) = vix_tui::run_with_log(state, log_path.as_deref()) {
+    if let Err(e) = vix_tui::run_hub_with_log(hub, log_path.as_deref()) {
         eprintln!("vix error: {}", e);
         process::exit(1);
     }
@@ -300,5 +396,62 @@ mod tests {
             state.explorer.root,
             temp_dir.canonicalize().unwrap_or(temp_dir)
         );
+    }
+
+    #[test]
+    fn test_startup_root_normalization_and_hygiene() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("vix_cli_ws_norm_{ts}"));
+        let repo = base.join("repo");
+        let sub = repo.join("crates").join("sub");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let file_path = sub.join("lib.rs");
+        std::fs::write(&file_path, "pub fn hi() {}\n").unwrap();
+        let commit_msg = git_dir.join("COMMIT_EDITMSG");
+        std::fs::write(&commit_msg, "feat: test\n").unwrap();
+
+        let store_path = base.join("workspaces.json");
+        let config = Config::default();
+
+        // 1. Relative file from repo/crates/sub opens sub/lib.rs while normalizing root_dir to repo.
+        let (hub, _new_count) = build_startup_hub_in(
+            &["lib.rs".to_string()],
+            &sub,
+            &config,
+            Some(store_path.clone()),
+        )
+        .unwrap();
+        let canon_repo = repo.canonicalize().unwrap();
+        assert_eq!(hub.active().root_dir, canon_repo);
+        assert_eq!(
+            hub.active()
+                .buffer
+                .path()
+                .and_then(|p| p.canonicalize().ok()),
+            Some(file_path.canonicalize().unwrap())
+        );
+        assert!(
+            store_path.exists(),
+            "normal repo startup should persist workspaces.json"
+        );
+
+        // 2. Ephemeral .git/COMMIT_EDITMSG must NOT touch workspaces.json.
+        let store_path2 = base.join("workspaces_commit.json");
+        let (hub2, _) = build_startup_hub_in(
+            &[commit_msg.to_string_lossy().into_owned()],
+            &repo,
+            &config,
+            Some(store_path2.clone()),
+        )
+        .unwrap();
+        assert!(!store_path2.exists());
+        assert_eq!(hub2.active().root_dir, canon_repo);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
