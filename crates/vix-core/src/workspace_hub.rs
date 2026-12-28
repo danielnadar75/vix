@@ -196,42 +196,69 @@ fn build_record(root: &Path, existing: Option<&WorkspaceRecord>) -> WorkspaceRec
     }
 }
 
-fn cap_records(records: &mut Vec<WorkspaceRecord>) {
-    let mut pinned: Vec<WorkspaceRecord> = Vec::new();
-    let mut unpinned: Vec<WorkspaceRecord> = Vec::new();
+fn cap_records(records: &mut Vec<WorkspaceRecord>, open_order: &[WorkspaceId]) {
+    let mut keep: Vec<WorkspaceRecord> = Vec::new();
+    let mut cold_unpinned: Vec<WorkspaceRecord> = Vec::new();
     for rec in records.drain(..) {
-        if rec.pinned {
-            pinned.push(rec);
+        if rec.pinned || open_order.contains(&rec.id) {
+            keep.push(rec);
         } else {
-            unpinned.push(rec);
+            cold_unpinned.push(rec);
         }
     }
-    unpinned.sort_by(|a, b| {
+    cold_unpinned.sort_by(|a, b| {
         b.last_opened_unix
             .cmp(&a.last_opened_unix)
             .then_with(|| a.name.cmp(&b.name))
     });
-    unpinned.truncate(MAX_UNPINNED_RECORDS);
-    pinned.sort_by(|a, b| {
+    cold_unpinned.truncate(MAX_UNPINNED_RECORDS);
+    keep.sort_by(|a, b| {
         b.last_opened_unix
             .cmp(&a.last_opened_unix)
             .then_with(|| a.name.cmp(&b.name))
     });
-    records.extend(pinned);
-    records.extend(unpinned);
+    records.extend(keep);
+    records.extend(cold_unpinned);
 }
 
-fn load_records(store_path: &Path) -> Vec<WorkspaceRecord> {
-    let Ok(raw) = fs::read_to_string(store_path) else {
-        return Vec::new();
+fn load_records(store_path: &Path) -> (Vec<WorkspaceRecord>, Option<String>) {
+    let raw = match fs::read_to_string(store_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "Failed to read workspaces store '{}': {e}",
+                    store_path.display()
+                )),
+            );
+        }
     };
-    let Ok(parsed) = serde_json::from_str::<StoreFile>(&raw) else {
-        return Vec::new();
+    let parsed = match serde_json::from_str::<StoreFile>(&raw) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "Corrupt workspaces store '{}' (starting fresh): {e}",
+                    store_path.display()
+                )),
+            );
+        }
     };
     if parsed.version != STORE_VERSION {
-        return Vec::new();
+        return (
+            Vec::new(),
+            Some(format!(
+                "Unsupported workspaces store version {} in '{}' (expected {})",
+                parsed.version,
+                store_path.display(),
+                STORE_VERSION
+            )),
+        );
     }
-    parsed.records
+    (parsed.records, None)
 }
 
 fn persist_records(store_path: &Path, records: &[WorkspaceRecord]) -> Result<(), String> {
@@ -295,6 +322,7 @@ fn sync_shared_state(from: &AppState, to: &mut AppState) {
     to.search.direction = from.search.direction;
     to.search.active_direction = from.search.active_direction;
     to.search.whole_word = from.search.whole_word;
+    to.search.recompute_confirmed(&to.buffer);
 }
 
 pub struct WorkspaceHub {
@@ -311,10 +339,11 @@ pub struct WorkspaceHub {
 
 impl WorkspaceHub {
     pub fn from_single(state: AppState) -> Self {
+        let config = state.to_config_snapshot();
         let record = build_record(&state.root_dir, None);
         let id = record.id.clone();
         let mut hub = Self {
-            config: Config::default(),
+            config,
             store_path: None,
             persist_enabled: false,
             records: vec![record],
@@ -334,33 +363,43 @@ impl WorkspaceHub {
         store_path: Option<PathBuf>,
         persist_startup: bool,
     ) -> Self {
-        let mut records = store_path.as_deref().map(load_records).unwrap_or_default();
+        let (mut records, load_warning) = store_path
+            .as_deref()
+            .map(load_records)
+            .unwrap_or_else(|| (Vec::new(), None));
 
         let canon_root = canonicalize_or_self(&initial_state.root_dir);
         let initial_id = WorkspaceId::from_path(&canon_root);
         let existing_idx = records.iter().position(|r| r.id == initial_id);
         let existing_clone = existing_idx.map(|i| records[i].clone());
         let record = build_record(&canon_root, existing_clone.as_ref());
+        let open_order = vec![initial_id.clone()];
+        let should_persist_startup = persist_startup || existing_idx.is_some();
 
         if let Some(idx) = existing_idx {
             records[idx] = record;
-        } else {
+        } else if persist_startup {
             records.push(record);
         }
-        cap_records(&mut records);
+        cap_records(&mut records, &open_order);
 
         let mut hub = Self {
             config,
             store_path,
             persist_enabled: persist_startup,
             records,
-            open_order: vec![initial_id.clone()],
+            open_order,
             active_id: initial_id,
             active: initial_state,
             parked: BTreeMap::new(),
             global_toast: None,
         };
-        hub.save_records_if_enabled();
+        if let Some(warn) = load_warning {
+            hub.active.set_message(MessageKind::Error, warn);
+        }
+        if should_persist_startup {
+            hub.save_records_to_store();
+        }
         hub.sync_active_ui_snapshot();
         hub
     }
@@ -405,13 +444,26 @@ impl WorkspaceHub {
             .unwrap_or_else(|| id.0.clone())
     }
 
-    fn save_records_if_enabled(&self) {
+    fn save_records_to_store(&mut self) {
+        if let Some(path) = self.store_path.as_deref()
+            && let Err(e) = persist_records(path, &self.records)
+        {
+            let already_error = self
+                .active
+                .message
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error);
+            if !already_error {
+                self.active.set_message(MessageKind::Error, e);
+            }
+        }
+    }
+
+    fn save_records_if_enabled(&mut self) {
         if !self.persist_enabled {
             return;
         }
-        if let Some(path) = self.store_path.as_deref() {
-            let _ = persist_records(path, &self.records);
-        }
+        self.save_records_to_store();
     }
 
     fn upsert_record(&mut self, dir: &Path) -> WorkspaceRecord {
@@ -425,7 +477,7 @@ impl WorkspaceHub {
         } else {
             self.records.push(record.clone());
         }
-        cap_records(&mut self.records);
+        cap_records(&mut self.records, &self.open_order);
         self.save_records_if_enabled();
         record
     }
@@ -465,7 +517,7 @@ impl WorkspaceHub {
             rec.last_opened_unix = current_unix_secs();
             rec.branch_hint = read_git_head_branch(&rec.root_dir);
         }
-        cap_records(&mut self.records);
+        cap_records(&mut self.records, &self.open_order);
         self.save_records_if_enabled();
 
         if self
@@ -602,7 +654,7 @@ impl WorkspaceHub {
         if self
             .global_toast
             .as_ref()
-            .is_some_and(|t| t.workspace_id == closing_id)
+            .is_some_and(|t| t.workspace_id == closing_id || t.workspace_id == self.active_id)
         {
             self.global_toast = None;
         }
@@ -670,8 +722,28 @@ impl WorkspaceHub {
         DispatchOutcome::Continue
     }
 
+    fn quit_or_park_active(&mut self, force: bool) -> DispatchOutcome {
+        if !force && self.active.any_doc_dirty() {
+            self.active.set_message(
+                MessageKind::Error,
+                "E37: No write since last change (add ! to override)",
+            );
+            return DispatchOutcome::Continue;
+        }
+        if self.parked.is_empty() {
+            return DispatchOutcome::Quit;
+        }
+        if !force && self.active.has_live_terminals() {
+            return self.park_active_and_switch_next();
+        }
+        self.close_active_workspace(force)
+    }
+
     fn resolve_pending_workspace_action(&mut self, outcome: DispatchOutcome) -> DispatchOutcome {
         let Some(action) = self.active.pending_workspace_action.take() else {
+            if outcome == DispatchOutcome::Quit && !self.parked.is_empty() {
+                return self.quit_or_park_active(false);
+            }
             return outcome;
         };
         match action {
@@ -682,7 +754,13 @@ impl WorkspaceHub {
                 DispatchOutcome::Continue
             }
             PendingWorkspaceAction::Add { path } => {
-                if let Err(err) = self.add_and_switch(&path) {
+                let expanded = expand_tilde(&path);
+                let resolved = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.active.root_dir.join(expanded)
+                };
+                if let Err(err) = self.add_and_switch(&resolved) {
                     self.active.set_message(MessageKind::Error, err);
                 }
                 DispatchOutcome::Continue
@@ -709,19 +787,7 @@ impl WorkspaceHub {
                 }
                 DispatchOutcome::Continue
             }
-            PendingWorkspaceAction::QuitOrPark { force } => {
-                if !force && self.active.any_doc_dirty() {
-                    self.active.set_message(
-                        MessageKind::Error,
-                        "E37: No write since last change (add ! to override)",
-                    );
-                    return DispatchOutcome::Continue;
-                }
-                if !force && self.active.has_live_terminals() && !self.parked.is_empty() {
-                    return self.park_active_and_switch_next();
-                }
-                self.close_active_workspace(force)
-            }
+            PendingWorkspaceAction::QuitOrPark { force } => self.quit_or_park_active(force),
             PendingWorkspaceAction::QuitAll { force } => self.quit_all(force),
             PendingWorkspaceAction::WriteQuitAll => self.write_quit_all(),
             PendingWorkspaceAction::ReloadConfig { path } => {
@@ -866,9 +932,7 @@ impl WorkspaceHub {
         let mut promoted_toast: Option<GlobalAttentionToast> = None;
 
         for (id, state) in &mut self.parked {
-            let term_dirty = state.poll_terminals_as_parked();
-            let search_dirty = state.poll_global_search();
-            if term_dirty || search_dirty {
+            if state.poll_background_as_parked() {
                 dirty = true;
             }
             if let Some(toast) = state.attention_toast.take() {
@@ -914,8 +978,8 @@ impl WorkspaceHub {
             .values()
             .map(|s| s.urgent_session_count(true))
             .sum();
-        self.active.has_parked_workspaces =
-            !self.parked.is_empty() || self.records.len() > self.open_order.len();
+        self.active.in_workspace_hub = true;
+        self.active.has_parked_workspaces = !self.parked.is_empty();
         self.active.recent_workspaces_snapshot = self
             .records
             .iter()
@@ -1106,12 +1170,14 @@ mod tests {
         assert_eq!(hub.records().len(), 2);
         assert_eq!(hub.open_order().len(), 1);
         assert_eq!(hub.parked_count(), 0);
-        assert!(hub.active().has_parked_workspaces);
+        assert!(hub.active().in_workspace_hub);
+        assert!(!hub.active().has_parked_workspaces);
 
         hub.switch_to_id(&ws_b_id).unwrap();
         assert_eq!(hub.active_id(), &ws_b_id);
         assert_eq!(hub.open_order().len(), 2);
         assert_eq!(hub.parked_count(), 1);
+        assert!(hub.active().has_parked_workspaces);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1600,6 +1666,122 @@ mod tests {
         assert_eq!(hub2.handle_key(ch('2')), DispatchOutcome::Continue);
         assert_eq!(hub2.handle_key(ch('j')), DispatchOutcome::Continue);
         assert_eq!(hub2.active().cursor.line, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_and_quit_in_second_workspace_closes_only_active_and_preserves_parked_edits() {
+        let tmp = make_temp_dir("wq_parked_guard");
+        let ws1 = tmp.join("ws1");
+        let ws2 = tmp.join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+        let file1 = ws1.join("a.txt");
+        let file2 = ws2.join("b.txt");
+        fs::write(&file1, "alpha\n").unwrap();
+        fs::write(&file2, "beta\n").unwrap();
+
+        let cfg = Config::default();
+        let state1 = AppState::new_in(ws1.clone(), vec![Buffer::from_file(&file1).unwrap()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state1);
+        let id1 = hub.active_id().clone();
+        hub.active_mut().dispatch(Command::InsertChar('!'));
+        assert!(hub.active().any_doc_dirty());
+
+        let id2 = hub.add_and_switch(&ws2).unwrap();
+        assert_eq!(hub.active_id(), &id2);
+        hub.active_mut().buffer = Buffer::from_file(&file2).unwrap();
+        hub.active_mut().dispatch(Command::InsertChar('X'));
+        assert!(hub.active().any_doc_dirty());
+
+        // :wq in WS 2 must save WS 2, close WS 2, and activate WS 1 (NOT quit vix).
+        for c in ":wq".chars() {
+            assert_eq!(
+                hub.handle_key(KeyEvent::new(KeyCode::Char(c), Modifiers::NONE)),
+                DispatchOutcome::Continue
+            );
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, Modifiers::NONE);
+        assert_eq!(hub.handle_key(enter), DispatchOutcome::Continue);
+        assert_eq!(hub.active_id(), &id1);
+        assert!(hub.active().any_doc_dirty());
+        assert_eq!(hub.open_order(), &[id1]);
+        assert!(fs::read_to_string(&file2).unwrap().starts_with('X'));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn single_workspace_quit_with_cold_records_and_live_terminal_quits() {
+        let tmp = make_temp_dir("single_ws_q_cold");
+        let ws1 = tmp.join("ws1");
+        let ws2 = tmp.join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+        let store = tmp.join("workspaces.json");
+        let cold_rec = build_record(&ws2, None);
+        persist_records(&store, &[cold_rec]).unwrap();
+
+        let cfg = Config::default();
+        let state1 = AppState::new_in(ws1.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::open_startup(state1, cfg, Some(store), true);
+        assert_eq!(hub.parked_count(), 0);
+        assert!(hub.records().len() >= 2);
+
+        let term = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "zsh",
+            crate::terminal_buf::BufferKind::Terminal,
+        );
+        hub.active_mut().terminal = Some(term);
+        assert!(hub.active().has_live_terminals());
+
+        let outcome = hub.dispatch(Command::Quit { force: false });
+        assert_eq!(outcome, DispatchOutcome::Quit);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_shared_state_recomputes_search_matches_in_destination_workspace() {
+        let tmp = make_temp_dir("sync_search_recompute");
+        let ws1 = tmp.join("ws1");
+        let ws2 = tmp.join("ws2");
+        fs::create_dir_all(&ws1).unwrap();
+        fs::create_dir_all(&ws2).unwrap();
+
+        let cfg = Config::default();
+        let state1 = AppState::new_in(
+            ws1.clone(),
+            vec![Buffer::from_text("foo one\nbar two\n", None)],
+            &cfg,
+        );
+        let mut hub = WorkspaceHub::from_single(state1);
+        let id1 = hub.active_id().clone();
+        let id2 = hub.add_and_switch(&ws2).unwrap();
+        hub.active_mut().buffer = Buffer::from_text("alpha foo\nbeta foo\nbar end\n", None);
+        {
+            let active = hub.active_mut();
+            active.search.query = "foo".to_string();
+            active.search.highlighted = true;
+            active.search.recompute_confirmed(&active.buffer);
+            assert_eq!(active.search.matches.len(), 2);
+        }
+
+        // Search for "bar" in ws1, then switch back to ws2 and verify matches recomputed for "bar".
+        hub.switch_to_id(&id1).unwrap();
+        {
+            let active = hub.active_mut();
+            active.search.query = "bar".to_string();
+            active.search.highlighted = true;
+            active.search.recompute_confirmed(&active.buffer);
+        }
+        hub.switch_to_id(&id2).unwrap();
+        assert_eq!(hub.active().search.query, "bar");
+        assert_eq!(hub.active().search.matches.len(), 1);
+        assert_eq!(hub.active().search.matches[0].line, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

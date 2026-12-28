@@ -286,9 +286,13 @@ impl PickerState {
         }
         self.filtered.sort_by(|a, b| {
             b.score.cmp(&a.score).then_with(|| {
-                self.all_items[a.item_idx]
-                    .label
-                    .cmp(&self.all_items[b.item_idx].label)
+                if self.kind == PickerKind::Workspaces {
+                    a.item_idx.cmp(&b.item_idx)
+                } else {
+                    self.all_items[a.item_idx]
+                        .label
+                        .cmp(&self.all_items[b.item_idx].label)
+                }
             })
         });
         if self.filtered.is_empty() {
@@ -557,5 +561,43 @@ mod tests {
         let mut files_picker = PickerState::new(PickerKind::Files, vec![]);
         files_picker.cycle_filter();
         assert_eq!(files_picker.filter(), PickerBufferFilter::All);
+    }
+
+    #[test]
+    fn test_workspace_picker_preserves_input_order_on_score_ties() {
+        let items = vec![
+            PickerItem {
+                label: "z-project  ~/z-project".into(),
+                path: None,
+                doc_id: None,
+                badge: "[WAIT 1]".into(),
+                kind_tag: None,
+                workspace_id: Some("ws_z".into()),
+                detail: None,
+            },
+            PickerItem {
+                label: "a-project  ~/a-project".into(),
+                path: None,
+                doc_id: None,
+                badge: "".into(),
+                kind_tag: None,
+                workspace_id: Some("ws_a".into()),
+                detail: None,
+            },
+        ];
+        let state = PickerState::new(PickerKind::Workspaces, items);
+        assert_eq!(state.filtered().len(), 2);
+        assert_eq!(
+            state.all_items[state.filtered()[0].item_idx]
+                .workspace_id
+                .as_deref(),
+            Some("ws_z")
+        );
+        assert_eq!(
+            state.all_items[state.filtered()[1].item_idx]
+                .workspace_id
+                .as_deref(),
+            Some("ws_a")
+        );
     }
 }
