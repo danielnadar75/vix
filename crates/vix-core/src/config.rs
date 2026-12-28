@@ -408,10 +408,12 @@ impl Config {
         Ok(config)
     }
 
+    /// Convenience alias for [`Config::parse_toml`].
     pub fn parse(input: &str) -> Result<Self, ConfigError> {
         Self::parse_toml(input)
     }
 
+    /// Parse configuration from a TOML string.
     pub fn parse_toml(input: &str) -> Result<Self, ConfigError> {
         let raw: RawConfig =
             toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;

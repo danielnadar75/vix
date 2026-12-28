@@ -125,22 +125,22 @@ pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLa
         1 => (None, Rect::new(exp_rect.x, exp_rect.y, usable_w, 1), None),
         2 => (
             Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y + 1, usable_w, 1),
+            Rect::new(exp_rect.x, exp_rect.y.saturating_add(1), usable_w, 1),
             None,
         ),
         3 => (
             Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, 1),
+            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, 1),
             None,
         ),
         4 => (
             Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, 1),
+            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, 1),
             Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
         ),
         h => (
             Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y + 2, usable_w, h - 4),
+            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, h - 4),
             Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
         ),
     };
@@ -419,6 +419,11 @@ mod tests {
             let w0 = compute_sidebar_layout(Rect::new(0, 0, 0, 5), transparent_bg);
             assert_eq!(w0.divider, None);
             assert_eq!(w0.body.width, 0);
+
+            for h in [2u16, 3, 4, 10] {
+                let hi_y = compute_sidebar_layout(Rect::new(0, u16::MAX, 28, h), transparent_bg);
+                assert_eq!(hi_y.body.y, u16::MAX);
+            }
         }
 
         let tr = Rect::new(0, 1, 28, 1);

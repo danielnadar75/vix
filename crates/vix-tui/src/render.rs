@@ -3412,19 +3412,49 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
                 ));
             }
 
-            for (char_idx, c) in item.label.chars().enumerate() {
-                let s = c.to_string();
-                if filtered_item.matched_indices.contains(&char_idx) {
-                    spans.push(Span::styled(
-                        s,
-                        Style::default()
-                            .fg(theme.command_accent)
-                            .bg(row_bg)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+            let match_style = Style::default()
+                .fg(theme.command_accent)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD);
+            let normal_style = Style::default().fg(base_fg).bg(row_bg);
+            let mut char_idx = 0usize;
+            let mut run_buf = String::new();
+            let mut run_matched: Option<bool> = None;
+            for (_, _, _, cluster) in iter_display_clusters(&item.label) {
+                let cluster_chars = cluster.chars().count();
+                let is_matched = (char_idx..(char_idx + cluster_chars))
+                    .any(|ci| filtered_item.matched_indices.contains(&ci));
+                char_idx += cluster_chars;
+                if run_matched == Some(is_matched) {
+                    run_buf.push_str(cluster);
                 } else {
-                    spans.push(Span::styled(s, Style::default().fg(base_fg).bg(row_bg)));
+                    if let Some(prev_matched) = run_matched
+                        && !run_buf.is_empty()
+                    {
+                        spans.push(Span::styled(
+                            std::mem::take(&mut run_buf),
+                            if prev_matched {
+                                match_style
+                            } else {
+                                normal_style
+                            },
+                        ));
+                    }
+                    run_buf.push_str(cluster);
+                    run_matched = Some(is_matched);
                 }
+            }
+            if let Some(prev_matched) = run_matched
+                && !run_buf.is_empty()
+            {
+                spans.push(Span::styled(
+                    run_buf,
+                    if prev_matched {
+                        match_style
+                    } else {
+                        normal_style
+                    },
+                ));
             }
 
             let clipped = truncate_spans_to_width(spans, list_rect.width as usize);
@@ -3583,7 +3613,7 @@ fn render_tabline(
         match summary.kind {
             BufferKind::Agent => {
                 let (dot, dot_fg) = match summary.agent_status {
-                    Some(AgentState::Blocked) => ("!", theme.error_fg),
+                    Some(AgentState::Blocked) => ("!", theme.command_accent),
                     Some(AgentState::Error) => ("✖", theme.error_fg),
                     Some(AgentState::Working) => ("◐", theme.terminal_accent),
                     Some(AgentState::Done) => ("✓", theme.diff_add_fg),
@@ -4980,31 +5010,52 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                                 };
                                 let count_width =
                                     unicode_width::UnicodeWidthStr::width(count_badge.as_str());
-                                let prefix_len = 2
+                                let fixed_prefix_len = 2
                                     + 1
                                     + 1
                                     + unicode_width::UnicodeWidthStr::width(icon.glyph)
-                                    + 1
-                                    + count_width;
-                                if max_w > prefix_len {
-                                    let max_name_width = max_w - prefix_len;
-                                    let display_name = truncate_to_width(&name, max_name_width);
-                                    let disp_w = unicode_width::UnicodeWidthStr::width(
-                                        display_name.as_str(),
-                                    );
-                                    let padding = " ".repeat(max_name_width.saturating_sub(disp_w));
-                                    spans.push(Span::styled(
-                                        format!("{display_name}{padding}"),
-                                        style,
-                                    ));
-                                    if !count_badge.is_empty() {
+                                    + 1;
+                                if max_w > fixed_prefix_len {
+                                    let avail = max_w - fixed_prefix_len;
+                                    if !count_badge.is_empty() && avail > count_width + 1 {
+                                        let max_name_width = avail - count_width;
+                                        let display_name = truncate_to_width(&name, max_name_width);
+                                        let disp_w = unicode_width::UnicodeWidthStr::width(
+                                            display_name.as_str(),
+                                        );
+                                        let padding =
+                                            " ".repeat(max_name_width.saturating_sub(disp_w));
+                                        spans.push(Span::styled(
+                                            format!("{display_name}{padding}"),
+                                            style,
+                                        ));
                                         spans.push(Span::styled(
                                             count_badge,
                                             Style::default().fg(theme.command_accent).bg(row_bg),
                                         ));
+                                    } else {
+                                        let combined = format!("{name}{count_badge}");
+                                        let display = truncate_to_width(&combined, avail);
+                                        let disp_w =
+                                            unicode_width::UnicodeWidthStr::width(display.as_str());
+                                        let padding = " ".repeat(avail.saturating_sub(disp_w));
+                                        spans.push(Span::styled(
+                                            format!("{display}{padding}"),
+                                            style,
+                                        ));
                                     }
                                 }
-                                lines.push(Line::from(truncate_spans_to_width(spans, max_w)));
+                                let mut row_spans = truncate_spans_to_width(spans, max_w);
+                                let used_w: usize = row_spans
+                                    .iter()
+                                    .map(|sp| {
+                                        unicode_width::UnicodeWidthStr::width(sp.content.as_ref())
+                                    })
+                                    .sum();
+                                if used_w < max_w {
+                                    row_spans.push(Span::styled(" ".repeat(max_w - used_w), style));
+                                }
+                                lines.push(Line::from(row_spans));
                             }
                         }
                     }
@@ -8042,12 +8093,25 @@ mod tests {
         state.dispatch(Command::SwitchBuffer(file_doc.0));
 
         // All tabs visible with status badges
+        let theme = Theme::default();
         let (buf_all, _) = render_to_buffer_and_cursor(&mut state, 100, 12);
         let tab_row = get_line(&buf_all, 0);
         assert!(tab_row.contains("main.rs"), "tab_row={tab_row:?}");
         assert!(tab_row.contains("! claude"), "tab_row={tab_row:?}");
         assert!(tab_row.contains("◐ agy"), "tab_row={tab_row:?}");
         assert!(tab_row.contains(">_ zsh"), "tab_row={tab_row:?}");
+        let bang_x = (0..100u16)
+            .find(|&x| {
+                buf_all.cell((x, 0)).unwrap().symbol() == "!"
+                    && x + 2 < 100
+                    && buf_all.cell((x + 2, 0)).unwrap().symbol() == "c"
+            })
+            .expect("expected `!` badge before `claude` in tabline");
+        assert_eq!(
+            buf_all.cell((bang_x, 0)).unwrap().fg,
+            theme.command_accent,
+            "AgentState::Blocked tabline badge must use warm command_accent"
+        );
 
         // Filtered tabline (:tabs agents)
         state.dispatch(Command::SetTablineFilter(TablineFilter::Agents));
@@ -10325,6 +10389,191 @@ mod tests {
         assert!(
             toast_text.contains("claude") && toast_text.contains("Permission needed"),
             "expected toast title and message in banner:\n{toast_text}"
+        );
+    }
+
+    #[test]
+    fn git_sidebar_file_with_review_comment_fills_row_at_narrow_widths() {
+        for path in ["src/foo.rs", "src/日本語_foo.rs"] {
+            let config = Config {
+                theme: "opencode".to_string(),
+                ..Config::default()
+            };
+            let mut state = AppState::new(VixBuffer::from_text("fn main() {}\n", None), &config);
+            state.mode = Mode::GitSidebar;
+            state.sidebar = vix_core::SidebarKind::Git;
+            state.git.active = true;
+            state.git.review.add(
+                path.to_string(),
+                10,
+                vix_core::ReviewSide::New,
+                "+let x = 1;".to_string(),
+                "reviewer".to_string(),
+                "Check narrow sidebar fill".to_string(),
+            );
+            state.git.sidebar_items =
+                vec![vix_core::GitSidebarItem::File(vix_core::GitFileEntry {
+                    path: path.to_string(),
+                    status_char: 'M',
+                    section: vix_core::GitSection::Staged,
+                })];
+            state.git.sidebar_selected = 0;
+
+            for icon_style in ["nerd", "ascii"] {
+                state.icon_style = icon_style.to_string();
+
+                // Verify narrow sidebar widths (including width=20 where exp_rect.width=10, and 22..=26
+                // where max_w=10..=12 previously fell inside `max_w <= prefix_len`).
+                for width in [20u16, 22, 24, 26] {
+                    for transparent_bg in [true, false] {
+                        state.transparent_bg = transparent_bg;
+                        let theme = crate::resolve_theme(&state);
+                        let areas = crate::compute_workspace_areas_full(
+                            Rect::new(0, 0, width, 10),
+                            true,
+                            state.tabline,
+                        );
+                        let exp_rect = areas.explorer.expect("sidebar visible at width >= 20");
+                        if width == 20 {
+                            assert_eq!(exp_rect.width, 10);
+                        }
+                        let sl = crate::compute_sidebar_layout(exp_rect, transparent_bg);
+                        let (buf, _) = render_to_buffer_and_cursor(&mut state, width, 10);
+                        let row_y = sl.body.y;
+
+                        let right_pad = u16::from(!transparent_bg && sl.body.width >= 4);
+                        let expected_fill_w = sl.body.width.saturating_sub(right_pad);
+                        if transparent_bg {
+                            assert_eq!(expected_fill_w, sl.body.width);
+                        }
+
+                        let fill_end = sl.body.x + expected_fill_w;
+                        let mut x = sl.body.x;
+                        while x < fill_end {
+                            let cell = buf.cell((x, row_y)).unwrap();
+                            assert_eq!(
+                                cell.bg, theme.bg_surface0,
+                                "path={path} width={width} transparent={transparent_bg} icons={icon_style}: unpainted cell at x={x}"
+                            );
+                            let sym_w =
+                                unicode_width::UnicodeWidthStr::width(cell.symbol()).max(1) as u16;
+                            assert!(
+                                x + sym_w <= fill_end,
+                                "wide glyph {:?} at x={x} overflowed fill_end={fill_end}",
+                                cell.symbol()
+                            );
+                            x += sym_w;
+                        }
+                        if !transparent_bg {
+                            assert_eq!(
+                                buf.cell((exp_rect.right() - 1, row_y)).unwrap().bg,
+                                theme.bg_mantle,
+                                "opaque right breathing col must stay bg_mantle"
+                            );
+                        }
+                        for wx in areas.workspace.x..areas.workspace.right() {
+                            assert_ne!(
+                                buf.cell((wx, row_y)).unwrap().bg,
+                                theme.bg_surface0,
+                                "sidebar row bg overflowed into workspace at x={wx}"
+                            );
+                        }
+                    }
+                }
+
+                // Tiny widths 4..=12 never panic or overflow
+                for w in 4u16..=12 {
+                    let _ = render_to_buffer_and_cursor(&mut state, w, 6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picker_modal_preserves_zwj_and_combining_clusters_when_highlighting_matches() {
+        use vix_core::picker::{PickerItem, PickerKind, PickerState};
+
+        let config = Config {
+            theme: "opencode".to_string(),
+            ..Config::default()
+        };
+        let mut state = AppState::new(VixBuffer::from_text("fn main() {}\n", None), &config);
+        let items = vec![
+            PickerItem {
+                label: "👨‍👩‍👧‍👦_app.rs".to_string(),
+                path: Some(PathBuf::from("👨‍👩‍👧‍👦_app.rs")),
+                doc_id: None,
+                badge: String::new(),
+                kind_tag: None,
+            },
+            PickerItem {
+                label: "cafe\u{0301}.rs".to_string(),
+                path: Some(PathBuf::from("cafe\u{0301}.rs")),
+                doc_id: None,
+                badge: String::new(),
+                kind_tag: None,
+            },
+        ];
+        state.picker = Some(PickerState::new(PickerKind::Files, items));
+        state.mode = Mode::Picker;
+        let theme = Theme::opencode();
+
+        // 1. Match "app" in "👨‍👩‍👧‍👦_app.rs": ZWJ emoji stays intact in one cluster cell, "app" highlighted
+        for ch in "app".chars() {
+            state.dispatch(Command::PickerPushChar(ch));
+        }
+        let (buf_zwj, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let mut found_zwj = false;
+        let mut found_highlighted_app = false;
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let cell = buf_zwj.cell((x, y)).unwrap();
+                if cell.symbol() == "👨‍👩‍👧‍👦" {
+                    found_zwj = true;
+                    assert_eq!(cell.fg, theme.fg_primary);
+                }
+                if cell.symbol() == "a"
+                    && x + 2 < 80
+                    && buf_zwj.cell((x + 1, y)).unwrap().symbol() == "p"
+                    && buf_zwj.cell((x + 2, y)).unwrap().symbol() == "p"
+                    && cell.fg == theme.command_accent
+                {
+                    found_highlighted_app = true;
+                    assert!(cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+        assert!(found_zwj, "expected intact ZWJ family cluster in picker");
+        assert!(
+            found_highlighted_app,
+            "expected highlighted `app` match after ZWJ cluster"
+        );
+
+        // 2. Match "cafe" in "cafe\u{0301}.rs" ("café.rs"): base 'e' + U+0301 stay in one highlighted cluster
+        for _ in 0..3 {
+            state.dispatch(Command::PickerBackspace);
+        }
+        for ch in "cafe".chars() {
+            state.dispatch(Command::PickerPushChar(ch));
+        }
+        let (buf_comb, _) = render_to_buffer_and_cursor(&mut state, 80, 24);
+        let mut found_combined_e = false;
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let cell = buf_comb.cell((x, y)).unwrap();
+                if cell.symbol() == "e\u{0301}" {
+                    found_combined_e = true;
+                    assert_eq!(
+                        cell.fg, theme.command_accent,
+                        "combining cluster `e\\u{{0301}}` must highlight as one unit"
+                    );
+                    assert!(cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+        }
+        assert!(
+            found_combined_e,
+            "expected intact `e\\u{{0301}}` combining cluster in picker"
         );
     }
 }
