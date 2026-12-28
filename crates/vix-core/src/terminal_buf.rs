@@ -118,6 +118,14 @@ pub enum TermColor {
     Rgb(u8, u8, u8),
 }
 
+/// Resolved file target extracted from terminal/agent output or an OSC 8 hyperlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFileTarget {
+    pub path: PathBuf,
+    pub line: Option<usize>,
+    pub col: Option<usize>,
+}
+
 /// Single rendered cell snapshot from the terminal grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermCell {
@@ -133,6 +141,7 @@ pub struct TermCell {
     pub wide_spacer: bool,
     pub selected: bool,
     pub search_match: bool,
+    pub hyperlink: Option<String>,
 }
 
 impl TermCell {
@@ -166,6 +175,7 @@ impl Default for TermCell {
             wide_spacer: false,
             selected: false,
             search_match: false,
+            hyperlink: None,
         }
     }
 }
@@ -1091,6 +1101,168 @@ impl TerminalSession {
     /// Returns `true` when any VT mouse tracking mode (`?1000` / `?1002` / `?1003`) is active.
     pub fn mouse_tracking_active(&self) -> bool {
         self.term.mode().intersects(TermMode::MOUSE_MODE)
+    }
+
+    /// Alias for [`Self::mouse_tracking_active`].
+    pub fn mouse_mode_active(&self) -> bool {
+        self.mouse_tracking_active()
+    }
+
+    /// Returns `true` if the cell at 1-based viewport coordinates has an OSC 8 hyperlink.
+    pub fn has_hyperlink_at_viewport(&self, col_1based: u16, row_1based: u16) -> bool {
+        let Some(pt) = self.viewport_to_grid_point(col_1based, row_1based) else {
+            return false;
+        };
+        let grid = self.term.grid();
+        grid[pt.line][pt.column].hyperlink().is_some()
+    }
+
+    fn viewport_to_grid_point(&self, col_1based: u16, row_1based: u16) -> Option<Point> {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        if rows == 0 || cols == 0 || col_1based == 0 || row_1based == 0 {
+            return None;
+        }
+        let row_idx = (row_1based - 1) as usize;
+        let col_idx = (col_1based - 1) as usize;
+        if row_idx >= rows || col_idx >= cols {
+            return None;
+        }
+        let display_offset = grid.display_offset() as i32;
+        let raw_line = row_idx as i32 - display_offset;
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        if raw_line < topmost || raw_line > bottommost {
+            return None;
+        }
+        Some(Point::new(Line(raw_line), Column(col_idx)))
+    }
+
+    /// Extract a file target at 1-based viewport coordinates (supports OSC 8 hyperlinks,
+    /// Markdown `[label](file://...)`, `path:line:col`, `path#L18-L24`, diff `a/`/`b/`
+    /// prefixes, and soft-wrapped paths across `Flags::WRAPLINE`).
+    pub fn file_target_at_viewport(
+        &self,
+        col_1based: u16,
+        row_1based: u16,
+        fallback_roots: &[&Path],
+    ) -> Option<TerminalFileTarget> {
+        let pt = self.viewport_to_grid_point(col_1based, row_1based)?;
+        self.file_target_at_point(pt, fallback_roots)
+    }
+
+    /// Extract a file target under the current vi-mode cursor (or active terminal cursor).
+    pub fn file_target_under_vi_cursor(
+        &self,
+        fallback_roots: &[&Path],
+    ) -> Option<TerminalFileTarget> {
+        let grid = self.term.grid();
+        let pt = if self.term.mode().contains(TermMode::VI) {
+            self.term.vi_mode_cursor.point
+        } else {
+            grid.cursor.point
+        };
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let cols = grid.columns();
+        if cols == 0 || pt.line.0 < topmost || pt.line.0 > bottommost || pt.column.0 >= cols {
+            return None;
+        }
+        self.file_target_at_point(pt, fallback_roots)
+    }
+
+    fn file_target_at_point(
+        &self,
+        pt: Point,
+        fallback_roots: &[&Path],
+    ) -> Option<TerminalFileTarget> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        if cols == 0 {
+            return None;
+        }
+
+        // 1. Prefer explicit OSC 8 hyperlink on the targeted cell.
+        if let Some(hyperlink) = grid[pt.line][pt.column].hyperlink()
+            && let Some(target) = parse_file_reference_token(hyperlink.uri(), fallback_roots)
+        {
+            return Some(target);
+        }
+
+        // 2. Reconstruct full logical line by following Flags::WRAPLINE.
+        let topmost = grid.topmost_line().0;
+        let bottommost = grid.bottommost_line().0;
+        let mut start_line = pt.line.0;
+        let mut guard = 0usize;
+        while start_line > topmost && guard < 256 {
+            let prev = Line(start_line - 1);
+            if row_wraps(grid, prev, cols) {
+                start_line -= 1;
+                guard += 1;
+            } else {
+                break;
+            }
+        }
+        let mut end_line = pt.line.0;
+        guard = 0;
+        while end_line < bottommost && guard < 256 {
+            if row_wraps(grid, Line(end_line), cols) {
+                end_line += 1;
+                guard += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut logical = String::new();
+        let mut target_byte: Option<usize> = None;
+        for line_idx in start_line..=end_line {
+            let grid_row = &grid[Line(line_idx)];
+            for col_idx in 0..cols {
+                let cell = &grid_row[Column(col_idx)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    || cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    if line_idx == pt.line.0 && col_idx == pt.column.0 && target_byte.is_none() {
+                        target_byte = Some(logical.len().saturating_sub(1));
+                    }
+                    continue;
+                }
+                if line_idx == pt.line.0 && col_idx == pt.column.0 {
+                    target_byte = Some(logical.len());
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                logical.push(ch);
+                if let Some(zw) = cell.zerowidth() {
+                    for &extra in zw {
+                        logical.push(extra);
+                    }
+                }
+            }
+        }
+
+        let byte_pos = target_byte?;
+        if byte_pos >= logical.len() {
+            return None;
+        }
+
+        // 3. Check Markdown links `[label](target)` spanning byte_pos.
+        if let Some(target) = parse_markdown_link_at(&logical, byte_pos, fallback_roots) {
+            return Some(target);
+        }
+
+        // 4. Scan whitespace-delimited token around byte_pos.
+        let token_start = logical[..byte_pos]
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |idx| {
+                idx + logical[idx..].chars().next().map_or(1, char::len_utf8)
+            });
+        let token_end = logical[byte_pos..]
+            .find(|c: char| c.is_whitespace())
+            .map_or(logical.len(), |off| byte_pos + off);
+        let raw_token = logical[token_start..token_end].trim();
+        parse_file_reference_token(raw_token, fallback_roots)
     }
 
     /// Returns `true` when SGR 1006 extended mouse coordinates (`CSI ? 1006 h`) are active.
@@ -2960,6 +3132,8 @@ impl TerminalSession {
                     .and_then(|row| row.get(col_idx))
                     .copied()
                     .unwrap_or(false);
+                let hyperlink = cell.hyperlink().map(|h| h.uri().to_string());
+                let has_hyperlink = hyperlink.is_some();
                 row_cells.push(TermCell {
                     ch,
                     zerowidth,
@@ -2967,12 +3141,13 @@ impl TerminalSession {
                     bg: map_ansi_color(cell.bg),
                     bold: flags.contains(Flags::BOLD),
                     italic: flags.contains(Flags::ITALIC),
-                    underline: flags.intersects(Flags::ALL_UNDERLINES),
+                    underline: flags.intersects(Flags::ALL_UNDERLINES) || has_hyperlink,
                     dim: flags.contains(Flags::DIM),
                     inverse: flags.contains(Flags::INVERSE),
                     wide_spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
                     selected,
                     search_match,
+                    hyperlink,
                 });
             }
             cells.push(row_cells);
@@ -3700,6 +3875,204 @@ fn row_wraps(
     cols: usize,
 ) -> bool {
     cols > 0 && grid[line][Column(cols - 1)].flags.contains(Flags::WRAPLINE)
+}
+
+fn parse_markdown_link_at(
+    logical: &str,
+    byte_pos: usize,
+    fallback_roots: &[&Path],
+) -> Option<TerminalFileTarget> {
+    let mut search_from = 0usize;
+    while let Some(open_rel) = logical[search_from..].find('[') {
+        let open = search_from + open_rel;
+        if open > byte_pos {
+            break;
+        }
+        let Some(mid_rel) = logical[open..].find("](") else {
+            break;
+        };
+        let mid = open + mid_rel;
+        let target_start = mid + 2;
+        let Some(close_rel) = logical[target_start..].find(')') else {
+            break;
+        };
+        let close = target_start + close_rel;
+        if byte_pos >= open && byte_pos <= close {
+            let link_target = logical[target_start..close].trim();
+            if let Some(parsed) = parse_file_reference_token(link_target, fallback_roots) {
+                return Some(parsed);
+            }
+        }
+        search_from = close + 1;
+    }
+    None
+}
+
+pub(crate) fn parse_file_reference_token(
+    raw: &str,
+    fallback_roots: &[&Path],
+) -> Option<TerminalFileTarget> {
+    let trimmed = raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+            )
+    });
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let is_file_uri = trimmed.starts_with("file://");
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let after_host = rest.strip_prefix("localhost").unwrap_or(rest);
+        if after_host.starts_with('/') {
+            after_host
+        } else {
+            return None;
+        }
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+
+    let (path_part, line, col) = split_path_and_line_col(without_scheme);
+    let decoded_path = if is_file_uri {
+        percent_decode_uri_path(path_part)
+    } else {
+        path_part.to_string()
+    };
+    let clean_path = decoded_path.trim_end_matches(':');
+    if clean_path.is_empty() {
+        return None;
+    }
+
+    let resolved = resolve_candidate_file(clean_path, fallback_roots)?;
+    Some(TerminalFileTarget {
+        path: resolved,
+        line,
+        col,
+    })
+}
+
+fn split_path_and_line_col(s: &str) -> (&str, Option<usize>, Option<usize>) {
+    if let Some((path_part, frag)) = s.rsplit_once('#')
+        && let Some((line, col)) = parse_hash_line_col(frag)
+    {
+        return (path_part, Some(line), col);
+    }
+
+    let stripped = s.trim_end_matches(':');
+    let parts: Vec<&str> = stripped.rsplitn(3, ':').collect();
+    if parts.len() == 3
+        && let (Ok(col), Ok(line)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+        && line > 0
+        && !parts[2].is_empty()
+    {
+        let end = stripped.len() - parts[0].len() - parts[1].len() - 2;
+        return (&stripped[..end], Some(line), (col > 0).then_some(col));
+    }
+    if parts.len() >= 2
+        && let Ok(line) = parts[0].parse::<usize>()
+        && line > 0
+    {
+        let end = stripped.len() - parts[0].len() - 1;
+        if end > 0 {
+            return (&stripped[..end], Some(line), None);
+        }
+    }
+    (stripped, None, None)
+}
+
+fn parse_hash_line_col(frag: &str) -> Option<(usize, Option<usize>)> {
+    let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+    let line_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if line_end == 0 {
+        return None;
+    }
+    let line = rest[..line_end].parse::<usize>().ok()?;
+    if line == 0 {
+        return None;
+    }
+    let after = &rest[line_end..];
+    let col = if let Some(col_rest) = after
+        .strip_prefix('C')
+        .or_else(|| after.strip_prefix('c'))
+        .or_else(|| after.strip_prefix(':'))
+    {
+        let col_end = col_rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(col_rest.len());
+        if col_end > 0 {
+            col_rest[..col_end].parse::<usize>().ok().filter(|&c| c > 0)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some((line, col))
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_candidate_file(raw_path: &str, fallback_roots: &[&Path]) -> Option<PathBuf> {
+    let candidates: [&str; 2] = [
+        raw_path,
+        raw_path
+            .strip_prefix("a/")
+            .or_else(|| raw_path.strip_prefix("b/"))
+            .unwrap_or(raw_path),
+    ];
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if idx == 1 && *cand == candidates[0] {
+            continue;
+        }
+        let p = Path::new(cand);
+        if p.is_absolute() {
+            if p.is_file() {
+                return Some(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+            }
+            continue;
+        }
+        for root in fallback_roots {
+            let joined = root.join(p);
+            if joined.is_file() {
+                return Some(std::fs::canonicalize(&joined).unwrap_or(joined));
+            }
+        }
+    }
+    None
 }
 
 fn for_each_logical_line_match(
@@ -6121,5 +6494,85 @@ mod tests {
         resizable.feed_bytes(b"\x1bc");
         assert_eq!(resizable.comments().len(), 1);
         assert!(resizable.comment_by_id(10).unwrap().detached);
+    }
+
+    #[test]
+    fn extract_file_target_parses_colon_line_col_hash_l_diff_prefixes_markdown_and_osc8_hyperlinks()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "vix_file_target_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app_rs = base.join("crates/vix-core/src/app.rs");
+        let main_rs = base.join("src/main.rs");
+        let nested_rs = base.join("src/deeply/nested/module.rs");
+        for p in [&app_rs, &main_rs, &nested_rs] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "fn main() {}\n").unwrap();
+        }
+        let app_canon = std::fs::canonicalize(&app_rs).unwrap();
+        let main_canon = std::fs::canonicalize(&main_rs).unwrap();
+        let nested_canon = std::fs::canonicalize(&nested_rs).unwrap();
+        let roots: [&Path; 1] = [base.as_path()];
+
+        let mut session = TerminalSession::new_headless(120, 12, "agent", BufferKind::Agent);
+        session.feed_bytes(b"crates/vix-core/src/app.rs:146:12\r\n");
+        session.feed_bytes(b"b/src/main.rs:42\r\n");
+        let md_link = format!("[main.rs](file://{}#L18-L24)\r\n", main_canon.display());
+        session.feed_bytes(md_link.as_bytes());
+        let osc8 = format!(
+            "\x1b]8;;file://{}#L9C4\x1b\\main.rs\x1b]8;;\x1b\\\r\n",
+            main_canon.display()
+        );
+        session.feed_bytes(osc8.as_bytes());
+        session.feed_bytes(b"error: failed 12:34:56 /nonexistent/foo.rs\r\n");
+
+        // 1. colon line:col
+        let t1 = session.file_target_at_viewport(5, 1, &roots).unwrap();
+        assert_eq!(t1.path, app_canon);
+        assert_eq!(t1.line, Some(146));
+        assert_eq!(t1.col, Some(12));
+
+        // 2. diff prefix b/
+        let t2 = session.file_target_at_viewport(4, 2, &roots).unwrap();
+        assert_eq!(t2.path, main_canon);
+        assert_eq!(t2.line, Some(42));
+        assert_eq!(t2.col, None);
+
+        // 3. markdown file:// link with #L18-L24
+        let t3 = session.file_target_at_viewport(3, 3, &roots).unwrap();
+        assert_eq!(t3.path, main_canon);
+        assert_eq!(t3.line, Some(18));
+        assert_eq!(t3.col, None);
+
+        // 4. OSC 8 hyperlink with #L9C4 + TermCell.underline == true
+        let t4 = session.file_target_at_viewport(2, 4, &roots).unwrap();
+        assert_eq!(t4.path, main_canon);
+        assert_eq!(t4.line, Some(9));
+        assert_eq!(t4.col, Some(4));
+        let snap = session.snapshot();
+        assert!(snap.cells[3][0].underline);
+        assert!(snap.cells[3][0].hyperlink.is_some());
+
+        // 5. Non-existent tokens -> None
+        assert_eq!(session.file_target_at_viewport(2, 5, &roots), None);
+        assert_eq!(session.file_target_at_viewport(16, 5, &roots), None);
+        assert_eq!(session.file_target_at_viewport(26, 5, &roots), None);
+
+        // 6. Soft-wrapped path across narrow 24-col terminal
+        let mut narrow = TerminalSession::new_headless(24, 6, "agent", BufferKind::Agent);
+        narrow.feed_bytes(b"src/deeply/nested/module.rs:17");
+        let w_top = narrow.file_target_at_viewport(5, 1, &roots).unwrap();
+        let w_bot = narrow.file_target_at_viewport(3, 2, &roots).unwrap();
+        assert_eq!(w_top.path, nested_canon);
+        assert_eq!(w_top.line, Some(17));
+        assert_eq!(w_top.col, None);
+        assert_eq!(w_bot, w_top);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -552,6 +552,8 @@ pub enum Command {
     LspGotoImplementation,
     LspGotoTypeDefinition,
     LspReferences,
+    OpenTerminalFileLink,
+    DismissPreviewPane,
     LspHover,
     LspHoverScroll {
         down: bool,
