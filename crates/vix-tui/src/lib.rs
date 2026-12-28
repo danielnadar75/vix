@@ -15,14 +15,14 @@ pub use layout::{
     compute_workspace_areas, compute_workspace_areas_full, compute_workspace_areas_with_explorer,
     sidebar_tab_at_col,
 };
-pub use render::render;
+pub use render::{render, render_hub};
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
 pub use terminal::{TerminalGuard, sync_viewport};
 pub use theme::Theme;
 
 use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
-use vix_core::{AppState, DispatchOutcome};
+use vix_core::{AppState, DispatchOutcome, WorkspaceHub};
 
 const LIVE_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -213,42 +213,46 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
     false
 }
 
-fn handle_tui_input(
-    state: &mut AppState,
+fn handle_hub_tui_input(
+    hub: &mut WorkspaceHub,
     tui_input: TuiInput,
     terminal_area: Rect,
     recorder: Option<&FlightRecorder>,
 ) -> InputOutcome {
     match tui_input {
         TuiInput::Key(k) => {
-            let op_label = if state.mode == vix_core::Mode::Terminal {
-                "TerminalKey".to_string()
-            } else {
-                format!("{:?}", k)
+            let (op_label, mode_str, recent) = {
+                let state = hub.active();
+                let op_label = if state.mode == vix_core::Mode::Terminal {
+                    "TerminalKey".to_string()
+                } else {
+                    format!("{:?}", k)
+                };
+                let mode_str = format!("{:?}", state.mode);
+                let recent = state
+                    .perf
+                    .recent_commands()
+                    .iter()
+                    .map(|c| c.command.clone())
+                    .collect::<Vec<_>>();
+                (op_label, mode_str, recent)
             };
-            let mode_str = format!("{:?}", state.mode);
-            let recent = state
-                .perf
-                .recent_commands()
-                .iter()
-                .map(|c| c.command.clone())
-                .collect::<Vec<_>>();
             if let Some(r) = recorder {
                 r.begin_op(&op_label, &mode_str, &recent);
             }
             let t0 = Instant::now();
 
-            let outcome = state.handle_key(k);
+            let outcome = hub.handle_key(k);
 
             if let Some(r) = recorder {
                 r.end_op(
                     &op_label,
-                    state.perf.last_command().map(|c| c.command.as_str()),
+                    hub.active().perf.last_command().map(|c| c.command.as_str()),
                     t0.elapsed().as_micros() as u64,
                 );
             }
 
-            if let Some(clip) = state.take_pending_clipboard_write() {
+            if let Some(clip) = hub.active_mut().take_pending_clipboard_write() {
                 let mut stdout = std::io::stdout();
                 let _ = clipboard::write_osc52(&mut stdout, &clip);
             }
@@ -259,14 +263,15 @@ fn handle_tui_input(
         }
         TuiInput::Mouse(m) => {
             // Never log raw mouse coordinates/buttons into FlightRecorder in Mode::Terminal.
-            let was_terminal = state.mode == vix_core::Mode::Terminal;
+            let was_terminal = hub.active().mode == vix_core::Mode::Terminal;
             let op_label = if was_terminal {
                 "TerminalMouse"
             } else {
                 "Mouse"
             };
-            let mode_str = format!("{:?}", state.mode);
-            let recent = state
+            let mode_str = format!("{:?}", hub.active().mode);
+            let recent = hub
+                .active()
                 .perf
                 .recent_commands()
                 .iter()
@@ -277,12 +282,12 @@ fn handle_tui_input(
             }
             let t0 = Instant::now();
 
-            let dirty = route_mouse_event(state, m, terminal_area);
+            let dirty = route_mouse_event(hub.active_mut(), m, terminal_area);
 
             if !was_terminal && let Some(r) = recorder {
                 r.end_op(
                     op_label,
-                    state.perf.last_command().map(|c| c.command.as_str()),
+                    hub.active().perf.last_command().map(|c| c.command.as_str()),
                     t0.elapsed().as_micros() as u64,
                 );
             }
@@ -294,8 +299,9 @@ fn handle_tui_input(
         }
         TuiInput::Paste(text) => {
             let op_label = "PasteText(...)".to_string();
-            let mode_str = format!("{:?}", state.mode);
-            let recent = state
+            let mode_str = format!("{:?}", hub.active().mode);
+            let recent = hub
+                .active()
                 .perf
                 .recent_commands()
                 .iter()
@@ -306,12 +312,12 @@ fn handle_tui_input(
             }
             let t0 = Instant::now();
 
-            let outcome = state.dispatch(vix_core::Command::PasteText(text));
+            let outcome = hub.dispatch(vix_core::Command::PasteText(text));
 
             if let Some(r) = recorder {
                 r.end_op(
                     &op_label,
-                    state.perf.last_command().map(|c| c.command.as_str()),
+                    hub.active().perf.last_command().map(|c| c.command.as_str()),
                     t0.elapsed().as_micros() as u64,
                 );
             }
@@ -332,8 +338,16 @@ pub fn run(state: AppState) -> std::io::Result<()> {
     run_with_log(state, None)
 }
 
-pub fn run_with_log(
-    mut state: AppState,
+pub fn run_with_log(state: AppState, log_path: Option<&std::path::Path>) -> std::io::Result<()> {
+    run_hub_with_log(WorkspaceHub::from_single(state), log_path)
+}
+
+pub fn run_hub(hub: WorkspaceHub) -> std::io::Result<()> {
+    run_hub_with_log(hub, None)
+}
+
+pub fn run_hub_with_log(
+    mut hub: WorkspaceHub,
     log_path: Option<&std::path::Path>,
 ) -> std::io::Result<()> {
     let mut guard = TerminalGuard::new()?;
@@ -342,8 +356,8 @@ pub fn run_with_log(
         let r = FlightRecorder::open(path, DEFAULT_HANG_THRESHOLD)?;
         r.log_session_start(
             env!("CARGO_PKG_VERSION"),
-            state.doc_count(),
-            state.pane_count(),
+            hub.active().doc_count(),
+            hub.active().pane_count(),
         );
         Some(r)
     } else {
@@ -355,28 +369,33 @@ pub fn run_with_log(
     loop {
         if needs_redraw {
             let sz = guard.terminal_mut().size()?;
-            sync_viewport(&mut state, Rect::new(0, 0, sz.width, sz.height));
+            sync_viewport(hub.active_mut(), Rect::new(0, 0, sz.width, sz.height));
 
             let t0 = Instant::now();
-            state.ensure_syntax_ready();
-            let theme = resolve_theme(&state);
-            guard.draw_sync_with_style(terminal::cursor_style_for_state(&state), |frame| {
-                render(frame, &state, &theme)
-            })?;
+            hub.active_mut().ensure_syntax_ready();
+            let theme = resolve_theme(hub.active());
+            guard
+                .draw_sync_with_style(terminal::cursor_style_for_state(hub.active()), |frame| {
+                    render_hub(frame, &hub, &theme)
+                })?;
             let render_us = t0.elapsed().as_micros() as u64;
-            state.record_render_us(render_us);
+            hub.active_mut().record_render_us(render_us);
             if let Some(r) = &recorder {
-                r.log_render(&format!("{:?}", state.mode), state.pane_count(), render_us);
+                r.log_render(
+                    &format!("{:?}", hub.active().mode),
+                    hub.active().pane_count(),
+                    render_us,
+                );
             }
             needs_redraw = false;
         }
 
-        if !state.needs_background_poll() {
+        if !hub.needs_background_poll() {
             let event = crossterm::event::read()?;
             if let Some(tui_input) = map_crossterm_event_with_kitty(event, guard.kitty_enabled()) {
                 let sz = guard.terminal_mut().size()?;
-                let outcome = handle_tui_input(
-                    &mut state,
+                let outcome = handle_hub_tui_input(
+                    &mut hub,
                     tui_input,
                     Rect::new(0, 0, sz.width, sz.height),
                     recorder.as_ref(),
@@ -395,8 +414,8 @@ pub fn run_with_log(
                     map_crossterm_event_with_kitty(event, guard.kitty_enabled())
                 {
                     let sz = guard.terminal_mut().size()?;
-                    let outcome = handle_tui_input(
-                        &mut state,
+                    let outcome = handle_hub_tui_input(
+                        &mut hub,
                         tui_input,
                         Rect::new(0, 0, sz.width, sz.height),
                         recorder.as_ref(),
@@ -409,14 +428,14 @@ pub fn run_with_log(
                     }
                 }
             }
-            if state.poll_background() {
+            if hub.poll_background() {
                 needs_redraw = true;
             }
         }
     }
 
     if let Some(r) = &recorder {
-        r.log_session_end(&state.perf.stats());
+        r.log_session_end(&hub.active().perf.stats());
     }
 
     Ok(())
@@ -439,24 +458,25 @@ mod tests {
         let session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
         state.attach_terminal_session(session, None);
         assert_eq!(state.mode, Mode::Terminal);
+        let mut hub = WorkspaceHub::from_single(state);
 
         {
             let recorder = FlightRecorder::open(&log_path, DEFAULT_HANG_THRESHOLD).unwrap();
             let area = Rect::new(0, 0, 80, 24);
-            handle_tui_input(
-                &mut state,
+            handle_hub_tui_input(
+                &mut hub,
                 TuiInput::Key(KeyEvent::plain(KeyCode::Char('Q'))),
                 area,
                 Some(&recorder),
             );
-            handle_tui_input(
-                &mut state,
+            handle_hub_tui_input(
+                &mut hub,
                 TuiInput::Paste("TOP_SECRET_TOKEN_999".to_string()),
                 area,
                 Some(&recorder),
             );
-            handle_tui_input(
-                &mut state,
+            handle_hub_tui_input(
+                &mut hub,
                 TuiInput::Mouse(vix_core::MouseEvent {
                     kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
                     col: 17,
@@ -466,7 +486,7 @@ mod tests {
                 area,
                 Some(&recorder),
             );
-            recorder.log_session_end(&state.perf.stats());
+            recorder.log_session_end(&hub.active().perf.stats());
         }
 
         let content = std::fs::read_to_string(&log_path).unwrap();
@@ -505,10 +525,11 @@ mod tests {
 
         let area = Rect::new(0, 0, 80, 24);
         sync_viewport(&mut state, area);
+        let mut hub = WorkspaceHub::from_single(state);
 
         // Status bar row (row 22) is outside pane inner rect -> no redraw!
-        let status_hit = handle_tui_input(
-            &mut state,
+        let status_hit = handle_hub_tui_input(
+            &mut hub,
             TuiInput::Mouse(vix_core::MouseEvent {
                 kind: vix_core::MouseKind::ScrollUp,
                 col: 10,
@@ -522,8 +543,8 @@ mod tests {
         assert!(!status_hit.redraw);
 
         // Borderless single pane content starts at (0, 1); screen (col=10, row=5) -> 1-based inner (11, 5)
-        let pane_hit = handle_tui_input(
-            &mut state,
+        let pane_hit = handle_hub_tui_input(
+            &mut hub,
             TuiInput::Mouse(vix_core::MouseEvent {
                 kind: vix_core::MouseKind::ScrollUp,
                 col: 10,
@@ -536,16 +557,20 @@ mod tests {
         assert!(!pane_hit.quit);
         assert!(pane_hit.redraw);
         assert_eq!(
-            state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            hub.active()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes(),
             vec![b"\x1b[<64;11;5M".to_vec()]
         );
 
         // Open Agents sidebar + New Agent modal prompt -> mouse clicks must NOT leak to underlying pane
-        state.dispatch(vix_core::Command::ToggleAgentsPanel);
-        state.dispatch(vix_core::Command::AgentsPromptNewAgent);
-        assert!(state.has_modal_prompt());
-        let modal_click = handle_tui_input(
-            &mut state,
+        hub.dispatch(vix_core::Command::ToggleAgentsPanel);
+        hub.dispatch(vix_core::Command::AgentsPromptNewAgent);
+        assert!(hub.active().has_modal_prompt());
+        let modal_click = handle_hub_tui_input(
+            &mut hub,
             TuiInput::Mouse(vix_core::MouseEvent {
                 kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
                 col: 50,
@@ -556,8 +581,8 @@ mod tests {
             None,
         );
         assert!(!modal_click.redraw);
-        assert_eq!(state.mode, vix_core::Mode::AgentsSidebar);
-        assert!(state.agents_panel.prompt.is_some());
+        assert_eq!(hub.active().mode, vix_core::Mode::AgentsSidebar);
+        assert!(hub.active().agents_panel.prompt.is_some());
     }
 
     #[test]
@@ -583,11 +608,12 @@ mod tests {
         assert_eq!(state.mode, Mode::GlobalSearch);
         assert!(!state.needs_background_poll());
 
-        // Type query via handle_tui_input -> schedules debounce -> needs_background_poll() == true
+        // Type query via handle_hub_tui_input -> schedules debounce -> needs_background_poll() == true
+        let mut hub = WorkspaceHub::from_single(state);
         let area = Rect::new(0, 0, 100, 30);
         for ch in "beta_needle".chars() {
-            let outcome = handle_tui_input(
-                &mut state,
+            let outcome = handle_hub_tui_input(
+                &mut hub,
                 TuiInput::Key(KeyEvent::plain(KeyCode::Char(ch))),
                 area,
                 None,
@@ -595,18 +621,18 @@ mod tests {
             assert!(outcome.redraw);
             assert!(!outcome.quit);
         }
-        assert!(!state.has_live_terminals());
+        assert!(!hub.active().has_live_terminals());
         assert!(
-            state.needs_background_poll(),
+            hub.needs_background_poll(),
             "debouncing global search must trigger background polling even with zero live terminals"
         );
 
         // Poll at 16ms intervals (same cadence as the event loop) until search completes & returns idle.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_dirty = false;
-        while state.needs_background_poll() && Instant::now() < deadline {
+        while hub.needs_background_poll() && Instant::now() < deadline {
             std::thread::sleep(LIVE_TERMINAL_POLL_INTERVAL);
-            if state.poll_background() {
+            if hub.poll_background() {
                 saw_dirty = true;
             }
         }
@@ -614,10 +640,13 @@ mod tests {
 
         assert!(saw_dirty, "expected poll_background() to report redraw");
         assert!(
-            !state.needs_background_poll(),
+            !hub.needs_background_poll(),
             "event loop must return to blocking idle read once search completes"
         );
-        let gs = state.global_search().expect("global search still open");
+        let gs = hub
+            .active()
+            .global_search()
+            .expect("global search still open");
         assert_eq!(gs.hits.len(), 1);
         assert!(gs.hits[0].line_text.contains("beta_needle"));
         assert!(
