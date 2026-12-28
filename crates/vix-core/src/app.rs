@@ -351,6 +351,7 @@ pub enum PendingWorkspaceAction {
     },
     RemoveLocalWorkspace {
         id: crate::workspace_hub::WorkspaceId,
+        force: bool,
     },
     RemoveWorktreeWorkspace {
         id: crate::workspace_hub::WorkspaceId,
@@ -2261,6 +2262,16 @@ impl AppState {
         last_cursor
     }
 
+    fn request_agents_panel_refresh(&mut self) {
+        if self.has_parked_workspaces
+            && self.agents_panel.scope == crate::agents_panel::InboxScope::AllWorkspaces
+        {
+            self.pending_workspace_action = Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+        } else {
+            self.refresh_agents_panel();
+        }
+    }
+
     pub(crate) fn clear_attention_for_active_doc(&mut self) {
         let mut was_marked = false;
         if let Some(session) = self.terminal.as_mut() {
@@ -2275,7 +2286,7 @@ impl AppState {
             self.attention_toast = None;
         }
         if was_marked && self.sidebar == SidebarKind::Agents {
-            self.refresh_agents_panel();
+            self.request_agents_panel_refresh();
         }
     }
 
@@ -2305,6 +2316,7 @@ impl AppState {
         source_pane: PaneId,
         target: crate::terminal_buf::TerminalFileTarget,
     ) {
+        self.commit_transient_modes();
         let canon_path =
             std::fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
 
@@ -2416,9 +2428,19 @@ impl AppState {
 
     fn dispatch_open_terminal_file_link(&mut self) {
         use unicode_segmentation::UnicodeSegmentation;
-        let roots = [self.root_dir.as_path()];
+        let launch_cwd = self
+            .terminal
+            .as_ref()
+            .and_then(|s| s.meta.launch_cwd.as_deref())
+            .filter(|p| !p.as_os_str().is_empty());
+        let mut roots_vec: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(cwd) = launch_cwd {
+            roots_vec.push(cwd);
+        }
+        roots_vec.push(self.root_dir.as_path());
+        let roots = roots_vec.as_slice();
         let target = if let Some(session) = self.terminal.as_ref() {
-            session.file_target_under_vi_cursor(&roots)
+            session.file_target_under_vi_cursor(roots)
         } else {
             let line_cow = self.buffer.line_str(self.cursor.line);
             let line_str = line_cow.as_ref();
@@ -2434,7 +2456,7 @@ impl AppState {
             let end = line_str[byte_pos.min(line_str.len())..]
                 .find(|c: char| c.is_whitespace())
                 .map_or(line_str.len(), |off| byte_pos.min(line_str.len()) + off);
-            crate::terminal_buf::parse_file_reference_token(&line_str[start..end], &roots)
+            crate::terminal_buf::parse_file_reference_token(&line_str[start..end], roots)
         };
         if let Some(target) = target {
             self.open_file_in_right_preview(self.active_pane, target);
@@ -3217,7 +3239,7 @@ impl AppState {
         self.clear_attention_for_active_doc();
         self.ensure_cursor_visible();
         if self.sidebar == SidebarKind::Agents {
-            self.refresh_agents_panel();
+            self.request_agents_panel_refresh();
         }
     }
 
@@ -3240,7 +3262,7 @@ impl AppState {
         let is_left_down = matches!(kind, MouseKind::Down(MouseButton::Left));
         let in_sidebar_mode = matches!(
             self.mode,
-            Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+            Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar | Mode::WorkspacesSidebar
         );
 
         if is_left_down {
@@ -3258,7 +3280,6 @@ impl AppState {
                 false
             };
             if is_terminal_doc {
-                let roots = [self.root_dir.as_path()];
                 let doc_id = if pane_id == self.active_pane {
                     self.active_doc
                 } else {
@@ -3273,7 +3294,14 @@ impl AppState {
                             .and_then(|d| d.terminal.as_ref())
                     };
                     session.and_then(|s| {
-                        s.file_target_at_viewport(rel_col_1based, rel_row_1based, &roots)
+                        let mut roots_vec: Vec<&Path> = Vec::with_capacity(2);
+                        if let Some(cwd) = s.meta.launch_cwd.as_deref()
+                            && !cwd.as_os_str().is_empty()
+                        {
+                            roots_vec.push(cwd);
+                        }
+                        roots_vec.push(self.root_dir.as_path());
+                        s.file_target_at_viewport(rel_col_1based, rel_row_1based, &roots_vec)
                     })
                 };
                 if let Some(target) = click_target {
@@ -3295,7 +3323,11 @@ impl AppState {
                 let _ = self.dispatch(Command::EnterTerminalMode);
             } else if matches!(
                 self.mode,
-                Mode::Terminal | Mode::Explorer | Mode::GitSidebar | Mode::AgentsSidebar
+                Mode::Terminal
+                    | Mode::Explorer
+                    | Mode::GitSidebar
+                    | Mode::AgentsSidebar
+                    | Mode::WorkspacesSidebar
             ) {
                 self.mode = Mode::Normal;
                 self.key_mapper.clear_pending();
@@ -3563,7 +3595,7 @@ impl AppState {
         self.search.recompute_confirmed(&self.buffer);
         self.ensure_cursor_visible();
         if self.sidebar == SidebarKind::Agents {
-            self.refresh_agents_panel();
+            self.request_agents_panel_refresh();
         }
     }
 
@@ -6680,7 +6712,7 @@ impl AppState {
                 } else if dir == Direction::Left && self.explorer.visible {
                     self.mode = Mode::Explorer;
                 } else if dir == Direction::Left && self.sidebar == SidebarKind::Agents {
-                    self.refresh_agents_panel();
+                    self.request_agents_panel_refresh();
                     self.mode = Mode::AgentsSidebar;
                 } else if dir == Direction::Left && self.sidebar == SidebarKind::Workspaces {
                     self.mode = Mode::WorkspacesSidebar;
@@ -9473,20 +9505,30 @@ impl AppState {
                         crate::workspaces_sidebar::WorkspacesPromptKind::AddFolder => {
                             let input = p.prompt.input().to_string();
                             let expanded = crate::buffer::expand_tilde(Path::new(&input));
-                            let (parent, prefix) = if input.ends_with('/') {
-                                (expanded.as_path(), "")
+                            let (parent, prefix): (PathBuf, &str) = if input.ends_with('/') {
+                                let dir = if expanded.is_relative() {
+                                    self.root_dir.join(&expanded)
+                                } else {
+                                    expanded.clone()
+                                };
+                                (dir, "")
                             } else {
-                                let raw_parent = expanded.parent();
-                                let scan_dir = match raw_parent {
-                                    Some(dir) if !dir.as_os_str().is_empty() => dir,
-                                    _ => self.root_dir.as_path(),
+                                let scan_dir = match expanded.parent() {
+                                    Some(dir) if !dir.as_os_str().is_empty() => {
+                                        if dir.is_relative() {
+                                            self.root_dir.join(dir)
+                                        } else {
+                                            dir.to_path_buf()
+                                        }
+                                    }
+                                    _ => self.root_dir.clone(),
                                 };
                                 (
                                     scan_dir,
                                     expanded.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                                 )
                             };
-                            if let Ok(entries) = std::fs::read_dir(parent) {
+                            if let Ok(entries) = std::fs::read_dir(&parent) {
                                 let mut dirs: Vec<String> = entries
                                     .flatten()
                                     .filter(|e| e.path().is_dir())
@@ -9582,17 +9624,25 @@ impl AppState {
                     }
                     crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
                         id,
+                        force_warning,
                         ..
                     } => {
                         self.pending_workspace_action =
-                            Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                            Some(PendingWorkspaceAction::RemoveLocalWorkspace {
+                                id,
+                                force: force_warning.is_some(),
+                            });
                     }
                     crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
                         id,
+                        confirm_dirty_delete,
                         ..
                     } => {
                         self.pending_workspace_action =
-                            Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                            Some(PendingWorkspaceAction::RemoveLocalWorkspace {
+                                id,
+                                force: confirm_dirty_delete,
+                            });
                     }
                 }
             }
@@ -9601,14 +9651,25 @@ impl AppState {
                     match prompt_state.kind {
                         crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
                             id,
-                            ..
-                        }
-                        | crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
-                            id,
+                            force_warning,
                             ..
                         } => {
                             self.pending_workspace_action =
-                                Some(PendingWorkspaceAction::RemoveLocalWorkspace { id });
+                                Some(PendingWorkspaceAction::RemoveLocalWorkspace {
+                                    id,
+                                    force: force_warning.is_some(),
+                                });
+                        }
+                        crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveWorktree {
+                            id,
+                            confirm_dirty_delete,
+                            ..
+                        } => {
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::RemoveLocalWorkspace {
+                                    id,
+                                    force: confirm_dirty_delete,
+                                });
                         }
                         _ => {}
                     }

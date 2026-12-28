@@ -550,7 +550,8 @@ impl WorkspaceHub {
         spawn_agent: bool,
     ) -> Result<WorkspaceId, String> {
         let info = crate::worktree::inspect_worktree_repo(repo_cwd)?;
-        let wt_path = crate::worktree::create_git_worktree_with_info(&info, branch, base_ref)?;
+        let wt_path =
+            crate::worktree::create_git_worktree_with_info(repo_cwd, &info, branch, base_ref)?;
         let mut record = self.upsert_record(&wt_path);
         record.kind = WorkspaceKind::Worktree {
             parent_repo: info.main_checkout.clone(),
@@ -602,6 +603,28 @@ impl WorkspaceHub {
         Ok(pinned)
     }
 
+    fn workspace_dirty_or_live_warning(&self, id: &WorkspaceId) -> Option<String> {
+        let state = if id == &self.active_id {
+            Some(&self.active)
+        } else {
+            self.parked.get(id)
+        }?;
+        let dirty = state.any_doc_dirty();
+        let live = state.has_live_terminals();
+        match (dirty, live) {
+            (true, true) => Some("unsaved buffers & live sessions".to_string()),
+            (true, false) => Some("unsaved buffers".to_string()),
+            (false, true) => Some("live sessions".to_string()),
+            (false, false) => None,
+        }
+    }
+
+    pub fn flush_pending_workspace_action(&mut self) {
+        if self.active.pending_workspace_action.is_some() {
+            let _ = self.resolve_pending_workspace_action(DispatchOutcome::Continue);
+        }
+    }
+
     pub fn unregister_workspace(&mut self, id: &WorkspaceId) -> Result<(), String> {
         if self.records.len() <= 1 && &self.active_id == id {
             return Err("Cannot remove the only remaining workspace".to_string());
@@ -647,8 +670,8 @@ impl WorkspaceHub {
             })
             .ok_or_else(|| "Selected workspace is not a git worktree".to_string())?;
 
-        if &self.active_id == id {
-            let fallback_id = self
+        let fallback_id = if &self.active_id == id {
+            let fb = self
                 .records
                 .iter()
                 .find(|r| r.root_dir == parent_repo && &r.id != id)
@@ -661,14 +684,21 @@ impl WorkspaceHub {
                         .find(|wid| *wid != id)
                         .cloned()
                 });
-            if let Some(next_id) = fallback_id {
-                self.switch_to_id(&next_id)?;
-            } else {
+            if fb.is_none() {
                 return Err("Cannot delete the only remaining workspace".to_string());
             }
-        }
+            fb
+        } else {
+            None
+        };
 
+        // Run git worktree remove BEFORE switching away so dirty-worktree errors
+        // keep the user in the current workspace with WorkspacesSidebar focused.
         crate::worktree::remove_git_worktree(&parent_repo, path, force)?;
+
+        if let Some(next_id) = fallback_id {
+            self.switch_to_id(&next_id)?;
+        }
         self.parked.remove(id);
         self.open_order.retain(|wid| wid != id);
         self.records.retain(|r| &r.id != id);
@@ -1001,13 +1031,45 @@ impl WorkspaceHub {
                 }
                 DispatchOutcome::Continue
             }
-            PendingWorkspaceAction::RemoveLocalWorkspace { id } => {
+            PendingWorkspaceAction::RemoveLocalWorkspace { id, force } => {
+                if !force && let Some(warning) = self.workspace_dirty_or_live_warning(&id) {
+                    let name = self.workspace_name_for(&id);
+                    self.active.sidebar = SidebarKind::Workspaces;
+                    self.active.explorer.visible = false;
+                    self.active.mode = Mode::WorkspacesSidebar;
+                    self.active
+                        .workspaces_sidebar
+                        .start_confirm_remove_local_with_warning(
+                            id,
+                            name.clone(),
+                            Some(warning.clone()),
+                        );
+                    self.active.set_message(
+                        MessageKind::Error,
+                        format!("Workspace '{name}' has {warning} — press y to discard & remove"),
+                    );
+                    return DispatchOutcome::Continue;
+                }
                 if let Err(err) = self.unregister_workspace(&id) {
                     self.active.set_message(MessageKind::Error, err);
                 }
                 DispatchOutcome::Continue
             }
             PendingWorkspaceAction::RemoveWorktreeWorkspace { id, path, force } => {
+                if !force && let Some(warning) = self.workspace_dirty_or_live_warning(&id) {
+                    let name = self.workspace_name_for(&id);
+                    self.active.sidebar = SidebarKind::Workspaces;
+                    self.active.explorer.visible = false;
+                    self.active.mode = Mode::WorkspacesSidebar;
+                    self.active
+                        .workspaces_sidebar
+                        .start_confirm_remove_worktree(id, name.clone(), path, true);
+                    self.active.set_message(
+                        MessageKind::Error,
+                        format!("Worktree '{name}' has {warning} — press D/y to force delete"),
+                    );
+                    return DispatchOutcome::Continue;
+                }
                 if let Err(err) = self.remove_worktree_workspace(&id, &path, force) {
                     let lower = err.to_ascii_lowercase();
                     if !force
@@ -1016,6 +1078,9 @@ impl WorkspaceHub {
                             || lower.contains("dirty"))
                     {
                         let name = self.workspace_name_for(&id);
+                        self.active.sidebar = SidebarKind::Workspaces;
+                        self.active.explorer.visible = false;
+                        self.active.mode = Mode::WorkspacesSidebar;
                         self.active
                             .workspaces_sidebar
                             .start_confirm_remove_worktree(id, name, path, true);
@@ -1325,7 +1390,20 @@ impl WorkspaceHub {
         }
 
         candidates.sort_by(|a, b| {
-            crate::agents_panel::urgency_sort_key(a).cmp(&crate::agents_panel::urgency_sort_key(b))
+            (
+                crate::agents_panel::inbox_section_rank(a.status, a.needs_attention),
+                a.status.sort_rank(),
+                a.workspace_name.as_str(),
+                a.workspace_id.0.as_str(),
+                a.doc_id.0,
+            )
+                .cmp(&(
+                    crate::agents_panel::inbox_section_rank(b.status, b.needs_attention),
+                    b.status.sort_rank(),
+                    b.workspace_name.as_str(),
+                    b.workspace_id.0.as_str(),
+                    b.doc_id.0,
+                ))
         });
 
         let target_idx = if let Some(pos) = candidates
@@ -2769,15 +2847,113 @@ mod tests {
             .unwrap()
             .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=B2?\x07");
 
-        // Sorted order when B is current: [B (current), A (alpha), C (gamma)] -> reverse from B goes to C!
-        hub.dispatch(Command::JumpUrgentAgent { next: false });
-        assert_eq!(hub.active_id(), &id_c);
-
-        // Sorted order when C is current: [C (current), A (alpha), B (beta)] -> reverse from C goes to B!
-        let _ = id_a;
+        // Workspace-independent cyclic order across all 3 blocked workspaces:
+        // verify forward (]a) visits all 3 distinct workspaces before wrapping.
         hub.active_mut().dispatch(Command::ExitTerminalMode);
-        hub.dispatch(Command::JumpUrgentAgent { next: false });
-        assert_eq!(hub.active_id(), &id_b);
+        hub.active_mut().mode = Mode::Normal;
+        hub.parked
+            .get_mut(&id_c)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=C2?\x07");
+        hub.parked
+            .get_mut(&id_a)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=A2?\x07");
+        hub.active_mut()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=B2?\x07");
+
+        let start = hub.active_id().clone();
+        let mut visited_fwd = vec![start.clone()];
+        for _ in 0..2 {
+            hub.active_mut().dispatch(Command::ExitTerminalMode);
+            hub.dispatch(Command::JumpUrgentAgent { next: true });
+            visited_fwd.push(hub.active_id().clone());
+        }
+        let distinct_fwd: std::collections::BTreeSet<_> = visited_fwd.iter().collect();
+        assert_eq!(
+            distinct_fwd.len(),
+            3,
+            "]a must visit all 3 blocked workspaces without ping-ponging: {visited_fwd:?}"
+        );
+        // One more ]a wraps back to start.
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        hub.dispatch(Command::JumpUrgentAgent { next: true });
+        assert_eq!(hub.active_id(), &start);
+
+        // Reverse ([a) visits all 3 distinct workspaces in reverse before wrapping.
+        let mut visited_rev = vec![start.clone()];
+        for _ in 0..2 {
+            hub.active_mut().dispatch(Command::ExitTerminalMode);
+            hub.dispatch(Command::JumpUrgentAgent { next: false });
+            visited_rev.push(hub.active_id().clone());
+        }
+        let distinct_rev: std::collections::BTreeSet<_> = visited_rev.iter().collect();
+        assert_eq!(
+            distinct_rev.len(),
+            3,
+            "[a must visit all 3 blocked workspaces in reverse: {visited_rev:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unregister_parked_workspace_with_unsaved_buffer_prompts_before_dropping() {
+        let tmp = make_temp_dir("unregister-dirty-prompt");
+        let dir_a = tmp.join("alpha");
+        let dir_b = tmp.join("beta");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let state_a = AppState::new_in(dir_a.clone(), vec![Buffer::empty()], &Config::default());
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_b = hub.add_and_switch(&dir_b).unwrap();
+        hub.active_mut()
+            .dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.active_mut().dispatch(Command::InsertChar('X'));
+        hub.active_mut().dispatch(Command::ExitInsertMode);
+        assert!(hub.active().any_doc_dirty());
+
+        // Switch back to alpha so beta is parked with unsaved edits.
+        let id_a = hub
+            .records()
+            .iter()
+            .find(|r| r.id != id_b)
+            .unwrap()
+            .id
+            .clone();
+        hub.switch_to_id(&id_a).unwrap();
+
+        // Attempting non-forced removal of parked beta must install a force-warning prompt.
+        hub.active_mut().pending_workspace_action =
+            Some(PendingWorkspaceAction::RemoveLocalWorkspace {
+                id: id_b.clone(),
+                force: false,
+            });
+        hub.flush_pending_workspace_action();
+
+        assert!(
+            hub.records().iter().any(|r| r.id == id_b),
+            "parked dirty workspace must not be dropped without confirmation"
+        );
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
+        assert!(matches!(
+            hub.active().workspaces_sidebar.prompt.as_ref().map(|p| &p.kind),
+            Some(crate::workspaces_sidebar::WorkspacesPromptKind::ConfirmRemoveLocal {
+                id,
+                force_warning: Some(_),
+                ..
+            }) if id == &id_b
+        ));
 
         let _ = fs::remove_dir_all(&tmp);
     }

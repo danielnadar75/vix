@@ -1277,15 +1277,12 @@ fn render_agents_sidebar_body(
     let mut emitted_section: Option<&'static str> = None;
 
     for (entry_idx, entry) in state.agents_panel.entries.iter().enumerate() {
-        let section_label = if entry.needs_attention
-            || matches!(entry.status, AgentState::Blocked | AgentState::Error)
-        {
-            "  waiting for input"
-        } else if matches!(entry.status, AgentState::Working) {
-            "  active"
-        } else {
-            "  idle"
-        };
+        let section_label =
+            match vix_core::agents_panel::inbox_section_rank(entry.status, entry.needs_attention) {
+                0 => "  waiting for input",
+                1 => "  active",
+                _ => "  idle",
+            };
         if emitted_section != Some(section_label) {
             emitted_section = Some(section_label);
             let hdr = truncate_to_width(section_label, max_w);
@@ -1880,6 +1877,14 @@ fn render_workspaces_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState,
                 theme.fg_primary,
                 &[("↵", "rename"), ("esc", "cancel")],
             ),
+            WorkspacesPromptKind::ConfirmRemoveLocal {
+                force_warning: Some(_),
+                ..
+            } => (
+                "Discard & Remove Workspace",
+                theme.error_fg,
+                &[("y", "discard"), ("n/esc", "cancel")],
+            ),
             WorkspacesPromptKind::ConfirmRemoveLocal { .. } => (
                 "Remove Workspace",
                 theme.command_accent,
@@ -1952,8 +1957,17 @@ fn render_workspaces_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState,
                     y: input_row_y,
                 });
             }
-            WorkspacesPromptKind::ConfirmRemoveLocal { name, .. } => {
-                let msg = truncate_to_width(&format!("Remove '{name}' from list?"), cw as usize);
+            WorkspacesPromptKind::ConfirmRemoveLocal {
+                name,
+                force_warning,
+                ..
+            } => {
+                let text = if let Some(warning) = force_warning {
+                    format!("'{name}' has {warning} — discard & remove?")
+                } else {
+                    format!("Remove '{name}' from list?")
+                };
+                let msg = truncate_to_width(&text, cw as usize);
                 frame.render_widget(
                     Paragraph::new(Span::styled(
                         msg,
@@ -11660,7 +11674,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            screen.contains("  ws   files   git   inbox"),
+            screen.contains("  ws  files  git  inbox"),
             "expected 4-tab header in sidebar: {screen}"
         );
         assert!(
@@ -11818,5 +11832,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn inbox_sidebar_renders_untruncated_attention_dot_and_single_waiting_header() {
+        let mut state = AppState::new(VixBuffer::empty(), &Config::default());
+        state.sidebar = vix_core::SidebarKind::Agents;
+        state.explorer.visible = false;
+        state.mode = Mode::AgentsSidebar;
+
+        let mk = |doc_id: usize, title: &str, status: vix_core::AgentState, attn: bool| {
+            vix_core::agents_panel::SessionEntry {
+                workspace_id: vix_core::WorkspaceId("ws1".to_string()),
+                workspace_name: "ws1".to_string(),
+                is_current_workspace: true,
+                doc_id: vix_core::DocId(doc_id),
+                kind: vix_core::BufferKind::Agent,
+                title: title.to_string(),
+                status,
+                attention_kind: None,
+                status_msg: None,
+                progress: None,
+                needs_attention: attn,
+                exited: None,
+                resumable: false,
+                is_active: false,
+            }
+        };
+
+        state.agents_panel.rebuild(&[
+            mk(1, "blocked-agent", vix_core::AgentState::Blocked, false),
+            mk(2, "working-agent", vix_core::AgentState::Working, false),
+            mk(3, "idle-attn-agent", vix_core::AgentState::Idle, true),
+        ]);
+
+        let buf = render_to_buffer(&state, 100, 24);
+        let tab_row = get_line(&buf, 1);
+        assert!(
+            tab_row.contains("inbox •"),
+            "expected untruncated 'inbox •' in sidebar tab row: {tab_row:?}"
+        );
+
+        let lines: Vec<String> = (0..24).map(|y| get_line(&buf, y)).collect();
+        let waiting_headers = lines
+            .iter()
+            .filter(|l| l.contains("waiting for input"))
+            .count();
+        assert_eq!(
+            waiting_headers,
+            1,
+            "expected exactly one 'waiting for input' section header, got {waiting_headers}:\n{}",
+            lines.join("\n")
+        );
     }
 }
