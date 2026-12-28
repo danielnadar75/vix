@@ -555,6 +555,11 @@ pub enum Command {
     OpenRecentWorkspace {
         index: usize,
     },
+    CreateWorktree {
+        branch: String,
+        base: Option<String>,
+        spawn_agent: bool,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -633,6 +638,10 @@ pub enum ExCommand {
     WorkspaceAdd(PathBuf),
     WorkspaceClose {
         force: bool,
+    },
+    WorkspaceWorktree {
+        branch: String,
+        base: Option<String>,
     },
 }
 
@@ -1116,6 +1125,25 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                         std::path::Path::new(trimmed),
                     )))
                 }
+            } else if rest == "wt" {
+                Err(ExParseError::MissingArgument {
+                    command: "ws wt".to_string(),
+                })
+            } else if let Some(wt_args) = rest.strip_prefix("wt ") {
+                let mut parts = wt_args.split_whitespace();
+                let Some(branch) = parts.next() else {
+                    return Err(ExParseError::MissingArgument {
+                        command: "ws wt".to_string(),
+                    });
+                };
+                let base = parts.next().map(|s| s.to_string());
+                if parts.next().is_some() {
+                    return Err(ExParseError::UnknownOption(wt_args.trim().to_string()));
+                }
+                Ok(ExCommand::WorkspaceWorktree {
+                    branch: branch.to_string(),
+                    base,
+                })
             } else {
                 Ok(ExCommand::WorkspaceSwitchOrAdd(rest.to_string()))
             }
@@ -2335,6 +2363,11 @@ mod lsp_ex_commands_tests {
             Command::CloseWorkspace { force: false },
             Command::CloseWorkspace { force: true },
             Command::OpenRecentWorkspace { index: 2 },
+            Command::CreateWorktree {
+                branch: "feat/test".to_string(),
+                base: Some("main".to_string()),
+                spawn_agent: true,
+            },
         ];
         for cmd in cmds {
             let json = serde_json::to_string(&cmd).unwrap();

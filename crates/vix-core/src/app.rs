@@ -309,16 +309,35 @@ pub fn read_git_head_branch(root: &Path) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingWorkspaceAction {
-    Switch { target: String },
-    Add { path: PathBuf },
+    Switch {
+        target: String,
+    },
+    Add {
+        path: PathBuf,
+    },
     Next,
     Prev,
-    Close { force: bool },
-    OpenRecent { index: usize },
-    QuitOrPark { force: bool },
-    QuitAll { force: bool },
+    Close {
+        force: bool,
+    },
+    OpenRecent {
+        index: usize,
+    },
+    CreateWorktree {
+        branch: String,
+        base: Option<String>,
+        spawn_agent: bool,
+    },
+    QuitOrPark {
+        force: bool,
+    },
+    QuitAll {
+        force: bool,
+    },
     WriteQuitAll,
-    ReloadConfig { path: Option<PathBuf> },
+    ReloadConfig {
+        path: Option<PathBuf>,
+    },
 }
 
 pub struct AppState {
@@ -4782,6 +4801,13 @@ impl AppState {
                 Ok(ExCommand::WorkspaceClose { force }) => {
                     return self.dispatch(Command::CloseWorkspace { force });
                 }
+                Ok(ExCommand::WorkspaceWorktree { branch, base }) => {
+                    return self.dispatch(Command::CreateWorktree {
+                        branch,
+                        base,
+                        spawn_agent: false,
+                    });
+                }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
                     return self.dispatch(Command::OpenPerf);
@@ -6526,6 +6552,18 @@ impl AppState {
             }
             Command::OpenRecentWorkspace { index } => {
                 self.pending_workspace_action = Some(PendingWorkspaceAction::OpenRecent { index });
+                return DispatchOutcome::Continue;
+            }
+            Command::CreateWorktree {
+                branch,
+                base,
+                spawn_agent,
+            } => {
+                self.pending_workspace_action = Some(PendingWorkspaceAction::CreateWorktree {
+                    branch,
+                    base,
+                    spawn_agent,
+                });
                 return DispatchOutcome::Continue;
             }
             Command::OpenPicker(kind) => {
