@@ -307,7 +307,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:set wrap` | `wrap` / `nowrap` / `wrap!` (toggle soft line wrapping) |
 | `:set rnu` | `rnu` / `relativenumber` / `nornu` / `norelativenumber` / `rnu!` |
 | `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; default: on) |
-| `:set transparent_bg` | `transparent_bg` / `notransparent_bg` / `transparent_bg!` (aliases `trans` / `notrans` / `trans!`; preserve terminal transparency) |
+| `:set transparent_bg` | `transparent_bg` / `notransparent_bg` / `transparent_bg!` (aliases `trans` / `notrans` / `trans!` or `transbg` / `notransbg` / `transbg!`; preserve terminal transparency) |
 | `:set clipboard=<mode>` | `unnamedplus` / `unnamed` / `` (empty disables; Tab completion supported; syncs default yanks via OSC 52) |
 | `:tabs all\|files\|agents\|terms` | Filter visible tabline buffers by kind (shows active filter pill & Agent/Terminal status badges) |
 | `:term [cmd]` | Open a PTY terminal buffer in the active pane (`:terminal` alias; defaults to `$SHELL`) |

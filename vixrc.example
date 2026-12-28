@@ -14,7 +14,7 @@
 # tabline = true
 
 # Preserve terminal emulator background transparency on base chrome layers (default is false;
-# toggle at runtime with :set transparent_bg / :set notransparent_bg / :set transparent_bg! or alias :set trans!)
+# toggle at runtime with :set transparent_bg / :set notransparent_bg / :set transparent_bg! or aliases :set trans! / :set transbg!)
 # transparent_bg = false
 
 # System clipboard sync for default unnamed yanks via OSC 52 (default is "")

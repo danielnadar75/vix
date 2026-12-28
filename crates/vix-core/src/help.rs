@@ -44,7 +44,7 @@ Modes & Color Themes:
   :theme <name> / :colorscheme <name> / :colo <name>
     Apply theme directly (supports Tab completion)
   Built-in themes: default (Vix Obsidian), opencode, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox
-  Terminal transparency: :set transparent_bg (:set trans) preserves terminal background on base layers
+  Terminal transparency: :set transparent_bg (:set trans / :set transbg) preserves terminal background on base layers
 
 *motions*
 Navigation: h/j/k/l, w/b/e/ge, {}/H/M/L/g_, f/F/t/T/;/,, %, Jump List, Marks, :42
@@ -197,7 +197,7 @@ Options:
   :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
   :set tabline (:set tl), :set notabline (:set notl), :set tabline! (:set tl!)
                                        Toggle top buffer tabline (default: on)
-  :set transparent_bg (:set trans), :set notransparent_bg (:set notrans), :set transparent_bg! (:set trans!)
+  :set transparent_bg (:set trans / :set transbg), :set notransparent_bg (:set notrans / :set notransbg), :set transparent_bg! (:set trans! / :set transbg!)
                                        Preserve terminal emulator transparency on base surfaces (default: off)
   :set clipboard=unnamedplus|unnamed|  Sync default yanks to system clipboard (Tab completion)
   :source [file] (or :so [file], :reload) Reload ~/.vixrc configuration
@@ -223,7 +223,7 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :lang (:ft, :filetype) [name|none|auto]
   :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!
   :set tabline|notabline|tabline! (or tl|notl|tl!)
-  :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!)
+  :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!, transbg|notransbg|transbg!)
   :set clipboard=unnamedplus|unnamed|
   :syntax on|off|toggle, :set syntax|nosyntax
   Tab completion: file paths (:e/:w/:wq), help topics (:help/:h), theme names (:theme/:colorscheme/:colo), language names (:lang/:ft/:filetype)

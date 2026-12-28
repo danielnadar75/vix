@@ -278,9 +278,9 @@ impl Theme {
             bg_surface1: Color::Rgb(198, 203, 216),
             bg_elevated: Color::Rgb(255, 255, 255),
             cursorline_bg: Color::Rgb(231, 235, 242),
-            fg_primary: Color::Rgb(76, 79, 105),
-            fg_secondary: Color::Rgb(90, 93, 117),
-            fg_muted: Color::Rgb(140, 143, 161),
+            fg_primary: Color::Rgb(44, 47, 69),
+            fg_secondary: Color::Rgb(76, 79, 105),
+            fg_muted: Color::Rgb(92, 95, 119),
             border_subtle: Color::Rgb(208, 212, 222),
             border_focus: Color::Rgb(30, 102, 245),
             normal_accent: Color::Rgb(30, 102, 245),   // Blue
@@ -696,6 +696,19 @@ mod tests {
         }
 
         let latte = Theme::catppuccin_latte();
+        for (bg_name, bg) in [
+            ("bg_crust", latte.bg_crust),
+            ("bg_mantle", latte.bg_mantle),
+            ("bg_base", latte.bg_base),
+            ("bg_elevated", latte.bg_elevated),
+        ] {
+            let ratio = wcag_contrast_ratio(latte.fg_muted, bg);
+            assert!(
+                ratio >= 4.5,
+                "catppuccin-latte: fg_muted ({:?}) on {bg_name} ({bg:?}) contrast {ratio:.3} < 4.5",
+                latte.fg_muted
+            );
+        }
         for (syn_name, syn) in [
             ("syntax_keyword", latte.syntax_keyword),
             ("syntax_type", latte.syntax_type),

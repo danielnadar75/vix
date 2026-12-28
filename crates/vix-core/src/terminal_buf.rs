@@ -1203,6 +1203,16 @@ impl TerminalSession {
         self.term.grid().history_size()
     }
 
+    /// Lightweight O(1) tuple `(in_alt_screen, display_offset, history_size)` for status badges
+    /// without allocating a full `TermSnapshot`.
+    pub fn status_badge_info(&self) -> (bool, usize, usize) {
+        (
+            self.is_alt_screen(),
+            self.display_offset(),
+            self.history_size(),
+        )
+    }
+
     /// Enter grid-native Vi scrollback/copy mode without altering scrollback history or colors.
     pub fn enter_vi_mode(&mut self) {
         self.term.selection = None;

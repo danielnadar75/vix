@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-28  
 **Target Release:** `v0.6.0` (Milestone 10a — Phase 1 of 3 in Milestone 10)  
-**Interactive Visual Reference:** `vix-m10a-ide-design.html`  
+**Interactive Visual Reference:** Self-contained in §5.1–§5.4 below (generated via ratatui 0.30 TestBackend).  
 **Status:** Ready for Approval (builder-checked)
 
 ---
@@ -116,9 +116,9 @@ pub struct Theme {
 | `bg_surface1` | `#24242a` `(36,36,42)` | `#262b38` `(38,43,56)` | `#383a4e` `(56,58,78)` | `#2f3549` `(47,53,73)` | `#403b39` `(64,59,57)` | `#c6cbd8` `(198,203,216)` |
 | `bg_elevated` | `#16161a` `(22,22,26)` | `#191d26` `(25,29,38)` | `#242536` `(36,37,54)` | `#1f2335` `(31,35,53)` | `#2c2a28` `(44,42,40)` | `#ffffff` `(255,255,255)` |
 | `cursorline_bg` | `#141418` `(20,20,24)` | `#191d26` `(25,29,38)` | `#242536` `(36,37,54)` | `#202434` `(32,36,52)` | `#2c2a28` `(44,42,40)` | `#e7ebf2` `(231,235,242)` |
-| `fg_primary` | `#eeeeee` `(238,238,238)` | `#e2e8f0` `(226,232,240)` | `#cdd6f4` `(205,214,244)` | `#c0caf5` `(192,202,245)` | `#ebdbb2` `(235,219,178)` | `#4c4f69` `(76,79,105)` |
-| `fg_secondary` | `#a6a6ae` `(166,166,174)` | `#94a3b8` `(148,163,184)` | `#a6adc8` `(166,173,200)` | `#9aa5ce` `(154,165,206)` | `#bdae93` `(189,174,147)` | `#5a5d75` `(90,93,117)` |
-| `fg_muted` | `#6c6c76` `(108,108,118)` | `#5c687e` `(92,104,126)` | `#6c7086` `(108,112,134)` | `#565f89` `(86,95,137)` | `#7c6f64` `(124,111,100)` | `#8c8fa1` `(140,143,161)` |
+| `fg_primary` | `#eeeeee` `(238,238,238)` | `#e2e8f0` `(226,232,240)` | `#cdd6f4` `(205,214,244)` | `#c0caf5` `(192,202,245)` | `#ebdbb2` `(235,219,178)` | `#2c2f45` `(44,47,69)` |
+| `fg_secondary` | `#a6a6ae` `(166,166,174)` | `#94a3b8` `(148,163,184)` | `#a6adc8` `(166,173,200)` | `#9aa5ce` `(154,165,206)` | `#bdae93` `(189,174,147)` | `#4c4f69` `(76,79,105)` |
+| `fg_muted` | `#6c6c76` `(108,108,118)` | `#5c687e` `(92,104,126)` | `#6c7086` `(108,112,134)` | `#565f89` `(86,95,137)` | `#7c6f64` `(124,111,100)` | `#5c5f77` `(92,95,119)` |
 | `border_subtle` | `#222227` `(34,34,39)` | `#222733` `(34,39,51)` | `#313244` `(49,50,68)` | `#272c3f` `(39,44,63)` | `#383432` `(56,52,50)` | `#d0d4de` `(208,212,222)` |
 | `border_focus` | `#fab283` `(250,178,131)` | `#73b9ff` `(115,185,255)` | `#b4befe` `(180,190,254)` | `#7aa2f7` `(122,162,247)` | `#83a598` `(131,165,152)` | `#1e66f5` `(30,102,245)` |
 | `normal_accent` | `#fab283` `(250,178,131)` | `#73b9ff` `(115,185,255)` | `#b4befe` `(180,190,254)` | `#7aa2f7` `(122,162,247)` | `#83a598` `(131,165,152)` | `#1e66f5` `(30,102,245)` |
@@ -349,7 +349,7 @@ pub struct WorkspaceHub {
      - `q` / `Esc`: `q` closes sidebar; `Esc` returns focus to editor.
 
 3. **1-Key Git Worktree Creation (`WorktreeManager` in `crates/vix-core/src/worktree.rs`):**
-   - Given `repo_root` (resolved via `git rev-parse --path-format=absolute --git-common-dir` parent so pressing `w` while *already inside* a worktree creates sibling worktrees under the main repo's `.worktrees/`, never nested `.worktrees/.worktrees/`!):
+   - Given `repo_root` (resolved from the first `worktree <path>` entry of `git worktree list --porcelain` so pressing `w` while *already inside* a worktree creates sibling worktrees under the main repo checkout's `.worktrees/`, never nested `.worktrees/.worktrees/`, and works cleanly under `git init --separate-git-dir`!):
    - Slug sanitization: `feat/m10a-ui` → directory `<main_repo>/.worktrees/feat-m10a-ui` (replaces `/`, whitespace, and non-`[A-Za-z0-9._-]` with `-`; rejects empty, `.` or `..`).
    - **Zero-noise Git ignore hygiene:** Checks `git check-ignore -q .worktrees`; if not ignored, appends `.worktrees/` to `<git-common-dir>/info/exclude` so `.worktrees/` never appears as untracked noise in `git status` and never dirties tracked `.gitignore`!
    - **Base ref (`<start-point>`) selection (`[Controller Call]`):** When creating a new branch (`-b <branch> <start-point>`), defaults `<start-point>` to the **selected/active workspace's `HEAD`** (so creating a stacked worktree from an existing feature worktree branches off that feature, while creating from `main` branches off `main`), with `Tab` in the New Worktree modal toggling `Base: HEAD (<current_branch>)` ↔ `Base: origin/main` (when `origin/main` exists; existing local branches automatically omit `-b`), and `:ws wt <branch> [base]` accepting an explicit `[base]` ref.

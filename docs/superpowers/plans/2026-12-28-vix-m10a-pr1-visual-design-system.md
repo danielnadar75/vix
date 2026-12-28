@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, `ratatui 0.30`, `crossterm 0.29`, `unicode-width 0.2`, `toml 1.2` (zero new external crate dependencies).
 
-**Spec:** `/home/user/dev/vix/docs/superpowers/specs/2026-12-28-vix-milestone-10a-workspaces-ui-design.md` (§1–§5, §7 PR 1)
+**Spec:** `docs/superpowers/specs/2026-12-28-vix-milestone-10a-workspaces-ui-design.md` (§1–§5, §7 PR 1)
 
 ## Global Constraints
 
@@ -57,7 +57,7 @@ Add unit tests:
 
 - [ ] **Step 2: Run focused tests to verify RED**
 
-Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-core opencode_theme_and_transparent_bg vertical_split_reserves_one_col_divider set_transparent_bg_ex_commands --locked`
+Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-core opencode_theme_and_transparent_bg --locked && cargo test -p vix-core vertical_split_reserves_one_col_divider --locked && cargo test -p vix-core set_transparent_bg_ex_commands --locked`
 Expected: FAIL (missing `transparent_bg` field / `compute_dividers` method).
 
 - [ ] **Step 3: Implement `Config`, `AppState`, `prompt.rs`, and `SplitNode` updates**
@@ -164,7 +164,7 @@ Add tests in `layout.rs`, `terminal.rs`, and `lib.rs`:
 
 - [ ] **Step 2: Run focused tests to verify RED**
 
-Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui borderless_single_and_split compute_sidebar_layout route_mouse_event_split_header --locked`
+Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui borderless_single_and_split --locked && cargo test -p vix-tui compute_sidebar_layout --locked && cargo test -p vix-tui route_mouse_event_split_header --locked`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement `layout.rs`, `terminal.rs`, and `lib.rs` updates**
@@ -176,7 +176,7 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run `layout` and `terminal` tests to verify GREEN**
 
-Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui layout::tests terminal::tests --locked`
+Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui layout::tests --locked && cargo test -p vix-tui terminal::tests --locked`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -216,7 +216,7 @@ Add unit tests in `render::tests`:
 
 - [ ] **Step 2: Run focused tests to verify RED**
 
-Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui single_pane_renders_borderless vertical_split_renders_hairline sidebar_renders_borderless_surface tiny_terminal_sizes_never_panic --locked`
+Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui single_pane_renders_borderless --locked && cargo test -p vix-tui vertical_split_renders_hairline --locked && cargo test -p vix-tui sidebar_renders_borderless_surface --locked && cargo test -p vix-tui tiny_terminal_sizes_never_panic --locked`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement borderless chrome, pipe-free gutter, split hairlines, sidebars, status/footer bars, and welcome screen in `crates/vix-tui/src/render.rs`**
@@ -262,7 +262,7 @@ Add tests:
 
 - [ ] **Step 2: Run focused tests to verify RED**
 
-Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui picker_modal_dims_backdrop attention_toast_renders_borderless --locked && cargo test -p vix-core help_documents_opencode_theme --locked`
+Run: `export PATH="/home/user/.cargo/bin:$PATH" && cargo test -p vix-tui picker_modal_dims_backdrop --locked && cargo test -p vix-tui attention_toast_renders_borderless --locked && cargo test -p vix-core help_documents_opencode_theme --locked`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement `dim_backdrop`, borderless modals/toast, existing `render.rs` test migrations, and docs**
@@ -284,7 +284,8 @@ cargo test --workspace --locked
 cargo test -p vix-core --no-default-features --locked
 cargo test -p vix-tui --no-default-features --locked
 cargo test -p vix --no-default-features --locked
-if cargo tree -p vix --no-default-features --locked | grep -q "tree-sitter"; then
+TREE_OUT="$(cargo tree -p vix --no-default-features --locked)"
+if printf '%s\n' "$TREE_OUT" | grep -q "tree-sitter"; then
   echo "ERROR: tree-sitter found in --no-default-features!" >&2
   exit 1
 fi
