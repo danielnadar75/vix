@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{
-    AppState, AttentionToast, DispatchOutcome, MessageKind, PendingWorkspaceAction,
+    AppState, AttentionToast, DispatchOutcome, MessageKind, PendingWorkspaceAction, SidebarKind,
     read_git_head_branch,
 };
 use crate::buffer::{Buffer, expand_tilde};
@@ -542,6 +542,39 @@ impl WorkspaceHub {
         Ok(id)
     }
 
+    pub fn create_worktree_and_switch(
+        &mut self,
+        repo_cwd: &Path,
+        branch: &str,
+        base_ref: Option<&str>,
+        spawn_agent: bool,
+    ) -> Result<WorkspaceId, String> {
+        let info = crate::worktree::inspect_worktree_repo(repo_cwd)?;
+        let wt_path = crate::worktree::create_git_worktree(repo_cwd, branch, base_ref)?;
+        let mut record = self.upsert_record(&wt_path);
+        record.kind = WorkspaceKind::Worktree {
+            parent_repo: info.main_checkout.clone(),
+        };
+        if let Some(rec) = self.records.iter_mut().find(|r| r.id == record.id) {
+            rec.kind = record.kind.clone();
+        }
+        self.save_records_if_enabled();
+        let id = record.id;
+        self.switch_to_id(&id)?;
+        if spawn_agent {
+            self.active.explorer.visible = false;
+            self.active.explorer.prompt = None;
+            self.active.git.active = false;
+            self.active.git.prompt = None;
+            self.active.sidebar = SidebarKind::Agents;
+            self.active.refresh_agents_panel();
+            self.active.mode = Mode::AgentsSidebar;
+            self.active.agents_panel.start_new_agent();
+            self.active.key_mapper.clear_pending();
+        }
+        Ok(id)
+    }
+
     pub fn switch_or_add(&mut self, target: &str) -> Result<WorkspaceId, String> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -782,6 +815,19 @@ impl WorkspaceHub {
                         .get(index - 1)
                         .cloned()
                     && let Err(err) = self.switch_to_id(&entry.id)
+                {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::CreateWorktree {
+                branch,
+                base,
+                spawn_agent,
+            } => {
+                let cwd = self.active.root_dir.clone();
+                if let Err(err) =
+                    self.create_worktree_and_switch(&cwd, &branch, base.as_deref(), spawn_agent)
                 {
                     self.active.set_message(MessageKind::Error, err);
                 }
