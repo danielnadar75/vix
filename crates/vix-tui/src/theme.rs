@@ -460,7 +460,7 @@ impl Theme {
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.visual_accent,
             Mode::Explorer | Mode::GitDiff => self.syntax_property,
             Mode::GitSidebar => self.syntax_keyword,
-            Mode::AgentsSidebar => self.agents_accent,
+            Mode::AgentsSidebar | Mode::WorkspacesSidebar => self.agents_accent,
             Mode::Terminal => self.terminal_accent,
         }
     }
