@@ -397,6 +397,7 @@ pub struct AppState {
     pub recent_workspaces_snapshot: Vec<crate::workspace_hub::RecentWorkspaceEntry>,
     pub workspace_picker_entries: Vec<PickerItem>,
     pub has_parked_workspaces: bool,
+    pub in_workspace_hub: bool,
     pub pending_workspace_action: Option<PendingWorkspaceAction>,
     dispatch_depth: usize,
 }
@@ -682,11 +683,21 @@ impl AppState {
             || self.lsp.has_active_work()
     }
 
-    /// Poll all background subsystems (terminals + streaming global search).
+    /// Poll all background subsystems (terminals + streaming global search + LSP + CLI formatter).
     ///
     /// Returns `true` if any subsystem produced state changes requiring a redraw.
     pub fn poll_background(&mut self) -> bool {
-        let term_dirty = self.poll_terminals();
+        self.poll_background_inner(false)
+    }
+
+    /// Poll all background subsystems as a parked workspace inside `WorkspaceHub`
+    /// (emitting `attention_toast` for the workspace's active terminal doc).
+    pub fn poll_background_as_parked(&mut self) -> bool {
+        self.poll_background_inner(true)
+    }
+
+    fn poll_background_inner(&mut self, emit_active_doc_toast: bool) -> bool {
+        let term_dirty = self.poll_terminals_inner(emit_active_doc_toast);
         let search_dirty = self.poll_global_search();
         let mut lsp_dirty = false;
 
@@ -1152,6 +1163,22 @@ impl AppState {
         self.key_mapper.clear_pending();
     }
 
+    pub fn to_config_snapshot(&self) -> Config {
+        Config {
+            leader: self.key_mapper.leader(),
+            relative_number: self.relative_number,
+            syntax: self.syntax_enabled,
+            log_path: self.log_path.as_ref().map(PathBuf::from),
+            wrap: self.wrap,
+            theme: self.theme_name.clone(),
+            icons: self.icon_style.clone(),
+            tabline: self.tabline,
+            transparent_bg: self.transparent_bg,
+            clipboard: self.clipboard.clone(),
+            lsp: self.lsp.config().clone(),
+        }
+    }
+
     pub fn apply_config(&mut self, config: &Config) {
         self.key_mapper = KeyMapper::new(config.leader);
         self.relative_number = config.relative_number;
@@ -1279,6 +1306,7 @@ impl AppState {
             recent_workspaces_snapshot: Vec::new(),
             workspace_picker_entries: Vec::new(),
             has_parked_workspaces: false,
+            in_workspace_hub: false,
             pending_workspace_action: None,
             dispatch_depth: 0,
         };
@@ -4227,7 +4255,8 @@ impl AppState {
                 }
             }
             Command::ReloadConfig(path_opt) => {
-                if self.has_parked_workspaces {
+                let path_opt = path_opt.map(|p| self.resolve_path(&p));
+                if self.in_workspace_hub {
                     self.pending_workspace_action =
                         Some(PendingWorkspaceAction::ReloadConfig { path: path_opt });
                     return DispatchOutcome::Continue;

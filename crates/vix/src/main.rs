@@ -112,11 +112,11 @@ fn canonicalize_or_self(path: &Path) -> PathBuf {
 }
 
 fn resolve_against_cwd(arg: &str, cwd: &Path) -> PathBuf {
-    let p = Path::new(arg);
-    if p.is_absolute() {
-        p.to_path_buf()
+    let expanded = expand_tilde(Path::new(arg));
+    if expanded.is_absolute() {
+        expanded
     } else {
-        cwd.join(p)
+        cwd.join(expanded)
     }
 }
 
@@ -169,10 +169,11 @@ fn build_startup_hub_in(
         .filter(|d| !d.as_os_str().is_empty())
         .map(canonicalize_or_self)
         .unwrap_or_else(|| canonicalize_or_self(cwd));
-    let root_dir = discover_git_workspace_root(&anchor_dir)
-        .or_else(|| discover_git_workspace_root(cwd))
-        .unwrap_or_else(|| canonicalize_or_self(cwd));
-    let persist_startup = !resolved_paths.iter().any(|p| is_ephemeral_git_file(p));
+    let git_root =
+        discover_git_workspace_root(&anchor_dir).or_else(|| discover_git_workspace_root(cwd));
+    let has_ephemeral_git_file = resolved_paths.iter().any(|p| is_ephemeral_git_file(p));
+    let persist_startup = git_root.is_some() && !has_ephemeral_git_file;
+    let root_dir = git_root.unwrap_or_else(|| canonicalize_or_self(cwd));
 
     let state = AppState::new_in(root_dir, buffers, config);
     Ok((
@@ -452,6 +453,33 @@ mod tests {
         assert!(!store_path2.exists());
         assert_eq!(hub2.active().root_dir, canon_repo);
 
+        // 3. Non-git ad-hoc file must NOT create/insert a new record in workspaces.json.
+        let adhoc_dir = base.join("outside_git");
+        std::fs::create_dir_all(&adhoc_dir).unwrap();
+        let adhoc_file = adhoc_dir.join("notes.txt");
+        std::fs::write(&adhoc_file, "scratch\n").unwrap();
+        let store_path3 = base.join("workspaces_adhoc.json");
+        let (_hub3, _) = build_startup_hub_in(
+            &[adhoc_file.to_string_lossy().into_owned()],
+            &adhoc_dir,
+            &config,
+            Some(store_path3.clone()),
+        )
+        .unwrap();
+        assert!(
+            !store_path3.exists(),
+            "non-git ad-hoc file should not persist a new workspaces.json record"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_against_cwd_expands_tilde() {
+        let cwd = Path::new("/some/cwd");
+        let resolved = resolve_against_cwd("~/note.txt", cwd);
+        let expected = expand_tilde(Path::new("~/note.txt"));
+        assert_eq!(resolved, expected);
+        assert!(!resolved.starts_with(cwd));
     }
 }

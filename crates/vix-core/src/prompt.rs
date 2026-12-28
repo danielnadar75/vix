@@ -412,10 +412,11 @@ pub fn complete_ex_path_in(input: &str, base_dir: &Path) -> Option<Vec<String>> 
         let home = std::env::var("HOME").unwrap_or_default();
         if let Some(last_slash) = stripped.rfind('/') {
             let dir_part = &stripped[..last_slash];
+            let rel_dir = dir_part.trim_start_matches('/');
             dir_to_scan = if home.is_empty() {
-                base_dir.join(dir_part)
+                base_dir.join(rel_dir)
             } else {
-                std::path::PathBuf::from(home).join(dir_part)
+                std::path::PathBuf::from(home).join(rel_dir)
             };
             file_prefix = stripped[last_slash + 1..].to_string();
             display_prefix = format!("~/{}/", dir_part);
@@ -795,6 +796,25 @@ mod tests {
         assert_eq!(prefix, exact);
         let plus = complete_ex_command("set clipboard=unnamedp").unwrap();
         assert_eq!(plus, vec!["set clipboard=unnamedplus".to_string()]);
+    }
+
+    #[test]
+    fn test_complete_ex_path_repeated_slash_after_tilde_stays_in_home() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.is_empty() {
+            return;
+        }
+        // ~//tmp/... must resolve relative to HOME (i.e. $HOME/tmp), never replace HOME with /tmp.
+        let home_tmp = std::path::PathBuf::from(&home).join("tmp");
+        let root_tmp = std::path::PathBuf::from("/tmp");
+        if home_tmp.is_dir() || !root_tmp.is_dir() {
+            return;
+        }
+        let c = complete_ex_path_in("e ~//tmp/", &root_tmp);
+        assert!(
+            c.is_none() || c.as_ref().is_some_and(|v| v.is_empty()),
+            "~//tmp/ must not leak root /tmp entries when $HOME/tmp does not exist, got: {c:?}"
+        );
     }
 }
 
