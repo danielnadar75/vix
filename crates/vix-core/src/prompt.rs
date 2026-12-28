@@ -263,6 +263,9 @@ const SET_OPTIONS: &[&str] = &[
     "tabline",
     "notabline",
     "tabline!",
+    "transparent_bg",
+    "notransparent_bg",
+    "transparent_bg!",
     "clipboard=unnamedplus",
     "clipboard=unnamed",
     "clipboard=",
@@ -557,6 +560,7 @@ mod tests {
         let all_themes = complete_ex_command("theme ").unwrap();
         assert_eq!(all_themes.len(), crate::config::VALID_THEMES.len());
         assert!(all_themes.contains(&"theme gruvbox".to_string()));
+        assert!(all_themes.contains(&"theme opencode".to_string()));
         assert!(all_themes.contains(&"theme tokyo-night".to_string()));
 
         assert_eq!(
@@ -589,13 +593,18 @@ mod tests {
             vec!["set syntax", "set syntax!"]
         );
         assert_eq!(
+            complete_ex_command("set trans").unwrap(),
+            vec!["set transparent_bg", "set transparent_bg!"]
+        );
+        assert_eq!(
             complete_ex_command("set no").unwrap(),
             vec![
                 "set nornu",
                 "set norelativenumber",
                 "set nosyntax",
                 "set nowrap",
-                "set notabline"
+                "set notabline",
+                "set notransparent_bg",
             ]
         );
     }

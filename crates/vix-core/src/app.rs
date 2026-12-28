@@ -251,6 +251,7 @@ pub struct AppState {
     pub syntax_enabled: bool,
     pub wrap: bool,
     pub tabline: bool,
+    pub transparent_bg: bool,
     pub tabline_filter: crate::command::TablineFilter,
     pub theme_name: String,
     pub icon_style: String,
@@ -1073,6 +1074,7 @@ impl AppState {
 
         self.theme_name = config.theme.clone();
         self.tabline = config.tabline;
+        self.transparent_bg = config.transparent_bg;
         self.clipboard = config.clipboard.clone();
 
         #[cfg(feature = "syntax")]
@@ -1105,6 +1107,7 @@ impl AppState {
             syntax_enabled: config.syntax,
             wrap: config.wrap,
             tabline: config.tabline,
+            transparent_bg: config.transparent_bg,
             tabline_filter: crate::command::TablineFilter::All,
             theme_name: config.theme.clone(),
             icon_style: config.icons.clone(),
@@ -3941,6 +3944,21 @@ impl AppState {
                     },
                 });
             }
+            Command::SetTransparentBg(opt) => {
+                let new_val = match opt {
+                    Some(b) => b,
+                    None => !self.transparent_bg,
+                };
+                self.transparent_bg = new_val;
+                self.message = Some(StatusMessage {
+                    kind: MessageKind::Info,
+                    text: if new_val {
+                        "Transparent background: on".to_string()
+                    } else {
+                        "Transparent background: off".to_string()
+                    },
+                });
+            }
             Command::SetClipboard(val) => {
                 let normalized = val.trim().to_lowercase();
                 if crate::config::is_valid_clipboard(&normalized) {
@@ -4461,6 +4479,9 @@ impl AppState {
                 }
                 Ok(ExCommand::SetTabline(opt)) => {
                     return self.dispatch(Command::SetTabline(opt));
+                }
+                Ok(ExCommand::SetTransparentBg(opt)) => {
+                    return self.dispatch(Command::SetTransparentBg(opt));
                 }
                 Ok(ExCommand::SetClipboard(val)) => {
                     return self.dispatch(Command::SetClipboard(val));
@@ -12944,6 +12965,53 @@ mod tests {
         assert_eq!(app.search.matches.len(), 1);
         assert_eq!(app.search.matches[0].line, 1);
     }
+
+    #[test]
+    fn set_transparent_bg_ex_commands_and_reload() {
+        let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
+        assert!(!app.transparent_bg);
+
+        app.dispatch(Command::ExecuteExCommand("set transparent_bg".to_string()));
+        assert!(app.transparent_bg);
+
+        app.dispatch(Command::ExecuteExCommand(
+            "set notransparent_bg".to_string(),
+        ));
+        assert!(!app.transparent_bg);
+
+        app.dispatch(Command::ExecuteExCommand("set transparent_bg!".to_string()));
+        assert!(app.transparent_bg);
+        app.dispatch(Command::ExecuteExCommand("set transparent_bg!".to_string()));
+        assert!(!app.transparent_bg);
+
+        // Short aliases matching tabline
+        app.dispatch(Command::ExecuteExCommand("set transbg".to_string()));
+        assert!(app.transparent_bg);
+        app.dispatch(Command::ExecuteExCommand("set notransbg".to_string()));
+        assert!(!app.transparent_bg);
+        app.dispatch(Command::ExecuteExCommand("set transbg!".to_string()));
+        assert!(app.transparent_bg);
+
+        // Reload from isolated temp config file
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "vix_test_transparent_bg_reload_{}_{}.toml",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&tmp_cfg, "transparent_bg = false\ntheme = \"opencode\"\n").unwrap();
+        app.dispatch(Command::ReloadConfig(Some(tmp_cfg.clone())));
+        assert!(!app.transparent_bg);
+        assert_eq!(app.theme_name, "opencode");
+
+        std::fs::write(&tmp_cfg, "transparent_bg = true\n").unwrap();
+        app.dispatch(Command::ReloadConfig(Some(tmp_cfg.clone())));
+        let _ = std::fs::remove_file(&tmp_cfg);
+        assert!(app.transparent_bg);
+    }
 }
 
 #[cfg(test)]
@@ -16334,11 +16402,15 @@ mod theme_picker_and_write_tests {
         assert_eq!(selected.label, "gruvbox");
         assert_eq!(selected.badge, "*");
 
-        // Move down live-previews next theme (tokyo-night in sorted order)
+        // Move down live-previews next themes (opencode, then tokyo-night in sorted order)
+        app.dispatch(Command::PickerMoveDown);
+        assert_eq!(app.theme_name, "opencode");
         app.dispatch(Command::PickerMoveDown);
         assert_eq!(app.theme_name, "tokyo-night");
 
-        // Move up live-previews back to gruvbox, then another up to default
+        // Move up live-previews back through opencode and gruvbox to default
+        app.dispatch(Command::PickerMoveUp);
+        assert_eq!(app.theme_name, "opencode");
         app.dispatch(Command::PickerMoveUp);
         assert_eq!(app.theme_name, "gruvbox");
         app.dispatch(Command::PickerMoveUp);
@@ -16456,14 +16528,7 @@ mod theme_picker_and_write_tests {
     #[test]
     fn test_tabline_config_apply_and_ex_commands() {
         let mut app = AppState::new(Buffer::from_text("hello", None), &Config::default());
-        assert!(!app.tabline);
-
-        // :set tabline enables tabline
-        app.dispatch(Command::ExecuteExCommand("set tabline".to_string()));
         assert!(app.tabline);
-        let msg = app.message.as_ref().expect("info message");
-        assert_eq!(msg.kind, MessageKind::Info);
-        assert_eq!(msg.text, "Tabline: on");
 
         // :set notabline disables tabline
         app.dispatch(Command::ExecuteExCommand("set notabline".to_string()));
@@ -16472,19 +16537,26 @@ mod theme_picker_and_write_tests {
         assert_eq!(msg.kind, MessageKind::Info);
         assert_eq!(msg.text, "Tabline: off");
 
-        // :set tabline! toggles on then off
-        app.dispatch(Command::ExecuteExCommand("set tabline!".to_string()));
+        // :set tabline enables tabline
+        app.dispatch(Command::ExecuteExCommand("set tabline".to_string()));
         assert!(app.tabline);
-        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: on");
-        app.dispatch(Command::ExecuteExCommand("set tl!".to_string()));
+        let msg = app.message.as_ref().expect("info message");
+        assert_eq!(msg.kind, MessageKind::Info);
+        assert_eq!(msg.text, "Tabline: on");
+
+        // :set tabline! toggles off then on
+        app.dispatch(Command::ExecuteExCommand("set tabline!".to_string()));
         assert!(!app.tabline);
         assert_eq!(app.message.as_ref().unwrap().text, "Tabline: off");
-
-        // :set tl / :set notl aliases
-        app.dispatch(Command::ExecuteExCommand("set tl".to_string()));
+        app.dispatch(Command::ExecuteExCommand("set tl!".to_string()));
         assert!(app.tabline);
+        assert_eq!(app.message.as_ref().unwrap().text, "Tabline: on");
+
+        // :set notl / :set tl aliases
         app.dispatch(Command::ExecuteExCommand("set notl".to_string()));
         assert!(!app.tabline);
+        app.dispatch(Command::ExecuteExCommand("set tl".to_string()));
+        assert!(app.tabline);
 
         // Config::tabline = true initializes AppState and apply_config updates it
         let cfg_on = Config {

@@ -12,6 +12,7 @@ pub struct Config {
     pub theme: String,
     pub icons: String,
     pub tabline: bool,
+    pub transparent_bg: bool,
     pub clipboard: String,
     pub lsp: LspConfig,
 }
@@ -93,6 +94,7 @@ pub fn is_valid_icon_style(s: &str) -> bool {
 
 pub const VALID_THEMES: &[&str] = &[
     "default",
+    "opencode",
     "catppuccin-mocha",
     "catppuccin-latte",
     "tokyo-night",
@@ -114,7 +116,8 @@ impl Default for Config {
             wrap: true,
             theme: "default".to_string(),
             icons: "nerd".to_string(),
-            tabline: false,
+            tabline: true,
+            transparent_bg: false,
             clipboard: String::new(),
             lsp: LspConfig::default(),
         }
@@ -131,6 +134,7 @@ struct RawConfig {
     theme: Option<String>,
     icons: Option<String>,
     tabline: Option<bool>,
+    transparent_bg: Option<bool>,
     clipboard: Option<String>,
     lsp: Option<toml::Table>,
 }
@@ -157,7 +161,7 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigError::InvalidTheme(theme) => write!(
                 f,
-                "invalid theme '{theme}' (available: default, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
+                "invalid theme '{theme}' (available: default, opencode, catppuccin-mocha, catppuccin-latte, tokyo-night, gruvbox)"
             ),
             ConfigError::InvalidLsp(msg) => write!(f, "invalid lsp config: {msg}"),
             ConfigError::InvalidClipboard(mode) => write!(
@@ -404,6 +408,10 @@ impl Config {
         Ok(config)
     }
 
+    pub fn parse(input: &str) -> Result<Self, ConfigError> {
+        Self::parse_toml(input)
+    }
+
     pub fn parse_toml(input: &str) -> Result<Self, ConfigError> {
         let raw: RawConfig =
             toml::from_str(input).map_err(|e| ConfigError::Parse(e.to_string()))?;
@@ -426,7 +434,8 @@ impl Config {
         let relative_number = raw.relative_number.unwrap_or(false);
         let syntax = raw.syntax.unwrap_or(true);
         let wrap = raw.wrap.unwrap_or(true);
-        let tabline = raw.tabline.unwrap_or(false);
+        let tabline = raw.tabline.unwrap_or(true);
+        let transparent_bg = raw.transparent_bg.unwrap_or(false);
         let theme = raw.theme.unwrap_or_else(|| "default".to_string());
 
         let theme_normalized = theme.trim().to_lowercase();
@@ -466,6 +475,7 @@ impl Config {
             theme: theme_normalized,
             icons: icons_normalized,
             tabline,
+            transparent_bg,
             clipboard: clipboard_normalized,
             lsp,
         })
@@ -680,16 +690,35 @@ log_path = " ~/.vix.log ""#,
     #[test]
     fn test_config_tabline() {
         let cfg = Config::default();
-        assert!(!cfg.tabline);
+        assert!(cfg.tabline);
 
         let cfg_empty = Config::parse_toml("").unwrap();
-        assert!(!cfg_empty.tabline);
+        assert!(cfg_empty.tabline);
 
         let cfg_true = Config::parse_toml("tabline = true").unwrap();
         assert!(cfg_true.tabline);
 
         let cfg_false = Config::parse_toml("tabline = false").unwrap();
         assert!(!cfg_false.tabline);
+    }
+
+    #[test]
+    fn opencode_theme_and_transparent_bg_and_default_tabline() {
+        let def = Config::default();
+        assert!(def.tabline);
+        assert!(!def.transparent_bg);
+        assert!(is_valid_theme("opencode"));
+        assert!(is_valid_theme("OPENCODE"));
+
+        let parsed =
+            Config::parse("theme = \"opencode\"\ntransparent_bg = true\ntabline = false\n")
+                .unwrap();
+        assert_eq!(parsed.theme, "opencode");
+        assert!(parsed.transparent_bg);
+        assert!(!parsed.tabline);
+
+        let err = Config::parse("transparent_bg = \"yes\"\n").unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)));
     }
 
     use super::*;
@@ -771,7 +800,8 @@ relative_number = true"#,
                 wrap: true,
                 theme: "default".to_string(),
                 icons: "nerd".to_string(),
-                tabline: false,
+                tabline: true,
+                transparent_bg: false,
                 clipboard: String::new(),
                 lsp: LspConfig::default(),
             })

@@ -418,6 +418,7 @@ pub enum Command {
     PickerPersist,
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
+    SetTransparentBg(Option<bool>),
     SetClipboard(String),
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
@@ -591,6 +592,7 @@ pub enum ExCommand {
     Perf,
     SetWrap(Option<bool>),
     SetTabline(Option<bool>),
+    SetTransparentBg(Option<bool>),
     SetClipboard(String),
     SetTheme(Option<String>),
     SetLanguage(Option<String>),
@@ -916,6 +918,11 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     "tabline" | "tl" => Ok(ExCommand::SetTabline(Some(true))),
                     "notabline" | "notl" => Ok(ExCommand::SetTabline(Some(false))),
                     "tabline!" | "tl!" => Ok(ExCommand::SetTabline(None)),
+                    "transparent_bg" | "transbg" => Ok(ExCommand::SetTransparentBg(Some(true))),
+                    "notransparent_bg" | "notransbg" => {
+                        Ok(ExCommand::SetTransparentBg(Some(false)))
+                    }
+                    "transparent_bg!" | "transbg!" => Ok(ExCommand::SetTransparentBg(None)),
                     _ => {
                         if let Some(val) = rest
                             .strip_prefix("clipboard=")
@@ -1248,6 +1255,34 @@ mod tests {
     }
 
     #[test]
+    fn parse_ex_command_set_transparent_bg() {
+        assert_eq!(
+            parse_ex_command("set transparent_bg"),
+            Ok(ExCommand::SetTransparentBg(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set transbg"),
+            Ok(ExCommand::SetTransparentBg(Some(true)))
+        );
+        assert_eq!(
+            parse_ex_command("set notransparent_bg"),
+            Ok(ExCommand::SetTransparentBg(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set notransbg"),
+            Ok(ExCommand::SetTransparentBg(Some(false)))
+        );
+        assert_eq!(
+            parse_ex_command("set transparent_bg!"),
+            Ok(ExCommand::SetTransparentBg(None))
+        );
+        assert_eq!(
+            parse_ex_command("set transbg!"),
+            Ok(ExCommand::SetTransparentBg(None))
+        );
+    }
+
+    #[test]
     fn parse_ex_command_set_clipboard() {
         assert_eq!(
             parse_ex_command("set clipboard=unnamedplus"),
@@ -1575,6 +1610,9 @@ mod tests {
             Command::SetTabline(Some(true)),
             Command::SetTabline(Some(false)),
             Command::SetTabline(None),
+            Command::SetTransparentBg(Some(true)),
+            Command::SetTransparentBg(Some(false)),
+            Command::SetTransparentBg(None),
             Command::SetClipboard("unnamedplus".to_string()),
             Command::SetClipboard("unnamed".to_string()),
             Command::SetClipboard(String::new()),
