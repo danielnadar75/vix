@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-28  
 **Target Release:** `v0.6.0` (Milestone 10a — Phase 1 of 3 in Milestone 10)  
-**Interactive Visual Reference:** Self-contained in §5.1–§5.4 below (generated via ratatui 0.30 TestBackend).  
+**Visual Design Specification:** §5.1–§5.2 below.  
 **Status:** Ready for Approval (builder-checked)
 
 ---
