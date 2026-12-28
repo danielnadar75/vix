@@ -1245,6 +1245,10 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::AgentsCycleFilter)
                     }
+                    KeyCode::Tab if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::AgentsToggleScope)
+                    }
                     KeyCode::Char('l') | KeyCode::Char('L') if event.modifiers.ctrl => {
                         self.clear_pending();
                         Some(Command::AgentsFocusEditor)
@@ -1962,6 +1966,7 @@ impl KeyMapper {
                     PendingState::BracketOpen => {
                         self.clear_pending();
                         match c {
+                            'a' => return Some(Command::JumpUrgentAgent { next: false }),
                             'c' => return Some(Command::JumpPromptZone { next: false }),
                             'm' => return Some(Command::TermCommentJump { forward: false }),
                             'd' => return Some(Command::LspPrevDiagnostic),
@@ -1972,6 +1977,7 @@ impl KeyMapper {
                     PendingState::BracketClose => {
                         self.clear_pending();
                         match c {
+                            'a' => return Some(Command::JumpUrgentAgent { next: true }),
                             'c' => return Some(Command::JumpPromptZone { next: true }),
                             'm' => return Some(Command::TermCommentJump { forward: true }),
                             'd' => return Some(Command::LspNextDiagnostic),

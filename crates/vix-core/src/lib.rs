@@ -43,7 +43,8 @@ pub use worktree::{
 pub use wrap::VisualRow;
 
 pub use agents_panel::{
-    AgentsPanelPrompt, AgentsPanelPromptKind, AgentsPanelState, SessionEntry, SessionFilter,
+    AgentsPanelPrompt, AgentsPanelPromptKind, AgentsPanelState, InboxScope, SessionEntry,
+    SessionFilter,
 };
 pub use app::{
     AppState, AttentionToast, Cursor, DispatchOutcome, JumpEntry, MessageKind, SidebarKind,

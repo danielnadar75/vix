@@ -1024,6 +1024,79 @@ impl WorkspaceHub {
                 }
                 DispatchOutcome::Continue
             }
+            PendingWorkspaceAction::AgentsOpenSession {
+                workspace_id,
+                doc_id,
+            } => {
+                if let Err(err) = self.jump_to_session(&workspace_id, doc_id) {
+                    self.active.set_message(MessageKind::Error, err);
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::AgentsRenameSession {
+                workspace_id,
+                doc_id,
+                name,
+            } => {
+                if workspace_id == self.active_id {
+                    let _ = self.active.dispatch(Command::RenameSession {
+                        doc_id: Some(doc_id),
+                        name,
+                    });
+                } else if let Some(parked) = self.parked.get_mut(&workspace_id) {
+                    let _ = parked.dispatch(Command::RenameSession {
+                        doc_id: Some(doc_id),
+                        name,
+                    });
+                }
+                self.sync_active_ui_snapshot();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::AgentsKillSession {
+                workspace_id,
+                doc_id,
+            } => {
+                if workspace_id == self.active_id {
+                    let _ = self.active.dispatch(Command::KillTerminal {
+                        doc_id: Some(doc_id),
+                    });
+                } else if let Some(parked) = self.parked.get_mut(&workspace_id) {
+                    let _ = parked.dispatch(Command::KillTerminal {
+                        doc_id: Some(doc_id),
+                    });
+                }
+                if self
+                    .global_toast
+                    .as_ref()
+                    .is_some_and(|t| t.workspace_id == workspace_id && t.toast.doc_id == doc_id)
+                {
+                    self.global_toast = None;
+                }
+                self.sync_active_ui_snapshot();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::AgentsRestartSession {
+                workspace_id,
+                doc_id,
+            } => {
+                if workspace_id != self.active_id
+                    && let Err(err) = self.switch_to_id(&workspace_id)
+                {
+                    self.active.set_message(MessageKind::Error, err);
+                    return DispatchOutcome::Continue;
+                }
+                self.active.restart_terminal_doc(doc_id, true, false);
+                self.sync_active_ui_snapshot();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::AgentsRefreshGlobalInbox => {
+                self.rebuild_global_inbox();
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::JumpUrgentAgent { next } => {
+                self.jump_urgent_agent(next);
+                DispatchOutcome::Continue
+            }
         }
     }
 
@@ -1167,6 +1240,127 @@ impl WorkspaceHub {
             self.sync_active_ui_snapshot();
         }
         dirty
+    }
+
+    pub fn rebuild_global_inbox(&mut self) {
+        let mut entries = self.active.session_entries_for(
+            &self.active_id,
+            &self.workspace_name_for(&self.active_id),
+            true,
+        );
+        for (id, state) in &self.parked {
+            let ws_name = self.workspace_name_for(id);
+            entries.extend(state.session_entries_for(id, &ws_name, false));
+        }
+        self.active.agents_panel.rebuild(&entries);
+    }
+
+    pub fn jump_to_session(
+        &mut self,
+        workspace_id: &WorkspaceId,
+        doc_id: crate::layout_tree::DocId,
+    ) -> Result<(), String> {
+        if workspace_id != &self.active_id {
+            self.switch_to_id(workspace_id)?;
+        }
+        if self.active.active_doc == doc_id {
+            self.active.clear_attention_for_active_doc();
+        } else if let Some(pane_id) = self
+            .active
+            .other_panes
+            .iter()
+            .find(|(_, p)| p.doc_id == doc_id)
+            .map(|(pid, _)| *pid)
+        {
+            self.active.focus_pane(pane_id);
+        } else {
+            self.active.switch_to_doc(doc_id);
+        }
+        self.active.clear_attention_for_active_doc();
+        if self
+            .global_toast
+            .as_ref()
+            .is_some_and(|t| &t.workspace_id == workspace_id && t.toast.doc_id == doc_id)
+        {
+            self.global_toast = None;
+        }
+        if !self.active.enter_live_terminal_mode() {
+            self.active.mode = Mode::Normal;
+            self.active.key_mapper.clear_pending();
+        }
+        self.sync_active_ui_snapshot();
+        Ok(())
+    }
+
+    pub fn jump_urgent_agent(&mut self, next: bool) -> bool {
+        use crate::osc::AgentState;
+        use crate::terminal_buf::BufferKind;
+
+        let mut all = self.active.session_entries_for(
+            &self.active_id,
+            &self.workspace_name_for(&self.active_id),
+            true,
+        );
+        for (id, state) in &self.parked {
+            let ws_name = self.workspace_name_for(id);
+            all.extend(state.session_entries_for(id, &ws_name, false));
+        }
+
+        let mut candidates: Vec<_> = all
+            .iter()
+            .filter(|e| {
+                (e.kind == BufferKind::Agent
+                    && matches!(e.status, AgentState::Blocked | AgentState::Error))
+                    || e.needs_attention
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            candidates = all
+                .into_iter()
+                .filter(|e| e.kind == BufferKind::Agent && e.status == AgentState::Working)
+                .collect();
+        }
+        if candidates.is_empty() {
+            self.active
+                .set_message(MessageKind::Info, "No urgent or working agents");
+            return false;
+        }
+
+        candidates.sort_by(|a, b| {
+            (
+                a.status.sort_rank(),
+                !a.needs_attention,
+                !a.is_current_workspace,
+                a.workspace_name.as_str(),
+                a.doc_id.0,
+            )
+                .cmp(&(
+                    b.status.sort_rank(),
+                    !b.needs_attention,
+                    !b.is_current_workspace,
+                    b.workspace_name.as_str(),
+                    b.doc_id.0,
+                ))
+        });
+
+        let target_idx = if let Some(pos) = candidates
+            .iter()
+            .position(|e| e.workspace_id == self.active_id && e.doc_id == self.active.active_doc)
+        {
+            if next {
+                (pos + 1) % candidates.len()
+            } else {
+                (pos + candidates.len() - 1) % candidates.len()
+            }
+        } else {
+            0
+        };
+
+        let target = &candidates[target_idx];
+        let ws_id = target.workspace_id.clone();
+        let doc_id = target.doc_id;
+        self.jump_to_session(&ws_id, doc_id).is_ok()
     }
 
     pub fn sync_active_ui_snapshot(&mut self) {
@@ -1334,6 +1528,7 @@ impl WorkspaceHub {
             &live_ids,
             &waiting_counts,
         );
+        self.rebuild_global_inbox();
     }
 }
 
@@ -2321,6 +2516,189 @@ mod tests {
         hub.handle_key(ch('D'));
         assert!(hub.records().iter().all(|r| r.id != wt_id));
         assert!(!wt_path.exists(), "delete worktree should remove directory");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn global_inbox_open_rename_kill_and_urgent_jump_across_workspaces() {
+        let tmp = make_temp_dir("global_inbox");
+        let ws_a = tmp.join("alpha");
+        let ws_b = tmp.join("beta");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let cfg = Config::default();
+        let state_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+
+        // Attach a working agent in WS A (gets DocId(1)).
+        let mut sess_a = TerminalSession::new_headless(80, 24, "claude-a", BufferKind::Agent);
+        sess_a.feed_bytes(b"\x1b]7501;state=working:msg=Compiling\x07");
+        hub.active_mut().attach_terminal_session(sess_a, None);
+        let doc_a = hub.active().active_doc;
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+
+        // Create WS B and attach a blocked agent in WS B (also gets DocId(1)!).
+        let id_b = hub.add_and_switch(&ws_b).unwrap();
+        let mut sess_b = TerminalSession::new_headless(80, 24, "claude-b", BufferKind::Agent);
+        sess_b.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Run tests?\x07");
+        hub.active_mut().attach_terminal_session(sess_b, None);
+        let doc_b = hub.active().active_doc;
+        assert_eq!(doc_a, doc_b, "both workspaces should share the same DocId");
+
+        // Switch back to WS A; poll background promotes WS B's toast to global_toast.
+        hub.switch_to_id(&id_a).unwrap();
+        let _ = hub.poll_background();
+        assert_eq!(
+            hub.global_toast().map(|t| &t.workspace_id),
+            Some(&id_b),
+            "expected global toast from parked WS B"
+        );
+
+        let ch = |c: char| KeyEvent::plain(KeyCode::Char(c));
+        let enter = KeyEvent::plain(KeyCode::Enter);
+        let tab = KeyEvent::plain(KeyCode::Tab);
+
+        // Open Global Agent Inbox (<leader>a). Blocked session in WS B must be pinned first!
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('a'));
+        assert_eq!(hub.active().mode, Mode::AgentsSidebar);
+        assert_eq!(
+            hub.active().agents_panel.scope,
+            crate::agents_panel::InboxScope::AllWorkspaces
+        );
+        assert_eq!(hub.active().agents_panel.entries.len(), 2);
+        assert_eq!(hub.active().agents_panel.entries[0].workspace_id, id_b);
+        assert_eq!(hub.active().agents_panel.entries[0].doc_id, doc_b);
+        assert!(!hub.active().agents_panel.entries[0].is_current_workspace);
+
+        // Tab toggles scope to CurrentWorkspace and back.
+        hub.handle_key(tab);
+        assert_eq!(
+            hub.active().agents_panel.scope,
+            crate::agents_panel::InboxScope::CurrentWorkspace
+        );
+        assert_eq!(hub.active().agents_panel.entries.len(), 1);
+        assert_eq!(hub.active().agents_panel.entries[0].workspace_id, id_a);
+
+        hub.handle_key(tab);
+        assert_eq!(
+            hub.active().agents_panel.scope,
+            crate::agents_panel::InboxScope::AllWorkspaces
+        );
+        assert_eq!(hub.active().agents_panel.entries.len(), 2);
+
+        // Select WS B's blocked session (index 0) and rename it via 'r'.
+        hub.active_mut().agents_panel.selected = 0;
+        hub.handle_key(ch('r'));
+        assert_eq!(
+            hub.active().agents_panel.prompt.as_ref().map(|p| &p.kind),
+            Some(&crate::agents_panel::AgentsPanelPromptKind::Rename {
+                workspace_id: id_b.clone(),
+                doc_id: doc_b,
+            })
+        );
+        // Clear existing prompt input and type "beta-renamed"
+        while !hub
+            .active()
+            .agents_panel
+            .prompt
+            .as_ref()
+            .unwrap()
+            .prompt
+            .input()
+            .is_empty()
+        {
+            hub.handle_key(KeyEvent::plain(KeyCode::Backspace));
+        }
+        for c in "beta-renamed".chars() {
+            hub.handle_key(ch(c));
+        }
+        hub.handle_key(enter);
+
+        // Verify ONLY parked WS B's session was renamed; active WS A's session is untouched!
+        assert_eq!(
+            hub.parked
+                .get(&id_b)
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .meta
+                .display_title(),
+            "beta-renamed"
+        );
+        assert_eq!(
+            hub.active().terminal.as_ref().unwrap().meta.display_title(),
+            "claude-a"
+        );
+
+        // Enter on parked WS B's blocked session swaps workspace, focuses pane, clears attention & global_toast.
+        hub.active_mut().agents_panel.selected = 0;
+        assert_eq!(hub.active().agents_panel.entries[0].workspace_id, id_b);
+        hub.handle_key(enter);
+        assert_eq!(hub.active_id(), &id_b);
+        assert_eq!(hub.active().active_doc, doc_b);
+        assert!(!hub.active().terminal.as_ref().unwrap().meta.needs_attention);
+        assert!(hub.global_toast().is_none());
+
+        // Switch back to WS A, re-mark WS B's agent as blocked, and test ]a urgent jump from Normal mode.
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        hub.switch_to_id(&id_a).unwrap();
+        hub.active_mut().mode = Mode::Normal;
+        hub.parked
+            .get_mut(&id_b)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Again?\x07");
+
+        hub.handle_key(ch(']'));
+        hub.handle_key(ch('a'));
+        assert_eq!(
+            hub.active_id(),
+            &id_b,
+            "]a should jump directly to blocked WS B"
+        );
+        assert_eq!(hub.active().active_doc, doc_b);
+
+        // Now kill parked WS B's session from WS A's Agents sidebar ('x' -> 'y') and verify WS A's DocId(1) survives!
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        hub.switch_to_id(&id_a).unwrap();
+        // WS A was parked with sidebar == Agents, so close then reopen with <leader>a to focus it.
+        if hub.active().sidebar == SidebarKind::Agents {
+            hub.handle_key(ch(' '));
+            hub.handle_key(ch('a'));
+        }
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('a'));
+        assert_eq!(hub.active().mode, Mode::AgentsSidebar);
+        // Select WS B's session.
+        let b_pos = hub
+            .active()
+            .agents_panel
+            .entries
+            .iter()
+            .position(|e| e.workspace_id == id_b && e.doc_id == doc_b)
+            .expect("WS B session should be in global inbox");
+        hub.active_mut().agents_panel.selected = b_pos;
+        hub.handle_key(ch('x'));
+        hub.handle_key(ch('y'));
+        assert!(
+            hub.parked.get(&id_b).unwrap().terminal.is_none(),
+            "parked WS B session should be killed"
+        );
+        assert!(
+            hub.active().terminal.is_some(),
+            "active WS A session must remain alive"
+        );
+        assert_eq!(
+            hub.active().terminal.as_ref().unwrap().meta.display_title(),
+            "claude-a"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

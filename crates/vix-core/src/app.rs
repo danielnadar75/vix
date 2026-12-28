@@ -357,6 +357,27 @@ pub enum PendingWorkspaceAction {
         path: PathBuf,
         force: bool,
     },
+    AgentsOpenSession {
+        workspace_id: crate::workspace_hub::WorkspaceId,
+        doc_id: DocId,
+    },
+    AgentsRenameSession {
+        workspace_id: crate::workspace_hub::WorkspaceId,
+        doc_id: DocId,
+        name: String,
+    },
+    AgentsKillSession {
+        workspace_id: crate::workspace_hub::WorkspaceId,
+        doc_id: DocId,
+    },
+    AgentsRestartSession {
+        workspace_id: crate::workspace_hub::WorkspaceId,
+        doc_id: DocId,
+    },
+    AgentsRefreshGlobalInbox,
+    JumpUrgentAgent {
+        next: bool,
+    },
 }
 
 pub struct AppState {
@@ -1740,9 +1761,23 @@ impl AppState {
     }
 
     pub fn session_entries(&self) -> Vec<crate::agents_panel::SessionEntry> {
+        let ws_id = crate::workspace_hub::WorkspaceId::from_path(&self.root_dir);
+        let ws_name = self.effective_workspace_name().to_string();
+        self.session_entries_for(&ws_id, &ws_name, true)
+    }
+
+    pub fn session_entries_for(
+        &self,
+        workspace_id: &crate::workspace_hub::WorkspaceId,
+        workspace_name: &str,
+        is_current_workspace: bool,
+    ) -> Vec<crate::agents_panel::SessionEntry> {
         let mut entries = Vec::new();
         if let Some(session) = self.terminal.as_ref() {
             entries.push(crate::agents_panel::SessionEntry {
+                workspace_id: workspace_id.clone(),
+                workspace_name: workspace_name.to_string(),
+                is_current_workspace,
                 doc_id: self.active_doc,
                 kind: session.meta.kind,
                 title: session.meta.display_title(),
@@ -1753,12 +1788,15 @@ impl AppState {
                 needs_attention: session.meta.needs_attention,
                 exited: session.meta.exited,
                 resumable: session.meta.resume.is_some(),
-                is_active: true,
+                is_active: is_current_workspace,
             });
         }
         for (&doc_id, doc) in &self.other_docs {
             if let Some(session) = doc.terminal.as_ref() {
                 entries.push(crate::agents_panel::SessionEntry {
+                    workspace_id: workspace_id.clone(),
+                    workspace_name: workspace_name.to_string(),
+                    is_current_workspace,
                     doc_id,
                     kind: session.meta.kind,
                     title: session.meta.display_title(),
@@ -1779,6 +1817,61 @@ impl AppState {
     pub fn refresh_agents_panel(&mut self) {
         let entries = self.session_entries();
         self.agents_panel.rebuild(&entries);
+    }
+
+    pub(crate) fn jump_urgent_agent_local(&mut self, next: bool) -> bool {
+        use crate::osc::AgentState;
+        use crate::terminal_buf::BufferKind;
+
+        let all = self.session_entries();
+        let mut candidates: Vec<_> = all
+            .iter()
+            .filter(|e| {
+                (e.kind == BufferKind::Agent
+                    && matches!(e.status, AgentState::Blocked | AgentState::Error))
+                    || e.needs_attention
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            candidates = all
+                .into_iter()
+                .filter(|e| e.kind == BufferKind::Agent && e.status == AgentState::Working)
+                .collect();
+        }
+        if candidates.is_empty() {
+            self.set_message(MessageKind::Info, "No urgent or working agents");
+            return false;
+        }
+        candidates.sort_by_key(|a| (a.status.sort_rank(), !a.needs_attention, a.doc_id.0));
+        let target_idx =
+            if let Some(pos) = candidates.iter().position(|e| e.doc_id == self.active_doc) {
+                if next {
+                    (pos + 1) % candidates.len()
+                } else {
+                    (pos + candidates.len() - 1) % candidates.len()
+                }
+            } else {
+                0
+            };
+        let target = candidates[target_idx].doc_id;
+        let existing_pane = self
+            .other_panes
+            .iter()
+            .find(|(_, p)| p.doc_id == target)
+            .map(|(pid, _)| *pid);
+        if self.active_doc == target {
+            self.clear_attention_for_active_doc();
+        } else if let Some(pid) = existing_pane {
+            self.focus_pane(pid);
+        } else {
+            self.switch_to_doc(target);
+        }
+        if !self.enter_live_terminal_mode() {
+            self.mode = Mode::Normal;
+            self.key_mapper.clear_pending();
+        }
+        true
     }
 
     pub fn buffer_for_doc(&self, id: DocId) -> Option<&Buffer> {
@@ -2158,7 +2251,7 @@ impl AppState {
         last_cursor
     }
 
-    fn clear_attention_for_active_doc(&mut self) {
+    pub(crate) fn clear_attention_for_active_doc(&mut self) {
         let mut was_marked = false;
         if let Some(session) = self.terminal.as_mut() {
             was_marked = session.meta.needs_attention;
@@ -2268,7 +2361,7 @@ impl AppState {
     /// `Mode::Terminal`, clears transient visual/pending state, and acknowledges attention.
     ///
     /// Returns `true` if the active document is a live terminal and entered `Mode::Terminal`.
-    fn enter_live_terminal_mode(&mut self) -> bool {
+    pub(crate) fn enter_live_terminal_mode(&mut self) -> bool {
         let Some(session) = self.terminal.as_mut() else {
             return false;
         };
@@ -2708,7 +2801,7 @@ impl AppState {
     /// Returns `true` on success. When `focus_after` is `true` and `target_id` is a background
     /// document, switches focus to it and enters `Mode::Terminal`. When `force_fresh` is `true`,
     /// bypasses any `OSC 7577` resume metadata and respawns the original command cleanly.
-    fn restart_terminal_doc(
+    pub(crate) fn restart_terminal_doc(
         &mut self,
         target_id: DocId,
         focus_after: bool,
@@ -3176,7 +3269,7 @@ impl AppState {
         }
     }
 
-    fn switch_to_doc(&mut self, target_doc: DocId) {
+    pub(crate) fn switch_to_doc(&mut self, target_doc: DocId) {
         self.clear_term_comment_prompt();
         if target_doc == self.active_doc {
             self.clear_attention_for_active_doc();
@@ -9019,6 +9112,10 @@ impl AppState {
                     self.refresh_agents_panel();
                     self.mode = Mode::AgentsSidebar;
                     self.key_mapper.clear_pending();
+                    if self.has_parked_workspaces {
+                        self.pending_workspace_action =
+                            Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+                    }
                 }
             }
             Command::WorkspacesSidebarMove { down, count } => {
@@ -9271,13 +9368,21 @@ impl AppState {
             Command::AgentsOpenSelected => {
                 if let Some(entry) = self.agents_panel.selected_entry().cloned() {
                     self.agents_panel.prompt = None;
-                    self.switch_to_doc(entry.doc_id);
-                    if !self.enter_live_terminal_mode() {
-                        self.mode = Mode::Normal;
-                        self.key_mapper.clear_pending();
-                    }
-                    if self.sidebar == SidebarKind::Agents {
-                        self.refresh_agents_panel();
+                    if self.has_parked_workspaces {
+                        self.pending_workspace_action =
+                            Some(PendingWorkspaceAction::AgentsOpenSession {
+                                workspace_id: entry.workspace_id,
+                                doc_id: entry.doc_id,
+                            });
+                    } else {
+                        self.switch_to_doc(entry.doc_id);
+                        if !self.enter_live_terminal_mode() {
+                            self.mode = Mode::Normal;
+                            self.key_mapper.clear_pending();
+                        }
+                        if self.sidebar == SidebarKind::Agents {
+                            self.refresh_agents_panel();
+                        }
                     }
                 }
             }
@@ -9300,7 +9405,15 @@ impl AppState {
             Command::AgentsRestartSelected => {
                 if let Some(entry) = self.agents_panel.selected_entry().cloned() {
                     self.agents_panel.prompt = None;
-                    self.restart_terminal_doc(entry.doc_id, true, false);
+                    if self.has_parked_workspaces {
+                        self.pending_workspace_action =
+                            Some(PendingWorkspaceAction::AgentsRestartSession {
+                                workspace_id: entry.workspace_id,
+                                doc_id: entry.doc_id,
+                            });
+                    } else {
+                        self.restart_terminal_doc(entry.doc_id, true, false);
+                    }
                 }
             }
             Command::AgentsPromptKill => {
@@ -9310,7 +9423,29 @@ impl AppState {
             }
             Command::AgentsCycleFilter => {
                 self.agents_panel.cycle_filter();
-                self.refresh_agents_panel();
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+                } else {
+                    self.refresh_agents_panel();
+                }
+            }
+            Command::AgentsToggleScope => {
+                self.agents_panel.toggle_scope();
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+                } else {
+                    self.refresh_agents_panel();
+                }
+            }
+            Command::JumpUrgentAgent { next } => {
+                if self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::JumpUrgentAgent { next });
+                } else {
+                    self.jump_urgent_agent_local(next);
+                }
             }
             Command::AgentsFocusEditor => {
                 self.agents_panel.prompt = None;
@@ -9345,23 +9480,45 @@ impl AppState {
                             split: None,
                         });
                     }
-                    crate::agents_panel::AgentsPanelPromptKind::Rename { doc_id } => {
+                    crate::agents_panel::AgentsPanelPromptKind::Rename {
+                        workspace_id,
+                        doc_id,
+                    } => {
                         let name = prompt_state.prompt.input().trim().to_string();
                         if name.is_empty() {
                             self.set_message(MessageKind::Error, "Session name cannot be empty");
+                        } else if self.has_parked_workspaces {
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::AgentsRenameSession {
+                                    workspace_id,
+                                    doc_id,
+                                    name,
+                                });
                         } else {
                             let _ = self.dispatch(Command::RenameSession {
                                 doc_id: Some(doc_id),
                                 name,
                             });
+                            self.refresh_agents_panel();
                         }
-                        self.refresh_agents_panel();
                     }
-                    crate::agents_panel::AgentsPanelPromptKind::ConfirmKill { doc_id, .. } => {
-                        let _ = self.dispatch(Command::KillTerminal {
-                            doc_id: Some(doc_id),
-                        });
-                        self.refresh_agents_panel();
+                    crate::agents_panel::AgentsPanelPromptKind::ConfirmKill {
+                        workspace_id,
+                        doc_id,
+                        ..
+                    } => {
+                        if self.has_parked_workspaces {
+                            self.pending_workspace_action =
+                                Some(PendingWorkspaceAction::AgentsKillSession {
+                                    workspace_id,
+                                    doc_id,
+                                });
+                        } else {
+                            let _ = self.dispatch(Command::KillTerminal {
+                                doc_id: Some(doc_id),
+                            });
+                            self.refresh_agents_panel();
+                        }
                     }
                 }
             }
@@ -18343,7 +18500,10 @@ mod theme_picker_and_write_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Char('r')));
         assert_eq!(
             app.agents_panel.prompt.as_ref().unwrap().kind,
-            AgentsPanelPromptKind::Rename { doc_id: idle_doc }
+            AgentsPanelPromptKind::Rename {
+                workspace_id: crate::workspace_hub::WorkspaceId::from_path(&app.root_dir),
+                doc_id: idle_doc,
+            }
         );
         // Clear prefilled text with Backspace then type "Fixer"
         let prefill_len = app
