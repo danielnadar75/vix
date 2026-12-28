@@ -3245,6 +3245,7 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
         }
         PickerKind::Themes => "Themes".to_string(),
         PickerKind::Languages => "Language / Syntax".to_string(),
+        PickerKind::Workspaces => "Workspaces".to_string(),
     };
 
     render_modal_header(
@@ -3339,6 +3340,7 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
                 ("esc", "cancel"),
             ],
             PickerKind::Languages => &[("↵", "apply"), ("esc", "cancel")],
+            PickerKind::Workspaces => &[("↵", "switch"), ("esc", "cancel")],
         };
         let footer_spans =
             build_modal_footer_spans(hints, theme.bg_elevated, theme, inner.width as usize);
@@ -6458,6 +6460,8 @@ mod tests {
             doc_id: None,
             badge: "".to_string(),
             kind_tag: None,
+            workspace_id: None,
+            detail: None,
         }];
         state.picker = Some(vix_core::picker::PickerState::new(PickerKind::Files, items));
         state.mode = Mode::Picker;
@@ -10211,6 +10215,8 @@ mod tests {
                 doc_id: None,
                 badge: String::new(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "src/lib.rs".to_string(),
@@ -10218,6 +10224,8 @@ mod tests {
                 doc_id: None,
                 badge: String::new(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
         ];
         state.picker = Some(PickerState::new(PickerKind::Files, items));
@@ -10507,6 +10515,8 @@ mod tests {
                 doc_id: None,
                 badge: String::new(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
             PickerItem {
                 label: "cafe\u{0301}.rs".to_string(),
@@ -10514,6 +10524,8 @@ mod tests {
                 doc_id: None,
                 badge: String::new(),
                 kind_tag: None,
+                workspace_id: None,
+                detail: None,
             },
         ];
         state.picker = Some(PickerState::new(PickerKind::Files, items));

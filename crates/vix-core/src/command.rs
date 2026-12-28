@@ -541,6 +541,20 @@ pub enum Command {
     LspStop {
         lang: Option<String>,
     },
+    NextWorkspace,
+    PrevWorkspace,
+    SwitchWorkspace {
+        target: String,
+    },
+    AddWorkspace {
+        path: PathBuf,
+    },
+    CloseWorkspace {
+        force: bool,
+    },
+    OpenRecentWorkspace {
+        index: usize,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -614,6 +628,12 @@ pub enum ExCommand {
     LspInfo,
     LspRestart(Option<String>),
     LspStop(Option<String>),
+    WorkspacePicker,
+    WorkspaceSwitchOrAdd(String),
+    WorkspaceAdd(PathBuf),
+    WorkspaceClose {
+        force: bool,
+    },
 }
 
 /// Errors arising during ex-command line parsing.
@@ -1072,6 +1092,32 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                     }
                     _ => Err(ExParseError::UnknownOption(rest.to_string())),
                 }
+            }
+        }
+        "ws" | "workspace" => {
+            if rest.is_empty() {
+                Ok(ExCommand::WorkspacePicker)
+            } else if rest == "close" {
+                Ok(ExCommand::WorkspaceClose { force: false })
+            } else if rest == "close!" {
+                Ok(ExCommand::WorkspaceClose { force: true })
+            } else if rest == "add" {
+                Err(ExParseError::UnknownOption(
+                    "ws add requires a path".to_string(),
+                ))
+            } else if let Some(path_str) = rest.strip_prefix("add ") {
+                let trimmed = path_str.trim();
+                if trimmed.is_empty() {
+                    Err(ExParseError::UnknownOption(
+                        "ws add requires a path".to_string(),
+                    ))
+                } else {
+                    Ok(ExCommand::WorkspaceAdd(crate::expand_tilde(
+                        std::path::Path::new(trimmed),
+                    )))
+                }
+            } else {
+                Ok(ExCommand::WorkspaceSwitchOrAdd(rest.to_string()))
             }
         }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
@@ -2230,5 +2276,70 @@ mod lsp_ex_commands_tests {
             Ok(ExCommand::LspStop(Some("all".to_string())))
         );
         assert_eq!(parse_ex_command("Diagnostics"), Ok(ExCommand::Diagnostics));
+    }
+
+    #[test]
+    fn parse_ex_command_workspaces() {
+        assert_eq!(parse_ex_command("ws"), Ok(ExCommand::WorkspacePicker));
+        assert_eq!(
+            parse_ex_command("workspace"),
+            Ok(ExCommand::WorkspacePicker)
+        );
+        assert_eq!(
+            parse_ex_command("ws vix-wt"),
+            Ok(ExCommand::WorkspaceSwitchOrAdd("vix-wt".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("workspace vix-wt"),
+            Ok(ExCommand::WorkspaceSwitchOrAdd("vix-wt".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("ws add ~/dev/other"),
+            Ok(ExCommand::WorkspaceAdd(crate::expand_tilde(
+                std::path::Path::new("~/dev/other")
+            )))
+        );
+        assert_eq!(
+            parse_ex_command("workspace add ~/dev/other"),
+            Ok(ExCommand::WorkspaceAdd(crate::expand_tilde(
+                std::path::Path::new("~/dev/other")
+            )))
+        );
+        assert_eq!(
+            parse_ex_command("ws close"),
+            Ok(ExCommand::WorkspaceClose { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("ws close!"),
+            Ok(ExCommand::WorkspaceClose { force: true })
+        );
+        assert_eq!(
+            parse_ex_command("workspace close"),
+            Ok(ExCommand::WorkspaceClose { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("workspace close!"),
+            Ok(ExCommand::WorkspaceClose { force: true })
+        );
+
+        let cmds = vec![
+            Command::OpenPicker(PickerKind::Workspaces),
+            Command::NextWorkspace,
+            Command::PrevWorkspace,
+            Command::SwitchWorkspace {
+                target: "ws_12345678".to_string(),
+            },
+            Command::AddWorkspace {
+                path: PathBuf::from("/tmp/other"),
+            },
+            Command::CloseWorkspace { force: false },
+            Command::CloseWorkspace { force: true },
+            Command::OpenRecentWorkspace { index: 2 },
+        ];
+        for cmd in cmds {
+            let json = serde_json::to_string(&cmd).unwrap();
+            let roundtrip: Command = serde_json::from_str(&json).unwrap();
+            assert_eq!(cmd, roundtrip);
+        }
     }
 }

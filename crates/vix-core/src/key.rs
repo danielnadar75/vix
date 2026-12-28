@@ -1627,6 +1627,11 @@ impl KeyMapper {
                                     initial_query: None,
                                 });
                             }
+                            'w' => {
+                                return Some(Command::OpenPicker(
+                                    crate::picker::PickerKind::Workspaces,
+                                ));
+                            }
                             _ => return None,
                         }
                     }
@@ -1806,6 +1811,7 @@ impl KeyMapper {
                             'c' => return Some(Command::JumpPromptZone { next: false }),
                             'm' => return Some(Command::TermCommentJump { forward: false }),
                             'd' => return Some(Command::LspPrevDiagnostic),
+                            'w' => return Some(Command::PrevWorkspace),
                             _ => return None,
                         }
                     }
@@ -1815,6 +1821,7 @@ impl KeyMapper {
                             'c' => return Some(Command::JumpPromptZone { next: true }),
                             'm' => return Some(Command::TermCommentJump { forward: true }),
                             'd' => return Some(Command::LspNextDiagnostic),
+                            'w' => return Some(Command::NextWorkspace),
                             _ => return None,
                         }
                     }
@@ -5522,5 +5529,24 @@ mod lsp_key_tests {
             km.map(Mode::LspPicker, ch('q')),
             Some(Command::LspPickerClose)
         );
+    }
+
+    #[test]
+    fn key_mapper_leader_fw_and_bracket_w() {
+        let mut km = KeyMapper::new(' ');
+        let ch = |c: char| KeyEvent::new(KeyCode::Char(c), Modifiers::NONE);
+
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(km.map(Mode::Normal, ch('f')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('w')),
+            Some(Command::OpenPicker(crate::picker::PickerKind::Workspaces))
+        );
+
+        assert_eq!(km.map(Mode::Normal, ch(']')), None);
+        assert_eq!(km.map(Mode::Normal, ch('w')), Some(Command::NextWorkspace));
+
+        assert_eq!(km.map(Mode::Normal, ch('[')), None);
+        assert_eq!(km.map(Mode::Normal, ch('w')), Some(Command::PrevWorkspace));
     }
 }
