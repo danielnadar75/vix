@@ -62,30 +62,43 @@ fn validate_path_not_flag(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_first_worktree_from_porcelain(porcelain: &str) -> Option<PathBuf> {
+    porcelain
+        .lines()
+        .find_map(|line| line.strip_prefix("worktree "))
+        .map(|raw| canonicalize_or_self(Path::new(raw.trim())))
+}
+
 /// Inspects the git repository containing `cwd` to locate the main checkout,
 /// shared git common directory, current HEAD branch (if attached), and whether
 /// `refs/remotes/origin/main` exists.
 pub fn inspect_worktree_repo(cwd: &Path) -> Result<WorktreeRepoInfo, String> {
     let porcelain = git_stdout(cwd, &["worktree", "list", "--porcelain"])?;
-    let main_checkout_raw = porcelain
-        .lines()
-        .find_map(|line| line.strip_prefix("worktree "))
-        .ok_or_else(|| "Unable to determine main git worktree path".to_string())?;
     let common_raw = git_stdout(
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let git_common_dir = canonicalize_or_self(Path::new(common_raw.trim()));
 
-    let mut main_checkout = canonicalize_or_self(Path::new(main_checkout_raw.trim()));
-    if main_checkout == git_common_dir
-        && let Ok(toplevel_raw) = git_stdout(cwd, &["rev-parse", "--show-toplevel"])
-    {
-        let toplevel = canonicalize_or_self(Path::new(toplevel_raw.trim()));
-        if !toplevel.as_os_str().is_empty() {
-            main_checkout = toplevel;
+    let main_checkout = match parse_first_worktree_from_porcelain(&porcelain) {
+        Some(path) if path != git_common_dir => path,
+        _ => {
+            let git_dir_raw =
+                git_stdout(cwd, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+            let git_dir = canonicalize_or_self(Path::new(git_dir_raw.trim()));
+            if git_dir != git_common_dir {
+                return Err(
+                    "Unable to determine main git worktree path from linked worktree".to_string(),
+                );
+            }
+            let toplevel_raw = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
+            let toplevel = canonicalize_or_self(Path::new(toplevel_raw.trim()));
+            if toplevel.as_os_str().is_empty() {
+                return Err("Unable to determine main git worktree path".to_string());
+            }
+            toplevel
         }
-    }
+    };
 
     let head_branch = ProcessCommand::new("git")
         .arg("-C")
@@ -202,13 +215,22 @@ pub fn create_git_worktree(
     branch: &str,
     base_ref: Option<&str>,
 ) -> Result<PathBuf, String> {
+    let info = inspect_worktree_repo(cwd)?;
+    create_git_worktree_with_info(&info, branch, base_ref)
+}
+
+/// Creates a git worktree using a previously inspected [`WorktreeRepoInfo`].
+pub fn create_git_worktree_with_info(
+    info: &WorktreeRepoInfo,
+    branch: &str,
+    base_ref: Option<&str>,
+) -> Result<PathBuf, String> {
     let branch = validate_ref_arg("Branch name", branch)?;
     let base_ref = match base_ref {
         Some(raw) => Some(validate_ref_arg("Base ref", raw)?),
         None => None,
     };
 
-    let info = inspect_worktree_repo(cwd)?;
     let slug = sanitize_worktree_slug(&branch)?;
     let worktrees_dir = info.main_checkout.join(".worktrees");
     fs::create_dir_all(&worktrees_dir)
@@ -433,6 +455,8 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
 
         let out = ProcessCommand::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args([
                 "init",
                 "-b",

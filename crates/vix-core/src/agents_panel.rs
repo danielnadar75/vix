@@ -109,6 +109,16 @@ pub enum AgentsPanelPromptKind {
     },
 }
 
+pub(crate) fn urgency_sort_key(e: &SessionEntry) -> (u8, bool, bool, &str, usize) {
+    (
+        e.status.sort_rank(),
+        !e.needs_attention,
+        !e.is_current_workspace,
+        e.workspace_name.as_str(),
+        e.doc_id.0,
+    )
+}
+
 /// Active prompt state inside the `Agents & Terminals` sidebar.
 #[derive(Debug, Clone)]
 pub struct AgentsPanelPrompt {
@@ -176,22 +186,7 @@ impl AgentsPanelState {
             }
         }
 
-        agents.sort_by(|a, b| {
-            (
-                a.status.sort_rank(),
-                !a.needs_attention,
-                !a.is_current_workspace,
-                a.workspace_name.as_str(),
-                a.doc_id.0,
-            )
-                .cmp(&(
-                    b.status.sort_rank(),
-                    !b.needs_attention,
-                    !b.is_current_workspace,
-                    b.workspace_name.as_str(),
-                    b.doc_id.0,
-                ))
-        });
+        agents.sort_by(|a, b| urgency_sort_key(a).cmp(&urgency_sort_key(b)));
         terminals.sort_by(|a, b| {
             (
                 !a.needs_attention,
