@@ -378,8 +378,11 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `R` / `:TermRestart` / `:TermResume` | Resume an exited terminal/agent in-place via signed `OSC 7577` metadata (or restart fresh), preserving tab slot & custom name (`:TermRestart!` forces a fresh restart) |
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
 | Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
-| `<leader>a` / `:Agents` | 2-state toggle for the unified **Agents & Terminals** sidebar (closes from anywhere if open, otherwise opens/switches to Agents; Blocked-first urgency sorting) |
-| Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `R` restart exited session, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
+| `<leader>a` / `:Agents` | 2-state toggle for the unified **Global Agent Inbox** sidebar (closes from anywhere if open, otherwise opens/switches to Inbox; Blocked-first urgency sorting across workspaces) |
+| Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Tab` toggle `all`/`current` workspace scope, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `R` restart exited session, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
+| `<leader>w` / `<leader>fw` / `:ws` | 2-state toggle for the **Workspaces** sidebar (`ws | files | git | inbox`), workspace switcher picker, and `:ws add|wt|rm|pin|rename` commands (`]w`/`[w` cycle workspaces) |
+| Workspaces keys (`WorkspacesSidebar`) | `j`/`k` navigate, `Enter` switch, `a` add folder, `w` new Git worktree (`Tab` toggles `HEAD` / `origin/main`, `Ctrl+a` spawns agent), `r` rename, `p` pin, `x`/`d` remove/delete, `q`/`Esc` close |
+| Terminal File-Link Click & `gf` Preview | Click a file path (or press `gf` in copy mode) inside a terminal/agent buffer to open a transient right-side preview split (italic tab + `preview  q:close` header badge; press `q` to dismiss) |
 | `:tabs all\|files\|agents\|terms` | Filter the top tabline by buffer kind with live Agent/Terminal status badges |
 | `<leader>fb` + `Tab` | Cycle the Buffer Picker type filter (`All` → `Files` → `Agents` → `Terms`) |
 

@@ -163,8 +163,9 @@ pub fn sidebar_tab_at_col(tabs_row: Rect, col: u16) -> Option<vix_core::SidebarK
         return None;
     }
     match col - tabs_row.x {
-        0..9 => Some(vix_core::SidebarKind::Files),
-        9..15 => Some(vix_core::SidebarKind::Git),
+        0..6 => Some(vix_core::SidebarKind::Workspaces),
+        6..14 => Some(vix_core::SidebarKind::Files),
+        14..20 => Some(vix_core::SidebarKind::Git),
         _ => Some(vix_core::SidebarKind::Agents),
     }
 }
@@ -429,16 +430,24 @@ mod tests {
         let tr = Rect::new(0, 1, 28, 1);
         assert_eq!(
             sidebar_tab_at_col(tr, 0),
+            Some(vix_core::SidebarKind::Workspaces)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, 5),
+            Some(vix_core::SidebarKind::Workspaces)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, 6),
             Some(vix_core::SidebarKind::Files)
         );
         assert_eq!(
-            sidebar_tab_at_col(tr, 8),
+            sidebar_tab_at_col(tr, 13),
             Some(vix_core::SidebarKind::Files)
         );
-        assert_eq!(sidebar_tab_at_col(tr, 9), Some(vix_core::SidebarKind::Git));
         assert_eq!(sidebar_tab_at_col(tr, 14), Some(vix_core::SidebarKind::Git));
+        assert_eq!(sidebar_tab_at_col(tr, 19), Some(vix_core::SidebarKind::Git));
         assert_eq!(
-            sidebar_tab_at_col(tr, 15),
+            sidebar_tab_at_col(tr, 20),
             Some(vix_core::SidebarKind::Agents)
         );
         assert_eq!(
@@ -446,5 +455,33 @@ mod tests {
             Some(vix_core::SidebarKind::Agents)
         );
         assert_eq!(sidebar_tab_at_col(tr, 28), None);
+    }
+
+    #[test]
+    fn sidebar_tab_at_col_maps_all_four_tabs_and_matches_rendered_tab_header() {
+        let header = "  ws   files   git   inbox";
+        let tr = Rect::new(4, 1, 28, 1);
+        let ws_col = 4 + header.find("ws").unwrap() as u16;
+        let files_col = 4 + header.find("files").unwrap() as u16;
+        let git_col = 4 + header.find("git").unwrap() as u16;
+        let inbox_col = 4 + header.find("inbox").unwrap() as u16;
+        assert_eq!(
+            sidebar_tab_at_col(tr, ws_col),
+            Some(vix_core::SidebarKind::Workspaces)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, files_col),
+            Some(vix_core::SidebarKind::Files)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, git_col),
+            Some(vix_core::SidebarKind::Git)
+        );
+        assert_eq!(
+            sidebar_tab_at_col(tr, inbox_col),
+            Some(vix_core::SidebarKind::Agents)
+        );
+        assert_eq!(sidebar_tab_at_col(tr, 3), None);
+        assert_eq!(sidebar_tab_at_col(tr, 32), None);
     }
 }

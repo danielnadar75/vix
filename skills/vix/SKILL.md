@@ -35,7 +35,12 @@ vix hook emit <state> [opts] # emit status directly
 - **OSC 7501** (status): `ESC ] 7501;state=working|blocked|error|done|idle|clear:kind=permission|question|auth|notification:progress=0..100:title=...:msg=... BEL`
 - **OSC 7577** (control): gated by `OSC7577_TOKEN`; prefer `vix hook` over raw escapes.
 
-## 4. Safety Invariants
+## 4. Workspaces, Inbox & Preview
+- Users can manage folders and Git worktrees via `<leader>w`, `<leader>fw`, `]w`/`[w`, or `:ws` (`w` creates a worktree; `Ctrl+a` spawns an agent).
+- The Global Agent Inbox (`<leader>a`, `Tab` scope) tracks waiting sessions across all workspaces.
+- Clicking file paths or pressing `gf` in terminal copy mode opens a transient right-side preview split (`q` closes).
+
+## 5. Safety Invariants
 - **Never** run bare `vix` or `vix <file>` from a non-interactive shell (launches full-screen TUI).
 - **Never** edit `~/.vixrc` without explicit user consent.
 - Exit codes: `0` ok, `1` error, `2` usage.

@@ -755,6 +755,7 @@ struct PaneHeaderSpec<'a> {
     right_label: &'a str,
     is_active: bool,
     mode: Mode,
+    is_preview: bool,
 }
 
 fn render_pane_header(
@@ -769,6 +770,7 @@ fn render_pane_header(
         right_label,
         is_active,
         mode,
+        is_preview,
     } = spec;
     if hdr_rect.width == 0 || hdr_rect.height == 0 {
         return;
@@ -792,7 +794,7 @@ fn render_pane_header(
     } else {
         Style::default().fg(theme.fg_muted).bg(hdr_bg)
     };
-    let title_style = if is_active {
+    let mut title_style = if is_active {
         Style::default()
             .fg(theme.fg_primary)
             .bg(hdr_bg)
@@ -800,6 +802,9 @@ fn render_pane_header(
     } else {
         Style::default().fg(theme.fg_muted).bg(hdr_bg)
     };
+    if is_preview {
+        title_style = title_style.add_modifier(Modifier::ITALIC);
+    }
     let right_style = Style::default().fg(theme.fg_muted).bg(hdr_bg);
 
     let total_w = hdr_rect.width as usize;
@@ -1243,7 +1248,7 @@ fn render_agents_sidebar_body(
     state: &AppState,
     theme: &Theme,
 ) {
-    use vix_core::{AgentState, AttentionKind, BufferKind};
+    use vix_core::{AgentState, AttentionKind};
 
     if body_rect.width == 0 || body_rect.height == 0 {
         return;
@@ -1260,27 +1265,29 @@ fn render_agents_sidebar_body(
         return;
     }
 
-    let agent_count = state.agents_panel.agent_count();
-    let term_count = state.agents_panel.terminal_count();
     let sidebar_focused = state.mode == Mode::AgentsSidebar;
+    let show_ws_tag = state.agents_panel.scope == vix_core::InboxScope::AllWorkspaces
+        && state
+            .agents_panel
+            .entries
+            .iter()
+            .any(|e| !e.is_current_workspace);
     let mut visual_rows: Vec<(Option<usize>, Line<'static>)> = Vec::new();
-    let mut emitted_agents_hdr = false;
-    let mut emitted_terms_hdr = false;
+    let mut emitted_section: Option<&'static str> = None;
 
     for (entry_idx, entry) in state.agents_panel.entries.iter().enumerate() {
-        if entry.kind == BufferKind::Agent && !emitted_agents_hdr {
-            emitted_agents_hdr = true;
-            let hdr = truncate_to_width(&format!("  agents ({agent_count})"), max_w);
-            visual_rows.push((
-                None,
-                Line::from(Span::styled(
-                    hdr,
-                    Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
-                )),
-            ));
-        } else if entry.kind == BufferKind::Terminal && !emitted_terms_hdr {
-            emitted_terms_hdr = true;
-            let hdr = truncate_to_width(&format!("  terminals ({term_count})"), max_w);
+        let section_label = if entry.needs_attention
+            || matches!(entry.status, AgentState::Blocked | AgentState::Error)
+        {
+            "  waiting for input"
+        } else if matches!(entry.status, AgentState::Working) {
+            "  active"
+        } else {
+            "  idle"
+        };
+        if emitted_section != Some(section_label) {
+            emitted_section = Some(section_label);
+            let hdr = truncate_to_width(section_label, max_w);
             visual_rows.push((
                 None,
                 Line::from(Span::styled(
@@ -1376,10 +1383,17 @@ fn render_agents_sidebar_body(
 
         let prefix = format!("{bar_glyph}{icon} ");
         let prefix_w = unicode_width::UnicodeWidthStr::width(prefix.as_str());
-        let badge_part = if badge.is_empty() {
-            String::new()
+        let ws_tag = if show_ws_tag && !entry.workspace_name.trim().is_empty() {
+            let ws_clean = sanitize_single_line(&entry.workspace_name);
+            Some(ws_clean)
         } else {
-            format!(" {badge}")
+            None
+        };
+        let badge_part = match (badge.is_empty(), ws_tag) {
+            (true, None) => String::new(),
+            (false, None) => format!(" {badge}"),
+            (true, Some(ws)) => format!(" {ws}"),
+            (false, Some(ws)) => format!(" {badge} {ws}"),
         };
         let badge_w = unicode_width::UnicodeWidthStr::width(badge_part.as_str());
 
@@ -1622,6 +1636,370 @@ fn render_agents_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, the
                 );
             }
         }
+    }
+
+    if ch >= 3 {
+        let footer_y = cy + ch - 1;
+        let spans = build_modal_footer_spans(hints, theme.bg_elevated, theme, cw as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(cx, footer_y, cw, 1),
+        );
+    }
+}
+
+fn render_workspaces_sidebar_body(
+    frame: &mut Frame<'_>,
+    body_rect: Rect,
+    state: &AppState,
+    theme: &Theme,
+) {
+    use vix_core::workspaces_sidebar::WorkspacesSidebarItem;
+
+    if body_rect.width == 0 || body_rect.height == 0 {
+        return;
+    }
+    let max_w = body_rect.width as usize;
+    if state.workspaces_sidebar.rows.is_empty() {
+        let empty = vec![Line::from(Span::styled(
+            truncate_to_width("  no workspaces", max_w),
+            Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
+        ))];
+        frame.render_widget(Paragraph::new(empty), body_rect);
+        return;
+    }
+
+    let sidebar_focused = state.mode == Mode::WorkspacesSidebar;
+    let mut visual_rows: Vec<Line<'static>> =
+        Vec::with_capacity(state.workspaces_sidebar.rows.len());
+
+    for (idx, item) in state.workspaces_sidebar.rows.iter().enumerate() {
+        match item {
+            WorkspacesSidebarItem::SectionHeader(label) => {
+                let text = format!("  {}", label.to_lowercase());
+                visual_rows.push(Line::from(Span::styled(
+                    truncate_to_width(&text, max_w),
+                    Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
+                )));
+            }
+            WorkspacesSidebarItem::WorkspaceRow {
+                name,
+                branch_hint,
+                pinned,
+                is_active,
+                is_live,
+                waiting_count,
+                ..
+            } => {
+                let is_selected = idx == state.workspaces_sidebar.selected;
+                let row_bg = if is_selected {
+                    theme.bg_surface0
+                } else {
+                    theme.bg_mantle
+                };
+                let bar_glyph = if is_selected { "▎ " } else { "  " };
+                let bar_fg = if is_selected && sidebar_focused {
+                    theme.border_focus
+                } else {
+                    theme.fg_muted
+                };
+                let (dot, dot_fg) = if *waiting_count > 0 {
+                    (
+                        if state.icon_style == "ascii" {
+                            "*"
+                        } else {
+                            "•"
+                        },
+                        theme.command_accent,
+                    )
+                } else if *is_active || *is_live {
+                    (
+                        if state.icon_style == "ascii" {
+                            "o"
+                        } else {
+                            "•"
+                        },
+                        theme.normal_accent,
+                    )
+                } else {
+                    (".", theme.fg_muted)
+                };
+                let mut name_style = Style::default()
+                    .bg(row_bg)
+                    .fg(if is_selected || *is_active {
+                        theme.fg_primary
+                    } else {
+                        theme.fg_secondary
+                    });
+                if (is_selected && sidebar_focused) || *is_active {
+                    name_style = name_style.add_modifier(Modifier::BOLD);
+                }
+
+                let pin_suffix = if *pinned { " *" } else { "" };
+                let right_text = if *waiting_count > 0 {
+                    format!("{waiting_count} waiting")
+                } else {
+                    branch_hint.as_deref().unwrap_or("").trim().to_string()
+                };
+                let right_fg = if *waiting_count > 0 {
+                    theme.command_accent
+                } else {
+                    theme.fg_muted
+                };
+                let right_part = if right_text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {right_text}")
+                };
+
+                let prefix = format!("{bar_glyph}{dot} ");
+                let prefix_w = unicode_width::UnicodeWidthStr::width(prefix.as_str());
+                let right_w = unicode_width::UnicodeWidthStr::width(right_part.as_str());
+                let display_name = format!("{}{pin_suffix}", sanitize_single_line(name));
+
+                let mut spans = vec![
+                    Span::styled(
+                        bar_glyph.to_string(),
+                        Style::default().fg(bar_fg).bg(row_bg),
+                    ),
+                    Span::styled(
+                        dot.to_string(),
+                        Style::default()
+                            .fg(dot_fg)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" ".to_string(), name_style),
+                ];
+
+                if max_w > prefix_w {
+                    let avail = max_w - prefix_w;
+                    if !right_part.is_empty() && avail > right_w + 4 {
+                        let name_budget = avail - right_w;
+                        let clipped_name = truncate_to_width(&display_name, name_budget);
+                        let name_w = unicode_width::UnicodeWidthStr::width(clipped_name.as_str());
+                        let pad = " ".repeat(name_budget.saturating_sub(name_w));
+                        spans.push(Span::styled(format!("{clipped_name}{pad}"), name_style));
+                        spans.push(Span::styled(
+                            right_part,
+                            Style::default().fg(right_fg).bg(row_bg),
+                        ));
+                    } else {
+                        let clipped = truncate_to_width(&display_name, avail);
+                        let clipped_w = unicode_width::UnicodeWidthStr::width(clipped.as_str());
+                        let pad = " ".repeat(avail.saturating_sub(clipped_w));
+                        spans.push(Span::styled(format!("{clipped}{pad}"), name_style));
+                    }
+                }
+
+                visual_rows.push(Line::from(truncate_spans_to_width(spans, max_w)));
+            }
+        }
+    }
+
+    let vis_h = body_rect.height as usize;
+    let start = state
+        .workspaces_sidebar
+        .scroll
+        .min(visual_rows.len().saturating_sub(1));
+    let lines: Vec<Line<'static>> = visual_rows.into_iter().skip(start).take(vis_h).collect();
+    frame.render_widget(Paragraph::new(lines), body_rect);
+}
+
+fn render_workspaces_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState, theme: &Theme) {
+    let Some(ref prompt) = state.workspaces_sidebar.prompt else {
+        return;
+    };
+    if state.mode != Mode::WorkspacesSidebar || area.width < 10 || area.height < 5 {
+        return;
+    }
+
+    use vix_core::WorktreeBaseMode;
+    use vix_core::workspaces_sidebar::WorkspacesPromptKind;
+
+    let is_new_wt = matches!(prompt.kind, WorkspacesPromptKind::NewWorktree { .. });
+    let popup_width = (if is_new_wt { 58u16 } else { 52u16 })
+        .min(area.width.saturating_sub(4))
+        .max(area.width.min(10));
+    let popup_height = (if is_new_wt { 7u16 } else { 6u16 })
+        .min(area.height.saturating_sub(2))
+        .max(5u16.min(area.height));
+    let popup_x = area.x + (area.width.saturating_sub(popup_width)) / 2;
+    let popup_y = area.y + (area.height.saturating_sub(popup_height)) / 2;
+    let popup_rect = Rect::new(popup_x, popup_y, popup_width, popup_height);
+
+    dim_backdrop(frame.buffer_mut(), area, theme);
+    frame.render_widget(ratatui::widgets::Clear, popup_rect);
+    fill_rect(
+        frame.buffer_mut(),
+        popup_rect,
+        Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
+    );
+
+    let pad_x = if popup_rect.width >= 20 { 2u16 } else { 1u16 };
+    let pad_y = u16::from(popup_rect.height >= 6);
+    let cx = popup_rect.x + pad_x;
+    let cw = popup_rect.width.saturating_sub(pad_x * 2);
+    let cy = popup_rect.y + pad_y;
+    let ch = popup_rect.height.saturating_sub(pad_y * 2);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+
+    let (title_text, title_fg, hints): (&str, ratatui::style::Color, &[(&str, &str)]) =
+        match &prompt.kind {
+            WorkspacesPromptKind::AddFolder => (
+                "Add Workspace Folder",
+                theme.fg_primary,
+                &[("↵", "add"), ("esc", "cancel")],
+            ),
+            WorkspacesPromptKind::NewWorktree { .. } => (
+                "New Git Worktree",
+                theme.fg_primary,
+                &[
+                    ("↵", "create"),
+                    ("tab", "base"),
+                    ("ctrl+a", "+agent"),
+                    ("esc", "cancel"),
+                ],
+            ),
+            WorkspacesPromptKind::Rename { .. } => (
+                "Rename Workspace",
+                theme.fg_primary,
+                &[("↵", "rename"), ("esc", "cancel")],
+            ),
+            WorkspacesPromptKind::ConfirmRemoveLocal { .. } => (
+                "Remove Workspace",
+                theme.command_accent,
+                &[("y", "remove"), ("n/esc", "cancel")],
+            ),
+            WorkspacesPromptKind::ConfirmRemoveWorktree {
+                confirm_dirty_delete,
+                ..
+            } => (
+                if *confirm_dirty_delete {
+                    "Delete Dirty Worktree"
+                } else {
+                    "Remove Worktree"
+                },
+                theme.error_fg,
+                &[("y", "remove"), ("n/esc", "cancel")],
+            ),
+        };
+
+    render_modal_header(
+        frame,
+        Rect::new(cx, cy, cw, 1),
+        vec![Span::styled(
+            title_text.to_string(),
+            Style::default()
+                .fg(title_fg)
+                .bg(theme.bg_elevated)
+                .add_modifier(Modifier::BOLD),
+        )],
+        "esc",
+        theme.bg_elevated,
+        theme,
+    );
+
+    if ch >= 2 {
+        let input_row_y = cy + 1;
+        match &prompt.kind {
+            WorkspacesPromptKind::AddFolder
+            | WorkspacesPromptKind::NewWorktree { .. }
+            | WorkspacesPromptKind::Rename { .. } => {
+                let input_rect = Rect::new(cx, input_row_y, cw, 1);
+                fill_rect(
+                    frame.buffer_mut(),
+                    input_rect,
+                    Style::default().bg(theme.bg_surface0).fg(theme.fg_primary),
+                );
+                let prefix = if cw >= 8 { "  > " } else { "> " };
+                let prefix_w = unicode_width::UnicodeWidthStr::width(prefix);
+                let avail_w = (cw as usize).saturating_sub(prefix_w);
+                let (display_input, cursor_col) = prompt.prompt.horizontal_window(avail_w);
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            prefix.to_string(),
+                            Style::default()
+                                .fg(theme.normal_accent)
+                                .bg(theme.bg_surface0)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            display_input,
+                            Style::default().fg(theme.fg_primary).bg(theme.bg_surface0),
+                        ),
+                    ])),
+                    input_rect,
+                );
+                frame.set_cursor_position(ratatui::layout::Position {
+                    x: input_rect.x
+                        + ((prefix_w + cursor_col) as u16).min(input_rect.width.saturating_sub(1)),
+                    y: input_row_y,
+                });
+            }
+            WorkspacesPromptKind::ConfirmRemoveLocal { name, .. } => {
+                let msg = truncate_to_width(&format!("Remove '{name}' from list?"), cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, input_row_y, cw, 1),
+                );
+            }
+            WorkspacesPromptKind::ConfirmRemoveWorktree {
+                name,
+                confirm_dirty_delete,
+                ..
+            } => {
+                let text = if *confirm_dirty_delete {
+                    format!("Uncommitted changes in '{name}' — delete?")
+                } else {
+                    format!("Remove worktree '{name}'?")
+                };
+                let msg = truncate_to_width(&text, cw as usize);
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        msg,
+                        Style::default().fg(theme.fg_primary).bg(theme.bg_elevated),
+                    )),
+                    Rect::new(cx, input_row_y, cw, 1),
+                );
+            }
+        }
+    }
+
+    if let WorkspacesPromptKind::NewWorktree {
+        head_branch,
+        has_origin_main,
+        base_mode,
+        ..
+    } = &prompt.kind
+        && ch >= 4
+    {
+        let base_label = match base_mode {
+            WorktreeBaseMode::Head => {
+                let br = head_branch.as_deref().unwrap_or("HEAD");
+                format!("Base: HEAD ({br})")
+            }
+            WorktreeBaseMode::OriginMain => "Base: origin/main".to_string(),
+        };
+        let suffix = if *has_origin_main {
+            "  (tab to toggle)"
+        } else {
+            ""
+        };
+        let line = truncate_to_width(&format!("{base_label}{suffix}"), cw as usize);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                line,
+                Style::default().fg(theme.fg_muted).bg(theme.bg_elevated),
+            )),
+            Rect::new(cx, cy + 2, cw, 1),
+        );
     }
 
     if ch >= 3 {
@@ -3702,13 +4080,19 @@ fn render_tabline(
         } else {
             theme.bg_crust
         };
-        let label_style = if summary.is_active {
-            Style::default()
-                .bg(tab_bg)
-                .fg(theme.fg_primary)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(tab_bg).fg(theme.fg_muted)
+        let label_style = {
+            let mut s = if summary.is_active {
+                Style::default()
+                    .bg(tab_bg)
+                    .fg(theme.fg_primary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().bg(tab_bg).fg(theme.fg_muted)
+            };
+            if summary.is_preview {
+                s = s.add_modifier(Modifier::ITALIC);
+            }
+            s
         };
 
         let mut tab_spans = vec![Span::styled("  ".to_string(), label_style)];
@@ -4001,6 +4385,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     right_label: state.git.branch.trim(),
                     is_active: state.mode == Mode::GitDiff,
                     mode: state.mode,
+                    is_preview: false,
                 },
                 theme,
             );
@@ -4343,6 +4728,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                             right_label,
                             is_active: view.is_active,
                             mode: state.mode,
+                            is_preview: false,
                         },
                         theme,
                     );
@@ -4397,15 +4783,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 } else {
                     String::new()
                 };
+                let right_label = if view.is_preview {
+                    if right_diag.is_empty() {
+                        "preview  q:close".to_string()
+                    } else {
+                        format!("{right_diag}  preview  q:close")
+                    }
+                } else {
+                    right_diag
+                };
                 render_pane_header(
                     frame,
                     hdr_rect,
                     PaneHeaderSpec {
                         left_label: &disp_name,
                         dirty_suffix,
-                        right_label: &right_diag,
+                        right_label: &right_label,
                         is_active: view.is_active,
                         mode: state.mode,
+                        is_preview: view.is_preview,
                     },
                     theme,
                 );
@@ -4496,18 +4892,20 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     }
 
                     let is_cursor_line = show_cursorline && row.line_idx == view.cursor.line;
+                    let is_preview_hl =
+                        state.preview_highlight_line == Some((view.doc_id, row.line_idx));
                     let row_bg = if is_cursor_line {
                         theme.cursorline_bg
+                    } else if is_preview_hl {
+                        theme.bg_surface0
                     } else {
                         theme.bg_base
                     };
-                    if is_cursor_line && inner.content.width > 0 {
+                    if (is_cursor_line || is_preview_hl) && inner.content.width > 0 {
                         fill_rect(
                             frame.buffer_mut(),
                             Rect::new(inner.content.x, y, inner.content.width, 1),
-                            Style::default()
-                                .bg(theme.cursorline_bg)
-                                .fg(theme.fg_primary),
+                            Style::default().bg(row_bg).fg(theme.fg_primary),
                         );
                     }
 
@@ -4948,20 +5346,25 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 theme.bg_mantle
             };
 
-            // Column zones align with `sidebar_tab_at_col`: 0..9 Files, 9..15 Git, 15.. Inbox
+            // Column zones align with `sidebar_tab_at_col`: 0..6 Ws, 6..14 Files, 14..20 Git, 20.. Inbox
             let mut tab_spans = vec![
-                Span::styled(" ".to_string(), sep_style),
+                Span::styled("  ".to_string(), sep_style),
                 Span::styled(
-                    " files ".to_string(),
+                    "ws".to_string(),
+                    tab_style(active_tab == vix_core::SidebarKind::Workspaces),
+                ),
+                Span::styled("   ".to_string(), sep_style),
+                Span::styled(
+                    "files".to_string(),
                     tab_style(active_tab == vix_core::SidebarKind::Files),
                 ),
-                Span::styled(" ".to_string(), sep_style),
+                Span::styled("   ".to_string(), sep_style),
                 Span::styled(
-                    " git ".to_string(),
+                    "git".to_string(),
                     tab_style(active_tab == vix_core::SidebarKind::Git),
                 ),
-                Span::styled(" ".to_string(), sep_style),
-                Span::styled(" inbox".to_string(), tab_style(inbox_active)),
+                Span::styled("   ".to_string(), sep_style),
+                Span::styled("inbox".to_string(), tab_style(inbox_active)),
             ];
             if any_attn {
                 let dot = if state.icon_style == "ascii" {
@@ -4977,7 +5380,6 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            tab_spans.push(Span::styled(" ".to_string(), tab_style(inbox_active)));
 
             frame.render_widget(
                 Paragraph::new(Line::from(truncate_spans_to_width(
@@ -5001,13 +5403,19 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     vix_core::GitViewMode::WorkingTree => "  changes · tab commits".to_string(),
                     vix_core::GitViewMode::Commits => "  commits · tab changes".to_string(),
                 }),
-                vix_core::SidebarKind::Agents
-                    if state.agents_panel.filter != vix_core::SessionFilter::All =>
-                {
-                    Some(format!(
-                        "  filter: {}",
-                        state.agents_panel.filter.label().to_lowercase()
-                    ))
+                vix_core::SidebarKind::Agents => {
+                    let scope_label = match state.agents_panel.scope {
+                        vix_core::InboxScope::AllWorkspaces => "all",
+                        vix_core::InboxScope::CurrentWorkspace => "current",
+                    };
+                    if state.agents_panel.filter != vix_core::SessionFilter::All {
+                        Some(format!(
+                            "  {scope_label} · {}",
+                            state.agents_panel.filter.label().to_lowercase()
+                        ))
+                    } else {
+                        Some(format!("  scope: {scope_label} · tab switch"))
+                    }
                 }
                 _ => None,
             };
@@ -5257,6 +5665,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 frame.render_widget(Paragraph::new(lines), inner_rect);
             } else if active_tab == vix_core::SidebarKind::Agents {
                 render_agents_sidebar_body(frame, inner_rect, state, theme);
+            } else if active_tab == vix_core::SidebarKind::Workspaces {
+                render_workspaces_sidebar_body(frame, inner_rect, state, theme);
             } else {
                 let max_w = inner_rect.width as usize;
                 let sidebar_focused = state.mode == Mode::Explorer;
@@ -5548,6 +5958,12 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     frame.render_widget(Paragraph::new(Span::styled(disp, style)), areas.command);
                 } else {
                     let idle_hints: &[(&str, &str)] = match state.mode {
+                        Mode::Normal if state.is_clean_preview_pane_active() => &[
+                            ("q", "close preview"),
+                            ("spc ff", "files"),
+                            ("spc w", "workspaces"),
+                            ("spc a", "inbox"),
+                        ],
                         Mode::Normal => &[
                             ("spc ff", "files"),
                             ("spc fg", "grep"),
@@ -5611,6 +6027,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         },
                         Mode::AgentsSidebar => &[
                             ("↵", "open"),
+                            ("tab", "scope"),
                             ("n", "term"),
                             ("a", "agent"),
                             ("r", "rename"),
@@ -5689,6 +6106,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     render_git_prompt(frame, area, state, theme);
     render_explorer_prompt(frame, area, state, theme);
     render_agents_prompt(frame, area, state, theme);
+    render_workspaces_prompt(frame, area, state, theme);
     render_term_comment_popup(frame, area, state, theme);
     render_picker_modal(frame, area, state, theme);
     render_global_search(frame, area, state, theme);
@@ -8334,8 +8752,9 @@ mod tests {
         let full = rows.join("\n");
 
         assert!(full.contains("inbox"), "full={full}");
-        assert!(full.contains("agents (2)"), "full={full}");
-        assert!(full.contains("terminals (1)"), "full={full}");
+        assert!(full.contains("waiting for input"), "full={full}");
+        assert!(full.contains("active"), "full={full}");
+        assert!(full.contains("idle"), "full={full}");
         assert!(full.contains("42%"), "expected progress %, full={full}");
         assert!(full.contains("[perm]"), "full={full}");
         assert!(full.contains("Allow rm -rf?"), "full={full}");
@@ -11176,5 +11595,225 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root1);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    fn render_to_buffer(state: &AppState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let theme = Theme::default();
+        terminal
+            .draw(|frame| {
+                render(frame, state, &theme);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn render_workspaces_sidebar_and_new_worktree_modal_and_tiny_terminal_safety() {
+        use vix_core::workspaces_sidebar::{WorkspacesPrompt, WorkspacesPromptKind};
+        use vix_core::{
+            PromptState, WorkspaceId, WorkspaceKind, WorkspaceRecord, WorktreeBaseMode,
+        };
+
+        let mut state = AppState::new(VixBuffer::empty(), &Config::default());
+        state.sidebar = vix_core::SidebarKind::Workspaces;
+        state.mode = Mode::WorkspacesSidebar;
+
+        let main_id = WorkspaceId::from_path(std::path::Path::new("/tmp/vix-ws-main"));
+        let wt_id = WorkspaceId::from_path(std::path::Path::new("/tmp/vix-ws-wt"));
+        let records = vec![
+            WorkspaceRecord {
+                id: main_id.clone(),
+                name: "项目🚀".to_string(),
+                root_dir: std::path::PathBuf::from("/tmp/vix-ws-main"),
+                kind: WorkspaceKind::Local,
+                pinned: true,
+                last_opened_unix: 20,
+                branch_hint: Some("main".to_string()),
+            },
+            WorkspaceRecord {
+                id: wt_id.clone(),
+                name: "feat-中文".to_string(),
+                root_dir: std::path::PathBuf::from("/tmp/vix-ws-wt"),
+                kind: WorkspaceKind::Worktree {
+                    parent_repo: std::path::PathBuf::from("/tmp/vix-ws-main"),
+                },
+                pinned: false,
+                last_opened_unix: 10,
+                branch_hint: Some("feat/inbox".to_string()),
+            },
+        ];
+        state.workspaces_sidebar.rebuild(
+            &records,
+            &main_id,
+            std::slice::from_ref(&main_id),
+            &[(wt_id, 2)],
+        );
+
+        let buf = render_to_buffer(&state, 100, 30);
+        let screen = (0..30)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("  ws   files   git   inbox"),
+            "expected 4-tab header in sidebar: {screen}"
+        );
+        assert!(
+            screen.contains("  projects"),
+            "expected calm lowercase projects header: {screen}"
+        );
+        assert!(
+            screen.contains("2 waiting"),
+            "expected waiting count on worktree row: {screen}"
+        );
+        assert!(
+            !screen.contains("────"),
+            "sidebar must not contain ASCII dash dividers: {screen}"
+        );
+
+        let mut prompt = PromptState::new();
+        prompt.open("feat/new-branch");
+        state.workspaces_sidebar.prompt = Some(WorkspacesPrompt {
+            kind: WorkspacesPromptKind::NewWorktree {
+                main_checkout: std::path::PathBuf::from("/tmp/vix-ws-main"),
+                head_branch: Some("main".to_string()),
+                has_origin_main: true,
+                base_mode: WorktreeBaseMode::Head,
+            },
+            prompt,
+        });
+
+        let modal_buf = render_to_buffer(&state, 100, 30);
+        let modal_screen = (0..30)
+            .map(|y| get_line(&modal_buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            modal_screen.contains("Base: HEAD (main)"),
+            "expected HEAD base line in NewWorktree modal: {modal_screen}"
+        );
+        assert!(
+            modal_screen.contains("tab") && modal_screen.contains("ctrl+a"),
+            "expected key hints in NewWorktree modal: {modal_screen}"
+        );
+
+        // Tiny terminal safety: never panic on 0x0, 14x4, 20x6
+        for (w, h) in [(0, 0), (14, 4), (20, 6)] {
+            let _ = render_to_buffer(&state, w, h);
+        }
+    }
+
+    #[test]
+    fn render_global_agent_inbox_shows_workspace_tag_and_expands_waiting_subtitle() {
+        use vix_core::agents_panel::{InboxScope, SessionEntry};
+        use vix_core::{AgentState, AttentionKind, BufferKind, DocId, WorkspaceId};
+
+        let mut state = AppState::new(VixBuffer::empty(), &Config::default());
+        state.sidebar = vix_core::SidebarKind::Agents;
+        state.mode = Mode::AgentsSidebar;
+        state.agents_panel.scope = InboxScope::AllWorkspaces;
+        state.agents_panel.entries = vec![
+            SessionEntry {
+                workspace_id: WorkspaceId::from_path(std::path::Path::new("/tmp/ws-1")),
+                workspace_name: "api".to_string(),
+                is_current_workspace: false,
+                doc_id: DocId(10),
+                kind: BufferKind::Agent,
+                title: "claude".to_string(),
+                status: AgentState::Blocked,
+                attention_kind: Some(AttentionKind::Permission),
+                status_msg: Some("Approve bash command?".to_string()),
+                progress: None,
+                needs_attention: true,
+                exited: None,
+                resumable: false,
+                is_active: false,
+            },
+            SessionEntry {
+                workspace_id: WorkspaceId::from_path(std::path::Path::new("/tmp/ws-2")),
+                workspace_name: "web".to_string(),
+                is_current_workspace: true,
+                doc_id: DocId(11),
+                kind: BufferKind::Agent,
+                title: "codex".to_string(),
+                status: AgentState::Working,
+                attention_kind: None,
+                status_msg: Some("Running tests".to_string()),
+                progress: Some(50),
+                needs_attention: false,
+                exited: None,
+                resumable: false,
+                is_active: true,
+            },
+        ];
+
+        let buf = render_to_buffer(&state, 100, 24);
+        let screen = (0..24)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("  waiting for input"),
+            "expected calm lowercase waiting for input header: {screen}"
+        );
+        assert!(
+            screen.contains("  active"),
+            "expected calm lowercase active header: {screen}"
+        );
+        assert!(
+            screen.contains("api"),
+            "expected workspace tag 'api' in AllWorkspaces scope: {screen}"
+        );
+        assert!(
+            screen.contains("Approve bash command?"),
+            "expected expanded waiting subtitle: {screen}"
+        );
+    }
+
+    #[test]
+    fn render_preview_pane_shows_italic_tab_and_preview_split_header_badge() {
+        let mut state = AppState::new(
+            VixBuffer::from_text("line1\nline2\n", Some(PathBuf::from("main.rs"))),
+            &Config::default(),
+        );
+        let tmp_dir = std::env::temp_dir().join("vix_render_preview_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let preview_path = tmp_dir.join("notes.rs");
+        std::fs::write(&preview_path, "preview1\npreview2\n").unwrap();
+
+        state.open_file_in_right_preview(
+            state.active_pane,
+            vix_core::TerminalFileTarget {
+                path: preview_path,
+                line: Some(2),
+                col: None,
+            },
+        );
+        state.tabline = true;
+
+        let buf = render_to_buffer(&state, 100, 24);
+        let tab_line = get_line(&buf, 0);
+        assert!(
+            tab_line.contains("notes.rs"),
+            "expected preview file in tabline: {tab_line}"
+        );
+        let notes_col = tab_line.find("notes.rs").unwrap() as u16;
+        assert!(
+            buf[(notes_col, 0)].modifier.contains(Modifier::ITALIC),
+            "expected preview tab label to be italicized"
+        );
+
+        let screen = (0..24)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("preview  q:close"),
+            "expected preview split header badge: {screen}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

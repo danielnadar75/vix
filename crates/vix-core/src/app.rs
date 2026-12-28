@@ -3779,7 +3779,12 @@ impl AppState {
             }
             Command::ToggleWorkspacesSidebar => {
                 if self.sidebar == SidebarKind::Workspaces {
-                    self.close_active_sidebar();
+                    if self.mode == Mode::Normal {
+                        self.mode = Mode::WorkspacesSidebar;
+                        self.key_mapper.clear_pending();
+                    } else {
+                        self.close_active_sidebar();
+                    }
                 } else {
                     if matches!(self.mode, Mode::Insert | Mode::Terminal) {
                         self.commit_transient_modes();
@@ -9368,13 +9373,14 @@ impl AppState {
                     self.sidebar = SidebarKind::Agents;
                     self.agents_panel.prompt = None;
                     self.workspaces_sidebar.prompt = None;
-                    self.refresh_agents_panel();
-                    self.mode = Mode::AgentsSidebar;
-                    self.key_mapper.clear_pending();
                     if self.has_parked_workspaces {
                         self.pending_workspace_action =
                             Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+                    } else {
+                        self.refresh_agents_panel();
                     }
+                    self.mode = Mode::AgentsSidebar;
+                    self.key_mapper.clear_pending();
                 }
             }
             Command::WorkspacesSidebarMove { down, count } => {

@@ -596,7 +596,7 @@ impl WorkspaceHub {
         };
         rec.pinned = !rec.pinned;
         let pinned = rec.pinned;
-        cap_records(&mut self.records);
+        cap_records(&mut self.records, &self.open_order);
         self.save_records_if_enabled();
         self.sync_active_ui_snapshot();
         Ok(pinned)
@@ -2223,7 +2223,11 @@ mod tests {
         assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
         assert_eq!(hub.active().mode, Mode::Normal);
 
-        // Re-focus via <leader>w -> closes (or open again and test Ctrl+l)
+        // Re-focus via <leader>w -> focuses Workspaces sidebar first, then closes on 2nd press
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
         hub.handle_key(ch(' '));
         hub.handle_key(ch('w'));
         assert_eq!(hub.active().sidebar, SidebarKind::None);
@@ -2237,7 +2241,11 @@ mod tests {
         assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
         assert_eq!(hub.active().mode, Mode::Normal);
 
-        // <leader>w closes when already open
+        // <leader>w focuses Workspaces sidebar when unfocused, then closes when focused
+        hub.handle_key(ch(' '));
+        hub.handle_key(ch('w'));
+        assert_eq!(hub.active().sidebar, SidebarKind::Workspaces);
+        assert_eq!(hub.active().mode, Mode::WorkspacesSidebar);
         hub.handle_key(ch(' '));
         hub.handle_key(ch('w'));
         assert_eq!(hub.active().sidebar, SidebarKind::None);
