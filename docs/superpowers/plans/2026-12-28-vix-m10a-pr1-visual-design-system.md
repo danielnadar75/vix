@@ -16,7 +16,7 @@
 - `--no-default-features` MUST compile and pass tests across all 3 crates with zero `tree-sitter` dependencies (`cargo tree -p vix --no-default-features --locked` must contain zero `tree-sitter` lines).
 - Never add `#![allow(clippy::...)]` to silence lints; zero `unsafe` blocks.
 - Never mutate real `~/.vixrc` or host git config in tests — always use isolated temporary directories/paths.
-- Never mention `"Superlogical"` or `"Rex"` anywhere in code, comments, docs, or commit messages.
+- Never mention third-party competitor product names anywhere in code, comments, docs, or commit messages.
 - `crates/vix-tui` MUST never panic on narrow/tiny terminals (`0x0`, `width == 0`, `height <= 2`, `1x1`, `4x2`) or multi-byte/wide Unicode (CJK, ZWJ emoji, combining diacritics).
 - `layout.rs` (`compute_workspace_areas_full`, `compute_sidebar_layout`, `compute_pane_layout_with_header`) is the **sole** geometry authority — hardcoded `.saturating_sub(2)` border offsets in `terminal.rs` or `lib.rs` are forbidden.
 - PR 1 keeps the sidebar switcher at 3 live tabs (`files`, `git`, `inbox`) so zero dead tabs exist before `SidebarKind::Workspaces` lands in PR 3.

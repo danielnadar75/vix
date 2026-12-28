@@ -726,20 +726,60 @@ mod tests {
 
     #[test]
     fn with_transparency_resets_base_layers_only() {
-        let opaque = Theme::opencode().with_transparency(false);
-        assert!(matches!(opaque.bg_crust, Color::Rgb(10, 10, 10)));
-        assert!(matches!(opaque.bg_mantle, Color::Rgb(17, 17, 19)));
-        assert!(matches!(opaque.bg_base, Color::Rgb(13, 13, 15)));
+        assert_eq!(vix_core::config::VALID_THEMES.len(), 6);
+        for name in vix_core::config::VALID_THEMES {
+            let base = Theme::by_name(name).expect("valid theme");
+            let opaque = base.clone().with_transparency(false);
+            assert!(
+                matches!(opaque.bg_crust, Color::Rgb(..)),
+                "theme {name} opaque bg_crust"
+            );
+            assert!(
+                matches!(opaque.bg_mantle, Color::Rgb(..)),
+                "theme {name} opaque bg_mantle"
+            );
+            assert!(
+                matches!(opaque.bg_base, Color::Rgb(..)),
+                "theme {name} opaque bg_base"
+            );
 
-        let transparent = Theme::opencode().with_transparency(true);
-        assert_eq!(transparent.bg_crust, Color::Reset);
-        assert_eq!(transparent.bg_mantle, Color::Reset);
-        assert_eq!(transparent.bg_base, Color::Reset);
-        assert!(matches!(transparent.bg_surface0, Color::Rgb(..)));
-        assert!(matches!(transparent.bg_surface1, Color::Rgb(..)));
-        assert!(matches!(transparent.bg_elevated, Color::Rgb(..)));
-        assert!(matches!(transparent.cursorline_bg, Color::Rgb(..)));
-        assert!(matches!(transparent.selection_bg, Color::Rgb(..)));
+            let transparent = base.with_transparency(true);
+            assert_eq!(
+                transparent.bg_crust,
+                Color::Reset,
+                "theme {name} transparent bg_crust"
+            );
+            assert_eq!(
+                transparent.bg_mantle,
+                Color::Reset,
+                "theme {name} transparent bg_mantle"
+            );
+            assert_eq!(
+                transparent.bg_base,
+                Color::Reset,
+                "theme {name} transparent bg_base"
+            );
+            assert!(
+                matches!(transparent.bg_surface0, Color::Rgb(..)),
+                "theme {name} transparent bg_surface0"
+            );
+            assert!(
+                matches!(transparent.bg_surface1, Color::Rgb(..)),
+                "theme {name} transparent bg_surface1"
+            );
+            assert!(
+                matches!(transparent.bg_elevated, Color::Rgb(..)),
+                "theme {name} transparent bg_elevated"
+            );
+            assert!(
+                matches!(transparent.cursorline_bg, Color::Rgb(..)),
+                "theme {name} transparent cursorline_bg"
+            );
+            assert!(
+                matches!(transparent.selection_bg, Color::Rgb(..)),
+                "theme {name} transparent selection_bg"
+            );
+        }
     }
 
     #[test]
