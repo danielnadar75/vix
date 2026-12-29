@@ -4295,7 +4295,6 @@ fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) ->
         }
     }
 
-    let prefix_end_col = tab_rect.x.saturating_add(prefix_w.min(max_w) as u16);
     let mut cur_w = prefix_w;
     let mut all_spans = prefix_spans;
     if start_tab > 0 {
@@ -4322,10 +4321,19 @@ fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) ->
         all_spans.extend(tab_spans);
     }
 
+    let spans = truncate_spans_to_width(all_spans, max_w);
+    let actual_rendered_w: usize = spans
+        .iter()
+        .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
+        .sum();
+    let prefix_end_col = tab_rect
+        .x
+        .saturating_add(prefix_w.min(actual_rendered_w) as u16)
+        .min(tab_rect.right());
     let visible_limit = if cur_w > max_w {
-        max_w.saturating_sub(1)
+        actual_rendered_w.saturating_sub(1)
     } else {
-        max_w
+        actual_rendered_w
     };
     let mut pills = Vec::with_capacity(raw_pills.len());
     for (start_rel, end_rel, summary_index) in raw_pills {
@@ -4334,18 +4342,17 @@ fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) ->
         }
         let start_col = tab_rect
             .x
-            .saturating_add(start_rel.min(max_w) as u16)
+            .saturating_add(start_rel.min(actual_rendered_w) as u16)
             .min(tab_rect.right());
         let end_col = tab_rect
             .x
-            .saturating_add(end_rel.min(max_w) as u16)
+            .saturating_add(end_rel.min(actual_rendered_w) as u16)
             .min(tab_rect.right());
         if start_col < end_col {
             pills.push((start_col, end_col, summary_index));
         }
     }
 
-    let spans = truncate_spans_to_width(all_spans, max_w);
     TablineRenderPlan {
         spans,
         hit_layout: TablineHitLayout {
@@ -12625,6 +12632,14 @@ mod tests {
                 pills: Vec::new(),
             }
         );
+
+        // 5) Wide CJK glyph that cannot fit before '…' on a 4-col ASCII tabline leaves
+        //    rendered width = 3 ("  …"), so pill end col must be clipped to 3 (not 4).
+        let mut cjk_state = AppState::new(VixBuffer::empty(), &Config::default());
+        cjk_state.icon_style = "ascii".to_string();
+        cjk_state.dispatch(Command::TabRename("界".to_string()));
+        let hit_cjk = compute_tabline_hit_layout(&cjk_state, &theme, Rect::new(0, 0, 4, 1));
+        assert_eq!(hit_cjk.pills, vec![(0, 3, 1)]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

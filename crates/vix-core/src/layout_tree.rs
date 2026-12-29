@@ -17,13 +17,13 @@ pub enum SplitAxis {
     Vertical,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SplitDragHandle {
     pub path: Vec<bool>,
     pub axis: SplitAxis,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LayoutRect {
     pub x: u16,
     pub y: u16,
