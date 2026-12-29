@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use vix_core::{AppState, DispatchOutcome, WorkspaceHub};
 
 const LIVE_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(16);
+const EXPLORER_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct InputOutcome {
@@ -403,7 +404,11 @@ pub fn run_hub_with_log(
             needs_redraw = false;
         }
 
-        if !hub.needs_background_poll() {
+        let explorer_idle_poll = !hub.needs_background_poll()
+            && hub.active().explorer.visible
+            && hub.active().explorer.prompt.is_none();
+
+        if !hub.needs_background_poll() && !explorer_idle_poll {
             let event = crossterm::event::read()?;
             if let Some(tui_input) = map_crossterm_event_with_kitty(event, guard.kitty_enabled()) {
                 let sz = guard.terminal_mut().size()?;
@@ -421,7 +426,12 @@ pub fn run_hub_with_log(
                 }
             }
         } else {
-            if crossterm::event::poll(LIVE_TERMINAL_POLL_INTERVAL)? {
+            let poll_interval = if explorer_idle_poll {
+                EXPLORER_IDLE_POLL_INTERVAL
+            } else {
+                LIVE_TERMINAL_POLL_INTERVAL
+            };
+            if crossterm::event::poll(poll_interval)? {
                 let event = crossterm::event::read()?;
                 if let Some(tui_input) =
                     map_crossterm_event_with_kitty(event, guard.kitty_enabled())
@@ -441,7 +451,15 @@ pub fn run_hub_with_log(
                     }
                 }
             }
-            if hub.poll_background() {
+            if explorer_idle_poll {
+                if hub
+                    .active_mut()
+                    .explorer
+                    .poll_fs_changes(EXPLORER_IDLE_POLL_INTERVAL)
+                {
+                    needs_redraw = true;
+                }
+            } else if hub.poll_background() {
                 needs_redraw = true;
             }
         }

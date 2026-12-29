@@ -2989,6 +2989,13 @@ impl AppState {
             self.request_agents_panel_refresh();
         }
 
+        if self
+            .explorer
+            .poll_fs_changes(crate::explorer::EXPLORER_FS_POLL_INTERVAL)
+        {
+            any_dirty = true;
+        }
+
         any_dirty
     }
 
@@ -8126,6 +8133,11 @@ impl AppState {
             }
 
             Command::AlignViewport(align) => {
+                if self.mode != Mode::Terminal
+                    && let Some(session) = self.terminal.as_mut()
+                {
+                    session.vi_align_viewport(align);
+                }
                 let line_count = self.buffer.line_count();
                 if line_count > 0 && self.viewport.height > 0 {
                     match align {
@@ -19258,6 +19270,66 @@ mod theme_picker_and_write_tests {
         app.dispatch(Command::KillTerminal {
             doc_id: Some(pty_doc),
         });
+    }
+
+    #[test]
+    fn align_viewport_routes_to_terminal_copy_mode() {
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let mut app = make_agents_test_app("term_align");
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        for i in 1..=50 {
+            session.feed_bytes(format!("row_{i:02}\r\n").as_bytes());
+        }
+        session.feed_bytes(b"live");
+        session.enter_vi_mode();
+        let _ = app.attach_terminal_session(session, None);
+        app.mode = Mode::Normal;
+
+        // Scroll up and align center
+        app.terminal.as_mut().unwrap().scroll_display(15);
+        let _ = app
+            .terminal
+            .as_mut()
+            .unwrap()
+            .vi_apply_motion(Motion::HalfPageUp, 3);
+        app.dispatch(Command::AlignViewport(
+            crate::command::ViewportAlign::Center,
+        ));
+        assert_eq!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .vi_cursor
+                .unwrap()
+                .0,
+            5
+        );
+        app.dispatch(Command::AlignViewport(crate::command::ViewportAlign::Top));
+        assert_eq!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .vi_cursor
+                .unwrap()
+                .0,
+            0
+        );
+        app.dispatch(Command::AlignViewport(
+            crate::command::ViewportAlign::Bottom,
+        ));
+        assert_eq!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .vi_cursor
+                .unwrap()
+                .0,
+            9
+        );
     }
 
     #[test]

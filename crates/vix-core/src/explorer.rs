@@ -1,7 +1,14 @@
 use crate::prompt::PromptState;
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Minimum interval between automatic filesystem fingerprint checks in `ExplorerState`.
+pub const EXPLORER_FS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerEntry {
@@ -45,6 +52,8 @@ pub struct ExplorerState {
     pub viewport_height: usize,
     pub prompt: Option<ExplorerPrompt>,
     pub expanded: HashSet<PathBuf>,
+    dir_fingerprint: u64,
+    last_fs_poll: Option<Instant>,
 }
 
 impl ExplorerState {
@@ -59,6 +68,8 @@ impl ExplorerState {
             viewport_height: 10,
             prompt: None,
             expanded: HashSet::new(),
+            dir_fingerprint: 0,
+            last_fs_poll: None,
         };
         state.refresh();
         state
@@ -150,6 +161,90 @@ impl ExplorerState {
         }
 
         self.ensure_selected_visible();
+        self.dir_fingerprint = self.compute_dir_fingerprint();
+        self.last_fs_poll = Some(Instant::now());
+    }
+
+    fn compute_dir_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.show_hidden.hash(&mut hasher);
+
+        let mut dirs: Vec<&Path> = Vec::with_capacity(1 + self.expanded.len());
+        dirs.push(&self.root);
+        let mut expanded_sorted: Vec<&PathBuf> = self.expanded.iter().collect();
+        expanded_sorted.sort();
+        for dir in expanded_sorted {
+            if dir != &self.root {
+                dirs.push(dir.as_path());
+            }
+        }
+
+        for dir in dirs {
+            dir.hash(&mut hasher);
+            match fs::read_dir(dir) {
+                Ok(read_dir) => {
+                    true.hash(&mut hasher);
+                    let mut children: Vec<(OsString, bool)> = read_dir
+                        .filter_map(|e| e.ok())
+                        .filter(|e| {
+                            let name = e.file_name();
+                            let name_str = name.to_string_lossy();
+                            if name_str == "." || name_str == ".." {
+                                return false;
+                            }
+                            self.show_hidden || !name_str.starts_with('.')
+                        })
+                        .map(|e| {
+                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                            (e.file_name(), is_dir)
+                        })
+                        .collect();
+                    children.sort();
+                    children.len().hash(&mut hasher);
+                    for (name, is_dir) in children {
+                        name.hash(&mut hasher);
+                        is_dir.hash(&mut hasher);
+                    }
+                }
+                Err(_) => {
+                    false.hash(&mut hasher);
+                }
+            }
+        }
+
+        hasher.finish()
+    }
+
+    /// Immediately checks `root` and expanded subdirectories for filesystem changes
+    /// when Explorer is visible and no modal prompt is open.
+    /// Returns `true` if changes were detected and `refresh()` ran.
+    pub fn poll_fs_changes_now(&mut self) -> bool {
+        if !self.visible || self.prompt.is_some() {
+            return false;
+        }
+        let fp = self.compute_dir_fingerprint();
+        self.last_fs_poll = Some(Instant::now());
+        if fp != self.dir_fingerprint {
+            self.refresh();
+            return true;
+        }
+        false
+    }
+
+    /// Throttled wrapper around [`Self::poll_fs_changes_now`], skipping directory reads
+    /// if fewer than `min_interval` has elapsed since the previous check.
+    pub fn poll_fs_changes(&mut self, min_interval: Duration) -> bool {
+        if !self.visible || self.prompt.is_some() {
+            return false;
+        }
+        if self
+            .last_fs_poll
+            .is_some_and(|last| last.elapsed() < min_interval)
+        {
+            return false;
+        }
+        self.last_fs_poll = Some(Instant::now());
+        self.poll_fs_changes_now()
     }
 
     pub fn set_viewport_height(&mut self, height: usize) {
@@ -764,5 +859,59 @@ mod tests {
                 .iter()
                 .any(|e| e.name == "dir1" || e.name == "dir2" || e.name == "file.txt")
         );
+    }
+
+    #[test]
+    fn explorer_auto_refreshes_when_file_created_or_deleted_on_disk_while_visible() {
+        let root = setup_test_dir("auto_refresh");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::File::create(root.join("keep.rs")).unwrap();
+        fs::File::create(root.join("src").join("lib.rs")).unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        state.visible = true;
+        state.select_path(&root.join("src"));
+        state.toggle_expand_selected();
+        state.select_path(&root.join("keep.rs"));
+        assert_eq!(state.selected_entry().unwrap().name, "keep.rs");
+
+        // No change yet
+        assert!(!state.poll_fs_changes_now());
+
+        // Create file in root -> detected and preserves selection
+        let new_root_file = root.join("new_from_term.rs");
+        fs::File::create(&new_root_file).unwrap();
+        assert!(state.poll_fs_changes_now());
+        assert!(state.entries.iter().any(|e| e.path == new_root_file));
+        assert_eq!(state.selected_entry().unwrap().name, "keep.rs");
+
+        // Create file in expanded subdir src/ -> detected and preserves selection
+        let new_sub_file = root.join("src").join("nested_from_term.rs");
+        fs::File::create(&new_sub_file).unwrap();
+        assert!(state.poll_fs_changes_now());
+        assert!(state.entries.iter().any(|e| e.path == new_sub_file));
+        assert_eq!(state.selected_entry().unwrap().name, "keep.rs");
+
+        // Delete file -> detected and removed
+        fs::remove_file(&new_sub_file).unwrap();
+        assert!(state.poll_fs_changes_now());
+        assert!(!state.entries.iter().any(|e| e.path == new_sub_file));
+
+        // While prompt is open -> returns false and does not refresh
+        fs::File::create(root.join("while_prompt.rs")).unwrap();
+        state.open_create_prompt();
+        assert!(!state.poll_fs_changes_now());
+        assert!(!state.entries.iter().any(|e| e.name == "while_prompt.rs"));
+        state.cancel_prompt();
+
+        // While hidden -> returns false and does not refresh
+        state.visible = false;
+        assert!(!state.poll_fs_changes_now());
+        assert!(!state.entries.iter().any(|e| e.name == "while_prompt.rs"));
+
+        // Once visible again -> picks up the pending change
+        state.visible = true;
+        assert!(state.poll_fs_changes_now());
+        assert!(state.entries.iter().any(|e| e.name == "while_prompt.rs"));
     }
 }
