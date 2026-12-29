@@ -379,9 +379,9 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `PageUp` / `PageDown` | Forwarded to PTY in live `Mode::Terminal`; use `Shift+PageUp` / `Shift+PageDown` on primary-screen terminals to scroll local scrollback |
 | Mouse Wheel & Click (SGR 1006) | Forwards SGR 1006 wheel/click/drag events (`\x1b[<64;col;rowM` / `\x1b[<65;col;rowM`) to alt-screen agents (`π`, `claude`, `codex`, `htop`), translates Alternate Scroll (`?1007h`), scrolls primary-screen terminals, file panes, Git Diff, and sidebars, and focuses split panes on left-click |
 | `<leader>a` / `:Agents` | 2-state toggle for the unified **Global Agent Inbox** sidebar (closes from anywhere if open, otherwise opens/switches to Inbox; Blocked-first urgency sorting across workspaces) |
-| Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `Tab` toggle `all`/`current` workspace scope, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `R` restart exited session, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
+| Sidebar keys (`AgentsSidebar`) | `j`/`k` navigate, `/` live filter (`Enter` locks, `Esc` clears), `Tab` toggle `all`/`current` workspace scope, `Enter` open, `n` new terminal, `a` new agent, `r` rename, `R` restart exited session, `x`/`d` kill, `f` filter (`All`/`Agents`/`Terms`), `Ctrl+l` focus editor, `q`/`Esc` close |
 | `<leader>w` / `<leader>fw` / `:ws` | `<leader>w` toggles the **Workspaces** sidebar (`ws \| files \| git \| inbox`, keeping pinned-first registration order within the local projects list and within each parent repository's worktrees list); `<leader>fw` or bare `:ws` opens the workspace fuzzy picker (MRU order); commands: `:ws <name\|path>`, `:ws add <path>`, `:ws wt <branch> [base]`, `:ws next`, `:ws prev`, `:ws close[!]` (`]w`/`[w` cycle workspaces; rename `r`, pin `p`, remove `x` live in `<leader>w`; in New Worktree modal, `Tab` toggles `origin/main` when present) |
-| Workspaces keys (`WorkspacesSidebar`) | `j`/`k` navigate, `Enter` switch, `a` add folder, `w` new Git worktree (`Tab` toggles `HEAD` / `origin/main`, `Ctrl+a` spawns agent), `r` rename, `p` pin, `x`/`d` remove/delete, `q`/`Esc` close |
+| Workspaces keys (`WorkspacesSidebar`) | `j`/`k` navigate, `/` live filter (`Enter` locks, `Esc` clears), `Enter` switch, `a` add folder, `w` new Git worktree (`Tab` toggles `HEAD` / `origin/main`, `Ctrl+a` spawns agent), `r` rename, `p` pin, `x`/`d` remove/delete, `q`/`Esc` close |
 | Terminal File-Link Click & `gf` Preview | Click a file path (or press `gf` in copy mode) inside a terminal/agent buffer to open a transient right-side preview split (italic tab + `preview  q:close` header badge; press `q` to dismiss) |
 | `:tabs all\|files\|agents\|terms` | Filter the top tabline by buffer kind with live Agent/Terminal status badges |
 | `<leader>fb` + `Tab` | Cycle the Buffer Picker type filter (`All` → `Files` → `Agents` → `Terms`) |
@@ -405,7 +405,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 ### Git Paired Workbench & Inline Diff Review
 
 Vix includes a built-in Git Paired Workbench for seamless version control and continuous diff review:
-- **Git Sidebar (`<leader>g` or `:Git`)**: 2-state toggle (closes immediately from anywhere when Git is open, or opens/switches to Git from another sidebar). Browse modified files and hunks, or press `Tab` to toggle between **Changes** (working tree) and **Commits** (commit-by-commit review).
+- **Git Sidebar (`<leader>g` or `:Git`)**: 2-state toggle (closes immediately from anywhere when Git is open, or opens/switches to Git from another sidebar). Browse modified files and hunks, press `/` to live-filter files or commits (`Enter` locks, `Esc` clears), or press `Tab` to toggle between **Changes** (working tree) and **Commits** (commit-by-commit review).
 - **Continuous Diff**: Press `Enter` on any file or commit in the sidebar to open a continuous diff view showing all hunks. Use standard Vim motions to navigate and review.
 - **Commits View (`Tab`)**: Switch between `Changes` and `Commits` from either the sidebar or the diff pane to inspect commit history with full inline review comment support.
 - **Hunk Management**: Stage (`s`), unstage (`u`), or discard (`x`) individual hunks or whole files directly from the sidebar or the diff view (Changes view).
@@ -451,6 +451,9 @@ Vix includes a built-in Git Paired Workbench for seamless version control and co
 | `a` | Create new file or folder (floating prompt; append `/` for directory) |
 | `r` | Rename selected file or folder (floating prompt) |
 | `d` | Delete selected file or folder (floating confirmation prompt) |
+| `y` / `x` / `p` | Copy / cut / paste selected file or directory (inline `[copy]` / `[cut]` badges; non-destructive copy naming) |
+| `Y` | Copy workspace-relative path to unnamed register (and OSC 52 when enabled) |
+| `/` | Live recursive filter across files/directories (`Enter` locks for navigation, `Esc` clears) |
 | `q` / `Esc` | Close file explorer sidebar or return focus to editor |
 
 Floating CRUD popups (`a` to create, `r` to rename, `d` to delete) appear centered over the workspace with interactive prompts, input handling, and validation.

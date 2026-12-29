@@ -174,6 +174,7 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
                         Cycle workspaces or close current workspace
   Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
     j / k, gg / G       Navigate workspaces
+    /                   Live filter workspaces (Enter locks [NAV], Esc clears)
     Enter               Switch to selected workspace
     a                   Add folder to workspace list
     w                   Create new Git worktree (Tab: toggle origin/main when present, Ctrl+a: +agent)
@@ -217,6 +218,9 @@ File Explorer:
     a                   Add new file (end with / to create directory)
     r                   Rename selected file or directory
     d                   Delete selected file or directory (confirms)
+    y / x / p           Copy / cut / paste file or directory ([copy]/[cut] badges)
+    Y                   Copy workspace-relative path to unnamed register
+    /                   Live recursive filter (Enter locks [NAV], Esc clears)
     q                   Close explorer sidebar
 
 *picker*
@@ -306,6 +310,7 @@ Opening Git Mode:
 Git Sidebar Keybindings:
     Tab           Toggle between Changes (working tree) and Commits view.
     j / k         Navigate up and down the file/hunk tree or commit list.
+    /             Live filter Git files or commits (Enter locks [NAV], Esc clears).
     s             Stage the selected file or hunk (Changes view).
     u             Unstage the selected file or hunk (Changes view).
     S             Stage all changes in the repository (Changes view).
@@ -406,6 +411,7 @@ Agents & Terminals Sidebar:
     R                   Restart selected exited session in-place (focuses live Mode::Terminal)
     x / d               Kill selected session (with confirmation popup)
     f                   Cycle sidebar filter (All -> Agents -> Terminals)
+    /                   Live filter sessions (Enter locks [NAV], Esc clears)
     Ctrl+l              Return focus to active editor pane
     q / Esc             Close Agents & Terminals sidebar
 
