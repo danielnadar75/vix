@@ -58,6 +58,11 @@ pub fn map_crossterm_event_with_kitty(event: Event, kitty_enabled: bool) -> Opti
                     modifiers.ctrl = true;
                     KeyCode::Char('\\')
                 }
+                // Legacy non-CSI-u terminals transmit Ctrl+^ as ASCII RS (0x1E).
+                crossterm::event::KeyCode::Char('\x1e') => {
+                    modifiers.ctrl = true;
+                    KeyCode::Char('^')
+                }
                 crossterm::event::KeyCode::Char('4')
                     if !kitty_enabled
                         && modifiers.ctrl
@@ -381,6 +386,23 @@ mod tests {
                 modifiers: KeyModifiers::empty(),
             })),
             None
+        );
+    }
+
+    #[test]
+    fn legacy_ctrl_caret_0x1e_maps_to_ctrl_caret() {
+        assert_eq!(
+            map_crossterm_event_with_kitty(
+                Event::Key(CTKeyEvent::new(
+                    CTKeyCode::Char('\x1e'),
+                    KeyModifiers::empty()
+                )),
+                false
+            ),
+            Some(TuiInput::Key(KeyEvent::new(
+                KeyCode::Char('^'),
+                Modifiers::CTRL
+            )))
         );
     }
 }

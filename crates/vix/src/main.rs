@@ -177,7 +177,15 @@ fn build_startup_hub_in(
     let persist_startup = git_root.is_some() && !has_ephemeral_git_file;
     let root_dir = git_root.unwrap_or_else(|| canonicalize_or_self(cwd));
 
-    let state = AppState::new_in(root_dir, buffers, config);
+    let mut state = AppState::new_in(root_dir, buffers, config);
+    if file_args.len() == 1 {
+        state.single_file_launch = true;
+        state.sidebar = vix_core::SidebarKind::None;
+        state.explorer.visible = false;
+        if !config.tabline_explicit {
+            state.tabline = false;
+        }
+    }
     Ok((
         WorkspaceHub::open_startup(state, config.clone(), store_path, persist_startup),
         new_buffers_count,
@@ -483,5 +491,98 @@ mod tests {
         let expected = expand_tilde(Path::new("~/note.txt"));
         assert_eq!(resolved, expected);
         assert!(!resolved.starts_with(cwd));
+    }
+
+    #[test]
+    fn single_file_launch_hides_tabline_by_default_and_reveals_on_tabnew_while_dir_and_multi_file_keep_workbench_tabline()
+     {
+        let base = std::env::temp_dir().join(format!(
+            "vix_single_file_launch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file_a = base.join("a.rs");
+        let file_b = base.join("b.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+        std::fs::write(&file_b, "fn b() {}\n").unwrap();
+
+        let store_path = base.join("workspaces.json");
+
+        // 1. Single file with default config -> Pure Editor mode (tabline hidden, no sidebar).
+        let (mut hub, _) = build_startup_hub_in(
+            &["a.rs".to_string()],
+            &base,
+            &Config::default(),
+            Some(store_path.clone()),
+        )
+        .unwrap();
+        assert!(hub.active().single_file_launch);
+        assert!(!hub.active().tabline);
+        assert_eq!(hub.active().sidebar, vix_core::SidebarKind::None);
+        assert!(!hub.active().explorer.visible);
+
+        // Dispatching TabNew reveals tabline.
+        hub.active_mut()
+            .dispatch(vix_core::Command::TabNew { path: None });
+        assert!(hub.active().tabline);
+
+        // Dispatching `:set tabline` on a single-file launch also reveals tabline.
+        let (mut hub_set, _) = build_startup_hub_in(
+            &["a.rs".to_string()],
+            &base,
+            &Config::default(),
+            Some(store_path.clone()),
+        )
+        .unwrap();
+        assert!(!hub_set.active().tabline);
+        hub_set
+            .active_mut()
+            .dispatch(vix_core::Command::ExecuteExCommand("set tabline".into()));
+        assert!(hub_set.active().tabline);
+
+        // 2. Single file with explicit `tabline = true` keeps tabline visible.
+        let explicit_cfg = Config {
+            tabline: true,
+            tabline_explicit: true,
+            ..Config::default()
+        };
+        let (hub_explicit, _) = build_startup_hub_in(
+            &["a.rs".to_string()],
+            &base,
+            &explicit_cfg,
+            Some(store_path.clone()),
+        )
+        .unwrap();
+        assert!(hub_explicit.active().single_file_launch);
+        assert!(hub_explicit.active().tabline);
+
+        // 3. No args, dir arg, and multi-file args keep workbench tabline.
+        let (hub_empty, _) =
+            build_startup_hub_in(&[], &base, &Config::default(), Some(store_path.clone())).unwrap();
+        assert!(!hub_empty.active().single_file_launch);
+        assert!(hub_empty.active().tabline);
+
+        let (hub_dir, _) = build_startup_hub_in(
+            &[".".to_string()],
+            &base,
+            &Config::default(),
+            Some(store_path.clone()),
+        )
+        .unwrap();
+        assert!(!hub_dir.active().single_file_launch);
+        assert!(hub_dir.active().tabline);
+
+        let (hub_multi, _) = build_startup_hub_in(
+            &["a.rs".to_string(), "b.rs".to_string()],
+            &base,
+            &Config::default(),
+            Some(store_path),
+        )
+        .unwrap();
+        assert!(!hub_multi.active().single_file_launch);
+        assert!(hub_multi.active().tabline);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

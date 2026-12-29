@@ -12,6 +12,7 @@ pub struct Config {
     pub theme: String,
     pub icons: String,
     pub tabline: bool,
+    pub tabline_explicit: bool,
     pub transparent_bg: bool,
     pub clipboard: String,
     pub lsp: LspConfig,
@@ -117,6 +118,7 @@ impl Default for Config {
             theme: "default".to_string(),
             icons: "nerd".to_string(),
             tabline: true,
+            tabline_explicit: false,
             transparent_bg: false,
             clipboard: String::new(),
             lsp: LspConfig::default(),
@@ -437,6 +439,7 @@ impl Config {
         let syntax = raw.syntax.unwrap_or(true);
         let wrap = raw.wrap.unwrap_or(true);
         let tabline = raw.tabline.unwrap_or(true);
+        let tabline_explicit = raw.tabline.is_some();
         let transparent_bg = raw.transparent_bg.unwrap_or(false);
         let theme = raw.theme.unwrap_or_else(|| "default".to_string());
 
@@ -477,6 +480,7 @@ impl Config {
             theme: theme_normalized,
             icons: icons_normalized,
             tabline,
+            tabline_explicit,
             transparent_bg,
             clipboard: clipboard_normalized,
             lsp,
@@ -690,6 +694,22 @@ log_path = " ~/.vix.log ""#,
     }
 
     #[test]
+    fn config_tracks_explicit_tabline_in_toml_and_set_directives() {
+        assert!(!Config::default().tabline_explicit);
+        assert!(!Config::parse_toml("").unwrap().tabline_explicit);
+        assert!(
+            Config::parse_toml("tabline = true")
+                .unwrap()
+                .tabline_explicit
+        );
+        assert!(
+            Config::parse_toml("tabline = false")
+                .unwrap()
+                .tabline_explicit
+        );
+    }
+
+    #[test]
     fn test_config_tabline() {
         let cfg = Config::default();
         assert!(cfg.tabline);
@@ -803,6 +823,7 @@ relative_number = true"#,
                 theme: "default".to_string(),
                 icons: "nerd".to_string(),
                 tabline: true,
+                tabline_explicit: false,
                 transparent_bg: false,
                 clipboard: String::new(),
                 lsp: LspConfig::default(),
