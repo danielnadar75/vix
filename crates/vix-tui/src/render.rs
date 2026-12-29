@@ -5426,10 +5426,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
 
         let right_pad = u16::from(!state.transparent_bg && sl.body.width >= 4);
         let active_filter = state.active_sidebar_filter().filter(|f| f.active);
-        let filter_on_footer = active_filter.is_some() && sl.filter_row.is_none();
 
         if let Some(f) = active_filter {
-            if let Some(f_rect) = sl.filter_row.or(sl.footer_row)
+            if let Some(f_rect) = sl.filter_row
                 && f_rect.width > 0
                 && f_rect.height > 0
             {
@@ -5866,8 +5865,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
 
-        if !filter_on_footer
-            && let Some(footer_rect) = sl.footer_row
+        if let Some(footer_rect) = sl.footer_row
             && footer_rect.width > 0
         {
             let footer_draw_rect = Rect::new(

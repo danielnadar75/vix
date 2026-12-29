@@ -1207,17 +1207,32 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    fn snapshot_open_buffer_canonical_paths(&self) -> (Option<PathBuf>, BTreeMap<DocId, PathBuf>) {
+        let active = self.buffer.path().and_then(|p| p.canonicalize().ok());
+        let others = self
+            .other_docs
+            .iter()
+            .filter_map(|(id, doc)| {
+                let canon = doc.buffer.path()?.canonicalize().ok()?;
+                Some((*id, canon))
+            })
+            .collect();
+        (active, others)
+    }
+
     fn compute_moved_path(
         current: &Path,
+        current_canon: Option<&Path>,
         old_path: &Path,
+        old_canon: Option<&Path>,
         new_path: &Path,
         is_dir: bool,
     ) -> Option<PathBuf> {
-        if let (Ok(c_cur), Ok(c_old)) = (current.canonicalize(), old_path.canonicalize()) {
+        if let (Some(c_cur), Some(c_old)) = (current_canon, old_canon) {
             if c_cur == c_old {
                 return Some(new_path.to_path_buf());
             }
-            if is_dir && let Ok(stripped) = c_cur.strip_prefix(&c_old) {
+            if is_dir && let Ok(stripped) = c_cur.strip_prefix(c_old) {
                 return Some(new_path.join(stripped));
             }
         }
@@ -1230,9 +1245,23 @@ impl AppState {
         None
     }
 
-    pub fn rewrite_moved_buffer_paths(&mut self, old_path: &Path, new_path: &Path, is_dir: bool) {
+    pub fn rewrite_moved_buffer_paths(
+        &mut self,
+        old_path: &Path,
+        old_canon: Option<&Path>,
+        new_path: &Path,
+        is_dir: bool,
+        pre_canon: &(Option<PathBuf>, BTreeMap<DocId, PathBuf>),
+    ) {
         if let Some(p) = self.buffer.path()
-            && let Some(updated) = Self::compute_moved_path(p, old_path, new_path, is_dir)
+            && let Some(updated) = Self::compute_moved_path(
+                p,
+                pre_canon.0.as_deref(),
+                old_path,
+                old_canon,
+                new_path,
+                is_dir,
+            )
         {
             let ext_changed = p.extension() != updated.extension();
             self.buffer.set_path(Some(updated));
@@ -1240,9 +1269,16 @@ impl AppState {
                 self.syntax = None;
             }
         }
-        for doc in self.other_docs.values_mut() {
+        for (id, doc) in self.other_docs.iter_mut() {
             if let Some(p) = doc.buffer.path()
-                && let Some(updated) = Self::compute_moved_path(p, old_path, new_path, is_dir)
+                && let Some(updated) = Self::compute_moved_path(
+                    p,
+                    pre_canon.1.get(id).map(PathBuf::as_path),
+                    old_path,
+                    old_canon,
+                    new_path,
+                    is_dir,
+                )
             {
                 let ext_changed = p.extension() != updated.extension();
                 doc.buffer.set_path(Some(updated));
@@ -4716,31 +4752,45 @@ impl AppState {
                     self.set_message(MessageKind::Info, format!("Cut '{name}'"));
                 }
             }
-            Command::ExplorerPaste => match self.explorer.paste() {
-                Ok(crate::explorer::ExplorerPasteOutcome::Copied { dest, .. }) => {
-                    let name = dest
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    self.set_message(MessageKind::Info, format!("Pasted '{name}'"));
+            Command::ExplorerPaste => {
+                let pre_canon = self.snapshot_open_buffer_canonical_paths();
+                match self.explorer.paste() {
+                    Ok(crate::explorer::ExplorerPasteOutcome::Copied { dest, .. }) => {
+                        let name = dest
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        self.set_message(MessageKind::Info, format!("Pasted '{name}'"));
+                    }
+                    Ok(crate::explorer::ExplorerPasteOutcome::Moved {
+                        src,
+                        src_canon,
+                        dest,
+                        is_dir,
+                    }) => {
+                        self.rewrite_moved_buffer_paths(
+                            &src,
+                            src_canon.as_deref(),
+                            &dest,
+                            is_dir,
+                            &pre_canon,
+                        );
+                        let name = dest
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        self.set_message(MessageKind::Info, format!("Moved '{name}'"));
+                    }
+                    Ok(crate::explorer::ExplorerPasteOutcome::NoopSamePath(_)) => {
+                        self.set_message(MessageKind::Info, "Already in that directory");
+                    }
+                    Err(err) => {
+                        self.set_message(MessageKind::Error, err);
+                    }
                 }
-                Ok(crate::explorer::ExplorerPasteOutcome::Moved { src, dest, is_dir }) => {
-                    self.rewrite_moved_buffer_paths(&src, &dest, is_dir);
-                    let name = dest
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    self.set_message(MessageKind::Info, format!("Moved '{name}'"));
-                }
-                Ok(crate::explorer::ExplorerPasteOutcome::NoopSamePath(_)) => {
-                    self.set_message(MessageKind::Info, "Already in that directory");
-                }
-                Err(err) => {
-                    self.set_message(MessageKind::Error, err);
-                }
-            },
+            }
             Command::ExplorerCopyRelativePath => {
                 if let Some(rel) = self.explorer.selected_relative_path() {
                     let effective_reg = if self.clipboard_sync_enabled() {
@@ -4812,9 +4862,16 @@ impl AppState {
                             }
                         }
                         crate::explorer::ExplorerPromptKind::Rename { is_dir, .. } => {
+                            let pre_canon = self.snapshot_open_buffer_canonical_paths();
                             match self.explorer.confirm_rename() {
-                                Ok((old_path, new_path)) => {
-                                    self.rewrite_moved_buffer_paths(&old_path, &new_path, is_dir);
+                                Ok((old_path, old_canon, new_path)) => {
+                                    self.rewrite_moved_buffer_paths(
+                                        &old_path,
+                                        old_canon.as_deref(),
+                                        &new_path,
+                                        is_dir,
+                                        &pre_canon,
+                                    );
                                     self.message = Some(StatusMessage {
                                         text: format!("Renamed to {}", new_path.display()),
                                         kind: crate::app::MessageKind::Info,
@@ -17578,6 +17635,38 @@ mod explorer_app_tests {
             app.message.as_ref().map(|m| m.text.as_str()),
             Some("Copied path: archive/pkg/mod.rs")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explorer_cut_paste_rewrites_symlink_aliased_open_buffer() {
+        let root = std::env::temp_dir().join(format!(
+            "vix_test_explorer_symlink_move_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real_pkg")).unwrap();
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        let real_file = root.join("real_pkg").join("mod.rs");
+        std::fs::write(&real_file, b"pub fn hi() {}\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real_pkg"), root.join("link_pkg")).unwrap();
+
+        let link_file = root.join("link_pkg").join("mod.rs");
+        let buf = Buffer::from_text("pub fn hi() {}\n", Some(link_file));
+        let mut app = AppState::new(buf, &Config::default());
+        app.explorer = crate::explorer::ExplorerState::new(root.clone());
+        app.mode = Mode::Explorer;
+
+        app.explorer.select_path(&root.join("real_pkg"));
+        app.dispatch(Command::ExplorerCut);
+        app.explorer.select_path(&root.join("archive"));
+        app.dispatch(Command::ExplorerPaste);
+
+        let moved_file = root.join("archive").join("real_pkg").join("mod.rs");
+        assert!(moved_file.exists());
+        assert_eq!(app.buffer.path(), Some(moved_file.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
