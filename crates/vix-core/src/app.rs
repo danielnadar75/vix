@@ -1848,10 +1848,16 @@ impl AppState {
             && self.layout.contains(self.active_pane)
     }
 
+    pub fn has_zoomed_pane(&self) -> bool {
+        self.pane_count() > 1
+            && self
+                .zoomed_pane
+                .is_some_and(|z_id| self.layout.contains(z_id))
+    }
+
     pub fn effective_pane_rects(&self, area: LayoutRect) -> Vec<(PaneId, LayoutRect)> {
-        if self.pane_count() > 1
+        if self.has_zoomed_pane()
             && let Some(z_id) = self.zoomed_pane
-            && self.layout.contains(z_id)
         {
             vec![(z_id, area)]
         } else {
@@ -1860,10 +1866,7 @@ impl AppState {
     }
 
     pub fn effective_dividers(&self, area: LayoutRect) -> Vec<(SplitAxis, LayoutRect)> {
-        if self.pane_count() > 1
-            && let Some(z_id) = self.zoomed_pane
-            && self.layout.contains(z_id)
-        {
+        if self.has_zoomed_pane() {
             Vec::new()
         } else {
             self.layout.compute_dividers(area)
@@ -1877,12 +1880,7 @@ impl AppState {
         col: u16,
         row: u16,
     ) -> bool {
-        if self.is_active_pane_zoomed()
-            || (self.pane_count() > 1
-                && self
-                    .zoomed_pane
-                    .is_some_and(|z_id| self.layout.contains(z_id)))
-        {
+        if self.has_zoomed_pane() {
             return false;
         }
         let changed = self.layout.drag_split(area, handle, col, row);
