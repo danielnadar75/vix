@@ -8,7 +8,7 @@ reviews:
     enabled: true
     drafts: false
     ignore_title_keywords:
-      - "chore(release): v"
+      - "chore(release):"
   path_filters:
     - "!Cargo.lock"
   path_instructions:

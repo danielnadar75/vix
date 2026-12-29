@@ -5,6 +5,7 @@ on:
     types: [created]
 
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
@@ -67,9 +68,9 @@ jobs:
               );
             }
 
-            // Release PRs whose title matches `chore(release): v` skip automated bot review;
+            // Release PRs whose title matches `chore(release):` skip automated bot review;
             // enforce that they only modify version/changelog metadata when merged via [merge]/[squash].
-            if (/chore\(release\):\s*v/i.test(pr.title)) {
+            if (/^chore\(release\):/i.test(pr.title.trim())) {
               const prFiles = await github.paginate(github.rest.pulls.listFiles, {
                 owner,
                 repo,
@@ -322,6 +323,27 @@ jobs:
                 core.warning(`Enqueued successfully, but failed to add rocket reaction: ${err.message}`);
               }
               return;
+            }
+
+            // GitHub suppresses `on: push` workflows when `GITHUB_TOKEN` merges a PR.
+            // When merging a `chore(release): v*` PR into `main`, explicitly dispatch `release.yml`.
+            if (
+              pr.base.ref === 'main' &&
+              /^chore\(release\):\s*v/i.test((pr.title || '').trim())
+            ) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner,
+                  repo,
+                  workflow_id: 'release.yml',
+                  ref: 'main',
+                });
+                core.info(`Dispatched release.yml on main for release PR #${pull_number}.`);
+              } catch (dispatchErr) {
+                core.warning(
+                  `Merged release PR #${pull_number}, but failed to dispatch release.yml: ${dispatchErr.message}`
+                );
+              }
             }
 
             // Before deleting the merged head branch, explicitly retarget any open stacked child
