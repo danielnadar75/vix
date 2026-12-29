@@ -2320,16 +2320,18 @@ impl AppState {
         let canon_path =
             std::fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
 
-        let existing_id = if self
-            .buffer
-            .path()
-            .is_some_and(|p| p == canon_path.as_path())
-        {
+        let existing_id = if self.buffer.path().is_some_and(|p| {
+            std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == canon_path
+        }) {
             Some(self.active_doc)
         } else {
             self.other_docs
                 .iter()
-                .find(|(_, doc)| doc.buffer.path().is_some_and(|p| p == canon_path.as_path()))
+                .find(|(_, doc)| {
+                    doc.buffer.path().is_some_and(|p| {
+                        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == canon_path
+                    })
+                })
                 .map(|(id, _)| *id)
         };
 
@@ -2833,7 +2835,7 @@ impl AppState {
             self.key_mapper.clear_pending();
             self.clear_attention_for_active_doc();
         }
-        self.refresh_agents_panel();
+        self.request_agents_panel_refresh();
         new_doc_id
     }
 
@@ -2960,7 +2962,7 @@ impl AppState {
         }
 
         if any_dirty && self.sidebar == SidebarKind::Agents {
-            self.refresh_agents_panel();
+            self.request_agents_panel_refresh();
         }
 
         any_dirty
@@ -3055,7 +3057,7 @@ impl AppState {
             }
             self.sync_terminal_scrollback_buffer(true);
             self.enter_live_terminal_mode();
-            self.refresh_agents_panel();
+            self.request_agents_panel_refresh();
             let verb = if was_resumed { "Resumed" } else { "Restarted" };
             self.set_message(MessageKind::Info, format!("{verb} {title}"));
             return true;
@@ -3127,7 +3129,7 @@ impl AppState {
             self.switch_to_doc(target_id);
             self.enter_live_terminal_mode();
         }
-        self.refresh_agents_panel();
+        self.request_agents_panel_refresh();
         let verb = if was_resumed { "Resumed" } else { "Restarted" };
         self.set_message(MessageKind::Info, format!("{verb} {title}"));
         true
@@ -6936,7 +6938,7 @@ impl AppState {
                 self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
                 self.ensure_cursor_visible();
-                self.refresh_agents_panel();
+                self.request_agents_panel_refresh();
             }
             Command::ListBuffers => {
                 let summaries = self.buffer_summaries();
@@ -8896,7 +8898,7 @@ impl AppState {
                             pane.last_visual_lines = None;
                         }
                     }
-                    self.refresh_agents_panel();
+                    self.request_agents_panel_refresh();
                 } else {
                     self.set_message(
                         MessageKind::Error,
@@ -8932,7 +8934,7 @@ impl AppState {
                             MessageKind::Info,
                             format!("Renamed session to {trimmed}"),
                         );
-                        self.refresh_agents_panel();
+                        self.request_agents_panel_refresh();
                     } else {
                         self.set_message(MessageKind::Error, "Not a terminal buffer");
                     }
@@ -8950,7 +8952,7 @@ impl AppState {
                             MessageKind::Info,
                             format!("Renamed session to {trimmed}"),
                         );
-                        self.refresh_agents_panel();
+                        self.request_agents_panel_refresh();
                     } else {
                         self.set_message(MessageKind::Error, "Not a terminal buffer");
                     }
@@ -9409,7 +9411,7 @@ impl AppState {
                         self.pending_workspace_action =
                             Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
                     } else {
-                        self.refresh_agents_panel();
+                        self.request_agents_panel_refresh();
                     }
                     self.mode = Mode::AgentsSidebar;
                     self.key_mapper.clear_pending();
@@ -9712,7 +9714,7 @@ impl AppState {
                             self.key_mapper.clear_pending();
                         }
                         if self.sidebar == SidebarKind::Agents {
-                            self.refresh_agents_panel();
+                            self.request_agents_panel_refresh();
                         }
                     }
                 }
@@ -9758,7 +9760,7 @@ impl AppState {
                     self.pending_workspace_action =
                         Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
                 } else {
-                    self.refresh_agents_panel();
+                    self.request_agents_panel_refresh();
                 }
             }
             Command::AgentsToggleScope => {
@@ -9767,7 +9769,7 @@ impl AppState {
                     self.pending_workspace_action =
                         Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
                 } else {
-                    self.refresh_agents_panel();
+                    self.request_agents_panel_refresh();
                 }
             }
             Command::JumpUrgentAgent { next } => {
@@ -9830,7 +9832,7 @@ impl AppState {
                                 doc_id: Some(doc_id),
                                 name,
                             });
-                            self.refresh_agents_panel();
+                            self.request_agents_panel_refresh();
                         }
                     }
                     crate::agents_panel::AgentsPanelPromptKind::ConfirmKill {
@@ -9848,7 +9850,7 @@ impl AppState {
                             let _ = self.dispatch(Command::KillTerminal {
                                 doc_id: Some(doc_id),
                             });
-                            self.refresh_agents_panel();
+                            self.request_agents_panel_refresh();
                         }
                     }
                 }

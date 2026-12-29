@@ -670,22 +670,35 @@ impl WorkspaceHub {
             })
             .ok_or_else(|| "Selected workspace is not a git worktree".to_string())?;
 
+        let is_switchable = |id: &WorkspaceId| -> bool {
+            self.parked.contains_key(id)
+                || self
+                    .records
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .is_some_and(|r| r.root_dir.is_dir())
+        };
         let fallback_id = if &self.active_id == id {
             let fb = self
                 .records
                 .iter()
-                .find(|r| r.root_dir == parent_repo && &r.id != id)
+                .find(|r| r.root_dir == parent_repo && &r.id != id && is_switchable(&r.id))
                 .map(|r| r.id.clone())
-                .or_else(|| self.open_order.iter().find(|wid| *wid != id).cloned())
+                .or_else(|| {
+                    self.open_order
+                        .iter()
+                        .find(|wid| *wid != id && is_switchable(wid))
+                        .cloned()
+                })
                 .or_else(|| {
                     self.records
                         .iter()
                         .map(|r| &r.id)
-                        .find(|wid| *wid != id)
+                        .find(|wid| *wid != id && is_switchable(wid))
                         .cloned()
                 });
             if fb.is_none() {
-                return Err("Cannot delete the only remaining workspace".to_string());
+                return Err("Cannot delete the only available workspace".to_string());
             }
             fb
         } else {
@@ -1303,6 +1316,17 @@ impl WorkspaceHub {
         }
         if dirty {
             self.sync_active_ui_snapshot();
+            if matches!(
+                self.active.pending_workspace_action,
+                Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox)
+            ) {
+                self.active.pending_workspace_action = None;
+                self.rebuild_global_inbox();
+            } else if self.active.sidebar == SidebarKind::Agents
+                && self.active.agents_panel.scope == crate::agents_panel::InboxScope::AllWorkspaces
+            {
+                self.rebuild_global_inbox();
+            }
         }
         dirty
     }
@@ -2954,6 +2978,141 @@ mod tests {
                 ..
             }) if id == &id_b
         ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remove_worktree_refuses_when_only_other_record_is_missing_cold_path() {
+        let tmp = make_temp_dir("wt-missing-cold-fallback");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_cmd = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?} failed", args);
+        };
+        git_cmd(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        git_cmd(&repo, &["add", "README.md"]);
+        git_cmd(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+        let state = AppState::new_in(
+            canon_repo.clone(),
+            vec![Buffer::empty()],
+            &Config::default(),
+        );
+        let mut hub = WorkspaceHub::from_single(state);
+        let wt_id = hub
+            .create_worktree_and_switch(&canon_repo, "feat/cold-guard", None, false)
+            .expect("create worktree");
+        let wt_path = hub.active().root_dir.clone();
+
+        // Replace all other records with a missing cold workspace path.
+        let missing_dir = tmp.join("does-not-exist");
+        let wt_rec = hub
+            .records()
+            .iter()
+            .find(|r| r.id == wt_id)
+            .cloned()
+            .unwrap();
+        hub.parked.clear();
+        hub.open_order = vec![wt_id.clone()];
+        hub.records = vec![
+            wt_rec,
+            WorkspaceRecord {
+                id: WorkspaceId("ws_missing0".to_string()),
+                name: "missing".to_string(),
+                root_dir: missing_dir,
+                kind: WorkspaceKind::Local,
+                branch_hint: None,
+                pinned: false,
+                last_opened_unix: 0,
+            },
+        ];
+
+        let err = hub
+            .remove_worktree_workspace(&wt_id, &wt_path, true)
+            .expect_err("must refuse deleting active worktree when only fallback is missing");
+        assert!(
+            err.to_ascii_lowercase().contains("available"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            wt_path.is_dir(),
+            "worktree directory must NOT be deleted when fallback cannot be switched to"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn poll_background_preserves_all_workspaces_inbox_entries_when_active_emits_output() {
+        let tmp = make_temp_dir("poll-bg-global-inbox");
+        let dir_a = tmp.join("alpha");
+        let dir_b = tmp.join("beta");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let state_a = AppState::new_in(dir_a.clone(), vec![Buffer::empty()], &Config::default());
+        let mut hub = WorkspaceHub::from_single(state_a);
+        let id_a = hub.active_id().clone();
+        let mut sess_a = TerminalSession::new_headless(80, 24, "agent-a", BufferKind::Agent);
+        sess_a.feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=A?\x07");
+        hub.active_mut().attach_terminal_session(sess_a, None);
+
+        let _id_b = hub.add_and_switch(&dir_b).unwrap();
+        let mut sess_b = TerminalSession::new_headless(80, 24, "agent-b", BufferKind::Agent);
+        sess_b.feed_bytes(b"\x1b]7501;state=working:msg=B\x07");
+        hub.active_mut().attach_terminal_session(sess_b, None);
+        hub.active_mut().sidebar = SidebarKind::Agents;
+        hub.active_mut().agents_panel.scope = crate::agents_panel::InboxScope::AllWorkspaces;
+        hub.rebuild_global_inbox();
+        assert!(
+            hub.active()
+                .agents_panel
+                .entries
+                .iter()
+                .any(|e| e.workspace_id == id_a),
+            "expected parked workspace A entry before poll"
+        );
+
+        // Simulate active terminal requesting a refresh (as poll_terminals_inner/RenameSession do).
+        hub.active_mut().pending_workspace_action =
+            Some(PendingWorkspaceAction::AgentsRefreshGlobalInbox);
+        hub.active_mut()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"hello\r\n");
+        let _ = hub.poll_background();
+
+        assert!(
+            hub.active()
+                .agents_panel
+                .entries
+                .iter()
+                .any(|e| e.workspace_id == id_a),
+            "poll_background must preserve parked workspace A entry in AllWorkspaces inbox"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
