@@ -1901,6 +1901,414 @@ impl AppState {
         }
     }
 
+    pub fn can_restore_startup_layout(&self) -> bool {
+        !self.single_file_launch
+            && self.doc_count() == 1
+            && self.terminal.is_none()
+            && self.buffer.path().is_none()
+            && !self.buffer.is_virtual()
+            && !self.is_dirty()
+    }
+
+    fn export_pane_snapshot(&self, pane_id: PaneId) -> crate::layout_persistence::PersistedPane {
+        use crate::layout_persistence::{PersistedPane, PersistedSessionKind};
+
+        let (doc_id, cursor) = if pane_id == self.active_pane {
+            (self.active_doc, &self.cursor)
+        } else if let Some(pane) = self.other_panes.get(&pane_id) {
+            (pane.doc_id, &pane.cursor)
+        } else {
+            return PersistedPane::File {
+                path: None,
+                line: 0,
+                col: 0,
+            };
+        };
+
+        let (buffer, terminal) = if doc_id == self.active_doc {
+            (&self.buffer, self.terminal.as_ref())
+        } else if let Some(doc) = self.other_docs.get(&doc_id) {
+            (&doc.buffer, doc.terminal.as_ref())
+        } else {
+            return PersistedPane::File {
+                path: None,
+                line: 0,
+                col: 0,
+            };
+        };
+
+        if let Some(session) = terminal {
+            let cwd = session
+                .meta
+                .launch_cwd
+                .clone()
+                .or_else(|| session.meta.cwd.clone())
+                .unwrap_or_else(|| self.root_dir.clone());
+            PersistedPane::Terminal {
+                session_kind: PersistedSessionKind::from_buffer_kind(session.meta.kind),
+                cwd,
+                title: session.meta.display_title(),
+            }
+        } else {
+            PersistedPane::File {
+                path: buffer.path().map(|p| self.resolve_path(p)),
+                line: cursor.line,
+                col: cursor.col,
+            }
+        }
+    }
+
+    fn export_split_node_snapshot(
+        &self,
+        node: &SplitNode,
+    ) -> crate::layout_persistence::PersistedSplitNode {
+        use crate::layout_persistence::PersistedSplitNode;
+
+        match node {
+            SplitNode::Leaf(pane_id) => {
+                PersistedSplitNode::Leaf(self.export_pane_snapshot(*pane_id))
+            }
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => PersistedSplitNode::Split {
+                axis: *axis,
+                ratio: *ratio,
+                first: Box::new(self.export_split_node_snapshot(first)),
+                second: Box::new(self.export_split_node_snapshot(second)),
+            },
+        }
+    }
+
+    pub fn export_persisted_layout(&self) -> crate::layout_persistence::PersistedWorkspaceLayout {
+        use crate::layout_persistence::{
+            LAYOUT_VERSION, PersistedPane, PersistedSplitNode, PersistedTab,
+            PersistedWorkspaceLayout,
+        };
+
+        if self.tabs.is_empty() {
+            return PersistedWorkspaceLayout {
+                version: LAYOUT_VERSION,
+                active_tab: 0,
+                tabs: vec![PersistedTab {
+                    custom_title: None,
+                    layout: PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: None,
+                        line: 0,
+                        col: 0,
+                    }),
+                    active_pane_index: 0,
+                    zoomed: false,
+                }],
+            };
+        }
+
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let (layout, tab_active_pane, tab_zoomed_pane) = if idx == self.active_tab {
+                (&self.layout, self.active_pane, self.zoomed_pane)
+            } else {
+                (&tab.layout, tab.active_pane, tab.zoomed_pane)
+            };
+            let pane_ids = layout.pane_ids();
+            let active_pane_index = pane_ids
+                .iter()
+                .position(|&pid| pid == tab_active_pane)
+                .unwrap_or(0);
+            let zoomed =
+                pane_ids.len() > 1 && tab_zoomed_pane.is_some_and(|z| pane_ids.contains(&z));
+            let custom_title = tab
+                .custom_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            tabs.push(PersistedTab {
+                custom_title,
+                layout: self.export_split_node_snapshot(layout),
+                active_pane_index,
+                zoomed,
+            });
+        }
+
+        PersistedWorkspaceLayout {
+            version: LAYOUT_VERSION,
+            active_tab: self.active_tab.min(tabs.len().saturating_sub(1)),
+            tabs,
+        }
+    }
+
+    fn build_persisted_split_node(
+        node: &crate::layout_persistence::PersistedSplitNode,
+        root_dir: &Path,
+        docs: &mut BTreeMap<DocId, Document>,
+        file_doc_by_canon: &mut std::collections::HashMap<PathBuf, DocId>,
+        panes: &mut BTreeMap<PaneId, Pane>,
+        next_doc_id: &mut usize,
+        next_pane_id: &mut usize,
+    ) -> SplitNode {
+        use crate::layout_persistence::{PersistedPane, PersistedSplitNode};
+
+        match node {
+            PersistedSplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let safe_ratio = if ratio.is_finite() {
+                    ratio.clamp(0.1, 0.9)
+                } else {
+                    0.5
+                };
+                let first_node = Self::build_persisted_split_node(
+                    first,
+                    root_dir,
+                    docs,
+                    file_doc_by_canon,
+                    panes,
+                    next_doc_id,
+                    next_pane_id,
+                );
+                let second_node = Self::build_persisted_split_node(
+                    second,
+                    root_dir,
+                    docs,
+                    file_doc_by_canon,
+                    panes,
+                    next_doc_id,
+                    next_pane_id,
+                );
+                SplitNode::Split {
+                    axis: *axis,
+                    ratio: safe_ratio,
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }
+            }
+            PersistedSplitNode::Leaf(persisted_pane) => {
+                let pane_id = PaneId(*next_pane_id);
+                *next_pane_id += 1;
+
+                let (doc_id, cursor) = match persisted_pane {
+                    PersistedPane::File { path, line, col } => {
+                        let doc_id = if let Some(raw_path) = path {
+                            let resolved = Self::resolve_abs_path_in(root_dir, raw_path);
+                            let canon_key = std::fs::canonicalize(&resolved)
+                                .unwrap_or_else(|_| resolved.clone());
+                            if let Some(&existing_id) = file_doc_by_canon.get(&canon_key) {
+                                existing_id
+                            } else {
+                                let buf = match Buffer::open_or_new(&resolved) {
+                                    Ok((b, _)) => b,
+                                    Err(_) => Buffer::empty(),
+                                };
+                                let id = DocId(*next_doc_id);
+                                *next_doc_id += 1;
+                                if buf.path().is_some() {
+                                    file_doc_by_canon.insert(canon_key, id);
+                                }
+                                docs.insert(id, Document::new(id, buf));
+                                id
+                            }
+                        } else {
+                            let id = DocId(*next_doc_id);
+                            *next_doc_id += 1;
+                            docs.insert(id, Document::new(id, Buffer::empty()));
+                            id
+                        };
+
+                        let doc = docs.get_mut(&doc_id).expect("restored doc must exist");
+                        let max_line = doc.buffer.line_count().saturating_sub(1);
+                        let clamped_line = (*line).min(max_line);
+                        let max_col = doc
+                            .buffer
+                            .line_grapheme_count(clamped_line)
+                            .saturating_sub(1);
+                        let clamped_col = (*col).min(max_col);
+                        let desired_display_col = doc
+                            .buffer
+                            .display_col_for_grapheme(clamped_line, clamped_col);
+                        doc.last_cursor = (clamped_line, clamped_col);
+                        (
+                            doc_id,
+                            Cursor {
+                                line: clamped_line,
+                                col: clamped_col,
+                                desired_display_col,
+                            },
+                        )
+                    }
+                    PersistedPane::Terminal {
+                        session_kind,
+                        cwd,
+                        title,
+                    } => {
+                        let resolved_cwd = Self::resolve_abs_path_in(root_dir, cwd);
+                        let mut session =
+                            crate::terminal_buf::TerminalSession::new_restored_placeholder(
+                                80,
+                                24,
+                                resolved_cwd,
+                                title.clone(),
+                                session_kind.into_buffer_kind(),
+                            );
+                        let display_title = session.meta.display_title();
+                        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+                        session.meta.prompt_lines = prompt_lines;
+                        let (vi_row, vi_col) = session.vi_cursor_abs_pos();
+                        let buf = Buffer::from_read_only_virtual(&text, display_title);
+                        let max_line = buf.line_count().saturating_sub(1);
+                        let clamped_line = vi_row.min(max_line);
+                        let max_col = buf.line_grapheme_count(clamped_line).saturating_sub(1);
+                        let clamped_col = vi_col.min(max_col);
+                        let desired_display_col =
+                            buf.display_col_for_grapheme(clamped_line, clamped_col);
+
+                        let id = DocId(*next_doc_id);
+                        *next_doc_id += 1;
+                        let mut doc = Document::new(id, buf);
+                        doc.terminal = Some(session);
+                        doc.has_ever_edited = true;
+                        doc.last_cursor = (clamped_line, clamped_col);
+                        docs.insert(id, doc);
+                        (
+                            id,
+                            Cursor {
+                                line: clamped_line,
+                                col: clamped_col,
+                                desired_display_col,
+                            },
+                        )
+                    }
+                };
+
+                let mut pane = Pane::new(pane_id, doc_id);
+                pane.cursor = cursor;
+                panes.insert(pane_id, pane);
+                SplitNode::Leaf(pane_id)
+            }
+        }
+    }
+
+    pub fn apply_persisted_layout(
+        &mut self,
+        persisted: crate::layout_persistence::PersistedWorkspaceLayout,
+    ) {
+        if persisted.tabs.is_empty() {
+            return;
+        }
+
+        self.lsp.notify_document_closed(self.active_doc);
+        let old_doc_ids: Vec<DocId> = self.other_docs.keys().copied().collect();
+        for doc_id in old_doc_ids {
+            self.lsp.notify_document_closed(doc_id);
+        }
+        self.pending_lsp_format_snapshots.clear();
+        self.pending_cli_format = None;
+
+        self.picker = None;
+        self.global_search = None;
+        self.term_comment_prompt = None;
+        self.hover_popup = None;
+        self.lsp_picker = None;
+        self.completion = None;
+        self.attention_toast = None;
+        self.preview_pane = None;
+        self.preview_doc = None;
+        self.preview_highlight_line = None;
+        self.visual_anchor = None;
+        self.last_visual = None;
+        self.last_visual_lines = None;
+        self.block_insert = None;
+        self.recording_insert = None;
+
+        let root_dir = self.root_dir.clone();
+        let mut docs: BTreeMap<DocId, Document> = BTreeMap::new();
+        let mut file_doc_by_canon: std::collections::HashMap<PathBuf, DocId> =
+            std::collections::HashMap::new();
+        let mut panes: BTreeMap<PaneId, Pane> = BTreeMap::new();
+        let mut built_tabs: Vec<WorkspaceTab> = Vec::with_capacity(persisted.tabs.len());
+        let mut next_doc_id = 1usize;
+        let mut next_pane_id = 1usize;
+        let mut next_tab_id = 1usize;
+
+        for persisted_tab in &persisted.tabs {
+            let split_node = Self::build_persisted_split_node(
+                &persisted_tab.layout,
+                &root_dir,
+                &mut docs,
+                &mut file_doc_by_canon,
+                &mut panes,
+                &mut next_doc_id,
+                &mut next_pane_id,
+            );
+            let pane_ids = split_node.pane_ids();
+            let active_idx = persisted_tab.active_pane_index.min(pane_ids.len() - 1);
+            let tab_active_pane = pane_ids[active_idx];
+            let tab_zoomed_pane = if persisted_tab.zoomed && pane_ids.len() > 1 {
+                Some(tab_active_pane)
+            } else {
+                None
+            };
+            let tab_id = TabId(next_tab_id);
+            next_tab_id += 1;
+            let custom_title = persisted_tab
+                .custom_title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            built_tabs.push(WorkspaceTab {
+                id: tab_id,
+                custom_title,
+                layout: split_node,
+                active_pane: tab_active_pane,
+                zoomed_pane: tab_zoomed_pane,
+                preview_pane: None,
+                preview_doc: None,
+            });
+        }
+
+        let active_tab_idx = persisted.active_tab.min(built_tabs.len() - 1);
+        let active_pane_id = built_tabs[active_tab_idx].active_pane;
+        let active_pane_obj = panes
+            .remove(&active_pane_id)
+            .expect("restored active pane must exist");
+        let active_doc_obj = docs
+            .remove(&active_pane_obj.doc_id)
+            .expect("restored active document must exist");
+
+        self.tabs = built_tabs;
+        self.active_tab = active_tab_idx;
+        self.next_tab_id = next_tab_id;
+        self.layout = self.tabs[active_tab_idx].layout.clone();
+        self.zoomed_pane = self.tabs[active_tab_idx].zoomed_pane;
+        self.other_panes = panes;
+        self.other_docs = docs;
+        self.next_doc_id = next_doc_id;
+        self.next_pane_id = next_pane_id;
+
+        let _ = self.restore_active_doc(active_doc_obj);
+        self.active_pane = active_pane_obj.id;
+        self.active_pane_alternate_doc = active_pane_obj.alternate_doc;
+        self.cursor = active_pane_obj.cursor;
+        self.viewport = active_pane_obj.viewport;
+        self.jump_list = active_pane_obj.jump_list;
+        self.mode = Mode::Normal;
+        self.key_mapper.clear_pending();
+        self.command_prompt.clear_input();
+        self.search_prompt.clear_input();
+        if self.tabs.len() > 1 && !self.single_file_launch {
+            self.tabline = true;
+        }
+        self.search.recompute_confirmed(&self.buffer);
+        self.ensure_cursor_visible();
+        self.request_agents_panel_refresh();
+        self.sync_active_tab_snapshot();
+    }
+
     fn is_transient_preview_doc(&self, doc_id: DocId) -> bool {
         self.preview_doc == Some(doc_id)
             || self

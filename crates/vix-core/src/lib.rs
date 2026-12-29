@@ -17,6 +17,7 @@ pub mod global_search;
 pub mod help;
 pub mod history;
 pub mod key;
+pub mod layout_persistence;
 pub mod layout_tree;
 pub mod motion;
 pub mod picker;
@@ -29,6 +30,11 @@ pub mod workspace_hub;
 pub mod workspaces_sidebar;
 pub mod worktree;
 pub mod wrap;
+pub use layout_persistence::{
+    LAYOUT_VERSION, PersistedPane, PersistedSessionKind, PersistedSplitNode, PersistedTab,
+    PersistedWorkspaceLayout, layout_file_path_for_store, load_workspace_layout,
+    remove_workspace_layout, save_workspace_layout,
+};
 pub use workspace_hub::{
     GlobalAttentionToast, RecentWorkspaceEntry, WorkspaceHub, WorkspaceId, WorkspaceKind,
     WorkspaceRecord, default_workspaces_store_path,

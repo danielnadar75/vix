@@ -14,6 +14,9 @@ use crate::buffer::{Buffer, expand_tilde};
 use crate::command::Command;
 use crate::config::Config;
 use crate::key::{KeyCode, KeyEvent, Mode, Modifiers};
+use crate::layout_persistence::{
+    load_workspace_layout, remove_workspace_layout, save_workspace_layout,
+};
 use crate::osc::sha256_hex;
 use crate::picker::{PickerItem, PickerKind};
 use crate::prompt::PromptState;
@@ -398,6 +401,24 @@ impl WorkspaceHub {
         if should_persist_startup {
             hub.save_records_to_store();
         }
+        if let Some(path) = hub.store_path.clone()
+            && hub.active.can_restore_startup_layout()
+        {
+            let was_explorer_mode =
+                hub.active.mode == Mode::Explorer && hub.active.explorer.visible;
+            match load_workspace_layout(&path, &hub.active_id) {
+                Ok(Some(persisted)) => {
+                    hub.active.apply_persisted_layout(persisted);
+                    if was_explorer_mode {
+                        hub.active.mode = Mode::Explorer;
+                    }
+                }
+                Ok(None) => {}
+                Err(warn) => {
+                    hub.report_persistence_error(warn);
+                }
+            }
+        }
         hub.sync_active_ui_snapshot();
         hub
     }
@@ -442,18 +463,69 @@ impl WorkspaceHub {
             .unwrap_or_else(|| id.0.clone())
     }
 
+    fn report_persistence_error(&mut self, err: String) {
+        let already_error = self
+            .active
+            .message
+            .as_ref()
+            .is_some_and(|m| m.kind == MessageKind::Error);
+        if !already_error {
+            self.active.set_message(MessageKind::Error, err);
+        }
+    }
+
     fn save_records_to_store(&mut self) {
-        if let Some(path) = self.store_path.as_deref()
-            && let Err(e) = persist_records(path, &self.records)
+        if let Some(path) = self.store_path.clone()
+            && let Err(e) = persist_records(&path, &self.records)
         {
-            let already_error = self
-                .active
-                .message
-                .as_ref()
-                .is_some_and(|m| m.kind == MessageKind::Error);
-            if !already_error {
-                self.active.set_message(MessageKind::Error, e);
+            self.report_persistence_error(e);
+        }
+    }
+
+    fn should_persist_layout_for(&self, id: &WorkspaceId, state: &AppState) -> bool {
+        self.store_path.is_some()
+            && !state.single_file_launch
+            && (self.persist_enabled || self.records.iter().any(|r| &r.id == id))
+    }
+
+    fn save_active_layout(&mut self) {
+        if !self.should_persist_layout_for(&self.active_id, &self.active) {
+            return;
+        }
+        let Some(store_path) = self.store_path.clone() else {
+            return;
+        };
+        let layout = self.active.export_persisted_layout();
+        if let Err(err) = save_workspace_layout(&store_path, &self.active_id, &layout) {
+            self.report_persistence_error(err);
+        }
+    }
+
+    pub fn save_all_layouts(&mut self) {
+        let Some(store_path) = self.store_path.clone() else {
+            return;
+        };
+        let mut first_err: Option<String> = None;
+        if self.should_persist_layout_for(&self.active_id, &self.active) {
+            let layout = self.active.export_persisted_layout();
+            if let Err(err) = save_workspace_layout(&store_path, &self.active_id, &layout) {
+                first_err = Some(err);
             }
+        }
+        for (id, state) in &self.parked {
+            if !state.single_file_launch
+                && (self.persist_enabled || self.records.iter().any(|r| &r.id == id))
+            {
+                let layout = state.export_persisted_layout();
+                if let Err(err) = save_workspace_layout(&store_path, id, &layout)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            self.report_persistence_error(err);
         }
     }
 
@@ -486,8 +558,8 @@ impl WorkspaceHub {
             return Ok(());
         }
 
-        let mut next_state = if let Some(state) = self.parked.remove(id) {
-            state
+        let cold_root = if self.parked.contains_key(id) {
+            None
         } else {
             let Some(record) = self.records.iter().find(|r| &r.id == id).cloned() else {
                 return Err(format!("Unknown workspace '{}'", id.0));
@@ -498,14 +570,45 @@ impl WorkspaceHub {
                     record.root_dir.display()
                 ));
             }
-            AppState::new_in(record.root_dir, vec![Buffer::empty()], &self.config)
+            Some(record.root_dir)
         };
 
-        sync_shared_state(&self.active, &mut next_state);
+        self.save_active_layout();
+
+        let mut cold_load_warning: Option<String> = None;
+        let next_state = if let Some(mut state) = self.parked.remove(id) {
+            sync_shared_state(&self.active, &mut state);
+            if self.active.single_file_launch && !self.config.tabline_explicit {
+                state.tabline = self.config.tabline || state.tab_count() > 1;
+            }
+            state
+        } else {
+            let root_dir = cold_root.expect("validated cold workspace root");
+            let mut fresh = AppState::new_in(root_dir, vec![Buffer::empty()], &self.config);
+            sync_shared_state(&self.active, &mut fresh);
+            if self.active.single_file_launch && !self.config.tabline_explicit {
+                fresh.tabline = self.config.tabline;
+            }
+            if let Some(store_path) = self.store_path.as_deref() {
+                match load_workspace_layout(store_path, id) {
+                    Ok(Some(persisted)) => {
+                        fresh.apply_persisted_layout(persisted);
+                    }
+                    Ok(None) => {}
+                    Err(warn) => {
+                        cold_load_warning = Some(warn);
+                    }
+                }
+            }
+            fresh
+        };
 
         let old_id = std::mem::replace(&mut self.active_id, id.clone());
         let old_state = std::mem::replace(&mut self.active, next_state);
         self.parked.insert(old_id, old_state);
+        if let Some(warn) = cold_load_warning {
+            self.active.set_message(MessageKind::Error, warn);
+        }
 
         if !self.open_order.contains(id) {
             self.open_order.push(id.clone());
@@ -647,6 +750,11 @@ impl WorkspaceHub {
         {
             self.global_toast = None;
         }
+        if let Some(store_path) = self.store_path.clone()
+            && let Err(err) = remove_workspace_layout(&store_path, id)
+        {
+            self.report_persistence_error(err);
+        }
         self.save_records_if_enabled();
         self.sync_active_ui_snapshot();
         Ok(())
@@ -719,6 +827,11 @@ impl WorkspaceHub {
             .is_some_and(|t| &t.workspace_id == id)
         {
             self.global_toast = None;
+        }
+        if let Some(store_path) = self.store_path.clone()
+            && let Err(err) = remove_workspace_layout(&store_path, id)
+        {
+            self.report_persistence_error(err);
         }
         self.save_records_if_enabled();
         self.sync_active_ui_snapshot();
@@ -813,6 +926,7 @@ impl WorkspaceHub {
         }
 
         if self.open_order.len() <= 1 {
+            self.save_all_layouts();
             return DispatchOutcome::Quit;
         }
 
@@ -826,7 +940,11 @@ impl WorkspaceHub {
         let next_id = self.open_order[next_idx].clone();
 
         if let Some(mut next_state) = self.parked.remove(&next_id) {
+            self.save_active_layout();
             sync_shared_state(&self.active, &mut next_state);
+            if self.active.single_file_launch && !self.config.tabline_explicit {
+                next_state.tabline = self.config.tabline || next_state.tab_count() > 1;
+            }
             let _dropped = std::mem::replace(&mut self.active, next_state);
             self.active_id = next_id;
         } else {
@@ -892,6 +1010,7 @@ impl WorkspaceHub {
         let next_idx = (cur_idx + 1) % self.open_order.len();
         let next_id = self.open_order[next_idx].clone();
         if next_id == self.active_id {
+            self.save_all_layouts();
             return DispatchOutcome::Quit;
         }
         if self.switch_to_id(&next_id).is_ok() {
@@ -914,6 +1033,7 @@ impl WorkspaceHub {
             return DispatchOutcome::Continue;
         }
         if self.parked.is_empty() {
+            self.save_all_layouts();
             return DispatchOutcome::Quit;
         }
         if !force && self.active.has_live_terminals() {
@@ -924,8 +1044,11 @@ impl WorkspaceHub {
 
     fn resolve_pending_workspace_action(&mut self, outcome: DispatchOutcome) -> DispatchOutcome {
         let Some(action) = self.active.pending_workspace_action.take() else {
-            if outcome == DispatchOutcome::Quit && !self.parked.is_empty() {
-                return self.quit_or_park_active(false);
+            if outcome == DispatchOutcome::Quit {
+                if !self.parked.is_empty() {
+                    return self.quit_or_park_active(false);
+                }
+                self.save_all_layouts();
             }
             return outcome;
         };
@@ -1203,6 +1326,7 @@ impl WorkspaceHub {
                 return DispatchOutcome::Continue;
             }
         }
+        self.save_all_layouts();
         DispatchOutcome::Quit
     }
 
@@ -1268,6 +1392,7 @@ impl WorkspaceHub {
                 .set_message(MessageKind::Error, format!("Workspace '{ws_name}': {err}"));
             return DispatchOutcome::Continue;
         }
+        self.save_all_layouts();
         DispatchOutcome::Quit
     }
 
@@ -3302,6 +3427,185 @@ mod tests {
         assert_eq!(hub.active().active_tab_index(), 2);
         assert_eq!(hub.active().active_pane, agent_pane);
         assert_eq!(hub.active().tab_summaries()[2].pane_count, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspace_hub_startup_switch_single_file_isolation_and_unregister_cleanup() {
+        use crate::layout_persistence::layout_file_path_for_store;
+        use crate::layout_tree::{SplitAxis, SplitNode};
+
+        let tmp = make_temp_dir("hub_layout_persist");
+        let ws_a = tmp.join("ws_alpha");
+        let ws_b = tmp.join("ws_beta");
+        fs::create_dir_all(ws_a.join("src")).unwrap();
+        fs::create_dir_all(ws_b.join("src")).unwrap();
+        let file_a1 = ws_a.join("src").join("one.rs");
+        let file_a2 = ws_a.join("src").join("two.rs");
+        let only_rs = ws_a.join("src").join("only.rs");
+        let file_b1 = ws_b.join("src").join("lib.rs");
+        fs::write(&file_a1, "fn one() {}\n").unwrap();
+        fs::write(&file_a2, "fn two() {}\n").unwrap();
+        fs::write(&only_rs, "fn only() {}\n").unwrap();
+        fs::write(&file_b1, "pub fn b() {}\n").unwrap();
+
+        let store_path = tmp.join("state").join("workspaces.json");
+        let cfg = Config::default();
+
+        // Session 1: open_startup on ws_a, create 2 Task Tabs + vertical split (ratio adjusted via ResizePane),
+        // switch to ws_b (create 3 Task Tabs), dispatch QuitAll { force: true }.
+        let init_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub1 =
+            WorkspaceHub::open_startup(init_a, cfg.clone(), Some(store_path.clone()), true);
+        let id_a = hub1.active_id().clone();
+
+        hub1.dispatch(Command::OpenFile {
+            path: file_a1.clone(),
+            force: false,
+        });
+        hub1.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(file_a2.clone()),
+        });
+        hub1.dispatch(Command::ResizePane {
+            axis: SplitAxis::Vertical,
+            grow: true,
+            steps: 1,
+        });
+        let saved_ratio_a = match &hub1.active().layout {
+            SplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                ..
+            } => *ratio,
+            other => panic!("expected vertical split in ws_a Tab 1, got {other:?}"),
+        };
+        assert!((saved_ratio_a - 0.45).abs() < 1e-5);
+        hub1.dispatch(Command::TabNew { path: None });
+        assert_eq!(hub1.active().tab_count(), 2);
+
+        let id_b = hub1.add_and_switch(&ws_b).unwrap();
+        hub1.dispatch(Command::OpenFile {
+            path: file_b1.clone(),
+            force: false,
+        });
+        hub1.dispatch(Command::TabNew { path: None });
+        hub1.dispatch(Command::TabNew { path: None });
+        assert_eq!(hub1.active().tab_count(), 3);
+
+        let out_qa = hub1.dispatch(Command::QuitAll { force: true });
+        assert_eq!(out_qa, DispatchOutcome::Quit);
+
+        let layout_path_a = layout_file_path_for_store(&store_path, &id_a);
+        let layout_path_b = layout_file_path_for_store(&store_path, &id_b);
+        assert!(
+            layout_path_a.is_file(),
+            "layouts/<id_a>.json must exist after QuitAll"
+        );
+        assert!(
+            layout_path_b.is_file(),
+            "layouts/<id_b>.json must exist after QuitAll"
+        );
+        let saved_json_a_before = fs::read_to_string(&layout_path_a).unwrap();
+
+        // Session 2: single-file launch (`vix src/only.rs` with single_file_launch = true) in ws_a.
+        // Must NOT load ws_a's 2-tab layout, and quitting must NOT overwrite layouts/<id_a>.json!
+        let (only_buf, _) = Buffer::open_or_new(&only_rs).unwrap();
+        let mut single_state = AppState::new_in(ws_a.clone(), vec![only_buf], &cfg);
+        single_state.single_file_launch = true;
+        single_state.tabline = false;
+        let mut hub2 =
+            WorkspaceHub::open_startup(single_state, cfg.clone(), Some(store_path.clone()), true);
+        assert_eq!(hub2.active().tab_count(), 1);
+        assert!(!hub2.active().tabline);
+        assert_eq!(
+            hub2.active()
+                .buffer
+                .path()
+                .and_then(|p| fs::canonicalize(p).ok()),
+            Some(fs::canonicalize(&only_rs).unwrap())
+        );
+        let out_q = hub2.dispatch(Command::Quit { force: false });
+        assert_eq!(out_q, DispatchOutcome::Quit);
+        assert_eq!(
+            fs::read_to_string(&layout_path_a).unwrap(),
+            saved_json_a_before,
+            "single_file_launch quit must NOT overwrite existing layouts/<id_a>.json"
+        );
+
+        // Also verify editing + `:wq` (`SaveAndQuit`) in single_file_launch mode never clobbers layouts/<id_a>.json!
+        let (only_buf2, _) = Buffer::open_or_new(&only_rs).unwrap();
+        let mut single_wq = AppState::new_in(ws_a.clone(), vec![only_buf2], &cfg);
+        single_wq.single_file_launch = true;
+        single_wq.tabline = false;
+        let mut hub2_wq =
+            WorkspaceHub::open_startup(single_wq, cfg.clone(), Some(store_path.clone()), true);
+        hub2_wq
+            .active_mut()
+            .dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub2_wq.active_mut().dispatch(Command::InsertChar('/'));
+        hub2_wq.active_mut().dispatch(Command::InsertChar('/'));
+        hub2_wq.active_mut().dispatch(Command::ExitInsertMode);
+        let out_wq = hub2_wq.dispatch(Command::SaveAndQuit { path: None });
+        assert_eq!(out_wq, DispatchOutcome::Quit);
+        assert_eq!(
+            fs::read_to_string(&layout_path_a).unwrap(),
+            saved_json_a_before,
+            "single_file_launch :wq must NOT overwrite existing layouts/<id_a>.json"
+        );
+
+        // Session 3: normal `vix` launch in ws_a restores 2 Task Tabs + split ratio,
+        // cold-switching to ws_b restores 3 Task Tabs, and unregister_workspace(&id_b) deletes layouts/<id_b>.json!
+        let normal_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub3 =
+            WorkspaceHub::open_startup(normal_a, cfg.clone(), Some(store_path.clone()), true);
+        assert_eq!(hub3.active().tab_count(), 2);
+        hub3.dispatch(Command::SelectTabByIndex(1));
+        let restored_ratio_a = match &hub3.active().layout {
+            SplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio,
+                ..
+            } => *ratio,
+            other => panic!("expected restored vertical split in ws_a Tab 1, got {other:?}"),
+        };
+        assert!((restored_ratio_a - saved_ratio_a).abs() < 1e-5);
+
+        // Also verify `vix .` (Explorer visible on startup) restores tabs while preserving Explorer open!
+        let mut dir_state = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        dir_state.open_explorer_at(fs::canonicalize(&ws_a).unwrap());
+        let hub_dir =
+            WorkspaceHub::open_startup(dir_state, cfg.clone(), Some(store_path.clone()), true);
+        assert_eq!(hub_dir.active().tab_count(), 2);
+        assert!(hub_dir.active().explorer.visible);
+        assert_eq!(hub_dir.active().sidebar, SidebarKind::Files);
+
+        // Cold-switch to ws_b restores ws_b's 3 Task Tabs.
+        hub3.switch_to_id(&id_b).unwrap();
+        assert_eq!(hub3.active().tab_count(), 3);
+
+        // Unregister ws_b deletes layouts/<id_b>.json and switches back to ws_a.
+        hub3.unregister_workspace(&id_b).unwrap();
+        assert_eq!(hub3.active_id(), &id_a);
+        assert!(
+            !layout_path_b.exists(),
+            "unregister_workspace must delete layouts/<id_b>.json"
+        );
+
+        // Corrupt layouts/<id_a>.json on startup surfaces MessageKind::Error and keeps clean 1-tab workspace.
+        fs::write(&layout_path_a, "{broken json").unwrap();
+        let corrupt_a = AppState::new_in(ws_a.clone(), vec![Buffer::empty()], &cfg);
+        let hub_corrupt =
+            WorkspaceHub::open_startup(corrupt_a, cfg.clone(), Some(store_path.clone()), true);
+        assert_eq!(hub_corrupt.active().tab_count(), 1);
+        assert!(
+            hub_corrupt
+                .active()
+                .message
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

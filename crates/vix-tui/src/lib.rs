@@ -635,6 +635,8 @@ pub fn run_hub_with_log(
         }
     }
 
+    hub.save_all_layouts();
+
     if let Some(r) = &recorder {
         r.log_session_end(&hub.active().perf.stats());
     }
