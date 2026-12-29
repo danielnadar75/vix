@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Deliver `/` live search/filtering across all four sidebars (`Explorer`, `Workspaces`, `Git`, `Inbox`) and `nvim-tree`-style file/directory Copy (`y`), Cut (`x`), Paste (`p`), and Relative Path Copy (`Y`) in `Explorer`.
+**Goal:** Deliver `/` live search/filtering across all four sidebars (`Explorer`, `Workspaces`, `Git`, `Inbox`) and tree-view file/directory Copy (`y`), Cut (`x`), Paste (`p`), and Relative Path Copy (`Y`) in `Explorer`.
 
 **Architecture:** `vix-core` introduces a reusable `SidebarFilterState` (`active`, `editing`, `prompt`, smart-case matching) integrated into `ExplorerState` (bounded recursive pruned-tree search preserving `expanded`), `WorkspacesSidebarState`, `GitState` (`WorkingTree` files + `Commits` log), and `AgentsPanelState`, plus `ExplorerClipboard` (`y`/`x`/`p`/`Y`) with non-destructive collision naming, self/descendant move guards, and open-buffer path rewriting. `vix-tui` renders the `/ <query>` filter bar on the 1-row breather slot (`SidebarLayout::filter_row` at `exp_rect.y + 1`) so `sl.body` height and `sync_viewport` coordinates never shift, sets `SteadyBar` cursor while editing the filter, and renders `[copy]` / `[cut]` badges in `Explorer`.
 

@@ -31,6 +31,7 @@ pub enum ExplorerPasteOutcome {
     },
     Moved {
         src: PathBuf,
+        src_canon: Option<PathBuf>,
         dest: PathBuf,
         is_dir: bool,
     },
@@ -262,15 +263,10 @@ impl ExplorerState {
             })
             .collect();
 
-        children.sort_by(|a, b| {
-            let a_is_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            let b_is_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if a_is_dir != b_is_dir {
-                return b_is_dir.cmp(&a_is_dir);
-            }
-            let a_name = a.file_name().to_string_lossy().to_string();
-            let b_name = b.file_name().to_string_lossy().to_string();
-            (a_name.to_lowercase(), a_name).cmp(&(b_name.to_lowercase(), b_name))
+        children.sort_by_cached_key(|entry| {
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let name = entry.file_name().to_string_lossy().to_string();
+            (!is_dir, name.to_lowercase(), name)
         });
 
         let mut any_match = false;
@@ -643,9 +639,13 @@ impl ExplorerState {
         self.expanded = new_expanded;
     }
 
+    fn path_occupied(path: &Path) -> bool {
+        path.exists() || fs::symlink_metadata(path).is_ok()
+    }
+
     fn next_copy_path(dest_dir: &Path, file_name: &std::ffi::OsStr, is_dir: bool) -> PathBuf {
         let candidate = dest_dir.join(file_name);
-        if !candidate.exists() {
+        if !Self::path_occupied(&candidate) {
             return candidate;
         }
         let name_str = file_name.to_string_lossy();
@@ -673,7 +673,7 @@ impl ExplorerState {
                 (k, None) => format!("{stem} copy {k}"),
             };
             let candidate = dest_dir.join(name);
-            if !candidate.exists() {
+            if !Self::path_occupied(&candidate) {
                 return candidate;
             }
             n += 1;
@@ -746,9 +746,10 @@ impl ExplorerState {
                 self.clipboard = None;
                 return Ok(ExplorerPasteOutcome::NoopSamePath(dest_path));
             }
-            if dest_path.exists() {
+            if Self::path_occupied(&dest_path) {
                 return Err("Destination already exists".into());
             }
+            let src_canon = fs::canonicalize(&clip.path).ok();
             if let Err(err) = fs::rename(&clip.path, &dest_path) {
                 if err.kind() == std::io::ErrorKind::CrossesDevices {
                     if clip.is_dir {
@@ -771,6 +772,7 @@ impl ExplorerState {
             self.select_path(&dest_path);
             Ok(ExplorerPasteOutcome::Moved {
                 src: clip.path,
+                src_canon,
                 dest: dest_path,
                 is_dir: clip.is_dir,
             })
@@ -901,7 +903,7 @@ impl ExplorerState {
         Ok(new_path)
     }
 
-    pub fn confirm_rename(&mut self) -> Result<(PathBuf, PathBuf), String> {
+    pub fn confirm_rename(&mut self) -> Result<(PathBuf, Option<PathBuf>, PathBuf), String> {
         let prompt = self.prompt.take().ok_or("No prompt active")?;
         let ExplorerPromptKind::Rename { target, is_dir } = prompt.kind else {
             return Err("Not a rename prompt".into());
@@ -922,6 +924,7 @@ impl ExplorerState {
             return Err("Destination already exists".into());
         }
 
+        let src_canon = fs::canonicalize(&target).ok();
         fs::rename(&target, &new_path).map_err(|e| e.to_string())?;
 
         if is_dir {
@@ -930,7 +933,7 @@ impl ExplorerState {
 
         self.refresh();
         self.select_path(&new_path);
-        Ok((target, new_path))
+        Ok((target, src_canon, new_path))
     }
 
     pub fn confirm_delete(&mut self) -> Result<PathBuf, String> {
@@ -1047,7 +1050,7 @@ mod tests {
         state.select_path(&root.join("test.txt"));
         state.open_rename_prompt();
         state.prompt.as_mut().unwrap().prompt.open("renamed.txt");
-        let (_, new_path) = state.confirm_rename().unwrap();
+        let (_, _, new_path) = state.confirm_rename().unwrap();
         assert!(new_path.exists());
         assert_eq!(new_path.file_name().unwrap(), "renamed.txt");
 
@@ -1349,6 +1352,28 @@ mod tests {
             fs::read(root.join("alpha copy 2.rs")).unwrap(),
             b"fn alpha() {}"
         );
+
+        // Dangling symlink at `alpha copy.rs` must not be overwritten; advances to `alpha copy 2.rs`
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join("alpha copy.rs")).unwrap();
+            fs::remove_file(root.join("alpha copy 2.rs")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("nonexistent_target.rs"),
+                root.join("alpha copy.rs"),
+            )
+            .unwrap();
+            state.select_path(&root.join("alpha.rs"));
+            let dangling_skip = state.paste().unwrap();
+            assert_eq!(
+                dangling_skip,
+                ExplorerPasteOutcome::Copied {
+                    src: root.join("alpha.rs"),
+                    dest: root.join("alpha copy 2.rs"),
+                }
+            );
+            assert!(fs::symlink_metadata(root.join("alpha copy.rs")).is_ok());
+        }
 
         // Dotfile collision naming: .env -> .env copy
         state.toggle_hidden();
