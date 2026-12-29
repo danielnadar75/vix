@@ -1419,6 +1419,29 @@ impl TerminalSession {
         self.term.scroll_display(Scroll::Delta(scroll));
     }
 
+    /// Align the scrollback viewport so the Vi cursor sits at the center (`zz`),
+    /// top (`zt`), or bottom (`zb`) row of the terminal pane, clamped to `0..=history_size`.
+    pub fn vi_align_viewport(&mut self, align: crate::command::ViewportAlign) {
+        self.enter_vi_mode();
+        let rows = self.rows as usize;
+        if rows == 0 {
+            return;
+        }
+        let history_size = self.history_size();
+        let cur_offset = self.display_offset() as i32;
+        let vi_line = self.term.vi_mode_cursor.point.line.0;
+        let target_vis_row = match align {
+            crate::command::ViewportAlign::Center => (rows / 2) as i32,
+            crate::command::ViewportAlign::Top => 0,
+            crate::command::ViewportAlign::Bottom => rows.saturating_sub(1) as i32,
+        };
+        let desired_offset = (target_vis_row - vi_line).clamp(0, history_size as i32);
+        let delta = desired_offset - cur_offset;
+        if delta != 0 {
+            self.scroll_display(delta);
+        }
+    }
+
     /// Scroll the viewport by one full page up into history (`up == true`) or down (`up == false`).
     pub fn scroll_page(&mut self, up: bool) {
         self.term
@@ -5000,6 +5023,59 @@ mod tests {
         // Snap back to bottom
         session.scroll_bottom();
         assert_eq!(session.snapshot().display_offset, 0);
+    }
+
+    #[test]
+    fn terminal_vi_align_viewport_zz_zt_zb_centers_tops_bottoms_and_clamps() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        for i in 1..=60 {
+            session.feed_bytes(format!("line_{i:02}\r\n").as_bytes());
+        }
+        session.feed_bytes(b"live_bottom");
+
+        session.enter_vi_mode();
+        assert!(session.is_vi_mode());
+        let history_size = session.history_size();
+        assert!(history_size > 30);
+
+        // Move vi_mode_cursor 20 lines into scrollback (line = -20).
+        session.term.vi_mode_cursor.point.line = Line(-20);
+        session.scroll_display(20);
+
+        // zz -> center row (rows / 2 = 5)
+        session.vi_align_viewport(crate::command::ViewportAlign::Center);
+        assert_eq!(session.snapshot().vi_cursor.unwrap().0, 5);
+        assert_eq!(session.display_offset(), 25);
+
+        // zt -> top row (0)
+        session.vi_align_viewport(crate::command::ViewportAlign::Top);
+        assert_eq!(session.snapshot().vi_cursor.unwrap().0, 0);
+        assert_eq!(session.display_offset(), 20);
+
+        // zb -> bottom row (9)
+        session.vi_align_viewport(crate::command::ViewportAlign::Bottom);
+        assert_eq!(session.snapshot().vi_cursor.unwrap().0, 9);
+        assert_eq!(session.display_offset(), 29);
+
+        // Clamp near live bottom (line = 8): zz/zt clamp display_offset to 0, zb shifts to 1.
+        session.term.vi_mode_cursor.point.line = Line(8);
+        session.vi_align_viewport(crate::command::ViewportAlign::Center);
+        assert_eq!(session.display_offset(), 0);
+        session.vi_align_viewport(crate::command::ViewportAlign::Top);
+        assert_eq!(session.display_offset(), 0);
+        session.vi_align_viewport(crate::command::ViewportAlign::Bottom);
+        assert_eq!(session.display_offset(), 1);
+        assert_eq!(session.snapshot().vi_cursor.unwrap().0, 9);
+
+        // Clamp at scrollback top (line = -history_size): all align to display_offset == history_size.
+        session.term.vi_mode_cursor.point.line = Line(-(history_size as i32));
+        session.vi_align_viewport(crate::command::ViewportAlign::Center);
+        assert_eq!(session.display_offset(), history_size);
+        session.vi_align_viewport(crate::command::ViewportAlign::Bottom);
+        assert_eq!(session.display_offset(), history_size);
+        session.vi_align_viewport(crate::command::ViewportAlign::Top);
+        assert_eq!(session.display_offset(), history_size);
+        assert_eq!(session.snapshot().vi_cursor.unwrap().0, 0);
     }
 
     #[test]
