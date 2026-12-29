@@ -6,7 +6,7 @@
 
 use crate::layout_tree::DocId;
 use crate::osc::{AgentState, AttentionKind};
-use crate::prompt::PromptState;
+use crate::prompt::{PromptState, SidebarFilterState};
 use crate::terminal_buf::BufferKind;
 use crate::workspace_hub::WorkspaceId;
 use serde::{Deserialize, Serialize};
@@ -141,16 +141,18 @@ pub struct AgentsPanelPrompt {
     pub prompt: PromptState,
 }
 
-/// State of the unified `Agents & Terminals` left-dock sidebar.
+/// State of the `Agents & Terminals` left-dock sidebar.
 #[derive(Debug, Clone)]
 pub struct AgentsPanelState {
     pub filter: SessionFilter,
+    pub filter_query: SidebarFilterState,
     pub scope: InboxScope,
     pub entries: Vec<SessionEntry>,
     pub selected: usize,
     pub scroll: usize,
     pub viewport_height: usize,
     pub prompt: Option<AgentsPanelPrompt>,
+    all_summaries: Vec<SessionEntry>,
 }
 
 impl Default for AgentsPanelState {
@@ -163,23 +165,43 @@ impl AgentsPanelState {
     pub fn new() -> Self {
         Self {
             filter: SessionFilter::All,
+            filter_query: SidebarFilterState::new(),
             scope: InboxScope::AllWorkspaces,
             entries: Vec::new(),
             selected: 0,
             scroll: 0,
             viewport_height: 10,
             prompt: None,
+            all_summaries: Vec::new(),
         }
     }
 
     /// Rebuild `entries` from all live/exited session summaries, applying
-    /// `self.scope`, `self.filter`, and blocked-first urgency sorting:
+    /// `self.scope`, `self.filter`, `self.filter_query`, and blocked-first urgency sorting:
     ///
     /// - Agents section FIRST:
     ///   `(status.sort_rank(), !needs_attention, !is_current_workspace, workspace_name, doc_id.0)`
     /// - Terminals section SECOND:
     ///   `(!needs_attention, !is_current_workspace, workspace_name, doc_id.0)`
     pub fn rebuild(&mut self, summaries: &[SessionEntry]) {
+        self.all_summaries = summaries.to_vec();
+        self.apply_filter();
+    }
+
+    fn matches_query(&self, entry: &SessionEntry) -> bool {
+        if !self.filter_query.has_query() {
+            return true;
+        }
+        self.filter_query.matches(&entry.title)
+            || self.filter_query.matches(&entry.workspace_name)
+            || self.filter_query.matches(entry.status.label())
+            || entry
+                .status_msg
+                .as_deref()
+                .is_some_and(|msg| self.filter_query.matches(msg))
+    }
+
+    pub fn apply_filter(&mut self) {
         let previous_key = self
             .selected_entry()
             .map(|e| (e.workspace_id.clone(), e.doc_id));
@@ -187,11 +209,14 @@ impl AgentsPanelState {
         let mut agents: Vec<SessionEntry> = Vec::new();
         let mut terminals: Vec<SessionEntry> = Vec::new();
 
-        for entry in summaries {
+        for entry in &self.all_summaries {
             if self.scope == InboxScope::CurrentWorkspace && !entry.is_current_workspace {
                 continue;
             }
             if !self.filter.matches(entry.kind) {
+                continue;
+            }
+            if !self.matches_query(entry) {
                 continue;
             }
             match entry.kind {

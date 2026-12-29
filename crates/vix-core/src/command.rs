@@ -492,6 +492,16 @@ pub enum Command {
     CycleSidebarTab {
         next: bool,
     },
+    SidebarFilterStart,
+    SidebarFilterChar(char),
+    SidebarFilterBackspace,
+    SidebarFilterDelete,
+    SidebarFilterMoveLeft,
+    SidebarFilterMoveRight,
+    SidebarFilterHome,
+    SidebarFilterEnd,
+    SidebarFilterConfirm,
+    SidebarFilterCancel,
     WorkspacesSidebarMove {
         down: bool,
         count: usize,

@@ -69,7 +69,8 @@ pub use motion::{
     word_under_cursor,
 };
 pub use prompt::{
-    PromptState, complete_ex_command, complete_ex_command_in, complete_ex_path, complete_ex_path_in,
+    PromptState, SidebarFilterState, complete_ex_command, complete_ex_command_in, complete_ex_path,
+    complete_ex_path_in,
 };
 pub use register::{RegisterContent, Registers, TextRange};
 pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};

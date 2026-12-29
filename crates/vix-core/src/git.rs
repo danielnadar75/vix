@@ -1,5 +1,5 @@
 use crate::command::ViewportAlign;
-use crate::prompt::PromptState;
+use crate::prompt::{PromptState, SidebarFilterState};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -181,6 +181,7 @@ pub struct GitState {
     pub total_additions: usize,
     pub total_deletions: usize,
     pub prompt: Option<GitPrompt>,
+    pub filter: SidebarFilterState,
 
     pub review_path: Option<PathBuf>,
     pub review: crate::ReviewStore,
@@ -190,6 +191,9 @@ pub struct GitState {
     pub commit_selected: usize,
     pub commit_scroll: usize,
     pub loaded_commit_sha: Option<String>,
+
+    all_sidebar_items: Vec<GitSidebarItem>,
+    all_commits: Vec<GitCommitEntry>,
 }
 
 impl GitState {
@@ -789,6 +793,7 @@ impl GitState {
 
         let log_out = log_res?;
         if !log_out.status.success() {
+            self.all_commits.clear();
             self.commits.clear();
             self.commit_selected = 0;
             self.commit_scroll = 0;
@@ -800,16 +805,8 @@ impl GitState {
             return Ok(());
         }
 
-        let prev_sha = self.selected_commit().map(|c| c.sha.clone());
-        self.commits = parse_commit_log(&String::from_utf8_lossy(&log_out.stdout));
-
-        if let Some(sha) = prev_sha
-            && let Some(idx) = self.commits.iter().position(|c| c.sha == sha)
-        {
-            self.commit_selected = idx;
-        } else if self.commit_selected >= self.commits.len() {
-            self.commit_selected = self.commits.len().saturating_sub(1);
-        }
+        self.all_commits = parse_commit_log(&String::from_utf8_lossy(&log_out.stdout));
+        self.apply_filter();
 
         if let Some(sha) = self.selected_commit().map(|c| c.sha.clone()) {
             self.load_commit_diff(&sha)?;
@@ -920,8 +917,62 @@ impl GitState {
             }
         }
 
+        self.all_sidebar_items = items;
+        self.apply_filter();
+    }
+
+    pub fn apply_filter(&mut self) {
         let old_selected_path = self.selected_sidebar_file().map(|e| e.path.clone());
-        self.sidebar_items = items;
+        let mut filtered_items = Vec::new();
+        let mut staged = Vec::new();
+        let mut unstaged = Vec::new();
+        let mut untracked = Vec::new();
+
+        for item in &self.all_sidebar_items {
+            if let GitSidebarItem::File(file) = item
+                && self.filter.matches(&file.path)
+            {
+                match file.section {
+                    GitSection::Staged => staged.push(file.clone()),
+                    GitSection::Unstaged => unstaged.push(file.clone()),
+                    GitSection::Untracked => untracked.push(file.clone()),
+                    GitSection::Committed => {}
+                }
+            }
+        }
+
+        if !staged.is_empty() {
+            filtered_items.push(GitSidebarItem::Header {
+                title: "Staged Changes".to_string(),
+                count: staged.len(),
+                section: GitSection::Staged,
+            });
+            for e in staged {
+                filtered_items.push(GitSidebarItem::File(e));
+            }
+        }
+        if !unstaged.is_empty() {
+            filtered_items.push(GitSidebarItem::Header {
+                title: "Unstaged Changes".to_string(),
+                count: unstaged.len(),
+                section: GitSection::Unstaged,
+            });
+            for e in unstaged {
+                filtered_items.push(GitSidebarItem::File(e));
+            }
+        }
+        if !untracked.is_empty() {
+            filtered_items.push(GitSidebarItem::Header {
+                title: "Untracked Files".to_string(),
+                count: untracked.len(),
+                section: GitSection::Untracked,
+            });
+            for e in untracked {
+                filtered_items.push(GitSidebarItem::File(e));
+            }
+        }
+
+        self.sidebar_items = filtered_items;
         self.sidebar_selected = 0;
 
         if let Some(path) = old_selected_path {
@@ -936,6 +987,45 @@ impl GitState {
         } else {
             self.sidebar_move(true, 0);
         }
+        if self.sidebar_selected < self.sidebar_scroll {
+            self.sidebar_scroll = self.sidebar_selected;
+        }
+
+        let prev_sha = self.selected_commit().map(|c| c.sha.clone());
+        self.commits = self
+            .all_commits
+            .iter()
+            .filter(|c| {
+                self.filter.matches(&c.short_sha)
+                    || self.filter.matches(&c.sha)
+                    || self.filter.matches(&c.subject)
+                    || self.filter.matches(&c.author)
+            })
+            .cloned()
+            .collect();
+
+        if let Some(sha) = prev_sha
+            && let Some(idx) = self.commits.iter().position(|c| c.sha == sha)
+        {
+            self.commit_selected = idx;
+        } else if self.commit_selected >= self.commits.len() {
+            self.commit_selected = self.commits.len().saturating_sub(1);
+        }
+        if self.commit_selected < self.commit_scroll {
+            self.commit_scroll = self.commit_selected;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_all_sidebar_items_for_test(&mut self, items: Vec<GitSidebarItem>) {
+        self.all_sidebar_items = items;
+        self.apply_filter();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_all_commits_for_test(&mut self, commits: Vec<GitCommitEntry>) {
+        self.all_commits = commits;
+        self.apply_filter();
     }
 
     fn build_diff_rows(&mut self) {
