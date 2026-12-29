@@ -174,21 +174,22 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
     j / k, gg / G       Navigate workspaces
     Enter               Switch to selected workspace
     a                   Add folder to workspace list
-    w                   Create new Git worktree (Tab: HEAD / origin/main, Ctrl+a: +agent)
+    w                   Create new Git worktree (Tab: toggle origin/main when present, Ctrl+a: +agent)
     r / p / x           Rename / toggle pin / remove or delete worktree
     q                   Close sidebar
     Esc                 Return focus to editor (keep sidebar open)
 
   Global Agent Inbox (<leader>a, :Agents):
     Tab                 Toggle scope between all workspaces and current workspace
-    ]a / [a             Jump to next / previous waiting agent session
+    ]a / [a             Jump to next / previous waiting agent session (from Normal/Visual mode)
     f                   Cycle filter (All / Agents / Terminals)
     Enter, n, a, r, R, x, q
                         Open, new terminal, new agent, rename, restart, kill, close
 
   Terminal File-Link Preview:
     Click / gf          Open referenced file path in a transient right-side preview
-                        split (italic tab label + 'preview  q:close' header badge)
+                        split (italic tab label + 'preview  q:close' header badge;
+                        gf requires Terminal Vi Copy Mode: Ctrl+Space or Ctrl+\ Ctrl+n)
     q                   Dismiss clean preview split and return focus
 
 *explorer*

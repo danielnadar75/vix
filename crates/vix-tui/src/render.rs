@@ -1900,7 +1900,15 @@ fn render_workspaces_prompt(frame: &mut Frame<'_>, area: Rect, state: &AppState,
                     "Remove Worktree"
                 },
                 theme.error_fg,
-                &[("y", "remove"), ("n/esc", "cancel")],
+                if *confirm_dirty_delete {
+                    &[
+                        ("D", "force delete"),
+                        ("u", "unregister"),
+                        ("n/esc", "cancel"),
+                    ]
+                } else {
+                    &[("d", "delete"), ("u", "unregister"), ("n/esc", "cancel")]
+                },
             ),
         };
 
