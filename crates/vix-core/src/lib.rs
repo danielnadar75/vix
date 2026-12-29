@@ -84,12 +84,12 @@ pub use explorer::{
 
 pub use syntax::{ALL_LANGUAGE_NAMES, LanguageId, SyntaxState};
 
-pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode};
+pub use layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode, TabId};
 pub use picker::{
     FilteredItem, PickerBufferFilter, PickerItem, PickerKind, PickerState, collect_project_files,
     fuzzy_match,
 };
-pub use workspace::{BufferSummary, Document, Pane, PaneView};
+pub use workspace::{BufferSummary, Document, Pane, PaneView, TabSummary, WorkspaceTab};
 
 pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
