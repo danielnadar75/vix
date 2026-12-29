@@ -191,6 +191,10 @@ impl Buffer {
         self.rope.len_bytes()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_bytes() == 0
+    }
+
     pub fn line_grapheme_count(&self, line_idx: usize) -> usize {
         let line = self.line_str(line_idx);
         line.graphemes(true).count()

@@ -382,6 +382,176 @@ pub enum PendingWorkspaceAction {
     },
 }
 
+struct LayoutRestoreCtx<'a> {
+    root_dir: &'a Path,
+    docs: BTreeMap<DocId, Document>,
+    file_doc_by_canon: std::collections::HashMap<PathBuf, DocId>,
+    failed_doc_by_canon: std::collections::HashMap<PathBuf, DocId>,
+    failed_restore_files: std::collections::HashMap<PaneId, (DocId, PathBuf, usize, usize)>,
+    first_read_error: Option<String>,
+    panes: BTreeMap<PaneId, Pane>,
+    next_doc_id: usize,
+    next_pane_id: usize,
+}
+
+impl LayoutRestoreCtx<'_> {
+    fn build_split_node(
+        &mut self,
+        node: &crate::layout_persistence::PersistedSplitNode,
+    ) -> SplitNode {
+        use crate::layout_persistence::{PersistedPane, PersistedSplitNode};
+
+        match node {
+            PersistedSplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let safe_ratio = if ratio.is_finite() {
+                    ratio.clamp(0.1, 0.9)
+                } else {
+                    0.5
+                };
+                let first_node = self.build_split_node(first);
+                let second_node = self.build_split_node(second);
+                SplitNode::Split {
+                    axis: *axis,
+                    ratio: safe_ratio,
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }
+            }
+            PersistedSplitNode::Leaf(persisted_pane) => {
+                let pane_id = PaneId(self.next_pane_id);
+                self.next_pane_id += 1;
+
+                let (doc_id, cursor) = match persisted_pane {
+                    PersistedPane::File { path, line, col } => {
+                        let doc_id = if let Some(raw_path) = path {
+                            let resolved = AppState::resolve_abs_path_in(self.root_dir, raw_path);
+                            let canon_key = std::fs::canonicalize(&resolved)
+                                .unwrap_or_else(|_| resolved.clone());
+                            if let Some(&existing_id) = self.file_doc_by_canon.get(&canon_key) {
+                                existing_id
+                            } else if let Some(&failed_id) =
+                                self.failed_doc_by_canon.get(&canon_key)
+                            {
+                                self.failed_restore_files
+                                    .insert(pane_id, (failed_id, resolved, *line, *col));
+                                failed_id
+                            } else {
+                                match Buffer::open_or_new(&resolved) {
+                                    Ok((b, _)) => {
+                                        let id = DocId(self.next_doc_id);
+                                        self.next_doc_id += 1;
+                                        if b.path().is_some() {
+                                            self.file_doc_by_canon.insert(canon_key, id);
+                                        }
+                                        self.docs.insert(id, Document::new(id, b));
+                                        id
+                                    }
+                                    Err(err) => {
+                                        if self.first_read_error.is_none() {
+                                            self.first_read_error = Some(format!(
+                                                "Layout restore warning: failed to open {}: {err}",
+                                                resolved.display()
+                                            ));
+                                        }
+                                        let id = DocId(self.next_doc_id);
+                                        self.next_doc_id += 1;
+                                        self.failed_doc_by_canon.insert(canon_key, id);
+                                        self.failed_restore_files
+                                            .insert(pane_id, (id, resolved, *line, *col));
+                                        self.docs.insert(id, Document::new(id, Buffer::empty()));
+                                        id
+                                    }
+                                }
+                            }
+                        } else {
+                            let id = DocId(self.next_doc_id);
+                            self.next_doc_id += 1;
+                            self.docs.insert(id, Document::new(id, Buffer::empty()));
+                            id
+                        };
+
+                        let doc = self.docs.get_mut(&doc_id).expect("restored doc must exist");
+                        let max_line = doc.buffer.line_count().saturating_sub(1);
+                        let clamped_line = (*line).min(max_line);
+                        let max_col = doc
+                            .buffer
+                            .line_grapheme_count(clamped_line)
+                            .saturating_sub(1);
+                        let clamped_col = (*col).min(max_col);
+                        let desired_display_col = doc
+                            .buffer
+                            .display_col_for_grapheme(clamped_line, clamped_col);
+                        doc.last_cursor = (clamped_line, clamped_col);
+                        (
+                            doc_id,
+                            Cursor {
+                                line: clamped_line,
+                                col: clamped_col,
+                                desired_display_col,
+                            },
+                        )
+                    }
+                    PersistedPane::Terminal {
+                        session_kind,
+                        cwd,
+                        title,
+                        custom_name,
+                    } => {
+                        let resolved_cwd = AppState::resolve_abs_path_in(self.root_dir, cwd);
+                        let mut session =
+                            crate::terminal_buf::TerminalSession::new_restored_placeholder(
+                                80,
+                                24,
+                                resolved_cwd,
+                                title.clone(),
+                                custom_name.clone(),
+                                session_kind.into_buffer_kind(),
+                            );
+                        let display_title = session.meta.display_title();
+                        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+                        session.meta.prompt_lines = prompt_lines;
+                        let (vi_row, vi_col) = session.vi_cursor_abs_pos();
+                        let buf = Buffer::from_read_only_virtual(&text, display_title);
+                        let max_line = buf.line_count().saturating_sub(1);
+                        let clamped_line = vi_row.min(max_line);
+                        let max_col = buf.line_grapheme_count(clamped_line).saturating_sub(1);
+                        let clamped_col = vi_col.min(max_col);
+                        let desired_display_col =
+                            buf.display_col_for_grapheme(clamped_line, clamped_col);
+
+                        let id = DocId(self.next_doc_id);
+                        self.next_doc_id += 1;
+                        let mut doc = Document::new(id, buf);
+                        doc.terminal = Some(session);
+                        doc.has_ever_edited = true;
+                        doc.last_cursor = (clamped_line, clamped_col);
+                        self.docs.insert(id, doc);
+                        (
+                            id,
+                            Cursor {
+                                line: clamped_line,
+                                col: clamped_col,
+                                desired_display_col,
+                            },
+                        )
+                    }
+                };
+
+                let mut pane = Pane::new(pane_id, doc_id);
+                pane.cursor = cursor;
+                pane.viewport.top_line = pane.cursor.line;
+                self.panes.insert(pane_id, pane);
+                SplitNode::Leaf(pane_id)
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub root_dir: PathBuf,
     pub buffer: Buffer,
@@ -444,6 +614,7 @@ pub struct AppState {
     pub workspace_area: LayoutRect,
     pub other_docs: BTreeMap<DocId, Document>,
     pub other_panes: BTreeMap<PaneId, Pane>,
+    failed_restore_files: std::collections::HashMap<PaneId, (DocId, PathBuf, usize, usize)>,
     pub next_doc_id: usize,
     pub next_pane_id: usize,
     pub picker: Option<PickerState>,
@@ -1093,7 +1264,33 @@ impl AppState {
         }
     }
 
-    fn split_to_existing_doc(&mut self, axis: crate::layout_tree::SplitAxis, doc_id: DocId) {
+    fn check_can_split_pane(&mut self, target: PaneId) -> bool {
+        if self
+            .layout
+            .pane_depth(target)
+            .is_some_and(|d| d >= crate::layout_tree::MAX_SPLIT_DEPTH)
+        {
+            self.set_message(
+                MessageKind::Error,
+                format!(
+                    "Maximum split depth ({}) reached",
+                    crate::layout_tree::MAX_SPLIT_DEPTH
+                ),
+            );
+            false
+        } else {
+            true
+        }
+    }
+
+    fn split_to_existing_doc(
+        &mut self,
+        axis: crate::layout_tree::SplitAxis,
+        doc_id: DocId,
+    ) -> bool {
+        if !self.check_can_split_pane(self.active_pane) {
+            return false;
+        }
         let new_pane_id = PaneId(self.next_pane_id);
         self.next_pane_id += 1;
 
@@ -1113,6 +1310,7 @@ impl AppState {
         self.zoomed_pane = None;
         self.layout.split(self.active_pane, axis, new_pane_id);
         self.focus_pane(new_pane_id);
+        true
     }
 
     fn finish_global_search_file_jump(
@@ -1540,6 +1738,7 @@ impl AppState {
             },
             other_docs: BTreeMap::new(),
             other_panes: BTreeMap::new(),
+            failed_restore_files: std::collections::HashMap::new(),
             next_doc_id: 2,
             next_pane_id: 2,
             picker: None,
@@ -1925,10 +2124,10 @@ impl AppState {
             };
         };
 
-        let (buffer, terminal) = if doc_id == self.active_doc {
-            (&self.buffer, self.terminal.as_ref())
+        let (buffer, terminal, is_dirty) = if doc_id == self.active_doc {
+            (&self.buffer, self.terminal.as_ref(), self.is_dirty())
         } else if let Some(doc) = self.other_docs.get(&doc_id) {
-            (&doc.buffer, doc.terminal.as_ref())
+            (&doc.buffer, doc.terminal.as_ref(), doc.is_dirty())
         } else {
             return PersistedPane::File {
                 path: None,
@@ -1949,6 +2148,18 @@ impl AppState {
                 cwd,
                 title: session.meta.display_title(),
                 custom_name: session.meta.custom_name.clone(),
+            }
+        } else if buffer.path().is_none()
+            && !is_dirty
+            && buffer.is_empty()
+            && let Some((failed_doc_id, saved_path, saved_line, saved_col)) =
+                self.failed_restore_files.get(&pane_id)
+            && *failed_doc_id == doc_id
+        {
+            PersistedPane::File {
+                path: Some(saved_path.clone()),
+                line: *saved_line,
+                col: *saved_col,
             }
         } else {
             PersistedPane::File {
@@ -2041,161 +2252,6 @@ impl AppState {
         }
     }
 
-    fn build_persisted_split_node(
-        node: &crate::layout_persistence::PersistedSplitNode,
-        root_dir: &Path,
-        docs: &mut BTreeMap<DocId, Document>,
-        file_doc_by_canon: &mut std::collections::HashMap<PathBuf, DocId>,
-        panes: &mut BTreeMap<PaneId, Pane>,
-        next_doc_id: &mut usize,
-        next_pane_id: &mut usize,
-    ) -> SplitNode {
-        use crate::layout_persistence::{PersistedPane, PersistedSplitNode};
-
-        match node {
-            PersistedSplitNode::Split {
-                axis,
-                ratio,
-                first,
-                second,
-            } => {
-                let safe_ratio = if ratio.is_finite() {
-                    ratio.clamp(0.1, 0.9)
-                } else {
-                    0.5
-                };
-                let first_node = Self::build_persisted_split_node(
-                    first,
-                    root_dir,
-                    docs,
-                    file_doc_by_canon,
-                    panes,
-                    next_doc_id,
-                    next_pane_id,
-                );
-                let second_node = Self::build_persisted_split_node(
-                    second,
-                    root_dir,
-                    docs,
-                    file_doc_by_canon,
-                    panes,
-                    next_doc_id,
-                    next_pane_id,
-                );
-                SplitNode::Split {
-                    axis: *axis,
-                    ratio: safe_ratio,
-                    first: Box::new(first_node),
-                    second: Box::new(second_node),
-                }
-            }
-            PersistedSplitNode::Leaf(persisted_pane) => {
-                let pane_id = PaneId(*next_pane_id);
-                *next_pane_id += 1;
-
-                let (doc_id, cursor) = match persisted_pane {
-                    PersistedPane::File { path, line, col } => {
-                        let doc_id = if let Some(raw_path) = path {
-                            let resolved = Self::resolve_abs_path_in(root_dir, raw_path);
-                            let canon_key = std::fs::canonicalize(&resolved)
-                                .unwrap_or_else(|_| resolved.clone());
-                            if let Some(&existing_id) = file_doc_by_canon.get(&canon_key) {
-                                existing_id
-                            } else {
-                                let buf = match Buffer::open_or_new(&resolved) {
-                                    Ok((b, _)) => b,
-                                    Err(_) => Buffer::empty(),
-                                };
-                                let id = DocId(*next_doc_id);
-                                *next_doc_id += 1;
-                                if buf.path().is_some() {
-                                    file_doc_by_canon.insert(canon_key, id);
-                                }
-                                docs.insert(id, Document::new(id, buf));
-                                id
-                            }
-                        } else {
-                            let id = DocId(*next_doc_id);
-                            *next_doc_id += 1;
-                            docs.insert(id, Document::new(id, Buffer::empty()));
-                            id
-                        };
-
-                        let doc = docs.get_mut(&doc_id).expect("restored doc must exist");
-                        let max_line = doc.buffer.line_count().saturating_sub(1);
-                        let clamped_line = (*line).min(max_line);
-                        let max_col = doc
-                            .buffer
-                            .line_grapheme_count(clamped_line)
-                            .saturating_sub(1);
-                        let clamped_col = (*col).min(max_col);
-                        let desired_display_col = doc
-                            .buffer
-                            .display_col_for_grapheme(clamped_line, clamped_col);
-                        doc.last_cursor = (clamped_line, clamped_col);
-                        (
-                            doc_id,
-                            Cursor {
-                                line: clamped_line,
-                                col: clamped_col,
-                                desired_display_col,
-                            },
-                        )
-                    }
-                    PersistedPane::Terminal {
-                        session_kind,
-                        cwd,
-                        title,
-                        custom_name,
-                    } => {
-                        let resolved_cwd = Self::resolve_abs_path_in(root_dir, cwd);
-                        let mut session =
-                            crate::terminal_buf::TerminalSession::new_restored_placeholder(
-                                80,
-                                24,
-                                resolved_cwd,
-                                title.clone(),
-                                custom_name.clone(),
-                                session_kind.into_buffer_kind(),
-                            );
-                        let display_title = session.meta.display_title();
-                        let (text, prompt_lines) = session.scrollback_text_with_prompts();
-                        session.meta.prompt_lines = prompt_lines;
-                        let (vi_row, vi_col) = session.vi_cursor_abs_pos();
-                        let buf = Buffer::from_read_only_virtual(&text, display_title);
-                        let max_line = buf.line_count().saturating_sub(1);
-                        let clamped_line = vi_row.min(max_line);
-                        let max_col = buf.line_grapheme_count(clamped_line).saturating_sub(1);
-                        let clamped_col = vi_col.min(max_col);
-                        let desired_display_col =
-                            buf.display_col_for_grapheme(clamped_line, clamped_col);
-
-                        let id = DocId(*next_doc_id);
-                        *next_doc_id += 1;
-                        let mut doc = Document::new(id, buf);
-                        doc.terminal = Some(session);
-                        doc.has_ever_edited = true;
-                        doc.last_cursor = (clamped_line, clamped_col);
-                        docs.insert(id, doc);
-                        (
-                            id,
-                            Cursor {
-                                line: clamped_line,
-                                col: clamped_col,
-                                desired_display_col,
-                            },
-                        )
-                    }
-                };
-
-                let mut pane = Pane::new(pane_id, doc_id);
-                pane.cursor = cursor;
-                panes.insert(pane_id, pane);
-                SplitNode::Leaf(pane_id)
-            }
-        }
-    }
-
     pub fn apply_persisted_layout(
         &mut self,
         persisted: crate::layout_persistence::PersistedWorkspaceLayout,
@@ -2203,6 +2259,8 @@ impl AppState {
         if persisted.tabs.is_empty() {
             return;
         }
+
+        let prev_vp_size = (self.viewport.width, self.viewport.height);
 
         self.lsp.notify_document_closed(self.active_doc);
         let old_doc_ids: Vec<DocId> = self.other_docs.keys().copied().collect();
@@ -2212,6 +2270,7 @@ impl AppState {
         self.pending_lsp_format_snapshots.clear();
         self.pending_cli_format = None;
         self.marks.clear();
+        self.failed_restore_files.clear();
 
         self.picker = None;
         self.global_search = None;
@@ -2230,25 +2289,22 @@ impl AppState {
         self.recording_insert = None;
 
         let root_dir = self.root_dir.clone();
-        let mut docs: BTreeMap<DocId, Document> = BTreeMap::new();
-        let mut file_doc_by_canon: std::collections::HashMap<PathBuf, DocId> =
-            std::collections::HashMap::new();
-        let mut panes: BTreeMap<PaneId, Pane> = BTreeMap::new();
+        let mut ctx = LayoutRestoreCtx {
+            root_dir: &root_dir,
+            docs: BTreeMap::new(),
+            file_doc_by_canon: std::collections::HashMap::new(),
+            failed_doc_by_canon: std::collections::HashMap::new(),
+            failed_restore_files: std::collections::HashMap::new(),
+            first_read_error: None,
+            panes: BTreeMap::new(),
+            next_doc_id: 1,
+            next_pane_id: 1,
+        };
         let mut built_tabs: Vec<WorkspaceTab> = Vec::with_capacity(persisted.tabs.len());
-        let mut next_doc_id = 1usize;
-        let mut next_pane_id = 1usize;
         let mut next_tab_id = 1usize;
 
         for persisted_tab in &persisted.tabs {
-            let split_node = Self::build_persisted_split_node(
-                &persisted_tab.layout,
-                &root_dir,
-                &mut docs,
-                &mut file_doc_by_canon,
-                &mut panes,
-                &mut next_doc_id,
-                &mut next_pane_id,
-            );
+            let split_node = ctx.build_split_node(&persisted_tab.layout);
             let pane_ids = split_node.pane_ids();
             let active_idx = persisted_tab.active_pane_index.min(pane_ids.len() - 1);
             let tab_active_pane = pane_ids[active_idx];
@@ -2277,10 +2333,12 @@ impl AppState {
 
         let active_tab_idx = persisted.active_tab.min(built_tabs.len() - 1);
         let active_pane_id = built_tabs[active_tab_idx].active_pane;
-        let active_pane_obj = panes
+        let active_pane_obj = ctx
+            .panes
             .remove(&active_pane_id)
             .expect("restored active pane must exist");
-        let active_doc_obj = docs
+        let active_doc_obj = ctx
+            .docs
             .remove(&active_pane_obj.doc_id)
             .expect("restored active document must exist");
 
@@ -2289,16 +2347,23 @@ impl AppState {
         self.next_tab_id = next_tab_id;
         self.layout = self.tabs[active_tab_idx].layout.clone();
         self.zoomed_pane = self.tabs[active_tab_idx].zoomed_pane;
-        self.other_panes = panes;
-        self.other_docs = docs;
-        self.next_doc_id = next_doc_id;
-        self.next_pane_id = next_pane_id;
+        self.other_panes = ctx.panes;
+        self.other_docs = ctx.docs;
+        self.failed_restore_files = ctx.failed_restore_files;
+        self.next_doc_id = ctx.next_doc_id;
+        self.next_pane_id = ctx.next_pane_id;
 
         let _ = self.restore_active_doc(active_doc_obj);
         self.active_pane = active_pane_obj.id;
         self.active_pane_alternate_doc = active_pane_obj.alternate_doc;
         self.cursor = active_pane_obj.cursor;
         self.viewport = active_pane_obj.viewport;
+        if prev_vp_size.0 > 0 {
+            self.viewport.width = prev_vp_size.0;
+        }
+        if prev_vp_size.1 > 0 {
+            self.viewport.height = prev_vp_size.1;
+        }
         self.jump_list = active_pane_obj.jump_list;
         self.mode = Mode::Normal;
         self.key_mapper.clear_pending();
@@ -2308,7 +2373,12 @@ impl AppState {
             self.tabline = true;
         }
         self.search.recompute_confirmed(&self.buffer);
-        self.ensure_cursor_visible();
+        if self.viewport.width > 0 && self.viewport.height > 0 {
+            self.ensure_cursor_visible();
+        }
+        if let Some(warn) = ctx.first_read_error {
+            self.set_message(MessageKind::Error, warn);
+        }
         self.request_agents_panel_refresh();
         self.sync_active_tab_snapshot();
     }
@@ -3262,6 +3332,19 @@ impl AppState {
         target: crate::terminal_buf::TerminalFileTarget,
     ) {
         self.commit_transient_modes();
+        let can_reuse = self
+            .preview_pane
+            .is_some_and(|pp| pp != source_pane && self.layout.contains(pp));
+        if !can_reuse {
+            let split_target = if self.layout.contains(source_pane) {
+                source_pane
+            } else {
+                self.active_pane
+            };
+            if !self.check_can_split_pane(split_target) {
+                return;
+            }
+        }
         let canon_path =
             std::fs::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
 
@@ -3303,9 +3386,6 @@ impl AppState {
         };
 
         self.zoomed_pane = None;
-        let can_reuse = self
-            .preview_pane
-            .is_some_and(|pp| pp != source_pane && self.layout.contains(pp));
 
         if can_reuse {
             let pp = self.preview_pane.unwrap();
@@ -3767,14 +3847,20 @@ impl AppState {
         doc.has_ever_edited = true;
 
         if let Some(axis) = split {
-            self.zoomed_pane = None;
-            self.other_docs.insert(new_doc_id, doc);
-            let new_pane_id = PaneId(self.next_pane_id);
-            self.next_pane_id += 1;
-            let new_pane = Pane::new(new_pane_id, new_doc_id);
-            self.other_panes.insert(new_pane_id, new_pane);
-            self.layout.split(self.active_pane, axis, new_pane_id);
-            self.focus_pane(new_pane_id);
+            if self.check_can_split_pane(self.active_pane) {
+                self.zoomed_pane = None;
+                self.other_docs.insert(new_doc_id, doc);
+                let new_pane_id = PaneId(self.next_pane_id);
+                self.next_pane_id += 1;
+                let new_pane = Pane::new(new_pane_id, new_doc_id);
+                self.other_panes.insert(new_pane_id, new_pane);
+                self.layout.split(self.active_pane, axis, new_pane_id);
+                self.focus_pane(new_pane_id);
+            } else {
+                self.commit_transient_modes();
+                self.other_docs.insert(new_doc_id, doc);
+                self.switch_to_doc(new_doc_id);
+            }
         } else {
             self.commit_transient_modes();
             self.other_docs.insert(new_doc_id, doc);
@@ -4307,6 +4393,7 @@ impl AppState {
         let closing_preview_doc = self.preview_doc.or(self.tabs[removed_idx].preview_doc);
         let closing_panes = self.layout.pane_ids();
         for pid in closing_panes {
+            self.failed_restore_files.remove(&pid);
             if pid != self.active_pane {
                 self.other_panes.remove(&pid);
             }
@@ -5662,7 +5749,10 @@ impl AppState {
                                     axis,
                                     path: Some(entry.path),
                                 });
-                                self.mode = Mode::Normal;
+                                if !matches!(&self.message, Some(msg) if msg.kind == crate::app::MessageKind::Error)
+                                {
+                                    self.mode = Mode::Normal;
+                                }
                             }
                         }
                     }
@@ -6153,6 +6243,9 @@ impl AppState {
                         if let Some(pid) = target_pane {
                             self.focus_pane(pid);
                         } else {
+                            if !self.check_can_split_pane(self.active_pane) {
+                                return DispatchOutcome::Continue;
+                            }
                             self.zoomed_pane = None;
                             let new_pane_id = PaneId(self.next_pane_id);
                             self.next_pane_id += 1;
@@ -6167,6 +6260,9 @@ impl AppState {
                         }
                     }
                 } else {
+                    if !self.check_can_split_pane(self.active_pane) {
+                        return DispatchOutcome::Continue;
+                    }
                     let new_doc_id = DocId(self.next_doc_id);
                     self.next_doc_id += 1;
                     self.other_docs
@@ -6221,6 +6317,24 @@ impl AppState {
                     }
                 }
 
+                let already_active_help = self.terminal.is_none()
+                    && self.buffer.is_virtual()
+                    && self.buffer.display_name() == "[Help]";
+                let existing_help_pane_id = existing_help_doc_id.and_then(|help_id| {
+                    self.other_panes
+                        .iter()
+                        .find(|(pane_id, pane)| {
+                            pane.doc_id == help_id && self.layout.contains(**pane_id)
+                        })
+                        .map(|(pane_id, _)| *pane_id)
+                });
+                if !already_active_help
+                    && existing_help_pane_id.is_none()
+                    && !self.check_can_split_pane(self.active_pane)
+                {
+                    return DispatchOutcome::Continue;
+                }
+
                 let help_doc_id = match existing_help_doc_id {
                     Some(id) => id,
                     None => {
@@ -6234,35 +6348,22 @@ impl AppState {
                     }
                 };
 
-                if self.terminal.is_none()
-                    && self.buffer.is_virtual()
-                    && self.buffer.display_name() == "[Help]"
-                {
+                if already_active_help {
                     // Already active, just jump
+                } else if let Some(pane_id) = existing_help_pane_id {
+                    self.focus_pane(pane_id);
                 } else {
-                    let mut existing_help_pane_id = None;
-                    for (pane_id, pane) in &self.other_panes {
-                        if pane.doc_id == help_doc_id && self.layout.contains(*pane_id) {
-                            existing_help_pane_id = Some(*pane_id);
-                            break;
-                        }
-                    }
-
-                    if let Some(pane_id) = existing_help_pane_id {
-                        self.focus_pane(pane_id);
-                    } else {
-                        self.zoomed_pane = None;
-                        let new_pane_id = PaneId(self.next_pane_id);
-                        self.next_pane_id += 1;
-                        let new_pane = Pane::new(new_pane_id, help_doc_id);
-                        self.other_panes.insert(new_pane_id, new_pane);
-                        self.layout.split(
-                            self.active_pane,
-                            crate::layout_tree::SplitAxis::Horizontal,
-                            new_pane_id,
-                        );
-                        self.focus_pane(new_pane_id);
-                    }
+                    self.zoomed_pane = None;
+                    let new_pane_id = PaneId(self.next_pane_id);
+                    self.next_pane_id += 1;
+                    let new_pane = Pane::new(new_pane_id, help_doc_id);
+                    self.other_panes.insert(new_pane_id, new_pane);
+                    self.layout.split(
+                        self.active_pane,
+                        crate::layout_tree::SplitAxis::Horizontal,
+                        new_pane_id,
+                    );
+                    self.focus_pane(new_pane_id);
                 }
 
                 let clamped_line = target_line.min(self.buffer.line_count().saturating_sub(1));
@@ -7906,6 +8007,9 @@ impl AppState {
                 }
             }
             Command::SplitPane { axis, path } => {
+                if !self.check_can_split_pane(self.active_pane) {
+                    return DispatchOutcome::Continue;
+                }
                 if let Some(p) = path {
                     let resolved = self.resolve_path(&p);
                     let canon_path =
@@ -8019,6 +8123,7 @@ impl AppState {
                     let closing_pane = self.active_pane;
                     self.commit_transient_modes();
                     if let Some(next_pane_id) = self.layout.close(self.active_pane) {
+                        self.failed_restore_files.remove(&closing_pane);
                         if self.preview_pane == Some(closing_pane) {
                             self.preview_pane = None;
                             self.preview_highlight_line = None;
@@ -8045,6 +8150,7 @@ impl AppState {
                 let active_tab_panes = self.layout.pane_ids();
                 for pid in active_tab_panes {
                     if pid != self.active_pane {
+                        self.failed_restore_files.remove(&pid);
                         self.other_panes.remove(&pid);
                     }
                 }
@@ -8197,6 +8303,8 @@ impl AppState {
                     .collect();
                 let keep_panes = self.layout.pane_ids();
                 self.other_panes.retain(|pid, _| keep_panes.contains(pid));
+                self.failed_restore_files
+                    .retain(|pid, _| keep_panes.contains(pid));
                 let mut kept_tab = self.tabs.swap_remove(self.active_tab);
                 kept_tab.layout = self.layout.clone();
                 kept_tab.active_pane = self.active_pane;
@@ -9093,7 +9201,9 @@ impl AppState {
                         }
                         self.record_jump();
                         if let Some(axis) = split {
-                            self.split_to_existing_doc(axis, doc_id);
+                            if !self.split_to_existing_doc(axis, doc_id) {
+                                return DispatchOutcome::Continue;
+                            }
                         } else if doc_id != self.active_doc {
                             self.switch_to_doc(doc_id);
                         }
@@ -9145,7 +9255,9 @@ impl AppState {
                         let adjusted_row = abs_phys_row - evicted_delta;
 
                         if let Some(axis) = split {
-                            self.split_to_existing_doc(axis, doc_id);
+                            if !self.split_to_existing_doc(axis, doc_id) {
+                                return DispatchOutcome::Continue;
+                            }
                         } else if doc_id != self.active_doc {
                             self.switch_to_doc(doc_id);
                         }
@@ -10361,6 +10473,9 @@ impl AppState {
                 as_agent,
                 split,
             } => {
+                if split.is_some() && !self.check_can_split_pane(self.active_pane) {
+                    return DispatchOutcome::Continue;
+                }
                 let cols = if self.viewport.width > 0 {
                     self.viewport.width.min(u16::MAX as usize) as u16
                 } else {
@@ -11837,6 +11952,9 @@ impl AppState {
                 }
             }
             Command::LspInfo => {
+                if !self.check_can_split_pane(self.active_pane) {
+                    return DispatchOutcome::Continue;
+                }
                 let info = self.lsp.info_report();
                 let info_buf = Buffer::from_read_only_virtual(&info, "[LSP Info]");
                 let doc_id = DocId(self.next_doc_id);
@@ -12483,15 +12601,15 @@ impl AppState {
                 let mut curr_sub_row = self.viewport.top_row_offset;
 
                 while (curr_line, curr_sub_row) < (self.cursor.line, cur_sub_row) {
-                    rows_from_top += 1;
+                    if curr_line == self.cursor.line {
+                        rows_from_top += cur_sub_row - curr_sub_row;
+                        break;
+                    }
                     let spans =
                         crate::wrap::wrap_line_grapheme_ranges(&self.buffer, curr_line, width);
-                    if curr_sub_row + 1 < spans.len() {
-                        curr_sub_row += 1;
-                    } else {
-                        curr_line += 1;
-                        curr_sub_row = 0;
-                    }
+                    rows_from_top += spans.len().saturating_sub(curr_sub_row).max(1);
+                    curr_line += 1;
+                    curr_sub_row = 0;
                 }
 
                 if rows_from_top >= height {
@@ -12502,13 +12620,18 @@ impl AppState {
                             self.viewport.top_line,
                             width,
                         );
-                        if self.viewport.top_row_offset + 1 < spans.len() {
-                            self.viewport.top_row_offset += 1;
+                        let rem = spans
+                            .len()
+                            .saturating_sub(self.viewport.top_row_offset)
+                            .max(1);
+                        if rows_to_advance < rem {
+                            self.viewport.top_row_offset += rows_to_advance;
+                            rows_to_advance = 0;
                         } else {
+                            rows_to_advance -= rem;
                             self.viewport.top_line += 1;
                             self.viewport.top_row_offset = 0;
                         }
-                        rows_to_advance -= 1;
                     }
                 }
             }

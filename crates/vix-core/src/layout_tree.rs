@@ -10,6 +10,8 @@ pub struct PaneId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TabId(pub usize);
 
+pub const MAX_SPLIT_DEPTH: usize = 32;
+
 /// Horizontal = top/bottom `:sp`, Vertical = left/right `:vsp`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
@@ -52,6 +54,16 @@ pub enum SplitNode {
 }
 
 impl SplitNode {
+    pub fn pane_depth(&self, target: PaneId) -> Option<usize> {
+        match self {
+            SplitNode::Leaf(pane_id) => (*pane_id == target).then_some(0),
+            SplitNode::Split { first, second, .. } => first
+                .pane_depth(target)
+                .or_else(|| second.pane_depth(target))
+                .map(|d| d + 1),
+        }
+    }
+
     pub fn split(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {
         self.split_with_ratio(target, axis, new_pane, 0.5)
     }
@@ -63,9 +75,23 @@ impl SplitNode {
         new_pane: PaneId,
         ratio: f32,
     ) -> bool {
+        self.split_with_ratio_at_depth(target, axis, new_pane, ratio, 0)
+    }
+
+    fn split_with_ratio_at_depth(
+        &mut self,
+        target: PaneId,
+        axis: SplitAxis,
+        new_pane: PaneId,
+        ratio: f32,
+        depth: usize,
+    ) -> bool {
         match self {
             SplitNode::Leaf(pane_id) => {
                 if *pane_id == target {
+                    if depth >= MAX_SPLIT_DEPTH {
+                        return false;
+                    }
                     let old_pane = *pane_id;
                     *self = SplitNode::Split {
                         axis,
@@ -79,8 +105,8 @@ impl SplitNode {
                 }
             }
             SplitNode::Split { first, second, .. } => {
-                first.split_with_ratio(target, axis, new_pane, ratio)
-                    || second.split_with_ratio(target, axis, new_pane, ratio)
+                first.split_with_ratio_at_depth(target, axis, new_pane, ratio, depth + 1)
+                    || second.split_with_ratio_at_depth(target, axis, new_pane, ratio, depth + 1)
             }
         }
     }

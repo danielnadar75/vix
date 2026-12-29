@@ -587,7 +587,7 @@ mod tests {
                 axis: SplitAxis::Horizontal,
                 ratio: 0.5,
                 first: Box::new(PersistedSplitNode::Leaf(PersistedPane::File {
-                    path: Some(bad_parent_path),
+                    path: Some(bad_parent_path.clone()),
                     line: 20,
                     col: 10,
                 })),
@@ -612,6 +612,16 @@ mod tests {
         assert_eq!(restored.cursor.col, 1);
         assert_eq!(restored.cursor.desired_display_col, 1);
 
+        // (a) Failed-open saved file (bad_parent_path: main.rs/nested.rs) exposes a restore warning message.
+        assert!(
+            restored.message.as_ref().is_some_and(|m| {
+                m.kind == crate::app::MessageKind::Error
+                    && m.text.contains("Layout restore warning: failed to open")
+            }),
+            "expected restore warning message for failed-open file, got: {:?}",
+            restored.message
+        );
+
         // Verify fallback panes also clamped to (0, 0) without panicking.
         let panes = restored.layout.pane_ids();
         let p_bad_parent = &restored.other_panes[&panes[1]];
@@ -625,6 +635,102 @@ mod tests {
         let p_missing_dir = &restored.other_panes[&panes[2]];
         assert_eq!(p_missing_dir.cursor.line, 0);
         assert_eq!(p_missing_dir.cursor.col, 0);
+
+        // (b) Re-exporting the untouched fallback pane preserves Some(bad_parent_path) + (20, 10).
+        let reexported = restored.export_persisted_layout();
+        match &reexported.tabs[0].layout {
+            PersistedSplitNode::Split { second, .. } => match second.as_ref() {
+                PersistedSplitNode::Split { first, .. } => assert_eq!(
+                    first.as_ref(),
+                    &PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: Some(bad_parent_path.clone()),
+                        line: 20,
+                        col: 10,
+                    })
+                ),
+                other => panic!("expected nested split, got {other:?}"),
+            },
+            other => panic!("expected outer split, got {other:?}"),
+        }
+
+        // (c) Editing the fallback pane replaces the saved entry cleanly; and two panes pointing
+        // at the same failed canon_key preserve both panes until switched/edited.
+        restored.focus_pane(panes[1]);
+        restored.dispatch(Command::EnterInsertMode(
+            crate::command::InsertPosition::BeforeCursor,
+        ));
+        restored.dispatch(Command::InsertChar('x'));
+        restored.dispatch(Command::ExitInsertMode);
+        let reexported_after_edit = restored.export_persisted_layout();
+        match &reexported_after_edit.tabs[0].layout {
+            PersistedSplitNode::Split { second, .. } => match second.as_ref() {
+                PersistedSplitNode::Split { first, .. } => assert_eq!(
+                    first.as_ref(),
+                    &PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: None,
+                        line: 0,
+                        col: 0,
+                    })
+                ),
+                other => panic!("expected nested split, got {other:?}"),
+            },
+            other => panic!("expected outer split, got {other:?}"),
+        }
+
+        // Also verify two panes pointing at the same failed canon_key both retain their saved entries,
+        // and switching one pane to main.rs replaces only that pane's exported entry.
+        let dup_failed_layout = PersistedWorkspaceLayout {
+            version: LAYOUT_VERSION,
+            active_tab: 0,
+            tabs: vec![PersistedTab {
+                custom_title: None,
+                layout: PersistedSplitNode::Split {
+                    axis: SplitAxis::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: Some(bad_parent_path.clone()),
+                        line: 12,
+                        col: 3,
+                    })),
+                    second: Box::new(PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: Some(bad_parent_path.clone()),
+                        line: 34,
+                        col: 7,
+                    })),
+                },
+                active_pane_index: 0,
+                zoomed: false,
+            }],
+        };
+        let mut dup_restored = AppState::new_in(root.clone(), vec![Buffer::empty()], &cfg);
+        dup_restored.apply_persisted_layout(dup_failed_layout.clone());
+        assert_eq!(dup_restored.export_persisted_layout(), dup_failed_layout);
+        dup_restored.dispatch(Command::OpenFile {
+            path: main_rs.clone(),
+            force: false,
+        });
+        let dup_after_switch = dup_restored.export_persisted_layout();
+        match &dup_after_switch.tabs[0].layout {
+            PersistedSplitNode::Split { first, second, .. } => {
+                assert_eq!(
+                    first.as_ref(),
+                    &PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: Some(main_rs.clone()),
+                        line: 0,
+                        col: 0,
+                    })
+                );
+                assert_eq!(
+                    second.as_ref(),
+                    &PersistedSplitNode::Leaf(PersistedPane::File {
+                        path: Some(bad_parent_path),
+                        line: 34,
+                        col: 7,
+                    })
+                );
+            }
+            other => panic!("expected vertical split, got {other:?}"),
+        }
 
         // Corrupt JSON and version: 99 must return Err(...) warning strings without panicking.
         let store_path = tmp.join("state").join("workspaces.json");
@@ -642,6 +748,124 @@ mod tests {
         let err_v99 = load_workspace_layout(&store_path, &ws_v99)
             .expect_err("unsupported version 99 must return Err warning");
         assert!(err_v99.contains("99"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn restore_long_wrapped_line_on_zero_viewport_avoids_quadratic_work() {
+        let tmp = make_temp_dir("long_wrapped_restore");
+        let root = tmp.join("project");
+        fs::create_dir_all(&root).unwrap();
+
+        let long_file = root.join("long.txt");
+        let content = "a".repeat(100_000);
+        fs::write(&long_file, &content).unwrap();
+
+        let layout = PersistedWorkspaceLayout {
+            version: LAYOUT_VERSION,
+            active_tab: 0,
+            tabs: vec![PersistedTab {
+                custom_title: None,
+                layout: PersistedSplitNode::Leaf(PersistedPane::File {
+                    path: Some(long_file),
+                    line: 0,
+                    col: 99_999,
+                }),
+                active_pane_index: 0,
+                zoomed: false,
+            }],
+        };
+
+        let cfg = Config::default();
+        let mut restored = AppState::new_in(root, vec![Buffer::empty()], &cfg);
+        restored.wrap = true;
+        assert_eq!(restored.viewport.width, 0);
+        assert_eq!(restored.viewport.height, 0);
+
+        let start = std::time::Instant::now();
+        restored.apply_persisted_layout(layout);
+        assert_eq!(restored.cursor.line, 0);
+        assert_eq!(restored.cursor.col, 99_999);
+
+        let active = restored.active_pane;
+        restored.set_pane_viewport_size(active, 80, 24);
+        assert_eq!(restored.cursor.line, 0);
+        assert_eq!(restored.cursor.col, 99_999);
+
+        restored.set_pane_viewport_size(active, 1, 1);
+        assert_eq!(restored.cursor.line, 0);
+        assert_eq!(restored.cursor.col, 99_999);
+        assert_eq!(restored.viewport.top_row_offset, 99_999);
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "restoring and sizing 100k-char wrapped line took {elapsed:?} (expected < 500ms)"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn split_depth_caps_at_max_split_depth_and_round_trips_json() {
+        use crate::layout_tree::MAX_SPLIT_DEPTH;
+
+        let tmp = make_temp_dir("max_split_depth");
+        let root = tmp.join("project");
+        fs::create_dir_all(&root).unwrap();
+        let extra_file = root.join("extra.rs");
+        fs::write(&extra_file, "fn extra() {}\n").unwrap();
+
+        let cfg = Config::default();
+        let mut app = AppState::new_in(root.clone(), vec![Buffer::empty()], &cfg);
+
+        for i in 0..40 {
+            let axis = if i % 2 == 0 {
+                SplitAxis::Vertical
+            } else {
+                SplitAxis::Horizontal
+            };
+            app.dispatch(Command::SplitPane { axis, path: None });
+        }
+
+        assert_eq!(app.pane_count(), MAX_SPLIT_DEPTH + 1);
+        assert_eq!(app.other_panes.len(), MAX_SPLIT_DEPTH);
+        assert_eq!(app.doc_count(), 1);
+        assert_eq!(
+            app.layout.pane_depth(app.active_pane),
+            Some(MAX_SPLIT_DEPTH)
+        );
+        assert!(
+            app.message.as_ref().is_some_and(|m| {
+                m.kind == crate::app::MessageKind::Error
+                    && m.text.contains(&MAX_SPLIT_DEPTH.to_string())
+            }),
+            "expected max split depth error, got: {:?}",
+            app.message
+        );
+
+        // Splitting with a new file path at max depth must also refuse before allocating a DocId.
+        app.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(extra_file),
+        });
+        assert_eq!(app.doc_count(), 1);
+        assert_eq!(app.pane_count(), MAX_SPLIT_DEPTH + 1);
+
+        let store_path = tmp.join("state").join("workspaces.json");
+        let ws_id = WorkspaceId("ws_deep".to_string());
+        let exported = app.export_persisted_layout();
+        save_workspace_layout(&store_path, &ws_id, &exported)
+            .expect("saving MAX_SPLIT_DEPTH layout succeeds");
+        let loaded = load_workspace_layout(&store_path, &ws_id)
+            .expect("loading MAX_SPLIT_DEPTH layout succeeds within serde_json recursion limit")
+            .expect("layout exists");
+        assert_eq!(loaded, exported);
+
+        let mut restored = AppState::new_in(root, vec![Buffer::empty()], &cfg);
+        restored.apply_persisted_layout(loaded);
+        assert_eq!(restored.pane_count(), MAX_SPLIT_DEPTH + 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }
