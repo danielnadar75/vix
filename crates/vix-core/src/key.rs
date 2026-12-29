@@ -1180,6 +1180,22 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::ExplorerStartDelete)
                     }
+                    KeyCode::Char('y') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerCopy)
+                    }
+                    KeyCode::Char('x') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerCut)
+                    }
+                    KeyCode::Char('p') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerPaste)
+                    }
+                    KeyCode::Char('Y') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::ExplorerCopyRelativePath)
+                    }
                     KeyCode::Char('q') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::CloseExplorer)

@@ -13,6 +13,29 @@ pub const EXPLORER_FS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const MAX_FILTER_ENTRIES: usize = 10_000;
 /// Maximum directory depth walked during a recursive `/` filter walk.
 pub const MAX_FILTER_DEPTH: usize = 16;
+/// Maximum directory depth allowed during recursive Explorer copy/move fallback.
+const MAX_COPY_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerClipboard {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerPasteOutcome {
+    Copied {
+        src: PathBuf,
+        dest: PathBuf,
+    },
+    Moved {
+        src: PathBuf,
+        dest: PathBuf,
+        is_dir: bool,
+    },
+    NoopSamePath(PathBuf),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerEntry {
@@ -56,6 +79,7 @@ pub struct ExplorerState {
     pub viewport_height: usize,
     pub prompt: Option<ExplorerPrompt>,
     pub filter: SidebarFilterState,
+    pub clipboard: Option<ExplorerClipboard>,
     pub expanded: HashSet<PathBuf>,
     dir_fingerprint: u64,
     last_fs_poll: Option<Instant>,
@@ -73,6 +97,7 @@ impl ExplorerState {
             viewport_height: 10,
             prompt: None,
             filter: SidebarFilterState::new(),
+            clipboard: None,
             expanded: HashSet::new(),
             dir_fingerprint: 0,
             last_fs_poll: None,
@@ -85,6 +110,7 @@ impl ExplorerState {
         self.root = root;
         self.expanded.clear();
         self.filter.clear();
+        self.clipboard = None;
         self.selected = 0;
         self.scroll_top = 0;
         self.refresh();
@@ -558,6 +584,199 @@ impl ExplorerState {
         }
     }
 
+    pub fn yank_selected(&mut self) -> Option<PathBuf> {
+        let entry = self.selected_entry()?;
+        let path = entry.path.clone();
+        self.clipboard = Some(ExplorerClipboard {
+            path: path.clone(),
+            is_dir: entry.is_dir,
+            cut: false,
+        });
+        Some(path)
+    }
+
+    pub fn cut_selected(&mut self) -> Option<PathBuf> {
+        let entry = self.selected_entry()?;
+        let path = entry.path.clone();
+        self.clipboard = Some(ExplorerClipboard {
+            path: path.clone(),
+            is_dir: entry.is_dir,
+            cut: true,
+        });
+        Some(path)
+    }
+
+    pub fn selected_relative_path(&self) -> Option<String> {
+        let entry = self.selected_entry()?;
+        let rel = entry.path.strip_prefix(&self.root).unwrap_or(&entry.path);
+        let mut parts: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            parts.push(comp.as_os_str().to_string_lossy().into_owned());
+        }
+        Some(parts.join("/"))
+    }
+
+    fn expand_ancestors_within_root(&mut self, dir: &Path) {
+        let mut curr = Some(dir);
+        while let Some(p) = curr {
+            if p == self.root || p.starts_with(&self.root) {
+                self.expanded.insert(p.to_path_buf());
+            }
+            if p == self.root {
+                break;
+            }
+            curr = p.parent();
+        }
+    }
+
+    fn rewrite_expanded_prefix(&mut self, old_path: &Path, new_path: &Path) {
+        let mut new_expanded = HashSet::new();
+        for p in self.expanded.drain() {
+            if p == old_path {
+                new_expanded.insert(new_path.to_path_buf());
+            } else if let Ok(stripped) = p.strip_prefix(old_path) {
+                new_expanded.insert(new_path.join(stripped));
+            } else {
+                new_expanded.insert(p);
+            }
+        }
+        self.expanded = new_expanded;
+    }
+
+    fn next_copy_path(dest_dir: &Path, file_name: &std::ffi::OsStr, is_dir: bool) -> PathBuf {
+        let candidate = dest_dir.join(file_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        let name_str = file_name.to_string_lossy();
+        let (stem, ext) = if is_dir {
+            (name_str.as_ref(), None)
+        } else {
+            let p = Path::new(file_name);
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| name_str.clone().into_owned());
+            let ext = p.extension().map(|e| e.to_string_lossy().into_owned());
+            return Self::find_free_copy_name(dest_dir, &stem, ext.as_deref());
+        };
+        Self::find_free_copy_name(dest_dir, stem, ext)
+    }
+
+    fn find_free_copy_name(dest_dir: &Path, stem: &str, ext: Option<&str>) -> PathBuf {
+        let mut n = 1usize;
+        loop {
+            let name = match (n, ext) {
+                (1, Some(e)) => format!("{stem} copy.{e}"),
+                (1, None) => format!("{stem} copy"),
+                (k, Some(e)) => format!("{stem} copy {k}.{e}"),
+                (k, None) => format!("{stem} copy {k}"),
+            };
+            let candidate = dest_dir.join(name);
+            if !candidate.exists() {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    fn copy_dir_recursive(src: &Path, dest: &Path, depth: usize) -> Result<(), String> {
+        if depth > MAX_COPY_DEPTH {
+            return Err("Directory nesting exceeds copy depth limit".into());
+        }
+        fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        let entries = fs::read_dir(src).map_err(|e| e.to_string())?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let child_src = entry.path();
+            let meta = fs::symlink_metadata(&child_src).map_err(|e| e.to_string())?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            let child_dest = dest.join(entry.file_name());
+            if ft.is_dir() {
+                Self::copy_dir_recursive(&child_src, &child_dest, depth + 1)?;
+            } else if ft.is_file() {
+                fs::copy(&child_src, &child_dest).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn paste(&mut self) -> Result<ExplorerPasteOutcome, String> {
+        let clip = self.clipboard.clone().ok_or("Clipboard is empty")?;
+        if !clip.path.exists() {
+            self.clipboard = None;
+            return Err("Source path no longer exists".into());
+        }
+
+        let dest_dir = self.target_parent_dir();
+        if clip.is_dir {
+            let same_or_descendant = match (clip.path.canonicalize(), dest_dir.canonicalize()) {
+                (Ok(src_canon), Ok(dest_canon)) => {
+                    dest_canon == src_canon || dest_canon.starts_with(&src_canon)
+                }
+                _ => dest_dir == clip.path || dest_dir.starts_with(&clip.path),
+            };
+            if same_or_descendant {
+                return Err("Cannot copy/move directory into itself".into());
+            }
+        }
+
+        let file_name = clip.path.file_name().ok_or("Source has no file name")?;
+
+        if !clip.cut {
+            let dest_path = Self::next_copy_path(&dest_dir, file_name, clip.is_dir);
+            if clip.is_dir {
+                Self::copy_dir_recursive(&clip.path, &dest_path, 0)?;
+            } else {
+                fs::copy(&clip.path, &dest_path).map_err(|e| e.to_string())?;
+            }
+            self.expand_ancestors_within_root(&dest_dir);
+            self.refresh();
+            self.select_path(&dest_path);
+            Ok(ExplorerPasteOutcome::Copied {
+                src: clip.path,
+                dest: dest_path,
+            })
+        } else {
+            let dest_path = dest_dir.join(file_name);
+            if dest_path == clip.path {
+                self.clipboard = None;
+                return Ok(ExplorerPasteOutcome::NoopSamePath(dest_path));
+            }
+            if dest_path.exists() {
+                return Err("Destination already exists".into());
+            }
+            if let Err(err) = fs::rename(&clip.path, &dest_path) {
+                if err.kind() == std::io::ErrorKind::CrossesDevices {
+                    if clip.is_dir {
+                        Self::copy_dir_recursive(&clip.path, &dest_path, 0)?;
+                        fs::remove_dir_all(&clip.path).map_err(|e| e.to_string())?;
+                    } else {
+                        fs::copy(&clip.path, &dest_path).map_err(|e| e.to_string())?;
+                        fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    return Err(err.to_string());
+                }
+            }
+            self.clipboard = None;
+            if clip.is_dir {
+                self.rewrite_expanded_prefix(&clip.path, &dest_path);
+            }
+            self.expand_ancestors_within_root(&dest_dir);
+            self.refresh();
+            self.select_path(&dest_path);
+            Ok(ExplorerPasteOutcome::Moved {
+                src: clip.path,
+                dest: dest_path,
+                is_dir: clip.is_dir,
+            })
+        }
+    }
+
     pub fn open_create_prompt(&mut self) {
         let parent_dir = self.target_parent_dir();
         let mut prompt = PromptState::new();
@@ -706,18 +925,7 @@ impl ExplorerState {
         fs::rename(&target, &new_path).map_err(|e| e.to_string())?;
 
         if is_dir {
-            // Update expanded set
-            let mut new_expanded = HashSet::new();
-            for p in self.expanded.drain() {
-                if p == target {
-                    new_expanded.insert(new_path.clone());
-                } else if let Ok(stripped) = p.strip_prefix(&target) {
-                    new_expanded.insert(new_path.join(stripped));
-                } else {
-                    new_expanded.insert(p);
-                }
-            }
-            self.expanded = new_expanded;
+            self.rewrite_expanded_prefix(&target, &new_path);
         }
 
         self.refresh();
@@ -1089,5 +1297,111 @@ mod tests {
                 .iter()
                 .any(|e| e.path == throttled_file)
         );
+    }
+
+    #[test]
+    fn explorer_copy_paste_file_and_dir_with_collision_naming_and_self_guard() {
+        let root = setup_test_dir("copy_paste_collision");
+        fs::write(root.join("alpha.rs"), b"fn alpha() {}").unwrap();
+        fs::write(root.join(".env"), b"SECRET=1").unwrap();
+        fs::create_dir_all(root.join("pkg").join("sub")).unwrap();
+        fs::write(root.join("pkg").join("mod.rs"), b"pub mod sub;").unwrap();
+        fs::write(root.join("pkg").join("sub").join("leaf.rs"), b"// leaf").unwrap();
+        fs::create_dir(root.join("dest")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ =
+                std::os::unix::fs::symlink(root.join("alpha.rs"), root.join("pkg").join("link.rs"));
+        }
+
+        let mut state = ExplorerState::new(root.clone());
+
+        // Copy alpha.rs and paste twice in same dir -> alpha copy.rs, alpha copy 2.rs
+        state.select_path(&root.join("alpha.rs"));
+        assert_eq!(state.yank_selected(), Some(root.join("alpha.rs")));
+        let first = state.paste().unwrap();
+        assert_eq!(
+            first,
+            ExplorerPasteOutcome::Copied {
+                src: root.join("alpha.rs"),
+                dest: root.join("alpha copy.rs"),
+            }
+        );
+        assert_eq!(fs::read(root.join("alpha.rs")).unwrap(), b"fn alpha() {}");
+        assert_eq!(
+            fs::read(root.join("alpha copy.rs")).unwrap(),
+            b"fn alpha() {}"
+        );
+
+        // Clipboard remains intact for repeated paste
+        assert!(state.clipboard.is_some());
+        state.select_path(&root.join("alpha.rs"));
+        let second = state.paste().unwrap();
+        assert_eq!(
+            second,
+            ExplorerPasteOutcome::Copied {
+                src: root.join("alpha.rs"),
+                dest: root.join("alpha copy 2.rs"),
+            }
+        );
+        assert_eq!(
+            fs::read(root.join("alpha copy 2.rs")).unwrap(),
+            b"fn alpha() {}"
+        );
+
+        // Dotfile collision naming: .env -> .env copy
+        state.toggle_hidden();
+        state.select_path(&root.join(".env"));
+        assert_eq!(state.yank_selected(), Some(root.join(".env")));
+        let dot_copy = state.paste().unwrap();
+        assert_eq!(
+            dot_copy,
+            ExplorerPasteOutcome::Copied {
+                src: root.join(".env"),
+                dest: root.join(".env copy"),
+            }
+        );
+
+        // Copy pkg/ into dest/ -> copies nested files while skipping symlinks
+        state.select_path(&root.join("pkg"));
+        assert_eq!(state.yank_selected(), Some(root.join("pkg")));
+        state.select_path(&root.join("dest"));
+        let dir_copy = state.paste().unwrap();
+        assert_eq!(
+            dir_copy,
+            ExplorerPasteOutcome::Copied {
+                src: root.join("pkg"),
+                dest: root.join("dest").join("pkg"),
+            }
+        );
+        assert_eq!(
+            fs::read(root.join("dest").join("pkg").join("mod.rs")).unwrap(),
+            b"pub mod sub;"
+        );
+        assert_eq!(
+            fs::read(root.join("dest").join("pkg").join("sub").join("leaf.rs")).unwrap(),
+            b"// leaf"
+        );
+        #[cfg(unix)]
+        {
+            assert!(!root.join("dest").join("pkg").join("link.rs").exists());
+        }
+
+        // Self-copy guards: copy pkg/ into pkg/ or pkg/sub/ -> error
+        state.select_path(&root.join("pkg"));
+        assert_eq!(state.yank_selected(), Some(root.join("pkg")));
+        assert_eq!(
+            state.paste().unwrap_err(),
+            "Cannot copy/move directory into itself"
+        );
+        state.toggle_expand_selected();
+        state.select_path(&root.join("pkg").join("sub"));
+        assert_eq!(
+            state.paste().unwrap_err(),
+            "Cannot copy/move directory into itself"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
