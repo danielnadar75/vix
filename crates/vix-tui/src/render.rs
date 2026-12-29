@@ -3954,9 +3954,9 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TablineHitLayout {
-    pub prefix_end_col: u16,
-    pub pills: Vec<(u16, u16, usize)>,
+pub(crate) struct TablineHitLayout {
+    pub(crate) prefix_end_col: u16,
+    pub(crate) pills: Vec<(u16, u16, usize)>,
 }
 
 struct TablineRenderPlan {
@@ -4355,12 +4355,29 @@ fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) ->
     }
 }
 
-pub fn compute_tabline_hit_layout(
+pub(crate) fn compute_tabline_hit_layout(
     state: &AppState,
     theme: &Theme,
     tab_rect: Rect,
 ) -> TablineHitLayout {
     build_tabline_render_plan(state, theme, tab_rect).hit_layout
+}
+
+fn append_zoom_badge(base_right: &str, state: &AppState, is_active_view: bool) -> String {
+    if state.is_active_pane_zoomed() && is_active_view {
+        let zoom_badge = if state.icon_style == "ascii" {
+            "[zoom] spc z"
+        } else {
+            "⤢ zoomed · spc z"
+        };
+        if base_right.is_empty() {
+            zoom_badge.to_string()
+        } else {
+            format!("{base_right}  {zoom_badge}")
+        }
+    } else {
+        base_right.to_string()
+    }
 }
 
 fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
@@ -4869,20 +4886,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     } else {
                         ""
                     };
-                    let right_label = if state.is_active_pane_zoomed() && view.is_active {
-                        let zoom_badge = if state.icon_style == "ascii" {
-                            "[zoom] spc z"
-                        } else {
-                            "⤢ zoomed · spc z"
-                        };
-                        if base_right.is_empty() {
-                            zoom_badge.to_string()
-                        } else {
-                            format!("{base_right}  {zoom_badge}")
-                        }
-                    } else {
-                        base_right.to_string()
-                    };
+                    let right_label = append_zoom_badge(base_right, state, view.is_active);
                     render_pane_header(
                         frame,
                         hdr_rect,
@@ -4956,20 +4960,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 } else {
                     right_diag
                 };
-                let right_label = if state.is_active_pane_zoomed() && view.is_active {
-                    let zoom_badge = if state.icon_style == "ascii" {
-                        "[zoom] spc z"
-                    } else {
-                        "⤢ zoomed · spc z"
-                    };
-                    if base_right.is_empty() {
-                        zoom_badge.to_string()
-                    } else {
-                        format!("{base_right}  {zoom_badge}")
-                    }
-                } else {
-                    base_right
-                };
+                let right_label = append_zoom_badge(&base_right, state, view.is_active);
                 render_pane_header(
                     frame,
                     hdr_rect,

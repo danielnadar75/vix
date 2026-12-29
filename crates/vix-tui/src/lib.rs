@@ -160,10 +160,12 @@ pub fn route_mouse_event_with_drag(
         height: areas.workspace.height,
     };
 
-    if matches!(m.kind, vix_core::MouseKind::Up(vix_core::MouseButton::Left))
-        && (drag.active_drag.take().is_some() || drag.pending_horizontal.take().is_some())
-    {
-        return false;
+    if matches!(m.kind, vix_core::MouseKind::Up(vix_core::MouseButton::Left)) {
+        let had_active = drag.active_drag.take().is_some();
+        let had_pending = drag.pending_horizontal.take().is_some();
+        if had_active || had_pending {
+            return false;
+        }
     }
 
     if matches!(
@@ -271,7 +273,7 @@ pub fn route_mouse_event_with_drag(
     }
 
     if rect_contains(areas.workspace, m.col, m.row)
-        && !state.is_active_pane_zoomed()
+        && !state.has_zoomed_pane()
         && let Some(div_handle) = state
             .layout
             .hit_test_vertical_divider(ws_rect, m.col, m.row)
@@ -306,7 +308,7 @@ pub fn route_mouse_event_with_drag(
             ) {
                 return false;
             }
-            if !state.is_active_pane_zoomed()
+            if !state.has_zoomed_pane()
                 && let Some(seam_handle) =
                     state.layout.hit_test_horizontal_seam(ws_rect, m.col, m.row)
             {

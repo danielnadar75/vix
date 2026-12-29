@@ -239,7 +239,7 @@ pub fn compute_pane_layout_with_header(
 }
 
 pub fn should_show_pane_header(state: &vix_core::AppState, effective_pane_count: usize) -> bool {
-    effective_pane_count > 1 || state.is_active_pane_zoomed()
+    effective_pane_count > 1 || state.has_zoomed_pane()
 }
 
 pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
