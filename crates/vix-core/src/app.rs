@@ -190,6 +190,7 @@ fn command_perf_label(command: &Command) -> String {
     match command {
         Command::SendTerminalKey(_) => "SendTerminalKey".to_string(),
         Command::PasteText(s) => format!("PasteText({}B)", s.len()),
+        Command::DragSplit { .. } => "DragSplit".to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -1873,7 +1874,7 @@ impl AppState {
         }
     }
 
-    pub fn drag_active_tab_split(
+    pub(crate) fn drag_active_tab_split(
         &mut self,
         area: LayoutRect,
         handle: &crate::layout_tree::SplitDragHandle,
@@ -3850,6 +3851,7 @@ impl AppState {
         if target_idx >= self.tabs.len() || target_idx == self.active_tab {
             return;
         }
+        self.key_mapper.clear_pending();
         self.commit_transient_modes();
         self.sync_active_tab_snapshot();
         self.save_active_pane_to_other();
@@ -3887,6 +3889,7 @@ impl AppState {
         if self.tabs.len() <= 1 {
             return;
         }
+        self.key_mapper.clear_pending();
         self.commit_transient_modes();
         let removed_idx = self.active_tab;
         let closing_preview_doc = self.preview_doc.or(self.tabs[removed_idx].preview_doc);
@@ -3937,12 +3940,14 @@ impl AppState {
             if self.zoomed_pane.is_some_and(|z| z != target) {
                 self.zoomed_pane = None;
             }
+            self.key_mapper.clear_pending();
             self.commit_transient_modes();
             self.save_active_pane_to_other();
             let new_pane = self.other_panes.remove(&target).unwrap();
             self.activate_removed_pane(new_pane);
             self.sync_active_tab_snapshot();
         } else if let Some(t_idx) = self.tabs.iter().position(|t| t.layout.contains(target)) {
+            self.key_mapper.clear_pending();
             self.commit_transient_modes();
             self.sync_active_tab_snapshot();
             self.save_active_pane_to_other();
@@ -7956,6 +7961,14 @@ impl AppState {
                     self.layout.equalize();
                     self.sync_active_tab_snapshot();
                 }
+            }
+            Command::DragSplit {
+                area,
+                handle,
+                col,
+                row,
+            } => {
+                let _ = self.drag_active_tab_split(area, &handle, col, row);
             }
             Command::AlternateBuffer => {
                 if let Some(alt) = self.active_pane_alternate_doc

@@ -633,6 +633,12 @@ pub enum Command {
         steps: u16,
     },
     EqualizePanes,
+    DragSplit {
+        area: crate::layout_tree::LayoutRect,
+        handle: crate::layout_tree::SplitDragHandle,
+        col: u16,
+        row: u16,
+    },
     AlternateBuffer,
 }
 
@@ -2569,6 +2575,20 @@ mod lsp_ex_commands_tests {
                 steps: 1,
             },
             Command::EqualizePanes,
+            Command::DragSplit {
+                area: crate::layout_tree::LayoutRect {
+                    x: 0,
+                    y: 1,
+                    width: 80,
+                    height: 22,
+                },
+                handle: crate::layout_tree::SplitDragHandle {
+                    path: vec![true, false],
+                    axis: SplitAxis::Vertical,
+                },
+                col: 40,
+                row: 10,
+            },
             Command::AlternateBuffer,
         ];
         for cmd in cmds {

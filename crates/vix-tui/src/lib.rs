@@ -182,9 +182,18 @@ pub fn route_mouse_event_with_drag(
             }
         }
         if let Some(ref handle) = drag.active_drag {
-            if !state.git.active && state.drag_active_tab_split(ws_rect, handle, m.col, m.row) {
-                sync_viewport(state, terminal_area);
-                return true;
+            if !state.git.active {
+                let prev_layout = state.layout.clone();
+                let _ = state.dispatch(vix_core::Command::DragSplit {
+                    area: ws_rect,
+                    handle: handle.clone(),
+                    col: m.col,
+                    row: m.row,
+                });
+                if state.layout != prev_layout {
+                    sync_viewport(state, terminal_area);
+                    return true;
+                }
             }
             return false;
         }
@@ -224,6 +233,7 @@ pub fn route_mouse_event_with_drag(
                 if state.sidebar == vix_core::SidebarKind::Git && state.git.active {
                     let _ = state.dispatch(vix_core::Command::ToggleGit);
                 }
+                state.key_mapper.clear_pending();
                 let _ = state.dispatch(vix_core::Command::SelectTabByIndex(tab_idx_1based));
                 if state
                     .terminal
@@ -1293,6 +1303,55 @@ mod tests {
             &mut drag,
         ));
         assert_eq!(state.active_tab_index(), right_pill.2);
+
+        // Pending operator/count must be cleared when switching tabs via mouse click.
+        state.dispatch(vix_core::Command::SelectTabByIndex(3));
+        state.dispatch(vix_core::Command::EnterInsertMode(
+            vix_core::InsertPosition::BeforeCursor,
+        ));
+        for ch in "hello world".chars() {
+            state.dispatch(vix_core::Command::InsertChar(ch));
+        }
+        state.dispatch(vix_core::Command::ExitInsertMode);
+        state.dispatch(vix_core::Command::Motion {
+            motion: vix_core::Motion::LineStart,
+            count: None,
+        });
+        let target_idx = state.active_tab_index();
+        let initial_line = state.buffer.line_str(0).to_string();
+        assert!(initial_line.starts_with("hello world"));
+
+        // Seed pending 'd' on tab 1, click tab 3, press 'w' -> moves cursor without deleting text.
+        state.dispatch(vix_core::Command::SelectTabByIndex(1));
+        let hit_pending = crate::render::compute_tabline_hit_layout(
+            &state,
+            &resolve_theme(&state),
+            Rect::new(0, 0, 120, 1),
+        );
+        let target_pill = hit_pending
+            .pills
+            .iter()
+            .copied()
+            .find(|&(_, _, idx)| idx == target_idx)
+            .expect("expected target tab pill");
+        let _ = state.handle_key(vix_core::KeyEvent::plain(vix_core::KeyCode::Char('d')));
+        assert_eq!(state.key_mapper.pending_keys(), Some("d"));
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: target_pill.0,
+                row: 0,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+        assert_eq!(state.active_tab_index(), target_idx);
+        assert_eq!(state.key_mapper.pending_keys(), None);
+        let _ = state.handle_key(vix_core::KeyEvent::plain(vix_core::KeyCode::Char('w')));
+        assert_eq!(state.buffer.line_str(0), initial_line);
+        assert!(state.cursor.col > 0, "expected 'w' to move cursor forward");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
