@@ -1207,13 +1207,29 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+        if let Ok(canon) = path.canonicalize() {
+            return Some(canon);
+        }
+        for anc in path.ancestors() {
+            if let Ok(canon_anc) = anc.canonicalize() {
+                let tail = path.strip_prefix(anc).ok()?;
+                return Some(canon_anc.join(tail));
+            }
+        }
+        None
+    }
+
     fn snapshot_open_buffer_canonical_paths(&self) -> (Option<PathBuf>, BTreeMap<DocId, PathBuf>) {
-        let active = self.buffer.path().and_then(|p| p.canonicalize().ok());
+        let active = self
+            .buffer
+            .path()
+            .and_then(Self::canonicalize_with_missing_tail);
         let others = self
             .other_docs
             .iter()
             .filter_map(|(id, doc)| {
-                let canon = doc.buffer.path()?.canonicalize().ok()?;
+                let canon = Self::canonicalize_with_missing_tail(doc.buffer.path()?)?;
                 Some((*id, canon))
             })
             .collect();
@@ -3518,6 +3534,7 @@ impl AppState {
                     | Mode::AgentsSidebar
                     | Mode::WorkspacesSidebar
             ) {
+                self.exit_all_sidebar_filter_editing();
                 self.mode = Mode::Normal;
                 self.key_mapper.clear_pending();
             }
@@ -4019,12 +4036,8 @@ impl AppState {
                 self.key_mapper.clear_pending();
                 let mut should_reapply = false;
                 if let Some(filter) = self.focused_sidebar_filter_mut() {
-                    if filter.editing && filter.has_query() {
-                        filter.confirm_nav();
-                    } else {
-                        filter.clear();
-                        should_reapply = true;
-                    }
+                    filter.clear();
+                    should_reapply = true;
                 }
                 if should_reapply {
                     self.apply_focused_sidebar_filter();
@@ -24104,9 +24117,51 @@ mod theme_picker_and_write_tests {
             .collect();
         assert_eq!(restored_names, vec!["nested", "other.rs"]);
 
-        // Press Esc again -> returns to Mode::Normal
+        // 1st Esc from [EDIT] clears filter & stays in Mode::Explorer; 2nd Esc exits to Normal
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "widget".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert!(app.is_sidebar_filter_editing());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Explorer);
+        assert!(
+            app.active_sidebar_filter()
+                .is_some_and(|f| !f.active && !f.editing)
+        );
         app.handle_key(KeyEvent::plain(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Normal);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsaved_buffer_through_dir_symlink_tracks_real_dir_move() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("vix_app_symlink_unsaved_{ts}"));
+        let real_pkg = root.join("real_pkg");
+        let link_pkg = root.join("link_pkg");
+        let archive_dir = root.join("archive");
+        std::fs::create_dir_all(&real_pkg).unwrap();
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        std::os::unix::fs::symlink(&real_pkg, &link_pkg).unwrap();
+
+        let unsaved_path = link_pkg.join("new.rs");
+        let mut buf = Buffer::empty();
+        buf.set_path(Some(unsaved_path));
+        let mut app = AppState::new(buf, &Config::default());
+        app.explorer.set_root(root.clone());
+
+        let pre_canon = app.snapshot_open_buffer_canonical_paths();
+        let real_canon = std::fs::canonicalize(&real_pkg).unwrap();
+        let moved_dest = archive_dir.join("real_pkg");
+        std::fs::rename(&real_pkg, &moved_dest).unwrap();
+        app.rewrite_moved_buffer_paths(&real_pkg, Some(&real_canon), &moved_dest, true, &pre_canon);
+
+        assert_eq!(app.buffer.path(), Some(moved_dest.join("new.rs").as_path()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

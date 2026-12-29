@@ -922,7 +922,9 @@ impl GitState {
     }
 
     pub fn apply_filter(&mut self) {
-        let old_selected_path = self.selected_sidebar_file().map(|e| e.path.clone());
+        let old_selected_file = self
+            .selected_sidebar_file()
+            .map(|e| (e.section, e.path.clone()));
         let mut filtered_items = Vec::new();
         let mut staged = Vec::new();
         let mut unstaged = Vec::new();
@@ -975,8 +977,13 @@ impl GitState {
         self.sidebar_items = filtered_items;
         self.sidebar_selected = 0;
 
-        if let Some(path) = old_selected_path {
+        if let Some((section, path)) = old_selected_file {
             if let Some(idx) = self.sidebar_items.iter().position(|i| match i {
+                GitSidebarItem::File(f) => f.section == section && f.path == path,
+                _ => false,
+            }) {
+                self.sidebar_selected = idx;
+            } else if let Some(idx) = self.sidebar_items.iter().position(|i| match i {
                 GitSidebarItem::File(f) => f.path == path,
                 _ => false,
             }) {
@@ -989,6 +996,10 @@ impl GitState {
         }
         if self.sidebar_selected < self.sidebar_scroll {
             self.sidebar_scroll = self.sidebar_selected;
+        } else if self.sidebar_height > 0
+            && self.sidebar_selected >= self.sidebar_scroll + self.sidebar_height
+        {
+            self.sidebar_scroll = self.sidebar_selected + 1 - self.sidebar_height;
         }
 
         let prev_sha = self.selected_commit().map(|c| c.sha.clone());
@@ -1004,6 +1015,21 @@ impl GitState {
             .cloned()
             .collect();
 
+        if self.commits.is_empty() {
+            self.commit_selected = 0;
+            self.commit_scroll = 0;
+            if self.view_mode == GitViewMode::Commits {
+                self.loaded_commit_sha = None;
+                self.diff_files.clear();
+                self.diff_rows.clear();
+                self.diff_cursor = 0;
+                self.diff_scroll = 0;
+                self.total_additions = 0;
+                self.total_deletions = 0;
+            }
+            return;
+        }
+
         if let Some(sha) = prev_sha
             && let Some(idx) = self.commits.iter().position(|c| c.sha == sha)
         {
@@ -1013,6 +1039,10 @@ impl GitState {
         }
         if self.commit_selected < self.commit_scroll {
             self.commit_scroll = self.commit_selected;
+        } else if self.sidebar_height > 0
+            && self.commit_selected >= self.commit_scroll + self.sidebar_height
+        {
+            self.commit_scroll = self.commit_selected + 1 - self.sidebar_height;
         }
     }
 
