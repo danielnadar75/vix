@@ -1416,6 +1416,7 @@ impl AppState {
             theme: self.theme_name.clone(),
             icons: self.icon_style.clone(),
             tabline: self.tabline,
+            tabline_explicit: false,
             transparent_bg: self.transparent_bg,
             clipboard: self.clipboard.clone(),
             lsp: self.lsp.config().clone(),
