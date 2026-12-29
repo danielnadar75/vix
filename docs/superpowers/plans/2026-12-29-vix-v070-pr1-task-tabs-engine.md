@@ -68,7 +68,7 @@ Add unit tests covering:
 
 - [ ] **Step 2: Run targeted tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --lib layout_tree --locked`
+Run: `cargo test -p vix-core --lib layout_tree --locked`
 Expected: FAIL to compile (`TabId`, `resize_pane`, `equalize`, `set_divider_at` not defined).
 
 - [ ] **Step 3: Implement `TabId`, `SplitNode` methods, `Pane.alternate_doc`, `WorkspaceTab`, and `TabSummary`**
@@ -82,7 +82,7 @@ In `crates/vix-core/src/layout_tree.rs`:
 
 - [ ] **Step 4: Run tests to verify GREEN**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --lib layout_tree --locked && CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --lib workspace --locked`
+Run: `cargo test -p vix-core --lib layout_tree --locked && cargo test -p vix-core --lib workspace --locked`
 Expected: PASS with zero warnings.
 
 - [ ] **Step 5: Commit**
@@ -170,7 +170,7 @@ Add comprehensive unit tests covering:
 
 - [ ] **Step 2: Run targeted tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core task_tabs_create --locked`
+Run: `cargo test -p vix-core task_tabs_create --locked`
 Expected: FAIL to compile (`Command::TabNew`, `tab_count`, etc. not defined).
 
 - [ ] **Step 3: Implement `Command` variants, `AppState` multi-tab engine, Zoom, Resize, and `AlternateBuffer`**
@@ -181,7 +181,7 @@ Expected: FAIL to compile (`Command::TabNew`, `tab_count`, etc. not defined).
 
 - [ ] **Step 4: Run tests to verify GREEN**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --locked`
+Run: `cargo test -p vix-core --locked`
 Expected: PASS across all unit and integration tests in `vix-core`.
 
 - [ ] **Step 5: Commit**
@@ -243,7 +243,7 @@ Add unit tests covering:
 
 - [ ] **Step 2: Run targeted tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core parses_all_tab_and_alternate_buffer --locked`
+Run: `cargo test -p vix-core parses_all_tab_and_alternate_buffer --locked`
 Expected: FAIL (`E492: Not a vix command: tabnew`).
 
 - [ ] **Step 3: Implement Ex commands, completions, `KeyMapper` bindings, and `AppState` Ex wiring**
@@ -254,12 +254,12 @@ Implement all `ExCommand` variants, parser arms, completion entries, `KeyMapper`
 
 Run:
 ```bash
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo fmt --all -- --check && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo clippy --workspace --all-targets --locked -- -D warnings && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test --workspace --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --no-default-features --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-tui --no-default-features --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix --no-default-features --locked
+cargo fmt --all -- --check && \
+cargo clippy --workspace --all-targets --locked -- -D warnings && \
+cargo test --workspace --locked && \
+cargo test -p vix-core --no-default-features --locked && \
+cargo test -p vix-tui --no-default-features --locked && \
+cargo test -p vix --no-default-features --locked
 ```
 Expected: ALL 6 commands exit 0 with zero warnings.
 

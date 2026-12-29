@@ -81,6 +81,7 @@ pub struct WorkspaceTab {
     pub active_pane: PaneId,
     pub zoomed_pane: Option<PaneId>,
     pub preview_pane: Option<PaneId>,
+    pub preview_doc: Option<DocId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,11 +162,13 @@ mod tests {
             active_pane: PaneId(1),
             zoomed_pane: None,
             preview_pane: None,
+            preview_doc: None,
         };
         assert_eq!(tab.id, TabId(1));
         assert_eq!(tab.custom_title, None);
         assert_eq!(tab.active_pane, PaneId(1));
         assert_eq!(tab.zoomed_pane, None);
         assert_eq!(tab.preview_pane, None);
+        assert_eq!(tab.preview_doc, None);
     }
 }
