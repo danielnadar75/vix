@@ -123,12 +123,7 @@ impl WorkspacesSidebarState {
             .iter()
             .filter(|r| matches!(r.kind, WorkspaceKind::Local))
             .collect();
-        locals.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.last_opened_unix.cmp(&a.last_opened_unix))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        locals.sort_by_key(|a| std::cmp::Reverse(a.pinned));
 
         let mut worktrees_by_parent: std::collections::BTreeMap<PathBuf, Vec<&WorkspaceRecord>> =
             std::collections::BTreeMap::new();
@@ -141,12 +136,7 @@ impl WorkspacesSidebarState {
             }
         }
         for group in worktrees_by_parent.values_mut() {
-            group.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.last_opened_unix.cmp(&a.last_opened_unix))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
+            group.sort_by_key(|a| std::cmp::Reverse(a.pinned));
         }
 
         let repo_display = |path: &std::path::Path| -> String {
@@ -589,6 +579,30 @@ mod tests {
         assert_eq!(
             sidebar.selected_workspace_id().map(|id| id.0.as_str()),
             Some("ws_a")
+        );
+    }
+
+    #[test]
+    fn rebuild_preserves_slice_order_within_pinned_and_unpinned_ignoring_last_opened() {
+        let records = vec![
+            mk_local("ws_alpha", "alpha", "/tmp/alpha", false, 10),
+            mk_local("ws_beta", "beta", "/tmp/beta", false, 300),
+            mk_local("ws_gamma", "gamma", "/tmp/gamma", false, 200),
+            mk_local("ws_pin_a", "pin_a", "/tmp/pin_a", true, 5),
+            mk_local("ws_pin_b", "pin_b", "/tmp/pin_b", true, 500),
+        ];
+        let active_id = WorkspaceId("ws_alpha".to_string());
+        let mut sidebar = WorkspacesSidebarState::new();
+        sidebar.rebuild(&records, &active_id, std::slice::from_ref(&active_id), &[]);
+
+        let ids: Vec<&str> = sidebar
+            .rows
+            .iter()
+            .filter_map(|r| r.workspace_id().map(|id| id.0.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["ws_pin_a", "ws_pin_b", "ws_alpha", "ws_beta", "ws_gamma"]
         );
     }
 }
