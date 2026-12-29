@@ -309,7 +309,11 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:set tabline` | `tabline` / `notabline` / `tabline!` (aliases `tl` / `notl` / `tl!`; default: on) |
 | `:set transparent_bg` | `transparent_bg` / `notransparent_bg` / `transparent_bg!` (aliases `trans` / `notrans` / `trans!` or `transbg` / `notransbg` / `transbg!`; preserve terminal transparency) |
 | `:set clipboard=<mode>` | `unnamedplus` / `unnamed` / `` (empty disables; Tab completion supported; syncs default yanks via OSC 52) |
-| `:tabs all\|files\|agents\|terms` | Filter visible tabline buffers by kind (shows active filter pill & Agent/Terminal status badges) |
+| `:tabnew [path]` / `:tabe [path]` | Open a new outer Task Tab (`:tabedit` alias; `<leader>c` opens an empty Task Tab) |
+| `:tabterm [cmd]` / `:tabagent [cmd]` | Open a new Task Tab running a terminal or AI agent (`<leader>T`) |
+| `:tabc[!]` / `:tabo[!]` / `:tabr [name]` | Close current Task Tab, close others, or rename current Task Tab (`:tabclose[!]`, `:tabonly[!]`, `:tabrename`) |
+| `:tabn` / `:tabp` | Next / previous Task Tab (`:tabnext`, `:tabprev`, `:tabprevious`) |
+| `:tabs all\|files\|agents\|terms` | Filter visible tabline items by kind (shows active filter pill & Agent/Terminal status badges) |
 | `:term [cmd]` | Open a PTY terminal buffer in the active pane (`:terminal` alias; defaults to `$SHELL`) |
 | `:vterm [cmd]` / `:sterm [cmd]` | Open a PTY terminal buffer in a vertical / horizontal split |
 | `:agent [cmd]` | Open a PTY session tagged as an AI Agent (known CLIs like `claude`, `agy`, `codex`, `aider`, `opencode` auto-promote) |
@@ -330,22 +334,30 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | **History** | `Up` / `Down` (separate histories for search and command) |
 | **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), theme names (`:theme` / `:colorscheme` / `:colo`), and language names (`:lang` / `:ft` / `:filetype`) |
 
-### Workspace, Multi-Buffer & Split Panes
+### Workspaces, Task Tabs, Split Blocks & Buffers
+`vix` organizes each workspace as **`Workspace → Task Tab → Split Block`**. Layouts persist automatically per workspace under `$XDG_STATE_HOME/vix/layouts/<ws_id>.json` (default `~/.local/state/vix/layouts/<ws_id>.json`) across restarts and cold workspace switches — saving Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in their saved `cwd` via `R` in Agents/Terminals or `:TermRestart`). Launching `vix <file>` with a single file starts **Pure Editor mode** (`tabline = false` unless set in `~/.vixrc` or revealed via `:tabnew` / `:set tabline`) and never loads or overwrites the workspace's saved layout.
+
 | Command/Key | Action |
 |---|---|
-| `vix file1 file2` | CLI multi-file load |
-| `:e <file>` / `:e!` | Edit / Reload |
-| `:b <n>` / `:bn` / `:bp` | Switch buffers |
-| `<leader>h` / `<leader>l` / `gT` / `gt` | Previous / next buffer (tabline navigation) |
-| `<leader>1`–`<leader>9` | Jump directly to buffer 1–9 in tabline order (pressing `<leader>` reveals `1`–`9` badges on tabs) |
-| `:bd` / `:bd!` | Delete buffer (activates the next tab in tabline order when closing the active buffer) |
-| `:ls` | List active buffers |
-| `:w` / `:wa` | Write / Write All |
-| `:q` / `:qa` / `:qa!` / `:wqa` / `:x` | Quit / Quit All / Write & Quit |
-| `:sp [file]` / `<leader>s` | Split horizontally |
-| `:vsp [file]` / `<leader>v` | Split vertically |
-| `Ctrl+w` + `h`/`j`/`k`/`l` / `w` | Focus pane (or `Ctrl+h`/`j`/`k`/`l`) |
-| `Ctrl+w` + `v`/`s`/`q`/`c`/`o` | Manage splits (or `<leader>q`, `:only`) |
+| `vix <file>` | Zero-chrome Pure Editor mode (no tabline or layout persistence override) |
+| `vix file1 file2` | CLI multi-file workbench load |
+| `<leader>c` / `:tabnew [path]` | Open a new Task Tab (`:tabe` / `:tabedit` aliases) |
+| `<leader>T` / `:tabterm [cmd]` / `:tabagent [cmd]` | Open a new Task Tab running a terminal or AI agent |
+| `<leader>h` / `<leader>l` / `gT` / `gt` / `]t` / `[t` | Previous / next Task Tab (`{count}gt`, `:tabp` / `:tabn`) |
+| `<leader>1`–`<leader>9` / Row 0 click | Jump directly to Task Tab 1–9 (pressing `<leader>` reveals `1`–`9` badges) |
+| `:tabc[!]` / `:tabo[!]` / `:tabr [name]` | Close tab, close other tabs, or set/clear custom tab name |
+| `]b` / `[b` | Next / previous buffer inside the focused Split Block |
+| `<leader>b` / `<leader>fb` | Open Buffers fuzzy picker (`Tab` cycles `All`/`Files`/`Agents`/`Terms`) |
+| `Ctrl+^` / `Ctrl+6` / `:b#` | Toggle per-Block alternate buffer |
+| `:e <file>` / `:e!` / `:b <n>` / `:bn` / `:bp` | Edit / Reload / Switch buffers |
+| `:bd` / `:bd!` / `:ls` | Delete buffer (activates next buffer in order) / List active buffers |
+| `:w` / `:wa` / `:q` / `:qa` / `:qa!` / `:wqa` / `:x` | Write / Quit / Write & Quit |
+| `:sp [file]` / `<leader>s`, `:vsp [file]` / `<leader>v` | Split horizontally / vertically |
+| `<leader>z` / `Ctrl+w z` | Toggle **Block Zoom** (maximize focused Split Block within Task Tab) |
+| `Ctrl+w >` / `<` / `+` / `-` / `=` | Resize or equalize Split Blocks (accepts `[count]`; drag dividers with mouse) |
+| `Ctrl+w T` | Break focused Split Block out into its own Task Tab |
+| `Ctrl+w` + `h`/`j`/`k`/`l` / `w` | Focus Split Block (or `Ctrl+h`/`j`/`k`/`l`) |
+| `Ctrl+w` + `v`/`s`/`q`/`c`/`o` | Manage Split Blocks (or `<leader>q`, `:only`) |
 
 ### Fuzzy Picker
 | Key / Command | Action |
