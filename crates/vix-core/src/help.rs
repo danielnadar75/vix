@@ -149,9 +149,11 @@ Configuration (~/.vixrc):
 
 *buffers*
 :e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
+Closing the active buffer (:bd / :bd!) or active terminal selects the next buffer in tabline order (wrapping from last to first).
 Tabline / Buffer Switching:
   <leader>h / <leader>l   Previous / next buffer (also gT / gt)
   <leader>1 .. <leader>9  Jump directly to buffer 1..9 in tabline order
+                          (pressing <leader> temporarily reveals 1–9 jump badges on tabs)
   :tabs all|files|agents|terms
                           Filter visible tabline buffers by kind (files, agents, terminals)
 
@@ -170,7 +172,7 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
                         Create linked Git worktree and switch
   :ws next / prev / close[!]
                         Cycle workspaces or close current workspace
-  Workspaces sidebar keys:
+  Workspaces sidebar keys (pinned first, then stable registration order):
     j / k, gg / G       Navigate workspaces
     Enter               Switch to selected workspace
     a                   Add folder to workspace list
@@ -211,7 +213,7 @@ File Explorer:
     v                   Open file in vertical split
     s                   Open file in horizontal split
     .                   Toggle hidden files
-    R                   Refresh file tree
+    R                   Refresh file tree (also auto-refreshes live on filesystem changes)
     a                   Add new file (end with / to create directory)
     r                   Rename selected file or directory
     d                   Delete selected file or directory (confirms)
@@ -387,8 +389,8 @@ Live Mode, Colored Vi Copy Mode & SGR 1006 Mouse Routing:
     Mouse Wheel / Click Forwards SGR 1006 mouse wheel & clicks to alt-screen agents (π, claude,
                         codex, htop), supports Alternate Scroll (?1007h), scrolls primary-screen
                         terminals, file panes, Git Diff, and sidebars, and focuses splits on click
-    In colored Vi Copy Mode, Vim motions (hjkl, w/b/e, {/}, gg/G, Ctrl+d/Ctrl+u), Visual selection
-    (v, V, Ctrl+v), yanking (y, yy, "+y), and / search highlights operate directly on the
+    In colored Vi Copy Mode, Vim motions (hjkl, w/b/e, {/}, gg/G, Ctrl+d/Ctrl+u, zz/zt/zb),
+    Visual selection (v, V, Ctrl+v), yanking (y, yy, "+y), and / search highlights operate directly on the
     colored terminal grid across full scrollback history (and forward scroll to alt-screen agents).
 
 Agents & Terminals Sidebar:

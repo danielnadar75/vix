@@ -1407,6 +1407,10 @@ impl AppState {
         }
         self.jump_list.index = self.jump_list.entries.len();
     }
+    pub fn is_leader_pending(&self) -> bool {
+        self.mode == Mode::Normal && self.key_mapper.is_leader_pending()
+    }
+
     pub fn prompt_cursor_display_width(&self) -> usize {
         match self.mode {
             Mode::Command => self.command_prompt.cursor_display_width(),
@@ -23390,5 +23394,39 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.buffer.line_str(0), "");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leader_pending_only_true_in_normal_mode_after_leader_key() {
+        use crate::KeyCode;
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        assert!(!app.is_leader_pending());
+
+        // Pressing `g`, `d`, or `Ctrl+w` must NOT report leader pending.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('g')));
+        assert!(!app.is_leader_pending());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        app.handle_key(KeyEvent::plain(KeyCode::Char('d')));
+        assert!(!app.is_leader_pending());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL));
+        assert!(!app.is_leader_pending());
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+
+        // Pressing <Space> in Normal mode sets leader pending.
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        assert!(app.is_leader_pending());
+
+        // Completing or canceling clears leader pending.
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(!app.is_leader_pending());
+
+        // In Insert mode, pressing <Space> inserts a space and never sets leader pending.
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')));
+        assert_eq!(app.mode, Mode::Insert);
+        app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        assert!(!app.is_leader_pending());
     }
 }
