@@ -142,6 +142,8 @@ impl ExplorerState {
             }
         }
 
+        let dir_fingerprint = self.compute_dir_fingerprint();
+
         visit(
             &self.root,
             0,
@@ -161,7 +163,7 @@ impl ExplorerState {
         }
 
         self.ensure_selected_visible();
-        self.dir_fingerprint = self.compute_dir_fingerprint();
+        self.dir_fingerprint = dir_fingerprint;
         self.last_fs_poll = Some(Instant::now());
     }
 
@@ -244,6 +246,12 @@ impl ExplorerState {
             return false;
         }
         self.poll_fs_changes_now()
+    }
+
+    /// Returns how long to wait before the next throttled filesystem poll is due.
+    pub fn time_until_next_fs_poll(&self, min_interval: Duration) -> Duration {
+        self.last_fs_poll
+            .map_or(Duration::ZERO, |t| min_interval.saturating_sub(t.elapsed()))
     }
 
     pub fn set_viewport_height(&mut self, height: usize) {
@@ -862,7 +870,25 @@ mod tests {
 
     #[test]
     fn explorer_auto_refreshes_when_file_created_or_deleted_on_disk_while_visible() {
-        let root = setup_test_dir("auto_refresh");
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "vix_explorer_auto_refresh_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
         fs::create_dir(root.join("src")).unwrap();
         fs::File::create(root.join("keep.rs")).unwrap();
         fs::File::create(root.join("src").join("lib.rs")).unwrap();

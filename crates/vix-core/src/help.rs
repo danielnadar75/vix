@@ -172,7 +172,7 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
                         Create linked Git worktree and switch
   :ws next / prev / close[!]
                         Cycle workspaces or close current workspace
-  Workspaces sidebar keys (pinned first, then stable registration order):
+  Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
     j / k, gg / G       Navigate workspaces
     Enter               Switch to selected workspace
     a                   Add folder to workspace list

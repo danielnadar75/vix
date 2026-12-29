@@ -427,7 +427,17 @@ pub fn run_hub_with_log(
             }
         } else {
             let poll_interval = if explorer_idle_poll {
-                EXPLORER_IDLE_POLL_INTERVAL
+                let wait = hub
+                    .active()
+                    .explorer
+                    .time_until_next_fs_poll(EXPLORER_IDLE_POLL_INTERVAL);
+                if wait.is_zero() {
+                    if hub.active_mut().explorer.poll_fs_changes_now() {
+                        needs_redraw = true;
+                    }
+                    continue;
+                }
+                wait
             } else {
                 LIVE_TERMINAL_POLL_INTERVAL
             };
