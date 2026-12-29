@@ -17266,6 +17266,7 @@ hi
             crate::workspace::Pane {
                 id: pane1,
                 doc_id: doc1,
+                alternate_doc: None,
                 cursor: crate::app::Cursor::default(),
                 viewport: crate::app::Viewport {
                     top_line: 10,
@@ -17311,6 +17312,7 @@ hi
             crate::workspace::Pane {
                 id: pane2,
                 doc_id: doc2,
+                alternate_doc: None,
                 cursor: crate::app::Cursor::default(),
                 viewport: crate::app::Viewport {
                     top_line: 0,
@@ -17354,6 +17356,7 @@ hi
             crate::workspace::Pane {
                 id: pane2,
                 doc_id: app.active_doc,
+                alternate_doc: None,
                 cursor: crate::app::Cursor::default(),
                 viewport: crate::app::Viewport::default(),
                 jump_list: crate::app::JumpList::default(),

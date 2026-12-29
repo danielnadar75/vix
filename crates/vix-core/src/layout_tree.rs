@@ -7,6 +7,9 @@ pub struct DocId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PaneId(pub usize);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TabId(pub usize);
+
 /// Horizontal = top/bottom `:sp`, Vertical = left/right `:vsp`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
@@ -76,27 +79,22 @@ impl SplitNode {
         }
     }
 
-    #[allow(clippy::collapsible_if)]
     pub fn close(&mut self, target: PaneId) -> Option<PaneId> {
         match self {
             SplitNode::Leaf(_) => None,
             SplitNode::Split { first, second, .. } => {
                 if first.contains(target) {
-                    if let SplitNode::Leaf(p) = **first {
-                        if p == target {
-                            let survivor = second.first_leaf();
-                            *self = *second.clone();
-                            return Some(survivor);
-                        }
+                    if matches!(**first, SplitNode::Leaf(p) if p == target) {
+                        let survivor = second.first_leaf();
+                        *self = *second.clone();
+                        return Some(survivor);
                     }
                     first.close(target)
                 } else if second.contains(target) {
-                    if let SplitNode::Leaf(p) = **second {
-                        if p == target {
-                            let survivor = first.first_leaf();
-                            *self = *first.clone();
-                            return Some(survivor);
-                        }
+                    if matches!(**second, SplitNode::Leaf(p) if p == target) {
+                        let survivor = first.first_leaf();
+                        *self = *first.clone();
+                        return Some(survivor);
                     }
                     second.close(target)
                 } else {
@@ -119,6 +117,126 @@ impl SplitNode {
         if self.contains(keep) {
             *self = SplitNode::Leaf(keep);
         }
+    }
+
+    /// Resize the innermost enclosing split matching `axis` that contains `target`.
+    /// Positive `delta` grows `target`'s side; negative `delta` shrinks it.
+    pub fn resize_pane(&mut self, target: PaneId, axis: SplitAxis, delta: f32) -> bool {
+        match self {
+            SplitNode::Leaf(_) => false,
+            SplitNode::Split {
+                axis: self_axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if first.contains(target) {
+                    if first.resize_pane(target, axis, delta) {
+                        return true;
+                    }
+                    if *self_axis == axis {
+                        *ratio = (*ratio + delta).clamp(0.1, 0.9);
+                        return true;
+                    }
+                    false
+                } else if second.contains(target) {
+                    if second.resize_pane(target, axis, delta) {
+                        return true;
+                    }
+                    if *self_axis == axis {
+                        *ratio = (*ratio - delta).clamp(0.1, 0.9);
+                        return true;
+                    }
+                    false
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn axis_span(&self, axis: SplitAxis) -> usize {
+        match self {
+            SplitNode::Leaf(_) => 1,
+            SplitNode::Split {
+                axis: self_axis,
+                first,
+                second,
+                ..
+            } if *self_axis == axis => first.axis_span(axis) + second.axis_span(axis),
+            SplitNode::Split { .. } => 1,
+        }
+    }
+
+    /// Recursively balance split ratios proportionally to each subtree's leaf span along that axis.
+    pub fn equalize(&mut self) {
+        if let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        {
+            let first_span = first.axis_span(*axis);
+            let second_span = second.axis_span(*axis);
+            *ratio = (first_span as f32 / (first_span + second_span) as f32).clamp(0.1, 0.9);
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    /// Adjust the ratio of the divider at pre-order `divider_index` (matching `compute_dividers(area)`).
+    pub fn set_divider_at(
+        &mut self,
+        area: LayoutRect,
+        divider_index: usize,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        let mut current = 0usize;
+        self.set_divider_at_inner(area, divider_index, col, row, &mut current)
+    }
+
+    fn set_divider_at_inner(
+        &mut self,
+        area: LayoutRect,
+        divider_index: usize,
+        col: u16,
+        row: u16,
+        current: &mut usize,
+    ) -> bool {
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        let (first_area, divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+        if divider.is_some() {
+            if *current == divider_index {
+                match *axis {
+                    SplitAxis::Vertical if area.width >= 3 => {
+                        let avail = (area.width - 1) as f32;
+                        let rel = col.saturating_sub(area.x) as f32;
+                        *ratio = (rel / avail).clamp(0.1, 0.9);
+                        return true;
+                    }
+                    SplitAxis::Horizontal if area.height >= 3 => {
+                        let avail = (area.height - 1) as f32;
+                        let rel = row.saturating_sub(area.y) as f32;
+                        *ratio = (rel / avail).clamp(0.1, 0.9);
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            *current += 1;
+        }
+        first.set_divider_at_inner(first_area, divider_index, col, row, current)
+            || second.set_divider_at_inner(second_area, divider_index, col, row, current)
     }
 
     pub fn pane_ids(&self) -> Vec<PaneId> {
@@ -662,5 +780,211 @@ mod additional_tests {
         );
         assert_eq!(grid2x2.neighbor(area, PaneId(4), Direction::Right), None);
         assert_eq!(grid2x2.neighbor(area, PaneId(4), Direction::Down), None);
+    }
+
+    #[test]
+    fn resize_pane_grows_and_shrinks_both_first_and_second_children_and_clamps() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 101,
+            height: 20,
+        };
+        let mut tree = SplitNode::Leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), SplitAxis::Vertical, PaneId(2)));
+
+        // Grow first child (left)
+        assert!(tree.resize_pane(PaneId(1), SplitAxis::Vertical, 0.1));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.6).abs() < 1e-5, "expected ~0.6, got {ratio}");
+        } else {
+            panic!("expected Split");
+        }
+        let rects = tree.compute_rects(area);
+        assert_eq!(rects[0].1.width, 60);
+        assert_eq!(rects[1].1.width, 40);
+
+        // Grow second child (right) -> ratio decreases by 0.2 (0.6 -> 0.4)
+        assert!(tree.resize_pane(PaneId(2), SplitAxis::Vertical, 0.2));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.4).abs() < 1e-5, "expected ~0.4, got {ratio}");
+        } else {
+            panic!("expected Split");
+        }
+        let rects = tree.compute_rects(area);
+        assert_eq!(rects[0].1.width, 40);
+        assert_eq!(rects[1].1.width, 60);
+
+        // Clamp high to 0.9
+        assert!(tree.resize_pane(PaneId(1), SplitAxis::Vertical, 0.5));
+        assert!(tree.resize_pane(PaneId(1), SplitAxis::Vertical, 0.5));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.9).abs() < 1e-5, "expected 0.9, got {ratio}");
+        }
+
+        // Clamp low to 0.1
+        assert!(tree.resize_pane(PaneId(1), SplitAxis::Vertical, -0.5));
+        assert!(tree.resize_pane(PaneId(1), SplitAxis::Vertical, -0.5));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.1).abs() < 1e-5, "expected 0.1, got {ratio}");
+        }
+
+        // No Horizontal ancestor exists
+        assert!(!tree.resize_pane(PaneId(2), SplitAxis::Horizontal, 0.1));
+
+        // Nested: Vertical(Leaf(1), Horizontal(Leaf(2), Vertical(Leaf(3), Leaf(4))))
+        let mut nested = SplitNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.5,
+            first: Box::new(SplitNode::Leaf(PaneId(1))),
+            second: Box::new(SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.5,
+                first: Box::new(SplitNode::Leaf(PaneId(2))),
+                second: Box::new(SplitNode::Split {
+                    axis: SplitAxis::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(SplitNode::Leaf(PaneId(3))),
+                    second: Box::new(SplitNode::Leaf(PaneId(4))),
+                }),
+            }),
+        };
+
+        // Resizing PaneId(4) vertically adjusts inner Vertical(3, 4): 0.5 -> 0.4, outer stays 0.5
+        assert!(nested.resize_pane(PaneId(4), SplitAxis::Vertical, 0.1));
+        if let SplitNode::Split { ratio, second, .. } = &nested {
+            assert!((*ratio - 0.5).abs() < 1e-5, "outer ratio should stay 0.5");
+            if let SplitNode::Split { second: inner, .. } = second.as_ref() {
+                if let SplitNode::Split {
+                    ratio: inner_ratio, ..
+                } = inner.as_ref()
+                {
+                    assert!(
+                        (*inner_ratio - 0.4).abs() < 1e-5,
+                        "inner ratio should be 0.4, got {inner_ratio}"
+                    );
+                } else {
+                    panic!("expected inner Vertical split");
+                }
+            } else {
+                panic!("expected Horizontal split");
+            }
+        }
+
+        // Resizing PaneId(2) vertically walks past Horizontal and adjusts outer Vertical: 0.5 -> 0.4
+        assert!(nested.resize_pane(PaneId(2), SplitAxis::Vertical, 0.1));
+        if let SplitNode::Split { ratio, .. } = &nested {
+            assert!(
+                (*ratio - 0.4).abs() < 1e-5,
+                "outer ratio should be 0.4, got {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn equalize_balances_two_way_three_way_and_grid_trees() {
+        // 2-way skewed
+        let mut two = SplitNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.85,
+            first: Box::new(SplitNode::Leaf(PaneId(1))),
+            second: Box::new(SplitNode::Leaf(PaneId(2))),
+        };
+        two.equalize();
+        let rects2 = two.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 21,
+            height: 10,
+        });
+        assert_eq!(rects2[0].1.width, 10);
+        assert_eq!(rects2[1].1.width, 10);
+
+        // 3-way skewed
+        let mut three = SplitNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.8,
+            first: Box::new(SplitNode::Leaf(PaneId(1))),
+            second: Box::new(SplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 0.8,
+                first: Box::new(SplitNode::Leaf(PaneId(2))),
+                second: Box::new(SplitNode::Leaf(PaneId(3))),
+            }),
+        };
+        three.equalize();
+        let rects3 = three.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 10,
+        });
+        assert_eq!(rects3.len(), 3);
+        let widths: Vec<u16> = rects3.iter().map(|(_, r)| r.width).collect();
+        let min_w = *widths.iter().min().unwrap();
+        let max_w = *widths.iter().max().unwrap();
+        assert!(
+            max_w - min_w <= 1,
+            "expected balanced widths within 1 cell, got {widths:?}"
+        );
+        assert_eq!(widths, vec![10, 10, 10]);
+
+        // 2x2 skewed grid
+        let mut grid = SplitNode::Split {
+            axis: SplitAxis::Horizontal,
+            ratio: 0.8,
+            first: Box::new(SplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 0.2,
+                first: Box::new(SplitNode::Leaf(PaneId(1))),
+                second: Box::new(SplitNode::Leaf(PaneId(2))),
+            }),
+            second: Box::new(SplitNode::Split {
+                axis: SplitAxis::Vertical,
+                ratio: 0.8,
+                first: Box::new(SplitNode::Leaf(PaneId(3))),
+                second: Box::new(SplitNode::Leaf(PaneId(4))),
+            }),
+        };
+        grid.equalize();
+        let grid_rects = grid.compute_rects(LayoutRect {
+            x: 0,
+            y: 0,
+            width: 41,
+            height: 20,
+        });
+        for (_, r) in grid_rects {
+            assert_eq!(r.width, 20);
+            assert_eq!(r.height, 10);
+        }
+    }
+
+    #[test]
+    fn set_divider_at_updates_targeted_split_ratio_and_handles_tiny_areas() {
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 101,
+            height: 20,
+        };
+        let mut tree = SplitNode::Leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), SplitAxis::Vertical, PaneId(2)));
+
+        assert!(tree.set_divider_at(area, 0, 70, 5));
+        let rects = tree.compute_rects(area);
+        assert_eq!(rects[0].1.width, 70);
+        assert_eq!(rects[1].1.width, 30);
+
+        // Out-of-range divider index returns false
+        assert!(!tree.set_divider_at(area, 5, 30, 5));
+
+        // Tiny area never panics and returns false
+        let tiny = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        assert!(!tree.set_divider_at(tiny, 0, 1, 0));
     }
 }
