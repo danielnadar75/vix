@@ -82,6 +82,7 @@ pub struct ExplorerState {
     pub filter: SidebarFilterState,
     pub clipboard: Option<ExplorerClipboard>,
     pub expanded: HashSet<PathBuf>,
+    filtered_watched_dirs: HashSet<PathBuf>,
     dir_fingerprint: u64,
     last_fs_poll: Option<Instant>,
 }
@@ -100,6 +101,7 @@ impl ExplorerState {
             filter: SidebarFilterState::new(),
             clipboard: None,
             expanded: HashSet::new(),
+            filtered_watched_dirs: HashSet::new(),
             dir_fingerprint: 0,
             last_fs_poll: None,
         };
@@ -110,6 +112,7 @@ impl ExplorerState {
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = root;
         self.expanded.clear();
+        self.filtered_watched_dirs.clear();
         self.filter.clear();
         self.clipboard = None;
         self.selected = 0;
@@ -125,14 +128,17 @@ impl ExplorerState {
             let mut visited = 0usize;
             let mut direct_matches: Vec<PathBuf> = Vec::new();
             let mut entries = std::mem::take(&mut self.entries);
+            let mut watched_dirs = HashSet::new();
             self.visit_filtered(
                 &self.root,
                 0,
                 &mut entries,
                 &mut direct_matches,
+                &mut watched_dirs,
                 &mut visited,
             );
             self.entries = entries;
+            self.filtered_watched_dirs = watched_dirs;
 
             if let Some(prev) = previous_path
                 && direct_matches.contains(&prev)
@@ -152,6 +158,8 @@ impl ExplorerState {
             self.last_fs_poll = Some(Instant::now());
             return;
         }
+
+        self.filtered_watched_dirs.clear();
 
         fn visit(
             dir: &Path,
@@ -239,6 +247,7 @@ impl ExplorerState {
         depth: usize,
         entries: &mut Vec<ExplorerEntry>,
         direct_matches: &mut Vec<PathBuf>,
+        watched_dirs: &mut HashSet<PathBuf>,
         visited: &mut usize,
     ) -> bool {
         if *visited >= MAX_FILTER_ENTRIES || depth > MAX_FILTER_DEPTH {
@@ -247,21 +256,27 @@ impl ExplorerState {
         let Ok(read_dir) = fs::read_dir(dir) else {
             return false;
         };
+        watched_dirs.insert(dir.to_path_buf());
 
-        let mut children: Vec<_> = read_dir
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let name = e.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str == "." || name_str == ".." {
-                    return false;
-                }
-                if !self.show_hidden && name_str == ".git" {
-                    return false;
-                }
-                self.show_hidden || !name_str.starts_with('.')
-            })
-            .collect();
+        let mut children = Vec::new();
+        for child_res in read_dir {
+            if *visited >= MAX_FILTER_ENTRIES {
+                break;
+            }
+            let Ok(entry) = child_res else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "." || name_str == ".." {
+                continue;
+            }
+            if !self.show_hidden && (name_str == ".git" || name_str.starts_with('.')) {
+                continue;
+            }
+            *visited += 1;
+            children.push(entry);
+        }
 
         children.sort_by_cached_key(|entry| {
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -271,11 +286,6 @@ impl ExplorerState {
 
         let mut any_match = false;
         for child in children {
-            if *visited >= MAX_FILTER_ENTRIES {
-                break;
-            }
-            *visited += 1;
-
             let path = child.path();
             let name = child.file_name().to_string_lossy().to_string();
             let is_dir = child.file_type().map(|t| t.is_dir()).unwrap_or(false);
@@ -293,6 +303,7 @@ impl ExplorerState {
                     depth + 1,
                     &mut sub_entries,
                     &mut sub_matches,
+                    watched_dirs,
                     visited,
                 )
             } else {
@@ -319,25 +330,55 @@ impl ExplorerState {
         any_match
     }
 
+    fn hash_dir_listing(
+        hasher: &mut DefaultHasher,
+        dir: &Path,
+        listing: Option<&[(OsString, bool)]>,
+    ) {
+        dir.hash(hasher);
+        match listing {
+            Some(children) => {
+                true.hash(hasher);
+                children.len().hash(hasher);
+                for (name, is_dir) in children {
+                    name.hash(hasher);
+                    is_dir.hash(hasher);
+                }
+            }
+            None => {
+                false.hash(hasher);
+            }
+        }
+    }
+
     fn compute_dir_fingerprint(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.show_hidden.hash(&mut hasher);
+        let has_query = self.filter.has_query();
+        has_query.hash(&mut hasher);
+        if has_query {
+            self.filter.query().hash(&mut hasher);
+        }
 
-        let mut dirs: Vec<&Path> = Vec::with_capacity(1 + self.expanded.len());
+        let watch_set = if has_query {
+            &self.filtered_watched_dirs
+        } else {
+            &self.expanded
+        };
+
+        let mut dirs: Vec<&Path> = Vec::with_capacity(1 + watch_set.len());
         dirs.push(&self.root);
-        let mut expanded_sorted: Vec<&PathBuf> = self.expanded.iter().collect();
-        expanded_sorted.sort();
-        for dir in expanded_sorted {
+        let mut watched_sorted: Vec<&PathBuf> = watch_set.iter().collect();
+        watched_sorted.sort();
+        for dir in watched_sorted {
             if dir != &self.root {
                 dirs.push(dir.as_path());
             }
         }
 
         for dir in dirs {
-            dir.hash(&mut hasher);
             match fs::read_dir(dir) {
                 Ok(read_dir) => {
-                    true.hash(&mut hasher);
                     let mut children: Vec<(OsString, bool)> = read_dir
                         .filter_map(|e| e.ok())
                         .filter(|e| {
@@ -354,14 +395,10 @@ impl ExplorerState {
                         })
                         .collect();
                     children.sort();
-                    children.len().hash(&mut hasher);
-                    for (name, is_dir) in children {
-                        name.hash(&mut hasher);
-                        is_dir.hash(&mut hasher);
-                    }
+                    Self::hash_dir_listing(&mut hasher, dir, Some(&children));
                 }
                 Err(_) => {
-                    false.hash(&mut hasher);
+                    Self::hash_dir_listing(&mut hasher, dir, None);
                 }
             }
         }
@@ -524,6 +561,9 @@ impl ExplorerState {
     }
 
     pub fn toggle_expand_selected(&mut self) -> bool {
+        if self.filter.has_query() {
+            return self.selected_entry().is_some_and(|e| e.is_dir);
+        }
         if let Some(entry) = self.selected_entry().filter(|e| e.is_dir) {
             let path = entry.path.clone();
             if self.expanded.contains(&path) {
@@ -539,7 +579,7 @@ impl ExplorerState {
 
     pub fn collapse_or_parent(&mut self) {
         if let Some(entry) = self.selected_entry() {
-            if entry.is_dir && entry.expanded {
+            if entry.is_dir && entry.expanded && !self.filter.has_query() {
                 let path = entry.path.clone();
                 self.expanded.remove(&path);
                 self.refresh();
@@ -680,28 +720,94 @@ impl ExplorerState {
         }
     }
 
+    fn copy_file_exclusive(src: &Path, dest: &Path) -> Result<(), String> {
+        let mut src_file = fs::File::open(src).map_err(|e| e.to_string())?;
+        let perms = src_file.metadata().ok().map(|m| m.permissions());
+        let mut dest_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .map_err(|e| e.to_string())?;
+        if let Err(err) = std::io::copy(&mut src_file, &mut dest_file) {
+            drop(dest_file);
+            let _ = fs::remove_file(dest);
+            return Err(err.to_string());
+        }
+        if let Some(perms) = perms {
+            let _ = fs::set_permissions(dest, perms);
+        }
+        Ok(())
+    }
+
     fn copy_dir_recursive(src: &Path, dest: &Path, depth: usize) -> Result<(), String> {
         if depth > MAX_COPY_DEPTH {
             return Err("Directory nesting exceeds copy depth limit".into());
         }
-        fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-        let entries = fs::read_dir(src).map_err(|e| e.to_string())?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let child_src = entry.path();
-            let meta = fs::symlink_metadata(&child_src).map_err(|e| e.to_string())?;
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                continue;
+        fs::create_dir(dest).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            let entries = fs::read_dir(src).map_err(|e| e.to_string())?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let child_src = entry.path();
+                let meta = fs::symlink_metadata(&child_src).map_err(|e| e.to_string())?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                let child_dest = dest.join(entry.file_name());
+                if ft.is_dir() {
+                    Self::copy_dir_recursive(&child_src, &child_dest, depth + 1)?;
+                } else if ft.is_file() {
+                    Self::copy_file_exclusive(&child_src, &child_dest)?;
+                }
             }
-            let child_dest = dest.join(entry.file_name());
-            if ft.is_dir() {
-                Self::copy_dir_recursive(&child_src, &child_dest, depth + 1)?;
-            } else if ft.is_file() {
-                fs::copy(&child_src, &child_dest).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(dest);
+        }
+        result
+    }
+
+    fn copy_for_move_recursive(src: &Path, dest: &Path, depth: usize) -> Result<(), String> {
+        if depth > MAX_COPY_DEPTH {
+            return Err("Directory nesting exceeds copy depth limit".into());
+        }
+        let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = fs::read_link(src).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(&link_target, dest).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            #[cfg(not(unix))]
+            {
+                return Err("Cross-device move of symlinks is unsupported".into());
             }
         }
-        Ok(())
+        if ft.is_file() {
+            return Self::copy_file_exclusive(src, dest);
+        }
+        if ft.is_dir() {
+            fs::create_dir(dest).map_err(|e| e.to_string())?;
+            let result = (|| -> Result<(), String> {
+                let entries = fs::read_dir(src).map_err(|e| e.to_string())?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| e.to_string())?;
+                    let child_src = entry.path();
+                    let child_dest = dest.join(entry.file_name());
+                    Self::copy_for_move_recursive(&child_src, &child_dest, depth + 1)?;
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_dir_all(dest);
+            }
+            return result;
+        }
+        Err("Unsupported special file in cross-device move".into())
     }
 
     pub fn paste(&mut self) -> Result<ExplorerPasteOutcome, String> {
@@ -731,7 +837,7 @@ impl ExplorerState {
             if clip.is_dir {
                 Self::copy_dir_recursive(&clip.path, &dest_path, 0)?;
             } else {
-                fs::copy(&clip.path, &dest_path).map_err(|e| e.to_string())?;
+                Self::copy_file_exclusive(&clip.path, &dest_path)?;
             }
             self.expand_ancestors_within_root(&dest_dir);
             self.refresh();
@@ -746,23 +852,53 @@ impl ExplorerState {
                 self.clipboard = None;
                 return Ok(ExplorerPasteOutcome::NoopSamePath(dest_path));
             }
-            if Self::path_occupied(&dest_path) {
-                return Err("Destination already exists".into());
-            }
-            let src_canon = fs::canonicalize(&clip.path).ok();
-            if let Err(err) = fs::rename(&clip.path, &dest_path) {
-                if err.kind() == std::io::ErrorKind::CrossesDevices {
-                    if clip.is_dir {
-                        Self::copy_dir_recursive(&clip.path, &dest_path, 0)?;
-                        fs::remove_dir_all(&clip.path).map_err(|e| e.to_string())?;
-                    } else {
-                        fs::copy(&clip.path, &dest_path).map_err(|e| e.to_string())?;
+            let is_src_symlink = fs::symlink_metadata(&clip.path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let src_canon = if is_src_symlink {
+                None
+            } else {
+                fs::canonicalize(&clip.path).ok()
+            };
+
+            let moved_via_hard_link = if !clip.is_dir && !is_src_symlink {
+                match fs::hard_link(&clip.path, &dest_path) {
+                    Ok(()) => {
                         fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
+                        true
                     }
-                } else {
-                    return Err(err.to_string());
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err("Destination already exists".into());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+                        Self::copy_for_move_recursive(&clip.path, &dest_path, 0)?;
+                        fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            if !moved_via_hard_link {
+                if Self::path_occupied(&dest_path) {
+                    return Err("Destination already exists".into());
+                }
+                if let Err(err) = fs::rename(&clip.path, &dest_path) {
+                    if err.kind() == std::io::ErrorKind::CrossesDevices {
+                        Self::copy_for_move_recursive(&clip.path, &dest_path, 0)?;
+                        if clip.is_dir && !is_src_symlink {
+                            fs::remove_dir_all(&clip.path).map_err(|e| e.to_string())?;
+                        } else {
+                            fs::remove_file(&clip.path).map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        return Err(err.to_string());
+                    }
                 }
             }
+
             self.clipboard = None;
             if clip.is_dir {
                 self.rewrite_expanded_prefix(&clip.path, &dest_path);
@@ -924,7 +1060,14 @@ impl ExplorerState {
             return Err("Destination already exists".into());
         }
 
-        let src_canon = fs::canonicalize(&target).ok();
+        let is_src_symlink = fs::symlink_metadata(&target)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let src_canon = if is_src_symlink {
+            None
+        } else {
+            fs::canonicalize(&target).ok()
+        };
         fs::rename(&target, &new_path).map_err(|e| e.to_string())?;
 
         if is_dir {
@@ -1425,6 +1568,101 @@ mod tests {
         assert_eq!(
             state.paste().unwrap_err(),
             "Cannot copy/move directory into itself"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_or_renaming_symlink_returns_none_src_canon_and_preserves_target_buffer() {
+        let root = setup_test_dir("symlink_move_rename");
+        let real_file = root.join("real.txt");
+        let alias_link = root.join("alias.txt");
+        let sub_dir = root.join("sub");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(&real_file, b"hello").unwrap();
+        std::os::unix::fs::symlink(&real_file, &alias_link).unwrap();
+
+        let mut app = crate::app::AppState::new(
+            crate::buffer::Buffer::from_file(&real_file).unwrap(),
+            &crate::config::Config::default(),
+        );
+        app.explorer.set_root(root.clone());
+
+        // Cut & paste symlink alias.txt into sub/
+        app.explorer.select_path(&alias_link);
+        app.explorer.cut_selected();
+        app.explorer.select_path(&sub_dir);
+        app.dispatch(crate::command::Command::ExplorerPaste);
+
+        // Open buffer pointing to real.txt must remain untouched
+        assert_eq!(app.buffer.path(), Some(real_file.as_path()));
+        let moved_link = sub_dir.join("alias.txt");
+        assert!(
+            fs::symlink_metadata(&moved_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Rename symlink sub/alias.txt -> sub/alias2.txt
+        app.explorer.select_path(&moved_link);
+        app.explorer.open_rename_prompt();
+        app.explorer
+            .prompt
+            .as_mut()
+            .unwrap()
+            .prompt
+            .open("alias2.txt");
+        let (_, src_canon, new_link) = app.explorer.confirm_rename().unwrap();
+        assert_eq!(src_canon, None);
+        assert!(
+            fs::symlink_metadata(&new_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filtered_explorer_watches_collapsed_dirs_and_preserves_expanded_set() {
+        let root = setup_test_dir("filtered_watch");
+        let collapsed = root.join("collapsed");
+        fs::create_dir(&collapsed).unwrap();
+        fs::write(collapsed.join("existing.rs"), b"fn a() {}").unwrap();
+
+        let mut state = ExplorerState::new(root.clone());
+        state.visible = true;
+        assert!(state.expanded.is_empty());
+
+        state.filter.start_editing();
+        for ch in "needle".chars() {
+            state.filter.prompt.push_char(ch);
+        }
+        state.refresh();
+
+        // Nothing changed right after refresh -> false
+        assert!(!state.poll_fs_changes_now());
+
+        // Creating a matching file inside a collapsed dir is detected immediately
+        let match_file = collapsed.join("needle.rs");
+        fs::write(&match_file, b"fn needle() {}").unwrap();
+        assert!(state.poll_fs_changes_now());
+        assert!(state.entries.iter().any(|e| e.path == match_file));
+
+        // toggle_expand_selected and collapse_or_parent must not mutate self.expanded while filtered
+        state.select_path(&collapsed);
+        assert!(state.toggle_expand_selected());
+        assert!(state.expanded.is_empty());
+        state.select_path(&match_file);
+        state.collapse_or_parent();
+        assert!(state.expanded.is_empty());
+        assert_eq!(
+            state.selected_entry().map(|e| e.path.as_path()),
+            Some(collapsed.as_path())
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -5454,11 +5454,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     if f.editing {
                         prefix_style = prefix_style.add_modifier(Modifier::BOLD);
                     }
+                    let prefix = "  / ";
+                    let prefix_w = 4usize;
+                    let avail_w = (draw_w as usize).saturating_sub(prefix_w);
+                    let (win_text, cursor_col) = f.prompt.horizontal_window(avail_w);
                     let spans = truncate_spans_to_width(
                         vec![
-                            Span::styled("  / ".to_string(), prefix_style),
+                            Span::styled(prefix.to_string(), prefix_style),
                             Span::styled(
-                                f.query().to_string(),
+                                win_text.to_string(),
                                 Style::default().fg(query_fg).bg(theme.bg_mantle),
                             ),
                         ],
@@ -5467,7 +5471,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     frame.render_widget(Paragraph::new(Line::from(spans)), draw_rect);
 
                     if state.is_sidebar_filter_editing() {
-                        let cursor_off = 4usize.saturating_add(f.prompt.cursor_display_width());
+                        let cursor_off = prefix_w.saturating_add(cursor_col);
                         let clamped_off = cursor_off.min(draw_w.saturating_sub(1) as usize);
                         frame.set_cursor_position(ratatui::layout::Position {
                             x: draw_rect.x.saturating_add(clamped_off as u16),
@@ -12181,6 +12185,19 @@ mod tests {
         assert!(
             locked_line.contains("/ main"),
             "expected '/ main' to stay visible after Enter, got: {locked_line:?}"
+        );
+
+        // Long query (> sidebar width) scrolls horizontally so edited tail stays visible
+        state.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        let long_query = "abcdefghijklmnopqrstuvwxyz12345TAIL";
+        for ch in long_query.chars() {
+            state.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        let wide_buf = render_to_buffer(&state, 100, 24);
+        let wide_line = get_line(&wide_buf, filter_y);
+        assert!(
+            wide_line.contains("TAIL"),
+            "expected scrolled filter row to show 'TAIL', got: {wide_line:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
