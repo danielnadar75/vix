@@ -1355,19 +1355,7 @@ impl WorkspaceHub {
         if workspace_id != &self.active_id {
             self.switch_to_id(workspace_id)?;
         }
-        if self.active.active_doc == doc_id {
-            self.active.clear_attention_for_active_doc();
-        } else if let Some(pane_id) = self
-            .active
-            .other_panes
-            .iter()
-            .find(|(_, p)| p.doc_id == doc_id)
-            .map(|(pid, _)| *pid)
-        {
-            self.active.focus_pane(pane_id);
-        } else {
-            self.active.switch_to_doc(doc_id);
-        }
+        self.active.focus_or_switch_to_doc(doc_id);
         self.active.clear_attention_for_active_doc();
         if self
             .global_toast
@@ -3238,6 +3226,82 @@ mod tests {
         cap_records(&mut records, std::slice::from_ref(&open_id));
         let actual_ids: Vec<String> = records.into_iter().map(|r| r.id.0).collect();
         assert_eq!(actual_ids, expected_surviving);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_tab_agent_session_jump_switches_to_owning_tab_and_focuses_pane() {
+        use crate::layout_tree::SplitAxis;
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let tmp = make_temp_dir("cross_tab_agent_jump");
+        let dir_a = tmp.join("ws_a");
+        let dir_b = tmp.join("ws_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("a.rs");
+        fs::write(&file_a, "fn a() {}\n").unwrap();
+
+        let cfg = Config::default();
+        let (buf_a, _) = Buffer::open_or_new(&file_a).unwrap();
+        let initial = AppState::new_in(dir_a.clone(), vec![buf_a], &cfg);
+        let mut hub = WorkspaceHub::from_single(initial);
+        let ws_a = hub.active_id().clone();
+
+        // In Workspace A: Tab 2 hosts a headless Agent + a zoomed sibling file split; Tab 3 has 2 splits.
+        let mut agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        agent.meta.title = Some("reviewer".to_string());
+        let (_tab2_id, agent_doc) = hub.active_mut().attach_terminal_session_in_new_tab(agent);
+        let agent_pane = hub.active().active_pane;
+        hub.dispatch(Command::SplitPane {
+            axis: SplitAxis::Vertical,
+            path: Some(file_a.clone()),
+        });
+        hub.dispatch(Command::ToggleZoomPane);
+        assert!(hub.active().is_active_pane_zoomed());
+
+        hub.dispatch(Command::TabNew { path: None });
+        hub.dispatch(Command::SplitPane {
+            axis: SplitAxis::Horizontal,
+            path: None,
+        });
+        assert_eq!(hub.active().tab_count(), 3);
+        assert_eq!(hub.active().active_tab_index(), 3);
+        assert_eq!(hub.active().pane_count(), 2);
+
+        // Switch to Workspace B.
+        let _ws_b = hub.add_and_switch(&dir_b).unwrap();
+        assert_ne!(hub.active_id(), &ws_a);
+
+        // Mark Workspace A's agent as Blocked + needs_attention while parked.
+        hub.parked
+            .get_mut(&ws_a)
+            .unwrap()
+            .other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+
+        // JumpUrgentAgent switches to Workspace A, activates Tab 2, unzooms it, and focuses agent_pane.
+        hub.dispatch(Command::JumpUrgentAgent { next: true });
+        assert_eq!(hub.active_id(), &ws_a);
+        assert_eq!(hub.active().active_tab_index(), 2);
+        assert_eq!(hub.active().active_pane, agent_pane);
+        assert_eq!(hub.active().active_doc, agent_doc);
+        assert!(!hub.active().is_active_pane_zoomed());
+        assert_eq!(hub.active().tab_summaries()[2].pane_count, 2);
+
+        // Also verify direct jump_to_session from Tab 3 jumps back to Tab 2's agent_pane.
+        hub.dispatch(Command::SelectTabByIndex(3));
+        assert_eq!(hub.active().active_tab_index(), 3);
+        hub.jump_to_session(&ws_a, agent_doc).unwrap();
+        assert_eq!(hub.active().active_tab_index(), 2);
+        assert_eq!(hub.active().active_pane, agent_pane);
+        assert_eq!(hub.active().tab_summaries()[2].pane_count, 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }
