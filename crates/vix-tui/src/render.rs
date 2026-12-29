@@ -4093,7 +4093,7 @@ fn render_tabline(
         ));
     }
 
-    for summary in tab_summaries {
+    for (tab_idx, summary) in tab_summaries.into_iter().enumerate() {
         let raw_basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]"
         {
             "[No Name]".to_string()
@@ -4130,6 +4130,15 @@ fn render_tabline(
         };
 
         let mut tab_spans = vec![Span::styled("  ".to_string(), label_style)];
+        if state.is_leader_pending() && tab_idx < 9 {
+            tab_spans.push(Span::styled(
+                format!("{} ", tab_idx + 1),
+                Style::default()
+                    .bg(tab_bg)
+                    .fg(theme.command_accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
 
         match summary.kind {
             BufferKind::Agent => {
@@ -11891,6 +11900,126 @@ mod tests {
             1,
             "expected exactly one 'waiting for input' section header, got {waiting_headers}:\n{}",
             lines.join("\n")
+        );
+    }
+
+    #[test]
+    fn leader_pending_reveals_1_to_9_jump_markers_on_tabline_and_hides_otherwise() {
+        use vix_core::{KeyCode, KeyEvent, Modifiers};
+
+        let b1 = VixBuffer::from_text("one\n", Some(std::path::PathBuf::from("alpha.rs")));
+        let b2 = VixBuffer::from_text("two\n", Some(std::path::PathBuf::from("beta.rs")));
+        let b3 = VixBuffer::from_text("three\n", Some(std::path::PathBuf::from("gamma.rs")));
+
+        let mut state =
+            AppState::new_in(std::env::temp_dir(), vec![b1, b2, b3], &Config::default());
+        let theme = Theme::default();
+
+        // Default Normal mode: tabline shows filenames without "1 ", "2 ", "3 " jump badges.
+        let buf = render_to_buffer(&state, 100, 24);
+        let top_row = get_line(&buf, 0);
+        assert!(
+            top_row.contains("alpha.rs"),
+            "expected alpha.rs in top row: {top_row:?}"
+        );
+        assert!(
+            !top_row.contains("1 "),
+            "did not expect '1 ' badge before pressing <leader>: {top_row:?}"
+        );
+
+        // Pressing `g`, `d`, or `Ctrl+w` must NOT reveal jump markers.
+        for key in [
+            KeyEvent::plain(KeyCode::Char('g')),
+            KeyEvent::plain(KeyCode::Char('d')),
+            KeyEvent::new(KeyCode::Char('w'), Modifiers::CTRL),
+        ] {
+            state.handle_key(key);
+            assert!(!state.is_leader_pending());
+            let row = get_line(&render_to_buffer(&state, 100, 24), 0);
+            assert!(
+                !row.contains("1 "),
+                "non-leader prefix must not show '1 ' badge: {row:?}"
+            );
+            state.handle_key(KeyEvent::plain(KeyCode::Esc));
+        }
+
+        // Press <Space> -> reveals bold command_accent "1 ", "2 ", "3 " before tab names.
+        state.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        assert!(state.is_leader_pending());
+        let leader_buf = render_to_buffer(&state, 100, 24);
+        let leader_row = get_line(&leader_buf, 0);
+        let idx1 = leader_row
+            .find("1 ")
+            .unwrap_or_else(|| panic!("expected '1 ' badge in {leader_row:?}"));
+        let idx_alpha = leader_row
+            .find("alpha.rs")
+            .unwrap_or_else(|| panic!("expected alpha.rs in {leader_row:?}"));
+        let idx2 = leader_row
+            .find("2 ")
+            .unwrap_or_else(|| panic!("expected '2 ' badge in {leader_row:?}"));
+        let idx_beta = leader_row
+            .find("beta.rs")
+            .unwrap_or_else(|| panic!("expected beta.rs in {leader_row:?}"));
+        let idx3 = leader_row
+            .find("3 ")
+            .unwrap_or_else(|| panic!("expected '3 ' badge in {leader_row:?}"));
+        let idx_gamma = leader_row
+            .find("gamma.rs")
+            .unwrap_or_else(|| panic!("expected gamma.rs in {leader_row:?}"));
+        assert!(
+            idx1 < idx_alpha
+                && idx_alpha < idx2
+                && idx2 < idx_beta
+                && idx_beta < idx3
+                && idx3 < idx_gamma
+        );
+
+        // Verify badge styling is bold theme.command_accent.
+        let badge_col = leader_row[..idx1]
+            .chars()
+            .map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0))
+            .sum::<usize>() as u16;
+        let badge_cell = leader_buf.cell((badge_col, 0)).unwrap();
+        assert_eq!(badge_cell.symbol(), "1");
+        assert_eq!(badge_cell.fg, theme.command_accent);
+        assert!(badge_cell.modifier.contains(ratatui::style::Modifier::BOLD));
+
+        // Tiny widths must never panic while leader is pending.
+        let _ = render_to_buffer(&state, 0, 0);
+        let _ = render_to_buffer(&state, 8, 4);
+
+        // Pressing `2` jumps to beta.rs, clears leader pending, and hides badges again.
+        state.handle_key(KeyEvent::plain(KeyCode::Char('2')));
+        assert!(!state.is_leader_pending());
+        assert_eq!(
+            state
+                .buffer_summaries()
+                .iter()
+                .find(|s| s.is_active)
+                .map(|s| s.display_name.as_str()),
+            Some("beta.rs")
+        );
+        let after_row = get_line(&render_to_buffer(&state, 100, 24), 0);
+        assert!(
+            !after_row.contains("1 ") && !after_row.contains("2 "),
+            "expected badges hidden after jumping to buffer 2: {after_row:?}"
+        );
+
+        // With 12 open buffers, badges cap cleanly at 1..=9 (no "10 ").
+        let many: Vec<VixBuffer> = (1..=12)
+            .map(|i| VixBuffer::from_text("", Some(std::path::PathBuf::from(format!("f{i}.rs")))))
+            .collect();
+        let mut many_state = AppState::new_in(std::env::temp_dir(), many, &Config::default());
+        many_state.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        assert!(many_state.is_leader_pending());
+        let wide_row = get_line(&render_to_buffer(&many_state, 200, 24), 0);
+        assert!(
+            wide_row.contains("9 "),
+            "expected '9 ' badge in {wide_row:?}"
+        );
+        assert!(
+            !wide_row.contains("10 "),
+            "must cap jump markers at 9, got {wide_row:?}"
         );
     }
 }

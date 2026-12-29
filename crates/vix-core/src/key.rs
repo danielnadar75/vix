@@ -203,6 +203,10 @@ impl KeyMapper {
         }
     }
 
+    pub fn is_leader_pending(&self) -> bool {
+        self.pending_state == PendingState::Leader
+    }
+
     pub fn clear_pending(&mut self) {
         self.pre_count = None;
         self.pending_op = None;
