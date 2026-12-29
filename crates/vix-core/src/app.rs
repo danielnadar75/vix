@@ -1525,6 +1525,7 @@ impl AppState {
                 active_pane: PaneId(1),
                 zoomed_pane: None,
                 preview_pane: None,
+                preview_doc: None,
             }],
             active_tab: 0,
             next_tab_id: 2,
@@ -1874,6 +1875,27 @@ impl AppState {
             tab.active_pane = self.active_pane;
             tab.zoomed_pane = self.zoomed_pane;
             tab.preview_pane = self.preview_pane;
+            tab.preview_doc = self.preview_doc;
+        }
+    }
+
+    fn is_transient_preview_doc(&self, doc_id: DocId) -> bool {
+        self.preview_doc == Some(doc_id)
+            || self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(idx, tab)| idx != self.active_tab && tab.preview_doc == Some(doc_id))
+    }
+
+    fn clear_preview_doc_everywhere(&mut self, doc_id: DocId) {
+        if self.preview_doc == Some(doc_id) {
+            self.preview_doc = None;
+        }
+        for tab in &mut self.tabs {
+            if tab.preview_doc == Some(doc_id) {
+                tab.preview_doc = None;
+            }
         }
     }
 
@@ -1994,6 +2016,12 @@ impl AppState {
                 }
             }
 
+            let tab_preview_doc = if idx == self.active_tab {
+                self.preview_doc
+            } else {
+                tab.preview_doc
+            };
+
             out.push(TabSummary {
                 id: tab.id,
                 index: idx + 1,
@@ -2003,7 +2031,7 @@ impl AppState {
                 pane_count,
                 is_zoomed,
                 is_dirty: any_dirty,
-                is_preview: self.preview_doc == Some(primary_doc_id) && !primary_dirty,
+                is_preview: tab_preview_doc == Some(primary_doc_id) && !primary_dirty,
                 primary_kind,
                 agent_status,
                 needs_attention: any_attention,
@@ -2176,7 +2204,7 @@ impl AppState {
             is_dirty: self.is_dirty(),
             is_active: true,
             is_read_only: self.buffer.is_read_only(),
-            is_preview: self.preview_doc == Some(self.active_doc) && !self.is_dirty(),
+            is_preview: self.is_transient_preview_doc(self.active_doc) && !self.is_dirty(),
             kind: active_kind,
             agent_status: active_agent_status,
             needs_attention: active_needs_attention,
@@ -2213,7 +2241,7 @@ impl AppState {
                 is_dirty: doc.is_dirty(),
                 is_active: false,
                 is_read_only: doc.buffer.is_read_only(),
-                is_preview: self.preview_doc == Some(*id) && !doc.is_dirty(),
+                is_preview: self.is_transient_preview_doc(*id) && !doc.is_dirty(),
                 kind,
                 agent_status,
                 needs_attention,
@@ -2376,7 +2404,7 @@ impl AppState {
                 viewport: &self.viewport,
                 is_dirty: self.is_dirty(),
                 is_active: true,
-                is_preview: self.preview_doc == Some(self.active_doc) && !self.is_dirty(),
+                is_preview: self.is_transient_preview_doc(self.active_doc) && !self.is_dirty(),
                 show_welcome: self.show_welcome(),
                 terminal: self.terminal.as_ref(),
             })
@@ -2402,7 +2430,7 @@ impl AppState {
                 viewport: &pane.viewport,
                 is_dirty,
                 is_active: false,
-                is_preview: self.preview_doc == Some(pane.doc_id) && !is_dirty,
+                is_preview: self.is_transient_preview_doc(pane.doc_id) && !is_dirty,
                 show_welcome,
                 terminal,
             })
@@ -3368,6 +3396,7 @@ impl AppState {
             active_pane: new_pane_id,
             zoomed_pane: None,
             preview_pane: None,
+            preview_doc: None,
         });
         let new_tab_idx = self.tabs.len() - 1;
         self.switch_to_tab_index(new_tab_idx);
@@ -3809,9 +3838,11 @@ impl AppState {
         let target_active_pane = self.tabs[target_idx].active_pane;
         let target_zoomed_pane = self.tabs[target_idx].zoomed_pane;
         let target_preview_pane = self.tabs[target_idx].preview_pane;
+        let target_preview_doc = self.tabs[target_idx].preview_doc;
         self.layout = target_layout;
         self.zoomed_pane = target_zoomed_pane;
         self.preview_pane = target_preview_pane;
+        self.preview_doc = target_preview_doc;
         self.preview_highlight_line = None;
 
         let pane_to_activate = if self.other_panes.contains_key(&target_active_pane) {
@@ -3837,6 +3868,7 @@ impl AppState {
         }
         self.commit_transient_modes();
         let removed_idx = self.active_tab;
+        let closing_preview_doc = self.preview_doc.or(self.tabs[removed_idx].preview_doc);
         let closing_panes = self.layout.pane_ids();
         for pid in closing_panes {
             if pid != self.active_pane {
@@ -3850,9 +3882,11 @@ impl AppState {
         let next_active_pane = self.tabs[next_idx].active_pane;
         let next_zoomed_pane = self.tabs[next_idx].zoomed_pane;
         let next_preview_pane = self.tabs[next_idx].preview_pane;
+        let next_preview_doc = self.tabs[next_idx].preview_doc;
         self.layout = next_layout;
         self.zoomed_pane = next_zoomed_pane;
         self.preview_pane = next_preview_pane;
+        self.preview_doc = next_preview_doc;
         self.preview_highlight_line = None;
 
         let pane_to_activate = if self.other_panes.contains_key(&next_active_pane) {
@@ -3862,6 +3896,11 @@ impl AppState {
         };
         if let Some(next_pane) = self.other_panes.remove(&pane_to_activate) {
             self.activate_removed_pane(next_pane);
+        }
+        if let Some(p_doc) = closing_preview_doc
+            && !self.tabs.iter().any(|t| t.preview_doc == Some(p_doc))
+        {
+            self.cleanup_unreferenced_preview_doc(p_doc);
         }
         self.sync_active_tab_snapshot();
     }
@@ -3895,6 +3934,7 @@ impl AppState {
                 None
             };
             self.preview_pane = self.tabs[t_idx].preview_pane;
+            self.preview_doc = self.tabs[t_idx].preview_doc;
             self.preview_highlight_line = None;
             let new_pane = self.other_panes.remove(&target).unwrap();
             self.activate_removed_pane(new_pane);
@@ -6325,9 +6365,7 @@ impl AppState {
 
                 match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
-                        if self.preview_doc == Some(self.active_doc) {
-                            self.preview_doc = None;
-                        }
+                        self.clear_preview_doc_everywhere(self.active_doc);
                         if save_path.is_some() {
                             self.syntax = None;
                         }
@@ -6443,9 +6481,7 @@ impl AppState {
 
                 match self.buffer.save(dest_path.as_deref()) {
                     Ok(info) => {
-                        if self.preview_doc == Some(self.active_doc) {
-                            self.preview_doc = None;
-                        }
+                        self.clear_preview_doc_everywhere(self.active_doc);
                         if save_path.is_some() {
                             self.syntax = None;
                         }
@@ -7656,6 +7692,7 @@ impl AppState {
                     active_pane: new_pane_id,
                     zoomed_pane: None,
                     preview_pane: None,
+                    preview_doc: None,
                 });
                 let new_tab_idx = self.tabs.len() - 1;
                 self.switch_to_tab_index(new_tab_idx);
@@ -7713,6 +7750,13 @@ impl AppState {
             }
             Command::TabOnly { force: _ } => {
                 self.sync_active_tab_snapshot();
+                let removed_preview_docs: Vec<DocId> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| *idx != self.active_tab)
+                    .filter_map(|(_, tab)| tab.preview_doc)
+                    .collect();
                 let keep_panes = self.layout.pane_ids();
                 self.other_panes.retain(|pid, _| keep_panes.contains(pid));
                 let mut kept_tab = self.tabs.swap_remove(self.active_tab);
@@ -7720,9 +7764,15 @@ impl AppState {
                 kept_tab.active_pane = self.active_pane;
                 kept_tab.zoomed_pane = self.zoomed_pane;
                 kept_tab.preview_pane = self.preview_pane;
+                kept_tab.preview_doc = self.preview_doc;
                 self.tabs.clear();
                 self.tabs.push(kept_tab);
                 self.active_tab = 0;
+                for p_doc in removed_preview_docs {
+                    if self.preview_doc != Some(p_doc) {
+                        self.cleanup_unreferenced_preview_doc(p_doc);
+                    }
+                }
             }
             Command::TabRename(name) => {
                 let trimmed = name.trim();
@@ -7821,25 +7871,28 @@ impl AppState {
                     self.commit_transient_modes();
                     let moving_pane = self.active_pane;
                     if let Some(survivor_pane) = self.layout.close(moving_pane) {
-                        let source_preview = if self.preview_pane == Some(moving_pane) {
-                            None
+                        let moving_is_preview = self.preview_pane == Some(moving_pane);
+                        let (
+                            source_preview,
+                            new_tab_preview,
+                            source_preview_doc,
+                            new_tab_preview_doc,
+                        ) = if moving_is_preview {
+                            (None, Some(moving_pane), None, self.preview_doc)
                         } else {
-                            self.preview_pane
-                        };
-                        let new_tab_preview = if self.preview_pane == Some(moving_pane) {
-                            Some(moving_pane)
-                        } else {
-                            None
+                            (self.preview_pane, None, self.preview_doc, None)
                         };
                         if let Some(source_tab) = self.tabs.get_mut(self.active_tab) {
                             source_tab.layout = self.layout.clone();
                             source_tab.active_pane = survivor_pane;
                             source_tab.zoomed_pane = None;
                             source_tab.preview_pane = source_preview;
+                            source_tab.preview_doc = source_preview_doc;
                         }
                         self.layout = SplitNode::Leaf(moving_pane);
                         self.zoomed_pane = None;
                         self.preview_pane = new_tab_preview;
+                        self.preview_doc = new_tab_preview_doc;
                         let new_tab_id = TabId(self.next_tab_id);
                         self.next_tab_id += 1;
                         self.tabs.push(WorkspaceTab {
@@ -7849,6 +7902,7 @@ impl AppState {
                             active_pane: moving_pane,
                             zoomed_pane: None,
                             preview_pane: new_tab_preview,
+                            preview_doc: new_tab_preview_doc,
                         });
                         self.active_tab = self.tabs.len() - 1;
                         if self.tabs.len() > 1 {
@@ -8003,9 +8057,7 @@ impl AppState {
                 self.lsp.notify_document_closed(deleted_id);
                 self.pending_lsp_format_snapshots
                     .retain(|_, (doc_id, _, _)| *doc_id != deleted_id);
-                if self.preview_doc == Some(deleted_id) {
-                    self.preview_doc = None;
-                }
+                self.clear_preview_doc_everywhere(deleted_id);
                 if self
                     .preview_highlight_line
                     .is_some_and(|(doc_id, _)| doc_id == deleted_id)
@@ -11388,9 +11440,7 @@ impl AppState {
             }
         }
         if buffer_changed {
-            if self.preview_doc == Some(self.active_doc) {
-                self.preview_doc = None;
-            }
+            self.clear_preview_doc_everywhere(self.active_doc);
             self.preview_highlight_line = None;
             self.search.recompute_confirmed(&self.buffer);
             let rev = self.history.current_revision();
@@ -24540,6 +24590,104 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.preview_pane, None);
         assert_eq!(app.preview_doc, None);
         assert_eq!(app.active_pane, agent_pane);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_tab_transient_previews_preserve_identity_and_cleanup_independently() {
+        let base = std::env::temp_dir().join(format!(
+            "vix_multi_tab_preview_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.rs"), make_numbered_lines("a", 20)).unwrap();
+        std::fs::write(base.join("b.rs"), make_numbered_lines("b", 20)).unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.root_dir = base.clone();
+
+        // 1. Open transient preview a.rs in Tab 1
+        let mut agent1 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            12,
+            "agent1",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent1.feed_bytes(b"a.rs:5\r\n");
+        app.terminal = Some(agent1);
+        let agent1_pane = app.active_pane;
+        app.mode = Mode::Terminal;
+        let changed = app.handle_pane_mouse(
+            agent1_pane,
+            crate::key::MouseKind::Down(crate::key::MouseButton::Left),
+            2,
+            1,
+            Modifiers::NONE,
+        );
+        assert!(changed);
+        let doc_a = app.active_doc;
+        assert_eq!(app.preview_doc, Some(doc_a));
+        assert!(app.tab_summaries()[0].is_preview);
+
+        // 2. Create Tab 2 and open transient preview b.rs in Tab 2
+        let mut agent2 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            12,
+            "agent2",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent2.feed_bytes(b"b.rs:7\r\n");
+        app.attach_terminal_session_in_new_tab(agent2);
+        let agent2_pane = app.active_pane;
+        let changed = app.handle_pane_mouse(
+            agent2_pane,
+            crate::key::MouseKind::Down(crate::key::MouseButton::Left),
+            2,
+            1,
+            Modifiers::NONE,
+        );
+        assert!(changed);
+        let doc_b = app.active_doc;
+        assert_ne!(doc_a, doc_b);
+        assert_eq!(app.preview_doc, Some(doc_b));
+        let summaries = app.tab_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert!(
+            summaries[0].is_preview,
+            "Tab 1 preview identity must persist"
+        );
+        assert!(
+            summaries[1].is_preview,
+            "Tab 2 preview identity must be set"
+        );
+
+        // 3. Switch back to Tab 1 and dismiss a.rs -> a.rs cleaned up, Tab 2's b.rs stays intact
+        app.switch_to_tab_index(0);
+        assert_eq!(app.active_doc, doc_a);
+        assert_eq!(app.preview_doc, Some(doc_a));
+        app.dismiss_preview_pane();
+        assert!(!app.other_docs.contains_key(&doc_a));
+        assert_ne!(app.active_doc, doc_a);
+        assert!(app.other_docs.contains_key(&doc_b));
+        assert!(!app.tab_summaries()[0].is_preview);
+        assert!(
+            app.tab_summaries()[1].is_preview,
+            "Tab 2 preview must remain intact"
+        );
+
+        // 4. Switch to Tab 2 and dismiss b.rs -> b.rs cleaned up cleanly
+        app.switch_to_tab_index(1);
+        assert_eq!(app.active_doc, doc_b);
+        assert_eq!(app.preview_doc, Some(doc_b));
+        app.dismiss_preview_pane();
+        assert!(!app.other_docs.contains_key(&doc_b));
+        assert_ne!(app.active_doc, doc_b);
+        assert!(!app.tab_summaries()[1].is_preview);
 
         let _ = std::fs::remove_dir_all(&base);
     }
