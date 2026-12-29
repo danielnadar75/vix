@@ -1207,6 +1207,52 @@ impl AppState {
         self.pending_clipboard_write.take()
     }
 
+    fn compute_moved_path(
+        current: &Path,
+        old_path: &Path,
+        new_path: &Path,
+        is_dir: bool,
+    ) -> Option<PathBuf> {
+        if let (Ok(c_cur), Ok(c_old)) = (current.canonicalize(), old_path.canonicalize()) {
+            if c_cur == c_old {
+                return Some(new_path.to_path_buf());
+            }
+            if is_dir && let Ok(stripped) = c_cur.strip_prefix(&c_old) {
+                return Some(new_path.join(stripped));
+            }
+        }
+        if current == old_path {
+            return Some(new_path.to_path_buf());
+        }
+        if is_dir && let Ok(stripped) = current.strip_prefix(old_path) {
+            return Some(new_path.join(stripped));
+        }
+        None
+    }
+
+    pub fn rewrite_moved_buffer_paths(&mut self, old_path: &Path, new_path: &Path, is_dir: bool) {
+        if let Some(p) = self.buffer.path()
+            && let Some(updated) = Self::compute_moved_path(p, old_path, new_path, is_dir)
+        {
+            let ext_changed = p.extension() != updated.extension();
+            self.buffer.set_path(Some(updated));
+            if ext_changed {
+                self.syntax = None;
+            }
+        }
+        for doc in self.other_docs.values_mut() {
+            if let Some(p) = doc.buffer.path()
+                && let Some(updated) = Self::compute_moved_path(p, old_path, new_path, is_dir)
+            {
+                let ext_changed = p.extension() != updated.extension();
+                doc.buffer.set_path(Some(updated));
+                if ext_changed {
+                    doc.syntax = None;
+                }
+            }
+        }
+    }
+
     pub fn clipboard_sync_enabled(&self) -> bool {
         crate::config::is_clipboard_sync_enabled(&self.clipboard)
     }
@@ -4650,6 +4696,64 @@ impl AppState {
             Command::ExplorerStartDelete => {
                 self.explorer.start_delete();
             }
+            Command::ExplorerCopy => {
+                if let Some(path) = self.explorer.yank_selected() {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.set_message(MessageKind::Info, format!("Copied '{name}'"));
+                }
+            }
+            Command::ExplorerCut => {
+                if let Some(path) = self.explorer.cut_selected() {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.set_message(MessageKind::Info, format!("Cut '{name}'"));
+                }
+            }
+            Command::ExplorerPaste => match self.explorer.paste() {
+                Ok(crate::explorer::ExplorerPasteOutcome::Copied { dest, .. }) => {
+                    let name = dest
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.set_message(MessageKind::Info, format!("Pasted '{name}'"));
+                }
+                Ok(crate::explorer::ExplorerPasteOutcome::Moved { src, dest, is_dir }) => {
+                    self.rewrite_moved_buffer_paths(&src, &dest, is_dir);
+                    let name = dest
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    self.set_message(MessageKind::Info, format!("Moved '{name}'"));
+                }
+                Ok(crate::explorer::ExplorerPasteOutcome::NoopSamePath(_)) => {
+                    self.set_message(MessageKind::Info, "Already in that directory");
+                }
+                Err(err) => {
+                    self.set_message(MessageKind::Error, err);
+                }
+            },
+            Command::ExplorerCopyRelativePath => {
+                if let Some(rel) = self.explorer.selected_relative_path() {
+                    let effective_reg = if self.clipboard_sync_enabled() {
+                        Some('+')
+                    } else {
+                        Some('"')
+                    };
+                    if let Some(osc52) = self.registers.write(effective_reg, rel.clone(), false) {
+                        self.pending_clipboard_write = Some(osc52);
+                    }
+                    self.set_message(MessageKind::Info, format!("Copied path: {rel}"));
+                }
+            }
             Command::ExplorerPromptChar(c) => {
                 if let Some(p) = &mut self.explorer.prompt {
                     p.prompt.push_char(c);
@@ -4707,46 +4811,10 @@ impl AppState {
                                 }
                             }
                         }
-                        crate::explorer::ExplorerPromptKind::Rename { .. } => {
+                        crate::explorer::ExplorerPromptKind::Rename { is_dir, .. } => {
                             match self.explorer.confirm_rename() {
                                 Ok((old_path, new_path)) => {
-                                    let ext_changed = old_path.extension() != new_path.extension();
-                                    if let Some(p) = &self.buffer.path() {
-                                        if let (Ok(c1), Ok(c2)) =
-                                            (p.canonicalize(), old_path.canonicalize())
-                                        {
-                                            if c1 == c2 {
-                                                self.buffer.set_path(Some(new_path.clone()));
-                                                if ext_changed {
-                                                    self.syntax = None;
-                                                }
-                                            }
-                                        } else if p == &old_path {
-                                            self.buffer.set_path(Some(new_path.clone()));
-                                            if ext_changed {
-                                                self.syntax = None;
-                                            }
-                                        }
-                                    }
-                                    for doc in self.other_docs.values_mut() {
-                                        if let Some(p) = &doc.buffer.path() {
-                                            if let (Ok(c1), Ok(c2)) =
-                                                (p.canonicalize(), old_path.canonicalize())
-                                            {
-                                                if c1 == c2 {
-                                                    doc.buffer.set_path(Some(new_path.clone()));
-                                                    if ext_changed {
-                                                        doc.syntax = None;
-                                                    }
-                                                }
-                                            } else if p == &old_path {
-                                                doc.buffer.set_path(Some(new_path.clone()));
-                                                if ext_changed {
-                                                    doc.syntax = None;
-                                                }
-                                            }
-                                        }
-                                    }
+                                    self.rewrite_moved_buffer_paths(&old_path, &new_path, is_dir);
                                     self.message = Some(StatusMessage {
                                         text: format!("Renamed to {}", new_path.display()),
                                         kind: crate::app::MessageKind::Info,
@@ -17433,6 +17501,83 @@ mod explorer_app_tests {
         app.dispatch(Command::SaveFile { path: Some(path) });
 
         assert!(app.explorer.entries.len() > start_len);
+    }
+
+    #[test]
+    fn explorer_cut_paste_moves_dir_rewrites_open_buffers_and_rejects_conflict() {
+        let mut app = setup_app("cut_paste_move");
+        let root = app.explorer.root.clone();
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg").join("mod.rs"), "pub fn hi() {}\n").unwrap();
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        std::fs::create_dir_all(root.join("conflict").join("pkg")).unwrap();
+        app.explorer.refresh();
+
+        // Open pkg/mod.rs in editor buffer
+        app.explorer.select_path(&root.join("pkg"));
+        app.explorer.toggle_expand_selected();
+        app.explorer.select_path(&root.join("pkg").join("mod.rs"));
+        app.dispatch(Command::ExplorerOpen { split: None });
+        assert_eq!(
+            app.buffer.path(),
+            Some(root.join("pkg").join("mod.rs").as_path())
+        );
+
+        // Return to Explorer, cut pkg/ (x), attempt conflict paste into conflict/ -> error, clipboard retained
+        app.dispatch(Command::FocusExplorer);
+        app.explorer.select_path(&root.join("pkg"));
+        let cut_cmd = app.key_mapper.map(
+            Mode::Explorer,
+            crate::key::KeyEvent::plain(crate::key::KeyCode::Char('x')),
+        );
+        assert_eq!(cut_cmd, Some(Command::ExplorerCut));
+        app.dispatch(cut_cmd.unwrap());
+        assert!(app.explorer.clipboard.as_ref().is_some_and(|c| c.cut));
+
+        app.explorer.select_path(&root.join("conflict"));
+        let paste_cmd = app.key_mapper.map(
+            Mode::Explorer,
+            crate::key::KeyEvent::plain(crate::key::KeyCode::Char('p')),
+        );
+        assert_eq!(paste_cmd, Some(Command::ExplorerPaste));
+        app.dispatch(paste_cmd.unwrap());
+        assert_eq!(
+            app.message.as_ref().map(|m| &m.kind),
+            Some(&crate::app::MessageKind::Error)
+        );
+        assert!(app.explorer.clipboard.is_some());
+        assert!(root.join("pkg").join("mod.rs").exists());
+
+        // Paste into archive/ -> moves dir, rewrites open buffer path, clears clipboard
+        app.explorer.select_path(&root.join("archive"));
+        app.dispatch(Command::ExplorerPaste);
+        let moved_file = root.join("archive").join("pkg").join("mod.rs");
+        assert!(!root.join("pkg").exists());
+        assert!(moved_file.exists());
+        assert_eq!(app.buffer.path(), Some(moved_file.as_path()));
+        assert!(app.explorer.clipboard.is_none());
+
+        // Moving expanded pkg/ preserved its expanded state under archive/pkg
+        assert!(
+            app.explorer
+                .expanded
+                .contains(&root.join("archive").join("pkg"))
+        );
+        app.explorer.select_path(&moved_file);
+        let yank_rel_cmd = app.key_mapper.map(
+            Mode::Explorer,
+            crate::key::KeyEvent::plain(crate::key::KeyCode::Char('Y')),
+        );
+        assert_eq!(yank_rel_cmd, Some(Command::ExplorerCopyRelativePath));
+        app.dispatch(yank_rel_cmd.unwrap());
+        assert_eq!(
+            app.registers.unnamed().map(|r| r.text.as_str()),
+            Some("archive/pkg/mod.rs")
+        );
+        assert_eq!(
+            app.message.as_ref().map(|m| m.text.as_str()),
+            Some("Copied path: archive/pkg/mod.rs")
+        );
     }
 }
 

@@ -77,7 +77,10 @@ pub use search::{SearchDirection, SearchJump, SearchMatch, SearchState};
 pub mod highlight;
 pub use highlight::{HighlightKind, StyledSegment, SyntaxKind};
 
-pub use explorer::{ExplorerEntry, ExplorerPrompt, ExplorerPromptKind, ExplorerState};
+pub use explorer::{
+    ExplorerClipboard, ExplorerEntry, ExplorerPasteOutcome, ExplorerPrompt, ExplorerPromptKind,
+    ExplorerState,
+};
 
 pub use syntax::{ALL_LANGUAGE_NAMES, LanguageId, SyntaxState};
 
