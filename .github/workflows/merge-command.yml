@@ -68,9 +68,9 @@ jobs:
               );
             }
 
-            // Release PRs whose title matches `chore(release): v` skip automated bot review;
+            // Release PRs whose title matches `chore(release):` skip automated bot review;
             // enforce that they only modify version/changelog metadata when merged via [merge]/[squash].
-            if (/chore\(release\):\s*v/i.test(pr.title)) {
+            if (/^chore\(release\):/i.test(pr.title.trim())) {
               const prFiles = await github.paginate(github.rest.pulls.listFiles, {
                 owner,
                 repo,
