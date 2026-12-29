@@ -238,6 +238,10 @@ pub fn compute_pane_layout_with_header(
     }
 }
 
+pub fn should_show_pane_header(state: &vix_core::AppState, effective_pane_count: usize) -> bool {
+    effective_pane_count > 1 || state.is_active_pane_zoomed()
+}
+
 pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
     compute_pane_layout_with_header(pane_rect, line_count, false)
 }
@@ -515,5 +519,24 @@ mod tests {
         }
         assert_eq!(sidebar_tab_at_col(tr, 3), None);
         assert_eq!(sidebar_tab_at_col(tr, 32), None);
+    }
+
+    #[test]
+    fn should_show_pane_header_tracks_multi_pane_and_zoom_state() {
+        let mut state =
+            vix_core::AppState::new(vix_core::Buffer::empty(), &vix_core::Config::default());
+        assert!(!should_show_pane_header(&state, 1));
+        assert!(should_show_pane_header(&state, 2));
+
+        state.dispatch(vix_core::Command::SplitPane {
+            axis: vix_core::SplitAxis::Vertical,
+            path: None,
+        });
+        assert!(!state.is_active_pane_zoomed());
+        assert!(should_show_pane_header(&state, 2));
+
+        state.dispatch(vix_core::Command::ToggleZoomPane);
+        assert!(state.is_active_pane_zoomed());
+        assert!(should_show_pane_header(&state, 1));
     }
 }

@@ -3,7 +3,7 @@
 use crate::layout::compute_pane_layout;
 use crate::layout::{
     SIDEBAR_TAB_LEADING, SIDEBAR_TAB_SEP, SIDEBAR_TABS, compute_pane_layout_with_header,
-    compute_sidebar_layout, compute_workspace_areas_full,
+    compute_sidebar_layout, compute_workspace_areas_full, should_show_pane_header,
 };
 use crate::theme::Theme;
 use ratatui::Frame;
@@ -3953,22 +3953,40 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
     }
 }
 
-fn render_tabline(
-    frame: &mut Frame<'_>,
-    tab_rect: Rect,
-    sidebar_width: u16,
-    state: &AppState,
-    theme: &Theme,
-) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TablineHitLayout {
+    pub prefix_end_col: u16,
+    pub pills: Vec<(u16, u16, usize)>,
+}
+
+struct TablineRenderPlan {
+    spans: Vec<Span<'static>>,
+    hit_layout: TablineHitLayout,
+}
+
+fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) -> TablineRenderPlan {
     if tab_rect.width == 0 || tab_rect.height == 0 {
-        return;
+        return TablineRenderPlan {
+            spans: Vec::new(),
+            hit_layout: TablineHitLayout {
+                prefix_end_col: tab_rect.x,
+                pills: Vec::new(),
+            },
+        };
     }
 
     use vix_core::{AgentState, BufferKind, TablineFilter};
 
-    let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
-    fill_rect(frame.buffer_mut(), tab_rect, crust_muted);
+    let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
+    let sidebar_width = compute_workspace_areas_full(
+        Rect::new(tab_rect.x, tab_rect.y, tab_rect.width, 4),
+        sidebar_visible,
+        true,
+    )
+    .explorer
+    .map_or(0, |r| r.width);
 
+    let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
     let max_w = tab_rect.width as usize;
     let mut prefix_spans: Vec<Span<'static>> = Vec::new();
 
@@ -4078,36 +4096,37 @@ fn render_tabline(
         prefix_spans.push(Span::styled(" ".to_string(), crust_muted));
     }
 
-    let visible_tabs = state.visible_tabline_summaries();
+    let visible_tabs = state.visible_tab_summaries();
     let tab_summaries = if visible_tabs.is_empty() && state.tabline_filter == TablineFilter::All {
-        state.buffer_summaries()
+        state.tab_summaries()
     } else {
         visible_tabs
     };
 
-    let mut rendered_tabs: Vec<(bool, Vec<Span<'static>>)> = Vec::new();
+    let mut rendered_tabs: Vec<(bool, Option<usize>, Vec<Span<'static>>)> = Vec::new();
     if tab_summaries.is_empty() {
         rendered_tabs.push((
             false,
+            None,
             vec![Span::styled("  (none)  ".to_string(), crust_muted)],
         ));
     }
 
     for (tab_idx, summary) in tab_summaries.into_iter().enumerate() {
-        let raw_basename = if summary.display_name.is_empty() || summary.display_name == "[No Name]"
-        {
+        let label = if summary.is_custom_title {
+            sanitize_single_line(&summary.display_name)
+        } else if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
             "[No Name]".to_string()
-        } else if summary.kind == BufferKind::File {
-            std::path::Path::new(&summary.display_name)
+        } else if summary.primary_kind == BufferKind::File {
+            let raw_base = std::path::Path::new(&summary.display_name)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
-                .unwrap_or(&summary.display_name)
-                .to_string()
+                .unwrap_or(&summary.display_name);
+            sanitize_single_line(raw_base)
         } else {
-            summary.display_name.clone()
+            sanitize_single_line(&summary.display_name)
         };
-        let basename = sanitize_single_line(&raw_basename);
 
         let tab_bg = if summary.is_active {
             theme.bg_base
@@ -4132,7 +4151,7 @@ fn render_tabline(
         let mut tab_spans = vec![Span::styled("  ".to_string(), label_style)];
         if state.is_leader_pending() && tab_idx < 9 {
             tab_spans.push(Span::styled(
-                format!("{} ", tab_idx + 1),
+                format!("{} ", summary.index),
                 Style::default()
                     .bg(tab_bg)
                     .fg(theme.command_accent)
@@ -4140,7 +4159,7 @@ fn render_tabline(
             ));
         }
 
-        match summary.kind {
+        match summary.primary_kind {
             BufferKind::Agent => {
                 let (dot, dot_fg) = match summary.agent_status {
                     Some(AgentState::Blocked) => ("!", theme.command_accent),
@@ -4163,7 +4182,7 @@ fn render_tabline(
                         .fg(dot_fg)
                         .add_modifier(Modifier::BOLD),
                 ));
-                tab_spans.push(Span::styled(format!("{basename}{exited}  "), label_style));
+                tab_spans.push(Span::styled(format!("{label}{exited}"), label_style));
             }
             BufferKind::Terminal => {
                 let shell_icon = if state.icon_style == "ascii" {
@@ -4185,12 +4204,12 @@ fn render_tabline(
                         .fg(shell_fg)
                         .add_modifier(Modifier::BOLD),
                 ));
-                tab_spans.push(Span::styled(format!("{basename}{exited}  "), label_style));
+                tab_spans.push(Span::styled(format!("{label}{exited}"), label_style));
             }
             BufferKind::File => {
                 if state.icon_style != "ascii" {
                     let icon =
-                        crate::icons::entry_icon(false, false, &basename, &state.icon_style, theme);
+                        crate::icons::entry_icon(false, false, &label, &state.icon_style, theme);
                     let glyph = icon.glyph.trim();
                     if !glyph.is_empty() {
                         tab_spans.push(Span::styled(
@@ -4199,26 +4218,50 @@ fn render_tabline(
                         ));
                     }
                 }
-                tab_spans.push(Span::styled(basename, label_style));
-                if summary.is_dirty {
-                    let dirty_mark = if state.icon_style == "ascii" {
-                        " *"
-                    } else {
-                        " •"
-                    };
-                    tab_spans.push(Span::styled(
-                        dirty_mark.to_string(),
-                        Style::default()
-                            .bg(tab_bg)
-                            .fg(theme.command_accent)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-                tab_spans.push(Span::styled("  ".to_string(), label_style));
+                tab_spans.push(Span::styled(label, label_style));
             }
         }
 
-        rendered_tabs.push((summary.is_active, tab_spans));
+        if summary.is_dirty {
+            let dirty_mark = if state.icon_style == "ascii" {
+                " *"
+            } else {
+                " •"
+            };
+            tab_spans.push(Span::styled(
+                dirty_mark.to_string(),
+                Style::default()
+                    .bg(tab_bg)
+                    .fg(theme.command_accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        if summary.pane_count > 1 {
+            tab_spans.push(Span::styled(
+                format!(" +{}", summary.pane_count - 1),
+                Style::default().bg(tab_bg).fg(theme.fg_muted),
+            ));
+        }
+
+        if summary.is_zoomed {
+            let zoom_mark = if state.icon_style == "ascii" {
+                " [Z]"
+            } else {
+                " ⤢"
+            };
+            tab_spans.push(Span::styled(
+                zoom_mark.to_string(),
+                Style::default()
+                    .bg(tab_bg)
+                    .fg(theme.normal_accent)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        tab_spans.push(Span::styled("  ".to_string(), label_style));
+
+        rendered_tabs.push((summary.is_active, Some(summary.index), tab_spans));
     }
 
     let span_list_width = |list: &[Span<'static>]| -> usize {
@@ -4230,11 +4273,11 @@ fn render_tabline(
     let prefix_w = span_list_width(&prefix_spans);
     let tab_widths: Vec<usize> = rendered_tabs
         .iter()
-        .map(|(_, spans)| span_list_width(spans))
+        .map(|(_, _, spans)| span_list_width(spans))
         .collect();
     let active_tab_idx = rendered_tabs
         .iter()
-        .position(|(active, _)| *active)
+        .position(|(active, _, _)| *active)
         .unwrap_or(0);
 
     let mut start_tab = 0usize;
@@ -4252,19 +4295,84 @@ fn render_tabline(
         }
     }
 
+    let prefix_end_col = tab_rect.x.saturating_add(prefix_w.min(max_w) as u16);
+    let mut cur_w = prefix_w;
     let mut all_spans = prefix_spans;
     if start_tab > 0 {
         all_spans.push(Span::styled("… ".to_string(), crust_muted));
+        cur_w += 2;
     }
-    for (offset, (_, tab_spans)) in rendered_tabs.into_iter().skip(start_tab).enumerate() {
+
+    let mut raw_pills: Vec<(usize, usize, usize)> = Vec::new();
+    for (offset, (_, summary_index_opt, tab_spans)) in
+        rendered_tabs.into_iter().skip(start_tab).enumerate()
+    {
         if offset > 0 {
             all_spans.push(Span::styled(" ".to_string(), crust_muted));
+            cur_w += 1;
+        }
+        let pill_start_rel = cur_w;
+        let pill_w = span_list_width(&tab_spans);
+        cur_w += pill_w;
+        if let Some(summary_index) = summary_index_opt
+            && pill_w > 0
+        {
+            raw_pills.push((pill_start_rel, cur_w, summary_index));
         }
         all_spans.extend(tab_spans);
     }
 
-    let final_spans = truncate_spans_to_width(all_spans, max_w);
-    frame.render_widget(Paragraph::new(Line::from(final_spans)), tab_rect);
+    let visible_limit = if cur_w > max_w {
+        max_w.saturating_sub(1)
+    } else {
+        max_w
+    };
+    let mut pills = Vec::with_capacity(raw_pills.len());
+    for (start_rel, end_rel, summary_index) in raw_pills {
+        if start_rel >= visible_limit {
+            break;
+        }
+        let start_col = tab_rect
+            .x
+            .saturating_add(start_rel.min(max_w) as u16)
+            .min(tab_rect.right());
+        let end_col = tab_rect
+            .x
+            .saturating_add(end_rel.min(max_w) as u16)
+            .min(tab_rect.right());
+        if start_col < end_col {
+            pills.push((start_col, end_col, summary_index));
+        }
+    }
+
+    let spans = truncate_spans_to_width(all_spans, max_w);
+    TablineRenderPlan {
+        spans,
+        hit_layout: TablineHitLayout {
+            prefix_end_col,
+            pills,
+        },
+    }
+}
+
+pub fn compute_tabline_hit_layout(
+    state: &AppState,
+    theme: &Theme,
+    tab_rect: Rect,
+) -> TablineHitLayout {
+    build_tabline_render_plan(state, theme, tab_rect).hit_layout
+}
+
+fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme: &Theme) {
+    if tab_rect.width == 0 || tab_rect.height == 0 {
+        return;
+    }
+
+    let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
+    fill_rect(frame.buffer_mut(), tab_rect, crust_muted);
+
+    let plan = build_tabline_render_plan(state, theme, tab_rect);
+    frame.render_widget(Paragraph::new(Line::from(plan.spans)), tab_rect);
 }
 
 fn push_segment_with_match_paren(
@@ -4356,8 +4464,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     }
 
     if let Some(tab_rect) = areas.tabline {
-        let sidebar_w = areas.explorer.map_or(0, |r| r.width);
-        render_tabline(frame, tab_rect, sidebar_w, state, theme);
+        render_tabline(frame, tab_rect, state, theme);
     }
 
     let ws_layout_rect = vix_core::LayoutRect {
@@ -4366,8 +4473,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         width: areas.workspace.width,
         height: areas.workspace.height,
     };
-    let pane_rects = state.layout.compute_rects(ws_layout_rect);
-    let multi_pane = pane_rects.len() > 1;
+    let pane_rects = state.effective_pane_rects(ws_layout_rect);
+    let show_header = should_show_pane_header(state, pane_rects.len());
 
     if state.git.active {
         let diff_rect = areas.workspace;
@@ -4713,7 +4820,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
     } else {
         let div_style = Style::default().fg(theme.border_subtle).bg(theme.bg_base);
-        for (axis, dr) in state.layout.compute_dividers(ws_layout_rect) {
+        for (axis, dr) in state.effective_dividers(ws_layout_rect) {
             if axis == vix_core::SplitAxis::Vertical && dr.width > 0 && dr.height > 0 {
                 let buf = frame.buffer_mut();
                 let x_end = dr.x.saturating_add(dr.width).min(buf.area.right());
@@ -4741,7 +4848,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
 
             let inner =
-                compute_pane_layout_with_header(pane_rect, view.buffer.line_count(), multi_pane);
+                compute_pane_layout_with_header(pane_rect, view.buffer.line_count(), show_header);
 
             if let Some(session) = view.terminal {
                 let snap = session.snapshot();
@@ -4754,7 +4861,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                         state.mode,
                     );
                     let left_label = format!("{base_title}{badges}");
-                    let right_label = if session.meta.exited.is_none()
+                    let base_right = if session.meta.exited.is_none()
                         && view.is_active
                         && state.mode == Mode::Terminal
                     {
@@ -4762,13 +4869,27 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     } else {
                         ""
                     };
+                    let right_label = if state.is_active_pane_zoomed() && view.is_active {
+                        let zoom_badge = if state.icon_style == "ascii" {
+                            "[zoom] spc z"
+                        } else {
+                            "⤢ zoomed · spc z"
+                        };
+                        if base_right.is_empty() {
+                            zoom_badge.to_string()
+                        } else {
+                            format!("{base_right}  {zoom_badge}")
+                        }
+                    } else {
+                        base_right.to_string()
+                    };
                     render_pane_header(
                         frame,
                         hdr_rect,
                         PaneHeaderSpec {
                             left_label: &left_label,
                             dirty_suffix: None,
-                            right_label,
+                            right_label: &right_label,
                             is_active: view.is_active,
                             mode: state.mode,
                             is_preview: false,
@@ -4826,7 +4947,7 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                 } else {
                     String::new()
                 };
-                let right_label = if view.is_preview {
+                let base_right = if view.is_preview {
                     if right_diag.is_empty() {
                         "preview  q:close".to_string()
                     } else {
@@ -4834,6 +4955,20 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     }
                 } else {
                     right_diag
+                };
+                let right_label = if state.is_active_pane_zoomed() && view.is_active {
+                    let zoom_badge = if state.icon_style == "ascii" {
+                        "[zoom] spc z"
+                    } else {
+                        "⤢ zoomed · spc z"
+                    };
+                    if base_right.is_empty() {
+                        zoom_badge.to_string()
+                    } else {
+                        format!("{base_right}  {zoom_badge}")
+                    }
+                } else {
+                    base_right
                 };
                 render_pane_header(
                     frame,
@@ -6207,8 +6342,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
     if let Some(hover) = state.hover_popup()
         && let Some(view) = state.pane_view(state.active_pane)
     {
-        let pane_rects = state.layout.compute_rects(ws_layout_rect);
-        let show_hdr = pane_rects.len() > 1;
+        let pane_rects = state.effective_pane_rects(ws_layout_rect);
+        let show_hdr = should_show_pane_header(state, pane_rects.len());
         if let Some((_, lr)) = pane_rects.iter().find(|(id, _)| *id == state.active_pane) {
             let pr = Rect::new(lr.x, lr.y, lr.width, lr.height);
             let inner = compute_pane_layout_with_header(pr, view.buffer.line_count(), show_hdr);
@@ -8048,14 +8183,28 @@ mod tests {
 
     #[test]
     fn test_render_tabline_opt_in_multi_buffer_and_truncation() {
-        let buf1 = VixBuffer::from_text("fn main() {}\n", Some(PathBuf::from("src/main.rs")));
-        let buf2 = VixBuffer::from_text("pub fn helper() {}\n", Some(PathBuf::from("src/lib.rs")));
-        let buf3 = VixBuffer::from_text("", None);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_tabline_tabs_{ts}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let main_path = dir.join("src/main.rs");
+        let lib_path = dir.join("src/lib.rs");
+        std::fs::write(&main_path, "fn main() {}\n").unwrap();
+        std::fs::write(&lib_path, "pub fn helper() {}\n").unwrap();
+
+        let (buf1, _) = VixBuffer::open_or_new(&main_path).unwrap();
         let config = Config {
             icons: "ascii".to_string(),
             ..Config::default()
         };
-        let mut state = AppState::from_buffers(vec![buf1, buf2, buf3], &config);
+        let mut state = AppState::new_in(dir.clone(), vec![buf1], &config);
+        state.dispatch(Command::TabNew {
+            path: Some(lib_path),
+        });
+        state.dispatch(Command::TabNew { path: None });
+        state.dispatch(Command::SelectTabByIndex(1));
         let theme = Theme::default();
 
         // Default: tabline is ON (Spec §5.1) — toggling tabline OFF renders borderless code at row 0
@@ -8087,11 +8236,11 @@ mod tests {
         );
         assert!(
             row0_on.contains("lib.rs"),
-            "expected second buffer basename in tabline: {row0_on:?}"
+            "expected second tab basename in tabline: {row0_on:?}"
         );
         assert!(
             row0_on.contains("[No Name]"),
-            "expected unnamed buffer label in tabline: {row0_on:?}"
+            "expected unnamed tab label in tabline: {row0_on:?}"
         );
         assert!(
             !row0_on.contains('│') && !row0_on.contains('|'),
@@ -8134,6 +8283,8 @@ mod tests {
         let _ = render_to_buffer_and_cursor(&mut state, 1, 4);
         let _ = render_to_buffer_and_cursor(&mut state, 2, 4);
         let _ = render_to_buffer_and_cursor(&mut state, 10, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8964,18 +9115,19 @@ mod tests {
         let mut s_blocked = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
         s_blocked.feed_bytes(b"\x1b]7501;state=blocked:kind=permission\x07");
         s_blocked.meta.title = Some("claude".to_string());
-        state.attach_terminal_session(s_blocked, None);
+        state.attach_terminal_session_in_new_tab(s_blocked);
 
         let mut s_work = TerminalSession::new_headless(80, 24, "agy", BufferKind::Agent);
         s_work.feed_bytes(b"\x1b]7501;state=working\x07");
         s_work.meta.title = Some("agy".to_string());
-        state.attach_terminal_session(s_work, None);
+        state.attach_terminal_session_in_new_tab(s_work);
 
         let mut s_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
         s_term.meta.title = Some("zsh".to_string());
-        state.attach_terminal_session(s_term, None);
+        state.attach_terminal_session_in_new_tab(s_term);
 
-        state.dispatch(Command::SwitchBuffer(file_doc.0));
+        let _ = file_doc;
+        state.dispatch(Command::SelectTabByIndex(1));
 
         // All tabs visible with status badges
         let theme = Theme::default();
@@ -12004,12 +12156,28 @@ mod tests {
     fn leader_pending_reveals_1_to_9_jump_markers_on_tabline_and_hides_otherwise() {
         use vix_core::{KeyCode, KeyEvent, Modifiers};
 
-        let b1 = VixBuffer::from_text("one\n", Some(std::path::PathBuf::from("alpha.rs")));
-        let b2 = VixBuffer::from_text("two\n", Some(std::path::PathBuf::from("beta.rs")));
-        let b3 = VixBuffer::from_text("three\n", Some(std::path::PathBuf::from("gamma.rs")));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_leader_tabs_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let alpha_path = dir.join("alpha.rs");
+        let beta_path = dir.join("beta.rs");
+        let gamma_path = dir.join("gamma.rs");
+        std::fs::write(&alpha_path, "one\n").unwrap();
+        std::fs::write(&beta_path, "two\n").unwrap();
+        std::fs::write(&gamma_path, "three\n").unwrap();
 
-        let mut state =
-            AppState::new_in(std::env::temp_dir(), vec![b1, b2, b3], &Config::default());
+        let (b1, _) = VixBuffer::open_or_new(&alpha_path).unwrap();
+        let mut state = AppState::new_in(dir.clone(), vec![b1], &Config::default());
+        state.dispatch(Command::TabNew {
+            path: Some(beta_path),
+        });
+        state.dispatch(Command::TabNew {
+            path: Some(gamma_path),
+        });
+        state.dispatch(Command::SelectTabByIndex(1));
         let theme = Theme::default();
 
         // Default Normal mode: tabline shows filenames without "1 ", "2 ", "3 " jump badges.
@@ -12085,12 +12253,12 @@ mod tests {
         let _ = render_to_buffer(&state, 0, 0);
         let _ = render_to_buffer(&state, 8, 4);
 
-        // Pressing `2` jumps to beta.rs, clears leader pending, and hides badges again.
+        // Pressing `2` jumps to Tab 2 (`beta.rs`), clears leader pending, and hides badges again.
         state.handle_key(KeyEvent::plain(KeyCode::Char('2')));
         assert!(!state.is_leader_pending());
         assert_eq!(
             state
-                .buffer_summaries()
+                .tab_summaries()
                 .iter()
                 .find(|s| s.is_active)
                 .map(|s| s.display_name.as_str()),
@@ -12099,17 +12267,21 @@ mod tests {
         let after_row = get_line(&render_to_buffer(&state, 100, 24), 0);
         assert!(
             !after_row.contains("1 ") && !after_row.contains("2 "),
-            "expected badges hidden after jumping to buffer 2: {after_row:?}"
+            "expected badges hidden after jumping to tab 2: {after_row:?}"
         );
 
-        // With 12 open buffers, badges cap cleanly at 1..=9 (no "10 ").
-        let many: Vec<VixBuffer> = (1..=12)
-            .map(|i| VixBuffer::from_text("", Some(std::path::PathBuf::from(format!("f{i}.rs")))))
-            .collect();
-        let mut many_state = AppState::new_in(std::env::temp_dir(), many, &Config::default());
+        // With 12 open tabs, badges cap cleanly at 1..=9 (no "10 ").
+        let mut many_state =
+            AppState::new_in(dir.clone(), vec![VixBuffer::empty()], &Config::default());
+        for i in 2..=12 {
+            let p = dir.join(format!("f{i}.rs"));
+            std::fs::write(&p, "").unwrap();
+            many_state.dispatch(Command::TabNew { path: Some(p) });
+        }
+        many_state.dispatch(Command::SelectTabByIndex(1));
         many_state.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
         assert!(many_state.is_leader_pending());
-        let wide_row = get_line(&render_to_buffer(&many_state, 200, 24), 0);
+        let wide_row = get_line(&render_to_buffer(&many_state, 240, 24), 0);
         assert!(
             wide_row.contains("9 "),
             "expected '9 ' badge in {wide_row:?}"
@@ -12118,6 +12290,122 @@ mod tests {
             !wide_row.contains("10 "),
             "must cap jump markers at 9, got {wide_row:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_tabline_displays_task_tabs_split_counts_zoom_custom_titles_and_dirty_agent_splits() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_task_tabs_zoom_{ts}"));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let lib_path = dir.join("src/lib.rs");
+        let main_path = dir.join("src/main.rs");
+        std::fs::write(&lib_path, "pub fn alpha() {}\n").unwrap();
+        std::fs::write(&main_path, "fn main() {}\n").unwrap();
+
+        let mut state = AppState::new_in(dir.clone(), vec![VixBuffer::empty()], &Config::default());
+        let mut agent =
+            vix_core::TerminalSession::new_headless(80, 24, "claude", vix_core::BufferKind::Agent);
+        agent.meta.title = Some("claude".to_string());
+        state.attach_terminal_session(agent, None);
+        let agent_pane = state.active_pane;
+
+        // Vertical split inside Tab 1 editing dirty `src/lib.rs`, then focus back to `claude`.
+        state.dispatch(Command::ExitTerminalMode);
+        state.dispatch(Command::SplitPane {
+            axis: vix_core::SplitAxis::Vertical,
+            path: Some(lib_path),
+        });
+        state.dispatch(Command::EnterInsertMode(
+            vix_core::InsertPosition::BeforeCursor,
+        ));
+        state.dispatch(Command::InsertChar('/'));
+        state.dispatch(Command::ExitInsertMode);
+        assert!(state.is_dirty());
+        state.focus_pane(agent_pane);
+
+        // Tab 2: `:tabnew src/main.rs` + `:tabr review-pass`
+        state.dispatch(Command::TabNew {
+            path: Some(main_path),
+        });
+        state.dispatch(Command::TabRename("review-pass".to_string()));
+        state.dispatch(Command::SelectTabByIndex(1));
+
+        let buf = render_to_buffer(&state, 110, 24);
+        let row0 = get_line(&buf, 0);
+        assert!(
+            row0.contains("claude") && row0.contains("•") && row0.contains("+1"),
+            "expected Tab 1 pill to show 'claude', dirty '•', and '+1': {row0:?}"
+        );
+        assert!(
+            !row0.contains("lib.rs"),
+            "splits inside Tab 1 must NEVER add a second top-bar tab: {row0:?}"
+        );
+        assert!(
+            row0.contains("review-pass"),
+            "expected custom title 'review-pass' verbatim in Tab 2 pill: {row0:?}"
+        );
+
+        // Unzoomed Tab 1 shows vertical divider `▏` between `claude` and `lib.rs`.
+        let ws_rows_unzoomed: String = (1..22)
+            .map(|y| get_line(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            ws_rows_unzoomed.contains('▏'),
+            "expected '▏' split divider when unzoomed:\n{ws_rows_unzoomed}"
+        );
+
+        // Toggle zoom (`Command::ToggleZoomPane`) in Tab 1.
+        state.dispatch(Command::ToggleZoomPane);
+        assert!(state.is_active_pane_zoomed());
+        crate::sync_viewport(&mut state, Rect::new(0, 0, 110, 24));
+
+        let zoomed_buf = render_to_buffer(&state, 110, 24);
+        let zoomed_row0 = get_line(&zoomed_buf, 0);
+        let zoomed_row1 = get_line(&zoomed_buf, 1);
+        assert!(
+            zoomed_row0.contains("⤢"),
+            "expected '⤢' zoom suffix in Tab 1 pill: {zoomed_row0:?}"
+        );
+        assert!(
+            zoomed_row1.starts_with("▎ ") && zoomed_row1.contains("⤢ zoomed · spc z"),
+            "expected zoomed split header on row 1 with '▎ ' and '⤢ zoomed · spc z', got: {zoomed_row1:?}"
+        );
+        let ws_rows_zoomed: String = (1..22)
+            .map(|y| get_line(&zoomed_buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !ws_rows_zoomed.contains('▏'),
+            "zoomed workspace must show ONLY 1 pane at full width with no '▏' divider:\n{ws_rows_zoomed}"
+        );
+
+        // ASCII icon mode renders `[Z]` on tab pill and `[zoom] spc z` on zoomed split header.
+        state.icon_style = "ascii".to_string();
+        let ascii_buf = render_to_buffer(&state, 110, 24);
+        let ascii_row0 = get_line(&ascii_buf, 0);
+        let ascii_row1 = get_line(&ascii_buf, 1);
+        assert!(
+            ascii_row0.contains("[Z]") && ascii_row0.contains("*"),
+            "expected '[Z]' and '*' in ascii tab pill: {ascii_row0:?}"
+        );
+        assert!(
+            ascii_row1.starts_with("▎ ") && ascii_row1.contains("[zoom] spc z"),
+            "expected '[zoom] spc z' on ascii zoomed header: {ascii_row1:?}"
+        );
+
+        // Tiny terminal safety while zoomed (`0x0`, `6x3`).
+        for (w, h) in [(0u16, 0u16), (6, 3)] {
+            crate::sync_viewport(&mut state, Rect::new(0, 0, w, h));
+            let _ = render_to_buffer(&state, w, h);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -12248,6 +12536,104 @@ mod tests {
         for (w, h) in [(0, 0), (4, 2), (20, 4)] {
             let _ = render_to_buffer(&state, w, h);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_tabline_hit_layout_matches_rendered_pills_across_sidebar_overflow_and_tiny_rects() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_hit_layout_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=6 {
+            std::fs::write(dir.join(format!("tab_{i}.rs")), format!("// {i}\n")).unwrap();
+        }
+
+        let (b1, _) = VixBuffer::open_or_new(&dir.join("tab_1.rs")).unwrap();
+        let mut state = AppState::new_in(dir.clone(), vec![b1], &Config::default());
+        for i in 2..=6 {
+            state.dispatch(Command::TabNew {
+                path: Some(dir.join(format!("tab_{i}.rs"))),
+            });
+        }
+        state.dispatch(Command::TabRename("日本語🚀".to_string())); // Tab 6 custom CJK+emoji title
+        state.dispatch(Command::SelectTabByIndex(1));
+
+        let theme = Theme::default();
+
+        // 1) Wide without sidebar: active pill (index 1) cells match `bg_base` on every column in `[start, end)`.
+        let wide_w = 140u16;
+        let buf_wide = render_to_buffer(&state, wide_w, 24);
+        let hit_wide = compute_tabline_hit_layout(&state, &theme, Rect::new(0, 0, wide_w, 1));
+        assert!(hit_wide.prefix_end_col > 0);
+        assert_eq!(hit_wide.pills[0].0, hit_wide.prefix_end_col);
+        assert_eq!(hit_wide.pills[0].2, 1);
+        for x in 0..wide_w {
+            let is_active_bg = buf_wide.cell((x, 0)).unwrap().bg == theme.bg_base;
+            let in_first_pill = x >= hit_wide.pills[0].0 && x < hit_wide.pills[0].1;
+            assert_eq!(
+                is_active_bg, in_first_pill,
+                "active pill bg mismatch at col {x}: pills={:?}",
+                hit_wide.pills
+            );
+        }
+
+        // 2) With Explorer sidebar open: `prefix_end_col` aligns to 28-col sidebar width and active pill matches.
+        state.open_explorer_at(dir.clone());
+        let buf_sb = render_to_buffer(&state, wide_w, 24);
+        let hit_sb = compute_tabline_hit_layout(&state, &theme, Rect::new(0, 0, wide_w, 1));
+        assert_eq!(hit_sb.prefix_end_col, 28);
+        assert_eq!(hit_sb.pills[0].0, 28);
+        for x in 0..wide_w {
+            let is_active_bg = buf_sb.cell((x, 0)).unwrap().bg == theme.bg_base;
+            let in_first_pill = x >= hit_sb.pills[0].0 && x < hit_sb.pills[0].1;
+            assert_eq!(is_active_bg, in_first_pill, "sidebar col {x}");
+        }
+
+        // 3) Select Tab 6 on a narrower terminal so `start_tab > 0` (`… ` overflow indicator):
+        //    active pill (index 6) columns in `compute_tabline_hit_layout` still match `bg_base` to the exact column!
+        state.dispatch(Command::SelectTabByIndex(6));
+        let med_w = 72u16;
+        let buf_overflow = render_to_buffer(&state, med_w, 24);
+        let hit_overflow = compute_tabline_hit_layout(&state, &theme, Rect::new(0, 0, med_w, 1));
+        let row0_overflow = get_line(&buf_overflow, 0);
+        assert!(
+            row0_overflow.contains("… "),
+            "expected '… ' overflow indicator when active tab is scrolled right: {row0_overflow:?}"
+        );
+        let active_pill = hit_overflow
+            .pills
+            .iter()
+            .copied()
+            .find(|&(_, _, idx)| idx == 6)
+            .expect("expected active Tab 6 pill in hit layout");
+        for x in 0..med_w {
+            let prev_is_wide = x > 0
+                && unicode_width::UnicodeWidthStr::width(
+                    buf_overflow.cell((x - 1, 0)).unwrap().symbol(),
+                ) > 1;
+            if prev_is_wide {
+                continue;
+            }
+            let is_active_bg = buf_overflow.cell((x, 0)).unwrap().bg == theme.bg_base;
+            let in_active_pill = x >= active_pill.0 && x < active_pill.1;
+            assert_eq!(
+                is_active_bg, in_active_pill,
+                "overflow active pill col {x}: active_pill={active_pill:?}, row0={row0_overflow:?}"
+            );
+        }
+
+        // 4) Empty/tiny rects never panic and stay clamped.
+        assert_eq!(
+            compute_tabline_hit_layout(&state, &theme, Rect::new(5, 0, 0, 1)),
+            TablineHitLayout {
+                prefix_end_col: 5,
+                pills: Vec::new(),
+            }
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,7 +13,7 @@ pub use layout::{
     PaneInnerLayout, PaneLayout, SidebarLayout, WorkspaceAreas, compute_layout,
     compute_pane_layout, compute_pane_layout_with_header, compute_sidebar_layout,
     compute_workspace_areas, compute_workspace_areas_full, compute_workspace_areas_with_explorer,
-    sidebar_tab_at_col,
+    should_show_pane_header, sidebar_tab_at_col,
 };
 pub use render::{render, render_hub};
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
@@ -170,8 +170,8 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
         width: areas.workspace.width,
         height: areas.workspace.height,
     };
-    let pane_rects = state.layout.compute_rects(ws_rect);
-    let show_header = pane_rects.len() > 1;
+    let pane_rects = state.effective_pane_rects(ws_rect);
+    let show_header = should_show_pane_header(state, pane_rects.len());
     for (pane_id, lr) in pane_rects {
         let line_count = state
             .pane_view(pane_id)
@@ -920,5 +920,65 @@ mod tests {
         assert_eq!(resolve_theme(&state).bg_base, ratatui::style::Color::Reset);
 
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[test]
+    fn route_mouse_event_zoomed_pane_uses_effective_pane_rects_and_zoomed_header() {
+        let mut state = AppState::new(
+            Buffer::from_text("hello\nworld\n", None),
+            &Config::default(),
+        );
+        let mut s1 = TerminalSession::new_headless(80, 21, "agent-1", BufferKind::Agent);
+        s1.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s1, None);
+
+        let mut s2 = TerminalSession::new_headless(39, 20, "agent-2", BufferKind::Agent);
+        s2.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s2, Some(vix_core::SplitAxis::Vertical));
+        let ids = state.layout.pane_ids();
+        state.focus_pane(ids[0]);
+        state.dispatch(vix_core::Command::EnterTerminalMode);
+        state.dispatch(vix_core::Command::ToggleZoomPane);
+        assert!(state.is_active_pane_zoomed());
+
+        let area = Rect::new(0, 0, 80, 24);
+        sync_viewport(&mut state, area);
+
+        // Row 1 (workspace.y == 1) is the 1-row zoomed split header across all 80 cols -> must NOT forward into PTY.
+        assert!(!route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 60,
+                row: 1,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert!(
+            state
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty()
+        );
+
+        // Row 2, col 60 (on the right half where ids[1] used to sit) routes to zoomed ids[0] at 1-based (61, 1).
+        assert!(route_mouse_event(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 60,
+                row: 2,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+        ));
+        assert_eq!(state.active_pane, ids[0]);
+        assert_eq!(
+            state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
+            vec![b"\x1b[<0;61;1M".to_vec()]
+        );
     }
 }
