@@ -62,7 +62,7 @@
 
 - [ ] **Step 2: Run targeted tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --lib config_tracks_explicit_tabline --locked`
+Run: `cargo test -p vix-core --lib config_tracks_explicit_tabline --locked`
 Expected: FAIL (`tabline_explicit` field missing).
 
 - [ ] **Step 3: Implement `key.rs`, `config.rs`, `input.rs`, and `main.rs` changes (and update any `vix-core` tests that sent `<leader>1..9` / `gt` / `<leader>h/l` for buffer switching)**
@@ -71,7 +71,7 @@ Check `crates/vix-core` tests (note `crates/vix-tui/src/render.rs:12089` will be
 
 - [ ] **Step 4: Verify GREEN on `vix-core`, `vix`, and `vix-tui::input`**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --locked && CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix --locked && CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-tui --lib input --locked`
+Run: `cargo test -p vix-core --locked && cargo test -p vix --locked && cargo test -p vix-tui --lib input --locked`
 Expected: PASS with zero warnings.
 
 - [ ] **Step 5: Commit**
@@ -110,7 +110,7 @@ git commit -m "feat(vix-core,vix): bind <leader>1-9/h/l and gt/gT to Task Tabs a
 
 - [ ] **Step 2: Run targeted `vix-tui` tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-tui render_tabline --locked`
+Run: `cargo test -p vix-tui render_tabline --locked`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement `should_show_pane_header`, `compute_tabline_hit_layout`, `render_tabline`, and zoomed split header/viewport sync**
@@ -119,7 +119,7 @@ Ensure `render_tabline` and `compute_tabline_hit_layout` share a single internal
 
 - [ ] **Step 4: Run `vix-tui` test suite to verify GREEN**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-tui --locked`
+Run: `cargo test -p vix-tui --locked`
 Expected: PASS across all `vix-tui` tests with zero warnings.
 
 - [ ] **Step 5: Commit**
@@ -162,7 +162,7 @@ git commit -m "feat(vix-tui): render Task Tab pills, split/zoom badges, and sync
 
 - [ ] **Step 2: Run targeted tests to verify RED failure**
 
-Run: `CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --lib split_drag_handle --locked`
+Run: `cargo test -p vix-core --lib split_drag_handle --locked`
 Expected: FAIL (`SplitDragHandle` not defined).
 
 - [ ] **Step 3: Implement `SplitDragHandle`, `drag_split`, tabline click routing, and `MouseDragState` divider dragging**
@@ -173,12 +173,12 @@ Ensure `handle_hub_tui_input` (and single-state `run` loop if any) holds `&mut M
 
 Run:
 ```bash
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo fmt --all -- --check && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo clippy --workspace --all-targets --locked -- -D warnings && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test --workspace --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-core --no-default-features --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix-tui --no-default-features --locked && \
-CARGO_TARGET_DIR=/home/user/dev/vix/target /home/user/.cargo/bin/cargo test -p vix --no-default-features --locked
+cargo fmt --all -- --check && \
+cargo clippy --workspace --all-targets --locked -- -D warnings && \
+cargo test --workspace --locked && \
+cargo test -p vix-core --no-default-features --locked && \
+cargo test -p vix-tui --no-default-features --locked && \
+cargo test -p vix --no-default-features --locked
 ```
 Expected: ALL 6 commands exit 0 with zero warnings.
 
