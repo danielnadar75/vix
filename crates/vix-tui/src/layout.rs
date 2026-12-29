@@ -13,6 +13,7 @@ pub struct WorkspaceAreas {
 pub struct SidebarLayout {
     pub full: Rect,
     pub tabs_row: Option<Rect>,
+    pub filter_row: Option<Rect>,
     pub body: Rect,
     pub footer_row: Option<Rect>,
     pub divider: Option<Rect>,
@@ -115,11 +116,23 @@ pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLa
         return SidebarLayout {
             full: exp_rect,
             tabs_row: None,
+            filter_row: None,
             body: Rect::new(exp_rect.x, exp_rect.y, usable_w, 0),
             footer_row: None,
             divider,
         };
     }
+
+    let filter_row = if exp_rect.height >= 3 {
+        Some(Rect::new(
+            exp_rect.x,
+            exp_rect.y.saturating_add(1),
+            usable_w,
+            1,
+        ))
+    } else {
+        None
+    };
 
     let (tabs_row, body, footer_row) = match exp_rect.height {
         1 => (None, Rect::new(exp_rect.x, exp_rect.y, usable_w, 1), None),
@@ -148,6 +161,7 @@ pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLa
     SidebarLayout {
         full: exp_rect,
         tabs_row,
+        filter_row,
         body,
         footer_row,
         divider,

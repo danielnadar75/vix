@@ -59,6 +59,9 @@ pub(crate) fn cursor_style_for_state(state: &AppState) -> SetCursorStyle {
     if state.mode == Mode::GlobalSearch && state.global_search().is_some_and(|gs| gs.nav_mode) {
         return SetCursorStyle::SteadyBlock;
     }
+    if state.is_sidebar_filter_editing() {
+        return SetCursorStyle::SteadyBar;
+    }
     cursor_style_for_mode(state.mode)
 }
 

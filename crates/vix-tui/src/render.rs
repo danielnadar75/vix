@@ -5425,12 +5425,66 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
         }
 
         let right_pad = u16::from(!state.transparent_bg && sl.body.width >= 4);
-        if exp_rect.height >= 3 && sl.body.width > 0 {
-            let sub_rect = Rect::new(
-                exp_rect.x,
-                exp_rect.y + 1,
-                sl.body.width.saturating_sub(right_pad),
-                1,
+        let active_filter = state.active_sidebar_filter().filter(|f| f.active);
+        let filter_on_footer = active_filter.is_some() && sl.filter_row.is_none();
+
+        if let Some(f) = active_filter {
+            if let Some(f_rect) = sl.filter_row.or(sl.footer_row)
+                && f_rect.width > 0
+                && f_rect.height > 0
+            {
+                let draw_w = f_rect.width.saturating_sub(right_pad);
+                if draw_w > 0 {
+                    let draw_rect = Rect::new(f_rect.x, f_rect.y, draw_w, f_rect.height);
+                    fill_rect(
+                        frame.buffer_mut(),
+                        draw_rect,
+                        Style::default().bg(theme.bg_mantle).fg(theme.fg_primary),
+                    );
+                    let prefix_fg = if f.editing {
+                        theme.command_accent
+                    } else {
+                        theme.fg_muted
+                    };
+                    let query_fg = if f.editing {
+                        theme.fg_primary
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let mut prefix_style = Style::default().fg(prefix_fg).bg(theme.bg_mantle);
+                    if f.editing {
+                        prefix_style = prefix_style.add_modifier(Modifier::BOLD);
+                    }
+                    let spans = truncate_spans_to_width(
+                        vec![
+                            Span::styled("  / ".to_string(), prefix_style),
+                            Span::styled(
+                                f.query().to_string(),
+                                Style::default().fg(query_fg).bg(theme.bg_mantle),
+                            ),
+                        ],
+                        draw_w as usize,
+                    );
+                    frame.render_widget(Paragraph::new(Line::from(spans)), draw_rect);
+
+                    if state.is_sidebar_filter_editing() {
+                        let cursor_off = 4usize.saturating_add(f.prompt.cursor_display_width());
+                        let clamped_off = cursor_off.min(draw_w.saturating_sub(1) as usize);
+                        frame.set_cursor_position(ratatui::layout::Position {
+                            x: draw_rect.x.saturating_add(clamped_off as u16),
+                            y: draw_rect.y,
+                        });
+                    }
+                }
+            }
+        } else if let Some(sub_rect) = sl.filter_row
+            && sub_rect.width > 0
+        {
+            let draw_rect = Rect::new(
+                sub_rect.x,
+                sub_rect.y,
+                sub_rect.width.saturating_sub(right_pad),
+                sub_rect.height,
             );
             let sub_text = match active_tab {
                 vix_core::SidebarKind::Git => Some(match state.git.view_mode {
@@ -5456,10 +5510,10 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             if let Some(sub) = sub_text {
                 frame.render_widget(
                     Paragraph::new(Span::styled(
-                        truncate_to_width(&sub, sub_rect.width as usize),
+                        truncate_to_width(&sub, draw_rect.width as usize),
                         Style::default().fg(theme.fg_muted).bg(theme.bg_mantle),
                     )),
-                    sub_rect,
+                    draw_rect,
                 );
             }
         }
@@ -5759,11 +5813,51 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
                     ];
 
                     if max_w > prefix_len {
-                        let max_name_width = max_w - prefix_len;
-                        let display_name = truncate_to_width(&entry.name, max_name_width);
-                        let disp_w = unicode_width::UnicodeWidthStr::width(display_name.as_str());
-                        let padding = " ".repeat(max_name_width.saturating_sub(disp_w));
-                        spans.push(Span::styled(format!("{display_name}{padding}"), name_style));
+                        let avail = max_w - prefix_len;
+                        let clip_badge = state
+                            .explorer
+                            .clipboard
+                            .as_ref()
+                            .filter(|c| c.path == entry.path)
+                            .map(|c| {
+                                if c.cut {
+                                    (" [cut]", theme.diag_warn_fg)
+                                } else {
+                                    (" [copy]", theme.command_accent)
+                                }
+                            });
+                        if let Some((badge, badge_fg)) = clip_badge {
+                            let badge_w = unicode_width::UnicodeWidthStr::width(badge);
+                            if avail > badge_w + 1 {
+                                let max_name_width = avail - badge_w;
+                                let display_name = truncate_to_width(&entry.name, max_name_width);
+                                let disp_w =
+                                    unicode_width::UnicodeWidthStr::width(display_name.as_str());
+                                let padding = " ".repeat(max_name_width.saturating_sub(disp_w));
+                                spans.push(Span::styled(
+                                    format!("{display_name}{padding}"),
+                                    name_style,
+                                ));
+                                spans.push(Span::styled(
+                                    badge.to_string(),
+                                    Style::default().fg(badge_fg).bg(row_bg),
+                                ));
+                            } else {
+                                let combined = format!("{}{}", entry.name, badge);
+                                let display = truncate_to_width(&combined, avail);
+                                let disp_w =
+                                    unicode_width::UnicodeWidthStr::width(display.as_str());
+                                let padding = " ".repeat(avail.saturating_sub(disp_w));
+                                spans.push(Span::styled(format!("{display}{padding}"), name_style));
+                            }
+                        } else {
+                            let display_name = truncate_to_width(&entry.name, avail);
+                            let disp_w =
+                                unicode_width::UnicodeWidthStr::width(display_name.as_str());
+                            let padding = " ".repeat(avail.saturating_sub(disp_w));
+                            spans
+                                .push(Span::styled(format!("{display_name}{padding}"), name_style));
+                        }
                     }
 
                     lines.push(Line::from(truncate_spans_to_width(spans, max_w)));
@@ -5772,7 +5866,8 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState, theme: &Theme) {
             }
         }
 
-        if let Some(footer_rect) = sl.footer_row
+        if !filter_on_footer
+            && let Some(footer_rect) = sl.footer_row
             && footer_rect.width > 0
         {
             let footer_draw_rect = Rect::new(
@@ -12021,5 +12116,124 @@ mod tests {
             !wide_row.contains("10 "),
             "must cap jump markers at 9, got {wide_row:?}"
         );
+    }
+
+    #[test]
+    fn sidebar_filter_renders_slash_bar_and_steady_bar_cursor_without_shifting_body() {
+        use vix_core::{KeyCode, KeyEvent};
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_sidebar_filter_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("other.rs"), "fn other() {}\n").unwrap();
+
+        let mut state = AppState::new_in(dir.clone(), vec![VixBuffer::empty()], &Config::default());
+        state.explorer.set_root(dir.clone());
+
+        // Open Explorer via <leader>e
+        state.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('e')));
+        assert_eq!(state.mode, Mode::Explorer);
+
+        let area = Rect::new(0, 0, 100, 24);
+        crate::sync_viewport(&mut state, area);
+        let areas = compute_workspace_areas_full(area, true, state.tabline);
+        let exp_rect = areas.explorer.unwrap();
+        let sl = compute_sidebar_layout(exp_rect, state.transparent_bg);
+        let body_h_before = sl.body.height;
+        assert_eq!(state.explorer.viewport_height, body_h_before as usize);
+
+        // Press '/', type "main"
+        state.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "main".chars() {
+            state.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert!(state.is_sidebar_filter_editing());
+        assert_eq!(
+            crate::terminal::cursor_style_for_state(&state),
+            crossterm::cursor::SetCursorStyle::SteadyBar
+        );
+
+        let buf = render_to_buffer(&state, 100, 24);
+        let filter_y = sl
+            .filter_row
+            .expect("filter_row must be Some for height >= 3")
+            .y;
+        assert_eq!(filter_y, sl.tabs_row.unwrap().y + 1);
+        let filter_line = get_line(&buf, filter_y);
+        assert!(
+            filter_line.contains("/ main"),
+            "expected '/ main' on filter_row, got: {filter_line:?}"
+        );
+        assert_eq!(sl.body.height, body_h_before);
+        assert_eq!(state.explorer.viewport_height, sl.body.height as usize);
+
+        // Press Enter -> locked [NAV], cursor returns to SteadyBlock, '/ main' stays visible
+        state.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(!state.is_sidebar_filter_editing());
+        assert_eq!(
+            crate::terminal::cursor_style_for_state(&state),
+            crossterm::cursor::SetCursorStyle::SteadyBlock
+        );
+        let locked_buf = render_to_buffer(&state, 100, 24);
+        let locked_line = get_line(&locked_buf, filter_y);
+        assert!(
+            locked_line.contains("/ main"),
+            "expected '/ main' to stay visible after Enter, got: {locked_line:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_renders_copy_and_cut_badges_and_survives_tiny_terminals() {
+        use vix_core::{KeyCode, KeyEvent};
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_explorer_clip_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.rs"), "fn alpha() {}\n").unwrap();
+
+        let mut state = AppState::new_in(dir.clone(), vec![VixBuffer::empty()], &Config::default());
+        state.explorer.set_root(dir.clone());
+        state.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        state.handle_key(KeyEvent::plain(KeyCode::Char('e')));
+        assert_eq!(state.mode, Mode::Explorer);
+
+        // Yank ('y') -> renders [copy]
+        state.handle_key(KeyEvent::plain(KeyCode::Char('y')));
+        let copy_buf = render_to_buffer(&state, 100, 24);
+        let copy_text: String = (0..24)
+            .map(|y| get_line(&copy_buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            copy_text.contains("[copy]"),
+            "expected '[copy]' badge in Explorer, got:\n{copy_text}"
+        );
+
+        // Cut ('x') -> renders [cut]
+        state.handle_key(KeyEvent::plain(KeyCode::Char('x')));
+        let cut_buf = render_to_buffer(&state, 100, 24);
+        let cut_text: String = (0..24)
+            .map(|y| get_line(&cut_buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            cut_text.contains("[cut]"),
+            "expected '[cut]' badge in Explorer, got:\n{cut_text}"
+        );
+
+        // Tiny terminals must never panic
+        for (w, h) in [(0, 0), (4, 2), (20, 4)] {
+            let _ = render_to_buffer(&state, w, h);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
