@@ -608,6 +608,32 @@ pub enum Command {
         base: Option<String>,
         spawn_agent: bool,
     },
+    TabNew {
+        path: Option<PathBuf>,
+    },
+    TabTerm {
+        command: Option<String>,
+        as_agent: bool,
+    },
+    TabClose {
+        force: bool,
+    },
+    TabOnly {
+        force: bool,
+    },
+    TabRename(String),
+    NextTab,
+    PrevTab,
+    SelectTabByIndex(usize),
+    BreakPaneToTab,
+    ToggleZoomPane,
+    ResizePane {
+        axis: SplitAxis,
+        grow: bool,
+        steps: u16,
+    },
+    EqualizePanes,
+    AlternateBuffer,
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -2423,6 +2449,40 @@ mod lsp_ex_commands_tests {
                 base: Some("main".to_string()),
                 spawn_agent: true,
             },
+            Command::TabNew { path: None },
+            Command::TabNew {
+                path: Some(PathBuf::from("src/lib.rs")),
+            },
+            Command::TabTerm {
+                command: None,
+                as_agent: false,
+            },
+            Command::TabTerm {
+                command: Some("claude".to_string()),
+                as_agent: true,
+            },
+            Command::TabClose { force: false },
+            Command::TabClose { force: true },
+            Command::TabOnly { force: false },
+            Command::TabOnly { force: true },
+            Command::TabRename("review".to_string()),
+            Command::NextTab,
+            Command::PrevTab,
+            Command::SelectTabByIndex(3),
+            Command::BreakPaneToTab,
+            Command::ToggleZoomPane,
+            Command::ResizePane {
+                axis: SplitAxis::Vertical,
+                grow: true,
+                steps: 2,
+            },
+            Command::ResizePane {
+                axis: SplitAxis::Horizontal,
+                grow: false,
+                steps: 1,
+            },
+            Command::EqualizePanes,
+            Command::AlternateBuffer,
         ];
         for cmd in cmds {
             let json = serde_json::to_string(&cmd).unwrap();

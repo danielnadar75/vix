@@ -1,9 +1,9 @@
 use crate::command::{Operator, OperatorTarget, VisualKind};
 use crate::global_search::{GlobalSearchState, OpenBufferInput, SearchTarget, TerminalInput};
-use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitNode};
+use crate::layout_tree::{DocId, LayoutRect, PaneId, SplitAxis, SplitNode, TabId};
 use crate::picker::{PickerItem, PickerKind, PickerState, collect_project_files};
 use crate::prompt::{PromptState, complete_ex_command_in};
-use crate::workspace::{BufferSummary, Document, Pane, PaneView};
+use crate::workspace::{BufferSummary, Document, Pane, PaneView, TabSummary, WorkspaceTab};
 use crate::{
     Buffer, Command, Config, Direction, EditOp, ExCommand, History, InsertPosition, KeyEvent,
     KeyMapper, Mode, Modifiers, Motion, MouseButton, MouseKind, Registers, SearchState,
@@ -430,10 +430,16 @@ pub struct AppState {
 
     pub active_pane: PaneId,
     pub active_doc: DocId,
+    pub active_pane_alternate_doc: Option<DocId>,
+    pub zoomed_pane: Option<PaneId>,
     pub preview_pane: Option<PaneId>,
     pub preview_doc: Option<DocId>,
     pub preview_highlight_line: Option<(DocId, usize)>,
     pub layout: SplitNode,
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_tab: usize,
+    pub next_tab_id: usize,
+    pub single_file_launch: bool,
     pub workspace_area: LayoutRect,
     pub other_docs: BTreeMap<DocId, Document>,
     pub other_panes: BTreeMap<PaneId, Pane>,
@@ -1103,6 +1109,7 @@ impl AppState {
         }
 
         self.other_panes.insert(new_pane_id, new_pane);
+        self.zoomed_pane = None;
         self.layout.split(self.active_pane, axis, new_pane_id);
         self.focus_pane(new_pane_id);
     }
@@ -1508,7 +1515,20 @@ impl AppState {
 
             active_pane: PaneId(1),
             active_doc: DocId(1),
+            active_pane_alternate_doc: None,
+            zoomed_pane: None,
             layout: SplitNode::Leaf(PaneId(1)),
+            tabs: vec![WorkspaceTab {
+                id: TabId(1),
+                custom_title: None,
+                layout: SplitNode::Leaf(PaneId(1)),
+                active_pane: PaneId(1),
+                zoomed_pane: None,
+                preview_pane: None,
+            }],
+            active_tab: 0,
+            next_tab_id: 2,
+            single_file_launch: false,
             workspace_area: LayoutRect {
                 x: 0,
                 y: 0,
@@ -1804,8 +1824,278 @@ impl AppState {
         1 + self.other_docs.len()
     }
 
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_tab_index(&self) -> usize {
+        self.active_tab + 1
+    }
+
     pub fn pane_count(&self) -> usize {
+        self.layout.pane_ids().len()
+    }
+
+    pub fn total_pane_count(&self) -> usize {
         1 + self.other_panes.len()
+    }
+
+    pub fn is_active_pane_zoomed(&self) -> bool {
+        self.pane_count() > 1
+            && self.zoomed_pane == Some(self.active_pane)
+            && self.layout.contains(self.active_pane)
+    }
+
+    pub fn effective_pane_rects(&self, area: LayoutRect) -> Vec<(PaneId, LayoutRect)> {
+        if self.pane_count() > 1
+            && let Some(z_id) = self.zoomed_pane
+            && self.layout.contains(z_id)
+        {
+            vec![(z_id, area)]
+        } else {
+            self.layout.compute_rects(area)
+        }
+    }
+
+    pub fn effective_dividers(&self, area: LayoutRect) -> Vec<(SplitAxis, LayoutRect)> {
+        if self.pane_count() > 1
+            && let Some(z_id) = self.zoomed_pane
+            && self.layout.contains(z_id)
+        {
+            Vec::new()
+        } else {
+            self.layout.compute_dividers(area)
+        }
+    }
+
+    pub(crate) fn sync_active_tab_snapshot(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.layout = self.layout.clone();
+            tab.active_pane = self.active_pane;
+            tab.zoomed_pane = self.zoomed_pane;
+            tab.preview_pane = self.preview_pane;
+        }
+    }
+
+    fn doc_id_for_pane(&self, pane_id: PaneId) -> Option<DocId> {
+        if pane_id == self.active_pane {
+            Some(self.active_doc)
+        } else {
+            self.other_panes.get(&pane_id).map(|p| p.doc_id)
+        }
+    }
+
+    fn doc_summary_fields(
+        &self,
+        doc_id: DocId,
+    ) -> (
+        String,
+        bool,
+        crate::terminal_buf::BufferKind,
+        Option<crate::osc::AgentState>,
+        bool,
+        Option<i32>,
+    ) {
+        if doc_id == self.active_doc {
+            if let Some(session) = self.terminal.as_ref() {
+                let kind = session.meta.kind;
+                let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                    Some(session.meta.status)
+                } else {
+                    None
+                };
+                (
+                    session.meta.display_title(),
+                    self.is_dirty(),
+                    kind,
+                    agent_status,
+                    session.meta.needs_attention,
+                    session.meta.exited,
+                )
+            } else {
+                (
+                    self.workspace_relative_buffer_name(&self.buffer),
+                    self.is_dirty(),
+                    crate::terminal_buf::BufferKind::File,
+                    None,
+                    false,
+                    None,
+                )
+            }
+        } else if let Some(doc) = self.other_docs.get(&doc_id) {
+            if let Some(session) = doc.terminal.as_ref() {
+                let kind = session.meta.kind;
+                let agent_status = if kind == crate::terminal_buf::BufferKind::Agent {
+                    Some(session.meta.status)
+                } else {
+                    None
+                };
+                (
+                    session.meta.display_title(),
+                    doc.is_dirty(),
+                    kind,
+                    agent_status,
+                    session.meta.needs_attention,
+                    session.meta.exited,
+                )
+            } else {
+                (
+                    self.workspace_relative_buffer_name(&doc.buffer),
+                    doc.is_dirty(),
+                    crate::terminal_buf::BufferKind::File,
+                    None,
+                    false,
+                    None,
+                )
+            }
+        } else {
+            (
+                String::new(),
+                false,
+                crate::terminal_buf::BufferKind::File,
+                None,
+                false,
+                None,
+            )
+        }
+    }
+
+    pub fn tab_summaries(&self) -> Vec<TabSummary> {
+        let mut out = Vec::with_capacity(self.tabs.len());
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let (layout, tab_active_pane, tab_zoomed_pane) = if idx == self.active_tab {
+                (&self.layout, self.active_pane, self.zoomed_pane)
+            } else {
+                (&tab.layout, tab.active_pane, tab.zoomed_pane)
+            };
+            let pane_ids = layout.pane_ids();
+            let pane_count = pane_ids.len();
+            let is_zoomed =
+                pane_count > 1 && tab_zoomed_pane.is_some_and(|z| pane_ids.contains(&z));
+
+            let primary_doc_id = self
+                .doc_id_for_pane(tab_active_pane)
+                .unwrap_or(self.active_doc);
+            let (auto_name, primary_dirty, primary_kind, agent_status, _, exited) =
+                self.doc_summary_fields(primary_doc_id);
+
+            let (display_name, is_custom_title) = match tab.custom_title.as_deref() {
+                Some(custom) if !custom.is_empty() => (custom.to_string(), true),
+                _ => (auto_name, false),
+            };
+
+            let mut any_dirty = false;
+            let mut any_attention = false;
+            for pid in &pane_ids {
+                if let Some(doc_id) = self.doc_id_for_pane(*pid) {
+                    let (_, dirty, _, _, attention, _) = self.doc_summary_fields(doc_id);
+                    any_dirty |= dirty;
+                    any_attention |= attention;
+                }
+            }
+
+            out.push(TabSummary {
+                id: tab.id,
+                index: idx + 1,
+                display_name,
+                is_custom_title,
+                is_active: idx == self.active_tab,
+                pane_count,
+                is_zoomed,
+                is_dirty: any_dirty,
+                is_preview: self.preview_doc == Some(primary_doc_id) && !primary_dirty,
+                primary_kind,
+                agent_status,
+                needs_attention: any_attention,
+                exited,
+            });
+        }
+        out
+    }
+
+    pub fn visible_tab_summaries(&self) -> Vec<TabSummary> {
+        let mut visible: Vec<TabSummary> = self
+            .tab_summaries()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(tab_idx, summary)| {
+                if self.tabline_filter == crate::command::TablineFilter::All {
+                    return Some(summary);
+                }
+                let layout = if tab_idx == self.active_tab {
+                    &self.layout
+                } else {
+                    &self.tabs[tab_idx].layout
+                };
+                let matches = layout.pane_ids().into_iter().any(|pid| {
+                    let doc_id = self.doc_id_for_pane(pid).unwrap_or(self.active_doc);
+                    let (_, _, kind, _, _, _) = self.doc_summary_fields(doc_id);
+                    self.tabline_filter.matches(kind)
+                });
+                matches.then_some(summary)
+            })
+            .collect();
+        for (i, summary) in visible.iter_mut().enumerate() {
+            summary.index = i + 1;
+        }
+        visible
+    }
+
+    pub(crate) fn find_pane_for_doc(&self, doc_id: DocId) -> Option<PaneId> {
+        if self.active_doc == doc_id {
+            return Some(self.active_pane);
+        }
+        for pid in self.layout.pane_ids() {
+            if pid != self.active_pane
+                && self
+                    .other_panes
+                    .get(&pid)
+                    .is_some_and(|p| p.doc_id == doc_id)
+            {
+                return Some(pid);
+            }
+        }
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if idx == self.active_tab {
+                continue;
+            }
+            if tab.active_pane != self.active_pane
+                && self
+                    .other_panes
+                    .get(&tab.active_pane)
+                    .is_some_and(|p| p.doc_id == doc_id)
+            {
+                return Some(tab.active_pane);
+            }
+            for pid in tab.layout.pane_ids() {
+                if pid != self.active_pane
+                    && self
+                        .other_panes
+                        .get(&pid)
+                        .is_some_and(|p| p.doc_id == doc_id)
+                {
+                    return Some(pid);
+                }
+            }
+        }
+        self.other_panes
+            .iter()
+            .find(|(_, p)| p.doc_id == doc_id)
+            .map(|(pid, _)| *pid)
+    }
+
+    pub(crate) fn focus_or_switch_to_doc(&mut self, doc_id: DocId) {
+        if self.active_doc == doc_id {
+            if self.zoomed_pane.is_some_and(|z| z != self.active_pane) {
+                self.zoomed_pane = None;
+                self.sync_active_tab_snapshot();
+            }
+            self.clear_attention_for_active_doc();
+        } else if let Some(pid) = self.find_pane_for_doc(doc_id) {
+            self.focus_pane(pid);
+        } else {
+            self.switch_to_doc(doc_id);
+        }
     }
 
     pub fn any_doc_dirty(&self) -> bool {
@@ -2060,18 +2350,7 @@ impl AppState {
                 0
             };
         let target = candidates[target_idx].doc_id;
-        let existing_pane = self
-            .other_panes
-            .iter()
-            .find(|(_, p)| p.doc_id == target)
-            .map(|(pid, _)| *pid);
-        if self.active_doc == target {
-            self.clear_attention_for_active_doc();
-        } else if let Some(pid) = existing_pane {
-            self.focus_pane(pid);
-        } else {
-            self.switch_to_doc(target);
-        }
+        self.focus_or_switch_to_doc(target);
         if !self.enter_live_terminal_mode() {
             self.mode = Mode::Normal;
             self.key_mapper.clear_pending();
@@ -2501,6 +2780,14 @@ impl AppState {
         let is_clean = self.other_docs.get(&doc_id).is_some_and(|d| !d.is_dirty());
         if is_clean {
             self.other_docs.remove(&doc_id);
+            if self.active_pane_alternate_doc == Some(doc_id) {
+                self.active_pane_alternate_doc = None;
+            }
+            for pane in self.other_panes.values_mut() {
+                if pane.alternate_doc == Some(doc_id) {
+                    pane.alternate_doc = None;
+                }
+            }
             self.lsp.notify_document_closed(doc_id);
             self.pending_lsp_format_snapshots
                 .retain(|_, (d, _, _)| *d != doc_id);
@@ -2553,6 +2840,7 @@ impl AppState {
             }
         };
 
+        self.zoomed_pane = None;
         let can_reuse = self
             .preview_pane
             .is_some_and(|pp| pp != source_pane && self.layout.contains(pp));
@@ -2561,7 +2849,9 @@ impl AppState {
             let pp = self.preview_pane.unwrap();
             if pp == self.active_pane {
                 if self.active_doc != target_doc_id {
+                    let prev_doc = self.active_doc;
                     self.save_active_doc();
+                    self.active_pane_alternate_doc = Some(prev_doc);
                     if let Some(new_doc) = self.other_docs.remove(&target_doc_id) {
                         let _ = self.restore_active_doc(new_doc);
                     }
@@ -2569,6 +2859,9 @@ impl AppState {
                 }
             } else {
                 if let Some(pane) = self.other_panes.get_mut(&pp) {
+                    if pane.doc_id != target_doc_id {
+                        pane.alternate_doc = Some(pane.doc_id);
+                    }
                     pane.doc_id = target_doc_id;
                 }
                 self.focus_pane(pp);
@@ -2622,6 +2915,7 @@ impl AppState {
         ));
         self.ensure_cursor_visible();
         self.preview_highlight_line = Some((self.active_doc, target_line));
+        self.sync_active_tab_snapshot();
     }
 
     fn dispatch_open_terminal_file_link(&mut self) {
@@ -2678,6 +2972,7 @@ impl AppState {
             self.preview_doc = None;
             self.cleanup_unreferenced_preview_doc(closing_doc);
         }
+        self.sync_active_tab_snapshot();
     }
 
     /// Returns `true` when any modal picker, command/search prompt, or sidebar popup prompt is open
@@ -3010,6 +3305,7 @@ impl AppState {
         doc.has_ever_edited = true;
 
         if let Some(axis) = split {
+            self.zoomed_pane = None;
             self.other_docs.insert(new_doc_id, doc);
             let new_pane_id = PaneId(self.next_pane_id);
             self.next_pane_id += 1;
@@ -3032,7 +3328,64 @@ impl AppState {
             self.clear_attention_for_active_doc();
         }
         self.request_agents_panel_refresh();
+        self.sync_active_tab_snapshot();
         new_doc_id
+    }
+
+    /// Attach a pre-constructed `TerminalSession` in a newly appended `WorkspaceTab` and focus it.
+    pub fn attach_terminal_session_in_new_tab(
+        &mut self,
+        mut session: crate::terminal_buf::TerminalSession,
+    ) -> (TabId, DocId) {
+        session.meta.needs_attention = false;
+        let is_live = session.meta.exited.is_none();
+        let title = session.meta.display_title();
+        let (text, prompt_lines) = session.scrollback_text_with_prompts();
+        session.meta.prompt_lines = prompt_lines;
+        let buf = Buffer::from_read_only_virtual(&text, title);
+
+        let new_doc_id = DocId(self.next_doc_id);
+        self.next_doc_id += 1;
+        let mut doc = Document::new(new_doc_id, buf);
+        doc.terminal = Some(session);
+        doc.has_ever_edited = true;
+        self.other_docs.insert(new_doc_id, doc);
+
+        self.commit_transient_modes();
+        self.sync_active_tab_snapshot();
+
+        let new_pane_id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        let new_pane = Pane::new(new_pane_id, new_doc_id);
+        self.other_panes.insert(new_pane_id, new_pane);
+
+        let new_tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        self.tabs.push(WorkspaceTab {
+            id: new_tab_id,
+            custom_title: None,
+            layout: SplitNode::Leaf(new_pane_id),
+            active_pane: new_pane_id,
+            zoomed_pane: None,
+            preview_pane: None,
+        });
+        let new_tab_idx = self.tabs.len() - 1;
+        self.switch_to_tab_index(new_tab_idx);
+        if self.tabs.len() > 1 {
+            self.tabline = true;
+        }
+
+        if is_live {
+            self.enter_live_terminal_mode();
+        } else if let Some(session) = self.terminal.as_mut() {
+            session.enter_vi_mode();
+            self.sync_cursor_from_terminal_vi();
+            self.key_mapper.clear_pending();
+            self.clear_attention_for_active_doc();
+        }
+        self.request_agents_panel_refresh();
+        self.sync_active_tab_snapshot();
+        (new_tab_id, new_doc_id)
     }
 
     /// Returns `true` if the active document or any background document has a live `TerminalSession`.
@@ -3388,16 +3741,9 @@ impl AppState {
         }
     }
 
-    pub fn focus_pane(&mut self, target: PaneId) {
-        if target == self.active_pane {
-            return;
-        }
-        if !self.other_panes.contains_key(&target) {
-            return;
-        }
-        self.commit_transient_modes();
-
+    fn save_active_pane_to_other(&mut self) {
         let mut old_pane = Pane::new(self.active_pane, self.active_doc);
+        old_pane.alternate_doc = self.active_pane_alternate_doc;
         old_pane.cursor = self.cursor.clone();
         old_pane.viewport = self.viewport.clone();
         old_pane.jump_list = self.jump_list.clone();
@@ -3405,23 +3751,25 @@ impl AppState {
         old_pane.last_visual = self.last_visual.clone();
         old_pane.last_visual_lines = self.last_visual_lines;
         self.other_panes.insert(self.active_pane, old_pane);
+    }
 
-        let new_pane = self.other_panes.remove(&target).unwrap();
-        self.active_pane = target;
+    fn activate_removed_pane(&mut self, next_pane: Pane) {
+        self.active_pane = next_pane.id;
+        self.active_pane_alternate_doc = next_pane.alternate_doc;
 
-        if new_pane.doc_id != self.active_doc {
+        if next_pane.doc_id != self.active_doc {
             self.save_active_doc();
-            let new_doc = self.other_docs.remove(&new_pane.doc_id).unwrap();
+            let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
             let _ = self.restore_active_doc(new_doc);
             self.search.recompute_confirmed(&self.buffer);
         }
 
-        self.cursor = new_pane.cursor;
-        self.viewport = new_pane.viewport;
-        self.jump_list = new_pane.jump_list;
-        self.visual_anchor = new_pane.visual_anchor;
-        self.last_visual = new_pane.last_visual;
-        self.last_visual_lines = new_pane.last_visual_lines;
+        self.cursor = next_pane.cursor;
+        self.viewport = next_pane.viewport;
+        self.jump_list = next_pane.jump_list;
+        self.visual_anchor = next_pane.visual_anchor;
+        self.last_visual = next_pane.last_visual;
+        self.last_visual_lines = next_pane.last_visual_lines;
 
         if self.terminal.is_some() && self.mode != Mode::Terminal {
             let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
@@ -3445,6 +3793,117 @@ impl AppState {
         self.ensure_cursor_visible();
         if self.sidebar == SidebarKind::Agents {
             self.request_agents_panel_refresh();
+        }
+    }
+
+    fn switch_to_tab_index(&mut self, target_idx: usize) {
+        if target_idx >= self.tabs.len() || target_idx == self.active_tab {
+            return;
+        }
+        self.commit_transient_modes();
+        self.sync_active_tab_snapshot();
+        self.save_active_pane_to_other();
+
+        self.active_tab = target_idx;
+        let target_layout = self.tabs[target_idx].layout.clone();
+        let target_active_pane = self.tabs[target_idx].active_pane;
+        let target_zoomed_pane = self.tabs[target_idx].zoomed_pane;
+        let target_preview_pane = self.tabs[target_idx].preview_pane;
+        self.layout = target_layout;
+        self.zoomed_pane = target_zoomed_pane;
+        self.preview_pane = target_preview_pane;
+        self.preview_highlight_line = None;
+
+        let pane_to_activate = if self.other_panes.contains_key(&target_active_pane) {
+            target_active_pane
+        } else {
+            self.layout.first_leaf()
+        };
+        if let Some(next_pane) = self.other_panes.remove(&pane_to_activate) {
+            self.activate_removed_pane(next_pane);
+        }
+        self.sync_active_tab_snapshot();
+    }
+
+    fn switch_to_tab_id(&mut self, target_id: TabId) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == target_id) {
+            self.switch_to_tab_index(idx);
+        }
+    }
+
+    fn close_active_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.commit_transient_modes();
+        let removed_idx = self.active_tab;
+        let closing_panes = self.layout.pane_ids();
+        for pid in closing_panes {
+            if pid != self.active_pane {
+                self.other_panes.remove(&pid);
+            }
+        }
+        self.tabs.remove(removed_idx);
+        let next_idx = removed_idx.min(self.tabs.len() - 1);
+        self.active_tab = next_idx;
+        let next_layout = self.tabs[next_idx].layout.clone();
+        let next_active_pane = self.tabs[next_idx].active_pane;
+        let next_zoomed_pane = self.tabs[next_idx].zoomed_pane;
+        let next_preview_pane = self.tabs[next_idx].preview_pane;
+        self.layout = next_layout;
+        self.zoomed_pane = next_zoomed_pane;
+        self.preview_pane = next_preview_pane;
+        self.preview_highlight_line = None;
+
+        let pane_to_activate = if self.other_panes.contains_key(&next_active_pane) {
+            next_active_pane
+        } else {
+            self.layout.first_leaf()
+        };
+        if let Some(next_pane) = self.other_panes.remove(&pane_to_activate) {
+            self.activate_removed_pane(next_pane);
+        }
+        self.sync_active_tab_snapshot();
+    }
+
+    pub fn focus_pane(&mut self, target: PaneId) {
+        if target == self.active_pane {
+            return;
+        }
+        if !self.other_panes.contains_key(&target) {
+            return;
+        }
+        if self.layout.contains(target) {
+            if self.zoomed_pane.is_some_and(|z| z != target) {
+                self.zoomed_pane = None;
+            }
+            self.commit_transient_modes();
+            self.save_active_pane_to_other();
+            let new_pane = self.other_panes.remove(&target).unwrap();
+            self.activate_removed_pane(new_pane);
+            self.sync_active_tab_snapshot();
+        } else if let Some(t_idx) = self.tabs.iter().position(|t| t.layout.contains(target)) {
+            self.commit_transient_modes();
+            self.sync_active_tab_snapshot();
+            self.save_active_pane_to_other();
+            self.active_tab = t_idx;
+            self.layout = self.tabs[t_idx].layout.clone();
+            let tab_zoom = self.tabs[t_idx].zoomed_pane;
+            self.zoomed_pane = if tab_zoom == Some(target) {
+                tab_zoom
+            } else {
+                None
+            };
+            self.preview_pane = self.tabs[t_idx].preview_pane;
+            self.preview_highlight_line = None;
+            let new_pane = self.other_panes.remove(&target).unwrap();
+            self.activate_removed_pane(new_pane);
+            self.sync_active_tab_snapshot();
+        } else {
+            self.commit_transient_modes();
+            self.save_active_pane_to_other();
+            let new_pane = self.other_panes.remove(&target).unwrap();
+            self.activate_removed_pane(new_pane);
         }
     }
 
@@ -3753,7 +4212,9 @@ impl AppState {
             self.sync_terminal_scrollback_buffer(true);
         }
 
+        let prev_doc = self.active_doc;
         self.save_active_doc();
+        self.active_pane_alternate_doc = Some(prev_doc);
 
         let new_doc = self.other_docs.remove(&target_doc).unwrap();
         let last_cursor = self.restore_active_doc(new_doc);
@@ -3824,6 +4285,9 @@ impl AppState {
         self.dispatch_depth += 1;
         let outcome = self.dispatch_inner(command);
         self.dispatch_depth -= 1;
+        if is_top_level {
+            self.sync_active_tab_snapshot();
+        }
         if let (Some(summary), Some(start)) = (summary, start) {
             let us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
             self.perf.record_dispatch(summary, us);
@@ -5200,7 +5664,7 @@ impl AppState {
                         }
                         let mut target_pane = None;
                         for (pid, pane) in self.other_panes.iter_mut() {
-                            if pane.doc_id == doc_id {
+                            if pane.doc_id == doc_id && self.layout.contains(*pid) {
                                 pane.cursor = Cursor::default();
                                 pane.viewport.top_line = 0;
                                 pane.viewport.left_col = 0;
@@ -5211,6 +5675,7 @@ impl AppState {
                         if let Some(pid) = target_pane {
                             self.focus_pane(pid);
                         } else {
+                            self.zoomed_pane = None;
                             let new_pane_id = PaneId(self.next_pane_id);
                             self.next_pane_id += 1;
                             let new_pane = Pane::new(new_pane_id, doc_id);
@@ -5229,6 +5694,7 @@ impl AppState {
                     self.other_docs
                         .insert(new_doc_id, Document::new(new_doc_id, perf_buf));
 
+                    self.zoomed_pane = None;
                     let new_pane_id = PaneId(self.next_pane_id);
                     self.next_pane_id += 1;
                     let new_pane = Pane::new(new_pane_id, new_doc_id);
@@ -5298,7 +5764,7 @@ impl AppState {
                 } else {
                     let mut existing_help_pane_id = None;
                     for (pane_id, pane) in &self.other_panes {
-                        if pane.doc_id == help_doc_id {
+                        if pane.doc_id == help_doc_id && self.layout.contains(*pane_id) {
                             existing_help_pane_id = Some(*pane_id);
                             break;
                         }
@@ -5307,6 +5773,7 @@ impl AppState {
                     if let Some(pane_id) = existing_help_pane_id {
                         self.focus_pane(pane_id);
                     } else {
+                        self.zoomed_pane = None;
                         let new_pane_id = PaneId(self.next_pane_id);
                         self.next_pane_id += 1;
                         let new_pane = Pane::new(new_pane_id, help_doc_id);
@@ -5333,8 +5800,8 @@ impl AppState {
                 return DispatchOutcome::Continue;
             }
             Command::Quit { force } => {
-                if self.pane_count() > 1 {
-                    let _ = self.dispatch(Command::ClosePane { force: false });
+                if self.pane_count() > 1 || self.tabs.len() > 1 {
+                    let _ = self.dispatch(Command::ClosePane { force });
                     return DispatchOutcome::Continue;
                 } else if self.has_parked_workspaces {
                     self.pending_workspace_action =
@@ -5691,7 +6158,9 @@ impl AppState {
                                 let new_id = DocId(self.next_doc_id);
                                 self.next_doc_id += 1;
 
+                                let prev_doc = self.active_doc;
                                 self.save_active_doc();
+                                self.active_pane_alternate_doc = Some(prev_doc);
 
                                 self.active_doc = new_id;
                                 self.buffer = buf;
@@ -5900,7 +6369,7 @@ impl AppState {
                                     bytes
                                 ),
                             );
-                            if self.pane_count() > 1 {
+                            if self.pane_count() > 1 || self.tabs.len() > 1 {
                                 let _ = self.dispatch(Command::ClosePane { force: false });
                                 return DispatchOutcome::Continue;
                             } else {
@@ -5989,7 +6458,7 @@ impl AppState {
                             msg.push_str(&skipped);
                         }
                         self.set_message(MessageKind::Info, msg);
-                        if self.pane_count() > 1 {
+                        if self.pane_count() > 1 || self.tabs.len() > 1 {
                             let _ = self.dispatch(Command::ClosePane { force: false });
                             return DispatchOutcome::Continue;
                         } else {
@@ -6997,6 +7466,7 @@ impl AppState {
                     }
                     self.other_panes.insert(new_pane_id, new_pane);
 
+                    self.zoomed_pane = None;
                     self.layout.split(self.active_pane, axis, new_pane_id);
                     self.focus_pane(new_pane_id);
                 } else {
@@ -7008,12 +7478,16 @@ impl AppState {
                     new_pane.viewport = self.viewport.clone();
                     self.other_panes.insert(new_pane_id, new_pane);
 
+                    self.zoomed_pane = None;
                     self.layout.split(self.active_pane, axis, new_pane_id);
                     self.focus_pane(new_pane_id);
                 }
             }
 
             Command::FocusPane(dir) => {
+                if self.pane_count() > 1 {
+                    self.zoomed_pane = None;
+                }
                 let rects = self.layout.compute_rects(self.workspace_area);
                 let current_rect = rects
                     .iter()
@@ -7032,6 +7506,9 @@ impl AppState {
                 }
             }
             Command::FocusNextPane => {
+                if self.pane_count() > 1 {
+                    self.zoomed_pane = None;
+                }
                 let ids = self.layout.pane_ids();
                 if let Some(pos) = ids.iter().position(|id| *id == self.active_pane) {
                     let target = ids[(pos + 1) % ids.len()];
@@ -7040,6 +7517,7 @@ impl AppState {
             }
             Command::ClosePane { force } => {
                 if self.pane_count() > 1 {
+                    self.zoomed_pane = None;
                     let closing_pane = self.active_pane;
                     self.commit_transient_modes();
                     if let Some(next_pane_id) = self.layout.close(self.active_pane) {
@@ -7048,40 +7526,12 @@ impl AppState {
                             self.preview_highlight_line = None;
                         }
                         let next_pane = self.other_panes.remove(&next_pane_id).unwrap();
-                        self.active_pane = next_pane_id;
-
-                        if next_pane.doc_id != self.active_doc {
-                            self.save_active_doc();
-                            let new_doc = self.other_docs.remove(&next_pane.doc_id).unwrap();
-                            let _ = self.restore_active_doc(new_doc);
-                            self.search.recompute_confirmed(&self.buffer);
-                        }
-
-                        self.cursor = next_pane.cursor;
-                        self.viewport = next_pane.viewport;
-                        self.jump_list = next_pane.jump_list;
-                        self.visual_anchor = next_pane.visual_anchor;
-                        self.last_visual = next_pane.last_visual;
-                        self.last_visual_lines = next_pane.last_visual_lines;
-
-                        if self.terminal.is_some() && self.mode != Mode::Terminal {
-                            let was_at_bottom = self.cursor.line + 1 >= self.buffer.line_count();
-                            self.sync_terminal_scrollback_buffer(was_at_bottom);
-                        }
-
-                        let line_count = self.buffer.line_count();
-                        if self.cursor.line >= line_count {
-                            self.cursor.line = line_count.saturating_sub(1);
-                        }
-                        let line_len = self.buffer.line_grapheme_count(self.cursor.line);
-                        if self.cursor.col > line_len
-                            || (self.cursor.col == line_len && line_len > 0)
-                        {
-                            self.cursor.col = line_len.saturating_sub(1);
-                        }
-                        self.clear_attention_for_active_doc();
-                        self.ensure_cursor_visible();
+                        self.activate_removed_pane(next_pane);
+                        self.sync_active_tab_snapshot();
                     }
+                } else if self.tabs.len() > 1 {
+                    self.close_active_tab();
+                    return DispatchOutcome::Continue;
                 } else {
                     if !force && self.any_doc_dirty() {
                         self.set_message(
@@ -7094,11 +7544,328 @@ impl AppState {
                 }
             }
             Command::CloseOtherPanes => {
+                let active_tab_panes = self.layout.pane_ids();
+                for pid in active_tab_panes {
+                    if pid != self.active_pane {
+                        self.other_panes.remove(&pid);
+                    }
+                }
+                self.zoomed_pane = None;
                 self.layout.only(self.active_pane);
-                self.other_panes.clear();
                 if self.preview_pane.is_some_and(|pp| pp != self.active_pane) {
                     self.preview_pane = None;
                     self.preview_highlight_line = None;
+                }
+                self.sync_active_tab_snapshot();
+            }
+            Command::TabNew { path } => {
+                let (target_doc_id, new_file_notice) = if let Some(p) = path {
+                    let resolved = self.resolve_path(&p);
+                    let canon_path =
+                        std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+                    let existing_id = if self.buffer.path().is_some_and(|bp| {
+                        std::fs::canonicalize(bp).unwrap_or_else(|_| bp.to_path_buf()) == canon_path
+                    }) {
+                        Some(self.active_doc)
+                    } else {
+                        self.other_docs
+                            .iter()
+                            .find(|(_, doc)| {
+                                doc.buffer.path().is_some_and(|bp| {
+                                    std::fs::canonicalize(bp).unwrap_or_else(|_| bp.to_path_buf())
+                                        == canon_path
+                                })
+                            })
+                            .map(|(id, _)| *id)
+                    };
+                    if let Some(id) = existing_id {
+                        (id, None)
+                    } else {
+                        match Buffer::open_or_new(&resolved) {
+                            Ok((buf, is_new)) => {
+                                let new_id = DocId(self.next_doc_id);
+                                self.next_doc_id += 1;
+                                let mut doc = Document::new(new_id, buf);
+                                doc.has_ever_edited = true;
+                                self.other_docs.insert(new_id, doc);
+                                let notice = is_new.then(|| format!("\"{}\" [New]", p.display()));
+                                (new_id, notice)
+                            }
+                            Err(e) => {
+                                self.set_message(MessageKind::Error, format!("{e}"));
+                                return DispatchOutcome::Continue;
+                            }
+                        }
+                    }
+                } else {
+                    let new_id = DocId(self.next_doc_id);
+                    self.next_doc_id += 1;
+                    self.other_docs
+                        .insert(new_id, Document::new(new_id, Buffer::empty()));
+                    (new_id, None)
+                };
+
+                self.commit_transient_modes();
+                self.sync_active_tab_snapshot();
+
+                let new_pane_id = PaneId(self.next_pane_id);
+                self.next_pane_id += 1;
+                let mut new_pane = Pane::new(new_pane_id, target_doc_id);
+                if target_doc_id == self.active_doc {
+                    new_pane.cursor = self.cursor.clone();
+                    new_pane.viewport = self.viewport.clone();
+                } else if let Some(doc) = self.other_docs.get(&target_doc_id) {
+                    new_pane.cursor = Cursor {
+                        line: doc.last_cursor.0,
+                        col: doc.last_cursor.1,
+                        desired_display_col: doc.last_cursor.1,
+                    };
+                }
+                self.other_panes.insert(new_pane_id, new_pane);
+
+                let new_tab_id = TabId(self.next_tab_id);
+                self.next_tab_id += 1;
+                self.tabs.push(WorkspaceTab {
+                    id: new_tab_id,
+                    custom_title: None,
+                    layout: SplitNode::Leaf(new_pane_id),
+                    active_pane: new_pane_id,
+                    zoomed_pane: None,
+                    preview_pane: None,
+                });
+                let new_tab_idx = self.tabs.len() - 1;
+                self.switch_to_tab_index(new_tab_idx);
+                if self.tabs.len() > 1 {
+                    self.tabline = true;
+                }
+                if let Some(msg) = new_file_notice {
+                    self.set_message(MessageKind::Info, msg);
+                }
+            }
+            Command::TabTerm { command, as_agent } => {
+                let cols = if self.viewport.width > 0 {
+                    self.viewport.width.min(u16::MAX as usize) as u16
+                } else {
+                    80
+                };
+                let rows = if self.viewport.height > 0 {
+                    self.viewport.height.min(u16::MAX as usize) as u16
+                } else {
+                    24
+                };
+                let cwd = if self.explorer.root.is_dir() {
+                    Some(self.explorer.root.as_path())
+                } else if self.root_dir.is_dir() {
+                    Some(self.root_dir.as_path())
+                } else {
+                    None
+                };
+                let kind = if as_agent {
+                    crate::terminal_buf::BufferKind::Agent
+                } else {
+                    crate::terminal_buf::BufferKind::Terminal
+                };
+                match crate::terminal_buf::TerminalSession::spawn(
+                    command.as_deref(),
+                    cwd,
+                    cols,
+                    rows,
+                    kind,
+                ) {
+                    Ok(session) => {
+                        self.attach_terminal_session_in_new_tab(session);
+                    }
+                    Err(e) => {
+                        self.set_message(MessageKind::Error, e);
+                    }
+                }
+            }
+            Command::TabClose { force: _ } => {
+                if self.tabs.len() <= 1 {
+                    self.set_message(MessageKind::Error, "E784: Cannot close last tab page");
+                } else {
+                    self.close_active_tab();
+                }
+            }
+            Command::TabOnly { force: _ } => {
+                self.sync_active_tab_snapshot();
+                let keep_panes = self.layout.pane_ids();
+                self.other_panes.retain(|pid, _| keep_panes.contains(pid));
+                let mut kept_tab = self.tabs.swap_remove(self.active_tab);
+                kept_tab.layout = self.layout.clone();
+                kept_tab.active_pane = self.active_pane;
+                kept_tab.zoomed_pane = self.zoomed_pane;
+                kept_tab.preview_pane = self.preview_pane;
+                self.tabs.clear();
+                self.tabs.push(kept_tab);
+                self.active_tab = 0;
+            }
+            Command::TabRename(name) => {
+                let trimmed = name.trim();
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if trimmed.is_empty() {
+                        tab.custom_title = None;
+                        self.set_message(MessageKind::Info, "Cleared tab title");
+                    } else {
+                        tab.custom_title = Some(trimmed.to_string());
+                        self.set_message(MessageKind::Info, format!("Renamed tab to {trimmed}"));
+                    }
+                }
+            }
+            Command::NextTab => {
+                let mut summaries = self.visible_tab_summaries();
+                if summaries.is_empty() {
+                    summaries = self.tab_summaries();
+                }
+                if summaries.len() > 1 {
+                    let current_id = self.tabs[self.active_tab].id;
+                    let target_id =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == current_id) {
+                            summaries[(pos + 1) % summaries.len()].id
+                        } else {
+                            summaries
+                                .iter()
+                                .find(|s| {
+                                    let s_pos =
+                                        self.tabs.iter().position(|t| t.id == s.id).unwrap_or(0);
+                                    s_pos > self.active_tab
+                                })
+                                .unwrap_or(&summaries[0])
+                                .id
+                        };
+                    self.switch_to_tab_id(target_id);
+                } else if summaries.len() == 1 {
+                    let target_id = summaries[0].id;
+                    if self.tabs[self.active_tab].id != target_id {
+                        self.switch_to_tab_id(target_id);
+                    }
+                }
+            }
+            Command::PrevTab => {
+                let mut summaries = self.visible_tab_summaries();
+                if summaries.is_empty() {
+                    summaries = self.tab_summaries();
+                }
+                if summaries.len() > 1 {
+                    let current_id = self.tabs[self.active_tab].id;
+                    let target_id =
+                        if let Some(pos) = summaries.iter().position(|s| s.id == current_id) {
+                            if pos == 0 {
+                                summaries.last().unwrap().id
+                            } else {
+                                summaries[pos - 1].id
+                            }
+                        } else {
+                            summaries
+                                .iter()
+                                .rev()
+                                .find(|s| {
+                                    let s_pos =
+                                        self.tabs.iter().position(|t| t.id == s.id).unwrap_or(0);
+                                    s_pos < self.active_tab
+                                })
+                                .unwrap_or_else(|| summaries.last().unwrap())
+                                .id
+                        };
+                    self.switch_to_tab_id(target_id);
+                } else if summaries.len() == 1 {
+                    let target_id = summaries[0].id;
+                    if self.tabs[self.active_tab].id != target_id {
+                        self.switch_to_tab_id(target_id);
+                    }
+                }
+            }
+            Command::SelectTabByIndex(idx) => {
+                let mut summaries = self.visible_tab_summaries();
+                if summaries.is_empty() {
+                    summaries = self.tab_summaries();
+                }
+                if idx >= 1 && idx <= summaries.len() {
+                    let target_id = summaries[idx - 1].id;
+                    self.switch_to_tab_id(target_id);
+                } else {
+                    self.set_message(
+                        MessageKind::Error,
+                        format!("Tab index {} out of range (1..={})", idx, summaries.len()),
+                    );
+                }
+            }
+            Command::BreakPaneToTab => {
+                if self.pane_count() <= 1 {
+                    self.set_message(MessageKind::Info, "Already the only pane in tab");
+                } else {
+                    self.commit_transient_modes();
+                    let moving_pane = self.active_pane;
+                    if let Some(survivor_pane) = self.layout.close(moving_pane) {
+                        let source_preview = if self.preview_pane == Some(moving_pane) {
+                            None
+                        } else {
+                            self.preview_pane
+                        };
+                        let new_tab_preview = if self.preview_pane == Some(moving_pane) {
+                            Some(moving_pane)
+                        } else {
+                            None
+                        };
+                        if let Some(source_tab) = self.tabs.get_mut(self.active_tab) {
+                            source_tab.layout = self.layout.clone();
+                            source_tab.active_pane = survivor_pane;
+                            source_tab.zoomed_pane = None;
+                            source_tab.preview_pane = source_preview;
+                        }
+                        self.layout = SplitNode::Leaf(moving_pane);
+                        self.zoomed_pane = None;
+                        self.preview_pane = new_tab_preview;
+                        let new_tab_id = TabId(self.next_tab_id);
+                        self.next_tab_id += 1;
+                        self.tabs.push(WorkspaceTab {
+                            id: new_tab_id,
+                            custom_title: None,
+                            layout: SplitNode::Leaf(moving_pane),
+                            active_pane: moving_pane,
+                            zoomed_pane: None,
+                            preview_pane: new_tab_preview,
+                        });
+                        self.active_tab = self.tabs.len() - 1;
+                        if self.tabs.len() > 1 {
+                            self.tabline = true;
+                        }
+                    }
+                }
+            }
+            Command::ToggleZoomPane => {
+                if self.zoomed_pane == Some(self.active_pane) {
+                    self.zoomed_pane = None;
+                } else if self.pane_count() > 1 {
+                    self.zoomed_pane = Some(self.active_pane);
+                } else {
+                    self.zoomed_pane = None;
+                }
+                self.sync_active_tab_snapshot();
+            }
+            Command::ResizePane { axis, grow, steps } => {
+                let n = f32::from(steps.max(1));
+                let delta = if grow { 0.05 * n } else { -0.05 * n };
+                if self.layout.resize_pane(self.active_pane, axis, delta) {
+                    self.zoomed_pane = None;
+                    self.sync_active_tab_snapshot();
+                }
+            }
+            Command::EqualizePanes => {
+                if self.pane_count() > 1 {
+                    self.zoomed_pane = None;
+                    self.layout.equalize();
+                    self.sync_active_tab_snapshot();
+                }
+            }
+            Command::AlternateBuffer => {
+                if let Some(alt) = self.active_pane_alternate_doc
+                    && (alt == self.active_doc || self.other_docs.contains_key(&alt))
+                {
+                    self.switch_to_doc(alt);
+                } else {
+                    self.active_pane_alternate_doc = None;
+                    self.set_message(MessageKind::Error, "E23: No alternate file");
                 }
             }
             Command::NextBuffer => {
@@ -7222,7 +7989,13 @@ impl AppState {
                     self.preview_highlight_line = None;
                 }
 
+                if self.active_pane_alternate_doc == Some(deleted_id) {
+                    self.active_pane_alternate_doc = None;
+                }
                 for pane in self.other_panes.values_mut() {
+                    if pane.alternate_doc == Some(deleted_id) {
+                        pane.alternate_doc = None;
+                    }
                     if pane.doc_id == deleted_id {
                         pane.doc_id = fallback_id;
                         pane.cursor = Cursor::default();
@@ -7577,24 +8350,7 @@ impl AppState {
                             }
                         } else if let Some(doc_id) = doc_id {
                             if let Some(axis) = split {
-                                let new_pane_id = PaneId(self.next_pane_id);
-                                self.next_pane_id += 1;
-
-                                let mut new_pane = Pane::new(new_pane_id, doc_id);
-                                if doc_id == self.active_doc {
-                                    new_pane.cursor = self.cursor.clone();
-                                    new_pane.viewport = self.viewport.clone();
-                                } else if let Some(doc) = self.other_docs.get(&doc_id) {
-                                    new_pane.cursor = Cursor {
-                                        line: doc.last_cursor.0,
-                                        col: doc.last_cursor.1,
-                                        desired_display_col: doc.last_cursor.1,
-                                    };
-                                }
-
-                                self.other_panes.insert(new_pane_id, new_pane);
-                                self.layout.split(self.active_pane, axis, new_pane_id);
-                                self.focus_pane(new_pane_id);
+                                self.split_to_existing_doc(axis, doc_id);
                             } else {
                                 return self.dispatch(Command::SwitchBuffer(doc_id.0));
                             }
@@ -9205,8 +9961,14 @@ impl AppState {
                     {
                         self.attention_toast = None;
                     }
+                    if self.active_pane_alternate_doc == Some(target_id) {
+                        self.active_pane_alternate_doc = None;
+                    }
                     let fallback = self.active_doc;
                     for pane in self.other_panes.values_mut() {
+                        if pane.alternate_doc == Some(target_id) {
+                            pane.alternate_doc = None;
+                        }
                         if pane.doc_id == target_id {
                             pane.doc_id = fallback;
                             pane.cursor = Cursor::default();
@@ -10029,7 +10791,7 @@ impl AppState {
                                 doc_id: entry.doc_id,
                             });
                     } else {
-                        self.switch_to_doc(entry.doc_id);
+                        self.focus_or_switch_to_doc(entry.doc_id);
                         if !self.enter_live_terminal_mode() {
                             self.mode = Mode::Normal;
                             self.key_mapper.clear_pending();
@@ -24343,5 +25105,576 @@ mod theme_picker_and_write_tests {
         app.handle_key(KeyEvent::plain(KeyCode::Enter));
         app.handle_key(KeyEvent::plain(KeyCode::Esc));
         assert_eq!(app.agents_panel.entries.len(), 2);
+    }
+
+    fn make_task_tab_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vix_task_tabs_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn task_tabs_create_switch_cycle_select_and_rename() {
+        let dir = make_task_tab_temp_dir("create_switch");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        let c_path = dir.join("c.rs");
+        std::fs::write(&a_path, "fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "fn b() {}\n").unwrap();
+        std::fs::write(&c_path, "fn c() {}\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.total_pane_count(), 1);
+
+        // Even if tabline was false (e.g. single-file mode), creating Tab 2 enables tabline.
+        app.tabline = false;
+        app.dispatch(Command::TabNew {
+            path: Some(b_path.clone()),
+        });
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 2);
+        assert!(app.tabline);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.total_pane_count(), 2);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+        assert_eq!(app.tab_summaries()[0].pane_count, 1);
+        assert_eq!(app.tab_summaries()[0].display_name, "a.rs");
+        assert_eq!(app.tab_summaries()[1].display_name, "b.rs");
+
+        // Splitting inside Tab 2 keeps tab_count() == 2 while Tab 2 pane_count() == 2.
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: Some(c_path.clone()),
+        });
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.total_pane_count(), 3);
+        let summaries = app.tab_summaries();
+        assert_eq!(summaries[0].pane_count, 1);
+        assert_eq!(summaries[1].pane_count, 2);
+
+        // PrevTab / NextTab wrap cleanly.
+        app.dispatch(Command::PrevTab);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+
+        app.dispatch(Command::PrevTab);
+        assert_eq!(app.active_tab_index(), 2);
+        assert_eq!(app.pane_count(), 2);
+
+        app.dispatch(Command::NextTab);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 1);
+
+        app.dispatch(Command::NextTab);
+        assert_eq!(app.active_tab_index(), 2);
+
+        // SelectTabByIndex(1) switches to Tab 1; out-of-range sets exact error.
+        app.dispatch(Command::SelectTabByIndex(1));
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 1);
+
+        app.dispatch(Command::SelectTabByIndex(9));
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Error, "Tab index 9 out of range (1..=2)"))
+        );
+
+        // TabRename sets custom title; empty TabRename restores auto-title.
+        app.dispatch(Command::TabRename("review".into()));
+        let s0 = &app.tab_summaries()[0];
+        assert!(s0.is_custom_title);
+        assert_eq!(s0.display_name, "review");
+
+        app.dispatch(Command::TabRename(String::new()));
+        let s0 = &app.tab_summaries()[0];
+        assert!(!s0.is_custom_title);
+        assert_eq!(s0.display_name, "a.rs");
+
+        // visible_tab_summaries filters by any pane's BufferKind in a tab and renumbers 1..=len.
+        app.dispatch(Command::SelectTabByIndex(2));
+        let mut agent = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "claude",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent.meta.title = Some("planner".to_string());
+        app.attach_terminal_session(agent, Some(crate::layout_tree::SplitAxis::Horizontal));
+        app.dispatch(Command::SelectTabByIndex(1));
+        app.dispatch(Command::SetTablineFilter(
+            crate::command::TablineFilter::Agents,
+        ));
+        let visible = app.visible_tab_summaries();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].index, 1);
+        assert_eq!(visible[0].id, app.tabs[1].id);
+        app.dispatch(Command::SelectTabByIndex(1));
+        assert_eq!(app.active_tab_index(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_pane_closes_split_then_closes_tab_then_quits_on_last_tab_with_dirty_guard() {
+        let dir = make_task_tab_temp_dir("close_flow");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        let c_path = dir.join("c.rs");
+        std::fs::write(&a_path, "fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "fn b() {}\n").unwrap();
+        std::fs::write(&c_path, "fn c() {}\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+
+        app.dispatch(Command::TabNew {
+            path: Some(b_path.clone()),
+        });
+        let b_doc_id = app.active_doc;
+        // Dirty b.rs before splitting c.rs.
+        app.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        app.dispatch(Command::InsertChar('/'));
+        app.dispatch(Command::ExitInsertMode);
+        assert!(app.is_dirty());
+
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: Some(c_path.clone()),
+        });
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.pane_count(), 2);
+        assert!(app.tab_summaries()[1].is_dirty);
+
+        // 1st ClosePane in Tab 2 closes split c.rs.
+        let out1 = app.dispatch(Command::ClosePane { force: false });
+        assert_eq!(out1, DispatchOutcome::Continue);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.active_doc, b_doc_id);
+
+        // 2nd ClosePane in Tab 2 closes Tab 2 without quitting; dirty b.rs stays in other_docs.
+        let out2 = app.dispatch(Command::ClosePane { force: false });
+        assert_eq!(out2, DispatchOutcome::Continue);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+        assert!(app.other_docs.get(&b_doc_id).is_some_and(|d| d.is_dirty()));
+
+        // TabClose on last remaining tab sets E784 and returns Continue.
+        let out_tabc = app.dispatch(Command::TabClose { force: false });
+        assert_eq!(out_tabc, DispatchOutcome::Continue);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Error, "E784: Cannot close last tab page"))
+        );
+
+        // ClosePane { force: false } on last tab blocks with E37 because b.rs in other_docs is dirty.
+        let out3 = app.dispatch(Command::ClosePane { force: false });
+        assert_eq!(out3, DispatchOutcome::Continue);
+        assert!(
+            app.message
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error && m.text.contains("E37"))
+        );
+
+        // ClosePane { force: true } returns Quit.
+        let out4 = app.dispatch(Command::ClosePane { force: true });
+        assert_eq!(out4, DispatchOutcome::Quit);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_other_panes_and_tab_only_preserve_other_tabs_panes_without_leak() {
+        let dir = make_task_tab_temp_dir("only_isolation");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        std::fs::write(&a_path, "fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "fn b() {}\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        let p1 = app.active_pane;
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        let p2 = app.active_pane;
+        assert_ne!(p1, p2);
+        assert_eq!(app.pane_count(), 2);
+
+        app.dispatch(Command::TabNew {
+            path: Some(b_path.clone()),
+        });
+        let p3 = app.active_pane;
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Horizontal,
+            path: None,
+        });
+        let p4 = app.active_pane;
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.total_pane_count(), 4);
+
+        // CloseOtherPanes in Tab 2 only drops p3, keeping p1 & p2 in Tab 1 intact.
+        app.dispatch(Command::CloseOtherPanes);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.active_pane, p4);
+        assert!(!app.other_panes.contains_key(&p3));
+        assert_eq!(app.total_pane_count(), 3);
+
+        // Switch back to Tab 1 -> both p1 and p2 are still alive without panic.
+        app.dispatch(Command::SelectTabByIndex(1));
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.total_pane_count(), 3);
+        assert_eq!(app.layout.pane_ids(), vec![p1, p2]);
+
+        // OpenHelp & OpenPerf in Tab 2 open splits inside Tab 2 even when [Help]/[Perf] exist in Tab 1.
+        app.dispatch(Command::SelectTabByIndex(1));
+        app.dispatch(Command::OpenHelp(None));
+        app.dispatch(Command::OpenPerf);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 4);
+        app.dispatch(Command::SelectTabByIndex(2));
+        assert_eq!(app.pane_count(), 1);
+        app.dispatch(Command::OpenHelp(None));
+        assert_eq!(app.active_tab_index(), 2);
+        assert_eq!(app.pane_count(), 2);
+        app.dispatch(Command::OpenPerf);
+        assert_eq!(app.active_tab_index(), 2);
+        assert_eq!(app.pane_count(), 3);
+
+        // Switch back to Tab 1 and close the 2 extra virtual panes so Tab 1 has [p1, p2] again.
+        app.dispatch(Command::SelectTabByIndex(1));
+        app.dispatch(Command::ClosePane { force: false });
+        app.dispatch(Command::ClosePane { force: false });
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.layout.pane_ids(), vec![p1, p2]);
+
+        // TabOnly in Tab 1 drops Tab 2's panes from other_panes.
+        app.dispatch(Command::TabOnly { force: false });
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.total_pane_count(), 2);
+        assert!(!app.other_panes.contains_key(&p4));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_pane_to_tab_moves_active_split_into_new_tab() {
+        let dir = make_task_tab_temp_dir("break_pane");
+        let a_path = dir.join("a.rs");
+        std::fs::write(&a_path, "0\n1\n2\n3\n4\n5\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+
+        // Single-pane BreakPaneToTab reports Info and keeps 1 tab.
+        app.dispatch(Command::BreakPaneToTab);
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Info, "Already the only pane in tab"))
+        );
+
+        let p1 = app.active_pane;
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        let p2 = app.active_pane;
+        app.dispatch(Command::JumpToLine(5)); // 0-based line 4
+        assert_eq!(app.cursor.line, 4);
+        app.tabline = false;
+
+        app.dispatch(Command::BreakPaneToTab);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 2);
+        assert!(app.tabline);
+        assert_eq!(app.active_pane, p2);
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.total_pane_count(), 2);
+        assert_eq!(app.cursor.line, 4);
+        assert_eq!(app.tab_summaries()[0].pane_count, 1);
+
+        app.dispatch(Command::PrevTab);
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.active_pane, p1);
+        assert_eq!(app.pane_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_zoom_pane_and_auto_unzoom_on_focus_or_split_while_preserving_across_tabs() {
+        let dir = make_task_tab_temp_dir("zoom_resize");
+        let a_path = dir.join("a.rs");
+        std::fs::write(&a_path, "fn main() {}\n").unwrap();
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        let area = crate::layout_tree::LayoutRect {
+            x: 0,
+            y: 1,
+            width: 81,
+            height: 20,
+        };
+        app.workspace_area = area;
+
+        // Single-pane ToggleZoomPane is a no-op.
+        app.dispatch(Command::ToggleZoomPane);
+        assert!(!app.is_active_pane_zoomed());
+
+        let p1 = app.active_pane;
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        let p2 = app.active_pane;
+        assert_eq!(app.effective_pane_rects(area).len(), 2);
+        assert_eq!(app.effective_dividers(area).len(), 1);
+
+        // Zoom p2 in Tab 1.
+        app.dispatch(Command::ToggleZoomPane);
+        assert!(app.is_active_pane_zoomed());
+        assert_eq!(app.effective_pane_rects(area), vec![(p2, area)]);
+        assert!(app.effective_dividers(area).is_empty());
+        assert!(app.tab_summaries()[0].is_zoomed);
+
+        // Switch to Tab 2 and back -> preserves zoom on Tab 1.
+        app.dispatch(Command::TabNew { path: None });
+        assert!(!app.is_active_pane_zoomed());
+        assert!(app.tab_summaries()[0].is_zoomed);
+        app.dispatch(Command::PrevTab);
+        assert!(app.is_active_pane_zoomed());
+        assert_eq!(app.active_pane, p2);
+
+        // FocusNextPane while zoomed unzooms Tab 1 and focuses p1.
+        app.dispatch(Command::FocusNextPane);
+        assert!(!app.is_active_pane_zoomed());
+        assert_eq!(app.active_pane, p1);
+        assert_eq!(app.effective_pane_rects(area).len(), 2);
+
+        // Zoom p1 and FocusPane(Right) -> unzooms and focuses p2.
+        app.dispatch(Command::ToggleZoomPane);
+        assert!(app.is_active_pane_zoomed());
+        app.dispatch(Command::FocusPane(Direction::Right));
+        assert!(!app.is_active_pane_zoomed());
+        assert_eq!(app.active_pane, p2);
+
+        // Zoom again and SplitPane -> unzooms and creates a visible 3-pane layout.
+        app.dispatch(Command::ToggleZoomPane);
+        assert!(app.is_active_pane_zoomed());
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Horizontal,
+            path: None,
+        });
+        assert!(!app.is_active_pane_zoomed());
+        assert_eq!(app.effective_pane_rects(area).len(), 3);
+
+        // Close horizontal split back to 2 vertical panes (p1 left, p2 right).
+        app.dispatch(Command::ClosePane { force: false });
+        assert_eq!(app.active_pane, p2);
+        let before_rects = app.effective_pane_rects(area);
+        assert_eq!(before_rects[0].1.width, 40);
+        assert_eq!(before_rects[1].1.width, 40);
+
+        // Right-pane ResizePane { Vertical, grow: true, steps: 2 } widens right pane p2.
+        app.dispatch(Command::ResizePane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            grow: true,
+            steps: 2,
+        });
+        let grown_rects = app.effective_pane_rects(area);
+        assert!(grown_rects[1].1.width > before_rects[1].1.width);
+        assert!(grown_rects[0].1.width < before_rects[0].1.width);
+
+        // EqualizePanes restores equal 40/40 widths.
+        app.dispatch(Command::EqualizePanes);
+        let eq_rects = app.effective_pane_rects(area);
+        assert_eq!(eq_rects[0].1.width, 40);
+        assert_eq!(eq_rects[1].1.width, 40);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_block_alternate_buffer_toggles_independently_and_clears_on_delete_buffer() {
+        let dir = make_task_tab_temp_dir("alt_buf");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        let c_path = dir.join("c.rs");
+        std::fs::write(&a_path, "a\n").unwrap();
+        std::fs::write(&b_path, "b\n").unwrap();
+        std::fs::write(&c_path, "c\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        let p1 = app.active_pane;
+
+        // No alternate buffer yet -> E23.
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Error, "E23: No alternate file"))
+        );
+
+        // Pane 1 switches a.rs -> b.rs.
+        app.dispatch(Command::OpenFile {
+            path: b_path.clone(),
+            force: false,
+        });
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+
+        // Split Pane 2 (starts on b.rs) and switch Pane 2 b.rs -> c.rs.
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Vertical,
+            path: None,
+        });
+        let p2 = app.active_pane;
+        app.dispatch(Command::OpenFile {
+            path: c_path.clone(),
+            force: false,
+        });
+        assert_eq!(app.buffer.path(), Some(c_path.as_path()));
+
+        // AlternateBuffer in Pane 2 toggles c.rs <-> b.rs without changing Pane 1's alternate_doc (a.rs).
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(app.buffer.path(), Some(c_path.as_path()));
+
+        // Focus Pane 1 and run AlternateBuffer -> switches Pane 1 b.rs -> a.rs.
+        app.focus_pane(p1);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+
+        // Switch Pane 2 to b.rs and DeleteBuffer on b.rs -> clears b.rs from every pane's alternate_doc.
+        app.focus_pane(p2);
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+        app.dispatch(Command::DeleteBuffer { force: true });
+
+        // Pane 1's alternate_doc (was b.rs) is now cleared -> E23 without panic.
+        app.focus_pane(p1);
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Error, "E23: No alternate file"))
+        );
+
+        // Also verify KillTerminal clears alternate_doc when a terminal doc was alternate.
+        let term = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Terminal,
+        );
+        let term_doc = app.attach_terminal_session(term, None);
+        app.dispatch(Command::OpenFile {
+            path: a_path.clone(),
+            force: false,
+        });
+        assert_eq!(app.active_pane_alternate_doc, Some(term_doc));
+        app.dispatch(Command::KillTerminal {
+            doc_id: Some(term_doc),
+        });
+        assert_eq!(app.active_pane_alternate_doc, None);
+        app.dispatch(Command::AlternateBuffer);
+        assert_eq!(
+            app.message.as_ref().map(|m| (&m.kind, m.text.as_str())),
+            Some((&MessageKind::Error, "E23: No alternate file"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_tab_agent_session_jump_switches_to_owning_tab_and_focuses_pane() {
+        let dir = make_task_tab_temp_dir("cross_tab_agent");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        std::fs::write(&a_path, "fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "fn b() {}\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        let file_pane_tab1 = app.active_pane;
+
+        // Attach headless Agent in Tab 1 vertical split, then zoom file_pane_tab1.
+        let mut agent = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "claude",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        agent.meta.title = Some("fixer".to_string());
+        let agent_doc =
+            app.attach_terminal_session(agent, Some(crate::layout_tree::SplitAxis::Vertical));
+        let agent_pane = app.active_pane;
+        app.focus_pane(file_pane_tab1);
+        app.dispatch(Command::ToggleZoomPane);
+        assert!(app.is_active_pane_zoomed());
+
+        // Tab 2 via attach_terminal_session_in_new_tab (plain shell).
+        let shell = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Terminal,
+        );
+        let (_tab2_id, _shell_doc) = app.attach_terminal_session_in_new_tab(shell);
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 2);
+
+        // Tab 3 editing b.rs with a 2-pane split.
+        app.dispatch(Command::TabNew {
+            path: Some(b_path.clone()),
+        });
+        app.dispatch(Command::SplitPane {
+            axis: crate::layout_tree::SplitAxis::Horizontal,
+            path: None,
+        });
+        assert_eq!(app.tab_count(), 3);
+        assert_eq!(app.active_tab_index(), 3);
+        assert_eq!(app.pane_count(), 2);
+
+        // Mark Tab 1's agent Blocked + needs_attention.
+        app.other_docs
+            .get_mut(&agent_doc)
+            .unwrap()
+            .terminal
+            .as_mut()
+            .unwrap()
+            .feed_bytes(b"\x1b]7501;state=blocked:kind=permission:msg=Approve?\x07");
+        assert!(app.tab_summaries()[0].needs_attention);
+
+        // JumpUrgentAgent switches back to Tab 1, unzooms Tab 1, focuses agent_pane, keeps Tab 3 intact.
+        app.dispatch(Command::JumpUrgentAgent { next: true });
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.active_pane, agent_pane);
+        assert_eq!(app.active_doc, agent_doc);
+        assert!(!app.is_active_pane_zoomed());
+        assert_eq!(app.tab_summaries()[2].pane_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
