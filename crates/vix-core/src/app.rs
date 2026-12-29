@@ -1948,6 +1948,7 @@ impl AppState {
                 session_kind: PersistedSessionKind::from_buffer_kind(session.meta.kind),
                 cwd,
                 title: session.meta.display_title(),
+                custom_name: session.meta.custom_name.clone(),
             }
         } else {
             PersistedPane::File {
@@ -2145,6 +2146,7 @@ impl AppState {
                         session_kind,
                         cwd,
                         title,
+                        custom_name,
                     } => {
                         let resolved_cwd = Self::resolve_abs_path_in(root_dir, cwd);
                         let mut session =
@@ -2153,6 +2155,7 @@ impl AppState {
                                 24,
                                 resolved_cwd,
                                 title.clone(),
+                                custom_name.clone(),
                                 session_kind.into_buffer_kind(),
                             );
                         let display_title = session.meta.display_title();
@@ -2208,6 +2211,7 @@ impl AppState {
         }
         self.pending_lsp_format_snapshots.clear();
         self.pending_cli_format = None;
+        self.marks.clear();
 
         self.picker = None;
         self.global_search = None;

@@ -47,6 +47,8 @@ pub enum PersistedPane {
         session_kind: PersistedSessionKind,
         cwd: PathBuf,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_name: Option<String>,
     },
 }
 
@@ -348,7 +350,20 @@ mod tests {
 
         let mut restored = AppState::new_in(canon_root.clone(), vec![Buffer::empty()], &cfg);
         assert!(restored.can_restore_startup_layout());
+        // Pre-populate buffer marks on AppState and verify apply_persisted_layout clears them.
+        restored.marks.insert('a', (2, 1));
+        restored.marks.insert('z', (0, 0));
         restored.apply_persisted_layout(loaded);
+        assert!(
+            restored.marks.is_empty(),
+            "apply_persisted_layout must clear pre-existing AppState buffer marks"
+        );
+        restored.dispatch(Command::JumpToMark {
+            mark: 'a',
+            exact_col: true,
+        });
+        assert_eq!(restored.cursor.line, 4);
+        assert_eq!(restored.cursor.col, 2);
 
         assert_eq!(restored.tab_count(), 2);
         assert_eq!(restored.active_tab_index(), 1);
@@ -370,7 +385,8 @@ mod tests {
         assert_eq!(restored.mode, crate::key::Mode::Normal);
         assert!(!restored.has_live_terminals());
 
-        // Inspect left pane in Tab 1: exited BufferKind::Agent placeholder in canon_sub with "claude".
+        // Inspect left pane in Tab 1: exited BufferKind::Agent placeholder in canon_sub with "claude"
+        // and custom_name == None (since it was auto-titled, not user-renamed).
         let tab1_panes = restored.layout.pane_ids();
         assert_eq!(tab1_panes.len(), 2);
         let left_pane_id = tab1_panes[0];
@@ -378,6 +394,15 @@ mod tests {
         assert_eq!(restored.active_pane, right_pane_id);
         let left_doc_id = restored.other_panes[&left_pane_id].doc_id;
         let left_doc = &restored.other_docs[&left_doc_id];
+        let left_buf_text = left_doc.buffer.line_str(0);
+        assert!(
+            left_buf_text.contains(":TermRestart"),
+            "placeholder text should hint :TermRestart, got: {left_buf_text:?}"
+        );
+        assert!(
+            !left_buf_text.contains(":RestartTerminal"),
+            "placeholder text must not mention nonexistent :RestartTerminal: {left_buf_text:?}"
+        );
         let left_term = left_doc
             .terminal
             .as_ref()
@@ -388,32 +413,69 @@ mod tests {
             left_term.meta.launch_cwd.as_deref(),
             Some(canon_sub.as_path())
         );
-        assert!(
-            left_term.meta.display_title().contains("claude"),
-            "expected display_title to contain 'claude', got '{}'",
-            left_term.meta.display_title()
-        );
+        assert_eq!(left_term.meta.custom_name, None);
+        assert_eq!(left_term.meta.display_title(), "claude");
         assert!(left_term.is_vi_mode());
         assert!(left_doc.buffer.is_virtual());
         assert!(left_doc.buffer.is_read_only());
 
-        // Verify restored placeholder restarts cleanly in saved launch_cwd when command is empty.
-        let mut restart_placeholder = TerminalSession::new_restored_placeholder(
-            80,
-            24,
-            canon_sub.clone(),
-            "claude".to_string(),
-            BufferKind::Agent,
-        );
-        restart_placeholder.restart(80, 24, false).unwrap();
-        assert!(restart_placeholder.is_live());
-        assert_eq!(restart_placeholder.meta.kind, BufferKind::Agent);
-        assert_eq!(
-            restart_placeholder.meta.launch_cwd.as_deref(),
-            Some(canon_sub.as_path())
-        );
-        assert_eq!(restart_placeholder.meta.display_title(), "claude");
-        drop(restart_placeholder);
+        // (a) Verify un-renamed restored placeholder keeps custom_name == None after restart()
+        // so feeding an OSC 2 sequence dynamically updates display_title().
+        {
+            let left_term_mut = restored
+                .other_docs
+                .get_mut(&left_doc_id)
+                .unwrap()
+                .terminal
+                .as_mut()
+                .unwrap();
+            left_term_mut.restart(80, 24, false).unwrap();
+            assert!(left_term_mut.is_live());
+            assert_eq!(left_term_mut.meta.kind, BufferKind::Agent);
+            assert_eq!(
+                left_term_mut.meta.launch_cwd.as_deref(),
+                Some(canon_sub.as_path())
+            );
+            assert_eq!(left_term_mut.meta.custom_name, None);
+            let _ = left_term_mut.feed_bytes(b"\x1b]2;dynamic-title\x07");
+            assert_eq!(left_term_mut.meta.display_title(), "dynamic-title");
+        }
+
+        // (b) Verify a user-renamed session (custom_name = Some("pinned-agent")) preserves
+        // custom_name across export -> save -> load -> apply_persisted_layout -> restart().
+        let mut renamed_app = AppState::new_in(canon_root.clone(), vec![Buffer::empty()], &cfg);
+        let mut pinned = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        pinned.meta.title = Some("claude".to_string());
+        pinned.meta.custom_name = Some("pinned-agent".to_string());
+        pinned.meta.launch_cwd = Some(canon_sub.clone());
+        pinned.meta.cwd = Some(canon_sub.clone());
+        renamed_app.attach_terminal_session(pinned, None);
+        renamed_app.dispatch(Command::ExitTerminalMode);
+
+        let ws_pinned = WorkspaceId("ws_pinned".to_string());
+        let exported_pinned = renamed_app.export_persisted_layout();
+        save_workspace_layout(&store_path, &ws_pinned, &exported_pinned).unwrap();
+        let loaded_pinned = load_workspace_layout(&store_path, &ws_pinned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_pinned, exported_pinned);
+
+        let mut restored_pinned = AppState::new_in(canon_root.clone(), vec![Buffer::empty()], &cfg);
+        restored_pinned.apply_persisted_layout(loaded_pinned);
+        {
+            let sess = restored_pinned
+                .terminal
+                .as_mut()
+                .expect("active restored pane should be pinned-agent placeholder");
+            assert_eq!(sess.meta.custom_name.as_deref(), Some("pinned-agent"));
+            assert_eq!(sess.meta.display_title(), "pinned-agent");
+            sess.restart(80, 24, false).unwrap();
+            assert_eq!(sess.meta.custom_name.as_deref(), Some("pinned-agent"));
+            let _ = sess.feed_bytes(b"\x1b]2;ignored-osc-title\x07");
+            assert_eq!(sess.meta.display_title(), "pinned-agent");
+        }
+        drop(restored_pinned);
+        remove_workspace_layout(&store_path, &ws_pinned).unwrap();
 
         // Switch to Tab 2 and verify auto-title, horizontal split ratio, src/lib.rs cursor (1, 0), and unnamed buffer.
         restored.dispatch(Command::SelectTabByIndex(2));
