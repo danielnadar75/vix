@@ -6909,6 +6909,16 @@ impl AppState {
                 }
 
                 let deleted_id = self.active_doc;
+                let fallback_id = if let Some(next_id) = self.next_doc_after_closing(deleted_id) {
+                    next_id
+                } else {
+                    let new_id = DocId(self.next_doc_id);
+                    self.next_doc_id += 1;
+                    self.other_docs
+                        .insert(new_id, Document::new(new_id, Buffer::empty()));
+                    new_id
+                };
+
                 if let Some(mut term) = self.terminal.take() {
                     term.kill();
                 }
@@ -6937,16 +6947,6 @@ impl AppState {
                     self.preview_highlight_line = None;
                 }
 
-                let fallback_id = if let Some(next_id) = self.next_doc_after_closing(deleted_id) {
-                    next_id
-                } else {
-                    let new_id = DocId(self.next_doc_id);
-                    self.next_doc_id += 1;
-                    self.other_docs
-                        .insert(new_id, Document::new(new_id, Buffer::empty()));
-                    new_id
-                };
-
                 for pane in self.other_panes.values_mut() {
                     if pane.doc_id == deleted_id {
                         pane.doc_id = fallback_id;
@@ -6970,6 +6970,10 @@ impl AppState {
                 self.last_visual_lines = None;
                 if self.terminal.is_some() && self.mode != Mode::Terminal {
                     self.sync_terminal_scrollback_buffer(false);
+                    if let Some(session) = self.terminal.as_mut() {
+                        session.enter_vi_mode();
+                    }
+                    self.sync_cursor_from_terminal_vi();
                 }
                 self.clear_attention_for_active_doc();
                 self.search.recompute_confirmed(&self.buffer);
@@ -23393,6 +23397,117 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.doc_count(), 1);
         assert_ne!(app.active_doc, d1);
         assert_eq!(app.buffer.line_str(0), "");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_buffer_on_active_agent_respects_tabline_filter() {
+        let base =
+            std::env::temp_dir().join(format!("vix_bd_agent_filter_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f1 = base.join("file1.txt");
+        let f3 = base.join("file3.txt");
+        std::fs::write(&f1, "file1").unwrap();
+        std::fs::write(&f3, "file3").unwrap();
+
+        let mut app = AppState::new_in(base.clone(), vec![Buffer::empty()], &Config::default());
+        app.dispatch(Command::OpenFile {
+            path: f1,
+            force: true,
+        });
+        let s_agent2 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        let agent2 = app.attach_terminal_session(s_agent2, None);
+        app.dispatch(Command::OpenFile {
+            path: f3,
+            force: true,
+        });
+        let file3 = app.active_doc;
+        let s_agent4 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        let agent4 = app.attach_terminal_session(s_agent4, None);
+
+        app.dispatch(Command::ExecuteExCommand("tabs agents".to_string()));
+        assert_eq!(app.tabline_filter, crate::TablineFilter::Agents);
+
+        // Open order is [file1, agent2, file3, agent4].
+        // Closing active agent2 must activate agent4, NOT hidden file3.
+        app.dispatch(Command::SwitchBuffer(agent2.0));
+        assert_eq!(app.active_doc, agent2);
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, agent4);
+        assert_ne!(app.active_doc, file3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_buffer_falling_back_to_live_terminal_initializes_vi_mode() {
+        let base =
+            std::env::temp_dir().join(format!("vix_bd_term_vi_init_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f1 = base.join("file1.txt");
+        let f2 = base.join("file2.txt");
+        std::fs::write(&f1, "file1").unwrap();
+        std::fs::write(&f2, "file2").unwrap();
+
+        let mut app = AppState::new_in(base.clone(), vec![Buffer::empty()], &Config::default());
+        app.dispatch(Command::OpenFile {
+            path: f1,
+            force: true,
+        });
+        app.dispatch(Command::OpenFile {
+            path: f2,
+            force: true,
+        });
+        let file2 = app.active_doc;
+
+        let mut s_term3 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Terminal,
+        );
+        s_term3.feed_bytes(b"hello terminal\r\n");
+        let live_term3 = app.attach_terminal_session(s_term3, None);
+        assert_eq!(app.mode, Mode::Terminal);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .vi_cursor
+                .is_none()
+        );
+
+        // Switch away to file2 directly (leaving live_term3 without Vi mode active).
+        app.dispatch(Command::SwitchBuffer(file2.0));
+        assert_eq!(app.active_doc, file2);
+        assert_eq!(app.mode, Mode::Normal);
+
+        // Close file2 -> falls back to live_term3 in Mode::Normal with Vi cursor initialized.
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, live_term3);
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(
+            app.terminal
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .vi_cursor
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

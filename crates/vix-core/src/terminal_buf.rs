@@ -1422,7 +1422,7 @@ impl TerminalSession {
     /// Align the scrollback viewport so the Vi cursor sits at the center (`zz`),
     /// top (`zt`), or bottom (`zb`) row of the terminal pane, clamped to `0..=history_size`.
     pub fn vi_align_viewport(&mut self, align: crate::command::ViewportAlign) {
-        self.enter_vi_mode();
+        self.ensure_vi_mode();
         let rows = self.rows as usize;
         if rows == 0 {
             return;
@@ -5082,6 +5082,27 @@ mod tests {
         zero_rows.vi_align_viewport(crate::command::ViewportAlign::Center);
         zero_rows.vi_align_viewport(crate::command::ViewportAlign::Top);
         zero_rows.vi_align_viewport(crate::command::ViewportAlign::Bottom);
+    }
+
+    #[test]
+    fn terminal_vi_align_viewport_preserves_visual_selection() {
+        let mut session = TerminalSession::new_headless(40, 10, "/bin/sh", BufferKind::Terminal);
+        for i in 1..=40 {
+            session.feed_bytes(format!("row_{i:02}_target\r\n").as_bytes());
+        }
+        session.feed_bytes(b"live_bottom");
+
+        session.enter_vi_mode();
+        session.term.vi_mode_cursor.point.line = Line(-15);
+        session.term.vi_mode_cursor.point.column = Column(0);
+        session.scroll_display(15);
+
+        session.vi_start_selection(VisualKind::Char);
+        session.vi_move_dir(Direction::Right, 5).unwrap();
+
+        // zz must preserve active Visual selection so yank still copies the selected text.
+        session.vi_align_viewport(crate::command::ViewportAlign::Center);
+        assert_eq!(session.vi_yank_selection().as_deref(), Some("row_17"));
     }
 
     #[test]
