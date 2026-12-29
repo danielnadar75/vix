@@ -1022,18 +1022,19 @@ impl TerminalSession {
     /// Create an exited headless placeholder session for a restored persisted layout pane.
     ///
     /// Spawns zero child processes during layout restore while preserving `launch_cwd`,
-    /// `kind`, and custom/display title so pressing `R` or `:RestartTerminal` launches a
-    /// live shell in the saved working directory.
+    /// `kind`, display `title`, and optional `custom_name` so pressing `R` or `:TermRestart`
+    /// launches a live shell in the saved working directory without locking dynamic OSC titles.
     pub fn new_restored_placeholder(
         cols: u16,
         rows: u16,
         cwd: PathBuf,
         title: String,
+        custom_name: Option<String>,
         kind: BufferKind,
     ) -> Self {
         let mut session = Self::new_headless(cols, rows, "", kind);
         let _ = session.feed_bytes(
-            "\x1b[2m[Restored layout session — press R or :RestartTerminal to start in saved cwd]\x1b[0m\r\n"
+            "\x1b[2m[Restored layout session — press R or :TermRestart to start in saved cwd]\x1b[0m\r\n"
                 .as_bytes(),
         );
         session.pending_outcome = PollOutcome::default();
@@ -1043,9 +1044,13 @@ impl TerminalSession {
         let trimmed = title.trim();
         if !trimmed.is_empty() {
             session.meta.title = Some(trimmed.to_string());
-            if trimmed != "terminal" {
-                session.meta.custom_name = Some(trimmed.to_string());
-            }
+        }
+        if let Some(custom) = custom_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            session.meta.custom_name = Some(custom.to_string());
         }
         session.meta.exited = Some(0);
         session.meta.last_exit_code = Some(0);

@@ -513,9 +513,7 @@ impl WorkspaceHub {
             }
         }
         for (id, state) in &self.parked {
-            if !state.single_file_launch
-                && (self.persist_enabled || self.records.iter().any(|r| &r.id == id))
-            {
+            if self.should_persist_layout_for(id, state) {
                 let layout = state.export_persisted_layout();
                 if let Err(err) = save_workspace_layout(&store_path, id, &layout)
                     && first_err.is_none()

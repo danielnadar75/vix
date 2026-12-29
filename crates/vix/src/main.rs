@@ -46,7 +46,7 @@ TASK TABS, SPLIT BLOCKS & BUFFERS:
                      Split Blocks (Ctrl+w T breaks Block to new Task Tab)
     <leader>z, Ctrl+w z
                      Toggle Block Zoom inside the current Task Tab
-    Ctrl+w >/</+/-/, Ctrl+w =
+    Ctrl+w > / < / + / - / =
                      Resize or equalize Split Blocks (or drag dividers with mouse)
     ]b / [b, <leader>b / <leader>fb, Ctrl+^ / :b#, :e, :bn, :bp, :bd, :ls
                      Per-Block buffer switching & alternate buffer
