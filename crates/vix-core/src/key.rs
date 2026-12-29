@@ -1668,6 +1668,10 @@ impl KeyMapper {
                                 count: cnt,
                             });
                         }
+                        KeyCode::Char('6') | KeyCode::Char('^') | KeyCode::Char('\x1e') => {
+                            self.clear_pending();
+                            return Some(Command::AlternateBuffer);
+                        }
                         _ => {
                             self.clear_pending();
                             return None;
@@ -1716,6 +1720,7 @@ impl KeyMapper {
 
                 match self.pending_state {
                     PendingState::Window => {
+                        let steps = self.take_count().clamp(1, u16::MAX as usize) as u16;
                         self.clear_pending();
                         match c {
                             'h' => return Some(Command::FocusPane(Direction::Left)),
@@ -1737,6 +1742,37 @@ impl KeyMapper {
                             }
                             'q' | 'c' => return Some(Command::ClosePane { force: false }),
                             'o' => return Some(Command::CloseOtherPanes),
+                            'z' => return Some(Command::ToggleZoomPane),
+                            'T' => return Some(Command::BreakPaneToTab),
+                            '>' => {
+                                return Some(Command::ResizePane {
+                                    axis: crate::layout_tree::SplitAxis::Vertical,
+                                    grow: true,
+                                    steps,
+                                });
+                            }
+                            '<' => {
+                                return Some(Command::ResizePane {
+                                    axis: crate::layout_tree::SplitAxis::Vertical,
+                                    grow: false,
+                                    steps,
+                                });
+                            }
+                            '+' => {
+                                return Some(Command::ResizePane {
+                                    axis: crate::layout_tree::SplitAxis::Horizontal,
+                                    grow: true,
+                                    steps,
+                                });
+                            }
+                            '-' => {
+                                return Some(Command::ResizePane {
+                                    axis: crate::layout_tree::SplitAxis::Horizontal,
+                                    grow: false,
+                                    steps,
+                                });
+                            }
+                            '=' => return Some(Command::EqualizePanes),
                             _ => return None,
                         }
                     }
@@ -1744,6 +1780,14 @@ impl KeyMapper {
                         'a' => {
                             self.clear_pending();
                             return Some(Command::ToggleAgentsPanel);
+                        }
+                        'b' => {
+                            self.clear_pending();
+                            return Some(Command::OpenPicker(crate::picker::PickerKind::Buffers));
+                        }
+                        'c' => {
+                            self.clear_pending();
+                            return Some(Command::TabNew { path: None });
                         }
                         'd' => {
                             self.clear_pending();
@@ -1768,6 +1812,17 @@ impl KeyMapper {
                                 as_agent: false,
                                 split: None,
                             });
+                        }
+                        'T' => {
+                            self.clear_pending();
+                            return Some(Command::TabTerm {
+                                command: None,
+                                as_agent: false,
+                            });
+                        }
+                        'z' => {
+                            self.clear_pending();
+                            return Some(Command::ToggleZoomPane);
                         }
                         'v' => {
                             self.clear_pending();
@@ -2013,9 +2068,11 @@ impl KeyMapper {
                         self.clear_pending();
                         match c {
                             'a' => return Some(Command::JumpUrgentAgent { next: false }),
+                            'b' => return Some(Command::PrevBuffer),
                             'c' => return Some(Command::JumpPromptZone { next: false }),
                             'm' => return Some(Command::TermCommentJump { forward: false }),
                             'd' => return Some(Command::LspPrevDiagnostic),
+                            't' => return Some(Command::PrevTab),
                             'w' => return Some(Command::PrevWorkspace),
                             _ => return None,
                         }
@@ -2024,9 +2081,11 @@ impl KeyMapper {
                         self.clear_pending();
                         match c {
                             'a' => return Some(Command::JumpUrgentAgent { next: true }),
+                            'b' => return Some(Command::NextBuffer),
                             'c' => return Some(Command::JumpPromptZone { next: true }),
                             'm' => return Some(Command::TermCommentJump { forward: true }),
                             'd' => return Some(Command::LspNextDiagnostic),
+                            't' => return Some(Command::NextTab),
                             'w' => return Some(Command::NextWorkspace),
                             _ => return None,
                         }
@@ -5797,6 +5856,114 @@ mod lsp_key_tests {
                 down: true,
                 count: usize::MAX
             })
+        );
+    }
+
+    #[test]
+    fn maps_task_tab_window_zoom_resize_bracket_and_alternate_buffer_keys() {
+        let mut km = KeyMapper::new(' ');
+        let ch = |c: char| KeyEvent::new(KeyCode::Char(c), Modifiers::NONE);
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), Modifiers::CTRL);
+
+        // Leader bindings
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('c')),
+            Some(Command::TabNew { path: None })
+        );
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('T')),
+            Some(Command::TabTerm {
+                command: None,
+                as_agent: false
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(km.map(Mode::Normal, ch('z')), Some(Command::ToggleZoomPane));
+        assert_eq!(km.map(Mode::Normal, ch(' ')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('b')),
+            Some(Command::OpenPicker(crate::picker::PickerKind::Buffers))
+        );
+
+        // Bracket bindings
+        assert_eq!(km.map(Mode::Normal, ch(']')), None);
+        assert_eq!(km.map(Mode::Normal, ch('t')), Some(Command::NextTab));
+        assert_eq!(km.map(Mode::Normal, ch('[')), None);
+        assert_eq!(km.map(Mode::Normal, ch('t')), Some(Command::PrevTab));
+        assert_eq!(km.map(Mode::Normal, ch(']')), None);
+        assert_eq!(km.map(Mode::Normal, ch('b')), Some(Command::NextBuffer));
+        assert_eq!(km.map(Mode::Normal, ch('[')), None);
+        assert_eq!(km.map(Mode::Normal, ch('b')), Some(Command::PrevBuffer));
+
+        // Window zoom / break / equalize / resize
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(km.map(Mode::Normal, ch('z')), Some(Command::ToggleZoomPane));
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(km.map(Mode::Normal, ch('T')), Some(Command::BreakPaneToTab));
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(km.map(Mode::Normal, ch('=')), Some(Command::EqualizePanes));
+
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('>')),
+            Some(Command::ResizePane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                grow: true,
+                steps: 1,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ch('3')), None);
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('>')),
+            Some(Command::ResizePane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                grow: true,
+                steps: 3,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('<')),
+            Some(Command::ResizePane {
+                axis: crate::layout_tree::SplitAxis::Vertical,
+                grow: false,
+                steps: 1,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('+')),
+            Some(Command::ResizePane {
+                axis: crate::layout_tree::SplitAxis::Horizontal,
+                grow: true,
+                steps: 1,
+            })
+        );
+        assert_eq!(km.map(Mode::Normal, ctrl('w')), None);
+        assert_eq!(
+            km.map(Mode::Normal, ch('-')),
+            Some(Command::ResizePane {
+                axis: crate::layout_tree::SplitAxis::Horizontal,
+                grow: false,
+                steps: 1,
+            })
+        );
+
+        // Alternate buffer Ctrl+6 / Ctrl+^ / Ctrl+\x1e
+        assert_eq!(
+            km.map(Mode::Normal, ctrl('6')),
+            Some(Command::AlternateBuffer)
+        );
+        assert_eq!(
+            km.map(Mode::Normal, ctrl('^')),
+            Some(Command::AlternateBuffer)
+        );
+        assert_eq!(
+            km.map(Mode::Normal, ctrl('\x1e')),
+            Some(Command::AlternateBuffer)
         );
     }
 }

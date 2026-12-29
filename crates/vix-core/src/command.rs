@@ -717,6 +717,21 @@ pub enum ExCommand {
         branch: String,
         base: Option<String>,
     },
+    TabNew(Option<PathBuf>),
+    TabTerm {
+        command: Option<String>,
+        as_agent: bool,
+    },
+    TabClose {
+        force: bool,
+    },
+    TabOnly {
+        force: bool,
+    },
+    TabRename(String),
+    NextTab,
+    PrevTab,
+    AlternateBuffer,
 }
 
 /// Errors arising during ex-command line parsing.
@@ -937,8 +952,17 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
         "only" => Ok(ExCommand::Only),
         "bn" | "bnext" => Ok(ExCommand::NextBuffer),
         "bp" | "bprev" | "bprevious" => Ok(ExCommand::PrevBuffer),
+        "b#" | "buffer#" => {
+            if rest.is_empty() {
+                Ok(ExCommand::AlternateBuffer)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
         "b" | "buffer" => {
-            if let Ok(n) = rest.parse::<usize>() {
+            if rest == "#" {
+                Ok(ExCommand::AlternateBuffer)
+            } else if let Ok(n) = rest.parse::<usize>() {
                 if n > 0 {
                     Ok(ExCommand::SwitchBuffer(n))
                 } else {
@@ -1222,6 +1246,69 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
                 Ok(ExCommand::WorkspaceSwitchOrAdd(rest.to_string()))
             }
         }
+        "tabnew" | "tabe" | "tabedit" => {
+            let path = if rest.is_empty() {
+                None
+            } else {
+                Some(crate::expand_tilde(std::path::Path::new(rest)))
+            };
+            Ok(ExCommand::TabNew(path))
+        }
+        "tabterm" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::TabTerm {
+                command,
+                as_agent: false,
+            })
+        }
+        "tabagent" => {
+            let command = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            };
+            Ok(ExCommand::TabTerm {
+                command,
+                as_agent: true,
+            })
+        }
+        "tabc" | "tabclose" | "tabc!" | "tabclose!" => {
+            if rest.is_empty() {
+                Ok(ExCommand::TabClose {
+                    force: cmd.ends_with('!'),
+                })
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabo" | "tabonly" | "tabo!" | "tabonly!" => {
+            if rest.is_empty() {
+                Ok(ExCommand::TabOnly {
+                    force: cmd.ends_with('!'),
+                })
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabn" | "tabnext" => {
+            if rest.is_empty() {
+                Ok(ExCommand::NextTab)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabp" | "tabprev" | "tabprevious" => {
+            if rest.is_empty() {
+                Ok(ExCommand::PrevTab)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "tabr" | "tabrename" => Ok(ExCommand::TabRename(rest.to_string())),
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }
@@ -2489,5 +2576,160 @@ mod lsp_ex_commands_tests {
             let roundtrip: Command = serde_json::from_str(&json).unwrap();
             assert_eq!(cmd, roundtrip);
         }
+    }
+
+    #[test]
+    fn parses_all_tab_and_alternate_buffer_ex_commands_and_completions() {
+        assert_eq!(parse_ex_command("tabnew"), Ok(ExCommand::TabNew(None)));
+        assert_eq!(
+            parse_ex_command("tabnew src/lib.rs"),
+            Ok(ExCommand::TabNew(Some(PathBuf::from("src/lib.rs"))))
+        );
+        assert_eq!(
+            parse_ex_command("tabe ~/notes.md"),
+            Ok(ExCommand::TabNew(Some(crate::expand_tilde(
+                std::path::Path::new("~/notes.md")
+            ))))
+        );
+        assert_eq!(
+            parse_ex_command("tabedit a.rs"),
+            Ok(ExCommand::TabNew(Some(PathBuf::from("a.rs"))))
+        );
+
+        assert_eq!(
+            parse_ex_command("tabterm"),
+            Ok(ExCommand::TabTerm {
+                command: None,
+                as_agent: false
+            })
+        );
+        assert_eq!(
+            parse_ex_command("tabterm cargo test"),
+            Ok(ExCommand::TabTerm {
+                command: Some("cargo test".to_string()),
+                as_agent: false
+            })
+        );
+        assert_eq!(
+            parse_ex_command("tabagent"),
+            Ok(ExCommand::TabTerm {
+                command: None,
+                as_agent: true
+            })
+        );
+        assert_eq!(
+            parse_ex_command("tabagent claude"),
+            Ok(ExCommand::TabTerm {
+                command: Some("claude".to_string()),
+                as_agent: true
+            })
+        );
+
+        assert_eq!(
+            parse_ex_command("tabc"),
+            Ok(ExCommand::TabClose { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("tabc!"),
+            Ok(ExCommand::TabClose { force: true })
+        );
+        assert_eq!(
+            parse_ex_command("tabclose"),
+            Ok(ExCommand::TabClose { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("tabclose!"),
+            Ok(ExCommand::TabClose { force: true })
+        );
+        assert!(parse_ex_command("tabclose extra").is_err());
+
+        assert_eq!(
+            parse_ex_command("tabo"),
+            Ok(ExCommand::TabOnly { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("tabo!"),
+            Ok(ExCommand::TabOnly { force: true })
+        );
+        assert_eq!(
+            parse_ex_command("tabonly"),
+            Ok(ExCommand::TabOnly { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("tabonly!"),
+            Ok(ExCommand::TabOnly { force: true })
+        );
+        assert!(parse_ex_command("tabonly extra").is_err());
+
+        assert_eq!(parse_ex_command("tabn"), Ok(ExCommand::NextTab));
+        assert_eq!(parse_ex_command("tabnext"), Ok(ExCommand::NextTab));
+        assert_eq!(parse_ex_command("tabp"), Ok(ExCommand::PrevTab));
+        assert_eq!(parse_ex_command("tabprev"), Ok(ExCommand::PrevTab));
+        assert_eq!(parse_ex_command("tabprevious"), Ok(ExCommand::PrevTab));
+        assert!(parse_ex_command("tabn extra").is_err());
+        assert!(parse_ex_command("tabp extra").is_err());
+
+        assert_eq!(
+            parse_ex_command("tabr review"),
+            Ok(ExCommand::TabRename("review".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("tabrename my task"),
+            Ok(ExCommand::TabRename("my task".to_string()))
+        );
+        assert_eq!(
+            parse_ex_command("tabr"),
+            Ok(ExCommand::TabRename(String::new()))
+        );
+
+        assert_eq!(parse_ex_command("b#"), Ok(ExCommand::AlternateBuffer));
+        assert_eq!(parse_ex_command("b #"), Ok(ExCommand::AlternateBuffer));
+        assert_eq!(parse_ex_command("buffer#"), Ok(ExCommand::AlternateBuffer));
+        assert_eq!(parse_ex_command("buffer #"), Ok(ExCommand::AlternateBuffer));
+
+        let cmd_matches = crate::prompt::complete_ex_command("tabn").unwrap();
+        assert!(
+            cmd_matches.contains(&"tabnew".to_string()),
+            "expected tabnew in {cmd_matches:?}"
+        );
+        assert!(
+            cmd_matches.contains(&"tabnext".to_string()),
+            "expected tabnext in {cmd_matches:?}"
+        );
+
+        let all_tab_cmds = crate::prompt::complete_ex_command("tab").unwrap();
+        for expected in [
+            "tabnew",
+            "tabedit",
+            "tabterm",
+            "tabagent",
+            "tabclose",
+            "tabonly",
+            "tabnext",
+            "tabprev",
+            "tabrename",
+        ] {
+            assert!(
+                all_tab_cmds.contains(&expected.to_string()),
+                "expected {expected} in {all_tab_cmds:?}"
+            );
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tab_complete_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.rs"), "").unwrap();
+
+        let tabnew_paths = crate::prompt::complete_ex_command_in("tabnew ", &dir).unwrap();
+        assert!(tabnew_paths.contains(&"tabnew alpha.rs".to_string()));
+        let tabe_paths = crate::prompt::complete_ex_command_in("tabe ", &dir).unwrap();
+        assert!(tabe_paths.contains(&"tabe alpha.rs".to_string()));
+        let tabedit_paths = crate::prompt::complete_ex_command_in("tabedit ", &dir).unwrap();
+        assert!(tabedit_paths.contains(&"tabedit alpha.rs".to_string()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

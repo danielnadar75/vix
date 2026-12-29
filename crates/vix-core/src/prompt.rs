@@ -354,6 +354,15 @@ const EX_SEARCH_COMMANDS: &[&str] = &[
     "LspStop",
     "ws",
     "workspace",
+    "tabnew",
+    "tabedit",
+    "tabterm",
+    "tabagent",
+    "tabclose",
+    "tabonly",
+    "tabnext",
+    "tabprev",
+    "tabrename",
 ];
 
 pub fn complete_ex_command(input: &str) -> Option<Vec<String>> {
@@ -426,6 +435,9 @@ pub fn complete_ex_path_in(input: &str, base_dir: &Path) -> Option<Vec<String>> 
                 | "split"
                 | "vsp"
                 | "vsplit"
+                | "tabnew"
+                | "tabe"
+                | "tabedit"
         );
 
     if !is_valid_cmd || input.len() == cmd.len() {
