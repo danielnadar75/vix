@@ -12158,7 +12158,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("vix_tui_leader_tabs_{ts}"));
+        let base_dir = std::env::temp_dir().join(format!("vix_tui_leader_tabs_{ts}"));
+        let dir = base_dir.join("workspace");
         std::fs::create_dir_all(&dir).unwrap();
         let alpha_path = dir.join("alpha.rs");
         let beta_path = dir.join("beta.rs");
@@ -12289,7 +12290,7 @@ mod tests {
             "must cap jump markers at 9, got {wide_row:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     #[test]
