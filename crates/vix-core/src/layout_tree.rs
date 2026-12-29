@@ -17,6 +17,12 @@ pub enum SplitAxis {
     Vertical,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitDragHandle {
+    pub path: Vec<bool>,
+    pub axis: SplitAxis,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LayoutRect {
     pub x: u16,
@@ -237,6 +243,181 @@ impl SplitNode {
         }
         first.set_divider_at_inner(first_area, divider_index, col, row, current)
             || second.set_divider_at_inner(second_area, divider_index, col, row, current)
+    }
+
+    pub fn hit_test_vertical_divider(
+        &self,
+        area: LayoutRect,
+        col: u16,
+        row: u16,
+    ) -> Option<SplitDragHandle> {
+        let mut path = Vec::new();
+        self.hit_test_vertical_divider_inner(area, col, row, &mut path)
+    }
+
+    fn hit_test_vertical_divider_inner(
+        &self,
+        area: LayoutRect,
+        col: u16,
+        row: u16,
+        path: &mut Vec<bool>,
+    ) -> Option<SplitDragHandle> {
+        if area.width == 0
+            || area.height == 0
+            || col < area.x
+            || col >= area.right()
+            || row < area.y
+            || row >= area.bottom()
+        {
+            return None;
+        }
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+        let (first_area, divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+        if let Some((SplitAxis::Vertical, div)) = divider
+            && div.width > 0
+            && div.height > 0
+            && col >= div.x
+            && col < div.right()
+            && row >= div.y
+            && row < div.bottom()
+        {
+            return Some(SplitDragHandle {
+                path: path.clone(),
+                axis: SplitAxis::Vertical,
+            });
+        }
+        path.push(false);
+        if let Some(hit) = first.hit_test_vertical_divider_inner(first_area, col, row, path) {
+            return Some(hit);
+        }
+        path.pop();
+        path.push(true);
+        let hit = second.hit_test_vertical_divider_inner(second_area, col, row, path);
+        path.pop();
+        hit
+    }
+
+    pub fn hit_test_horizontal_seam(
+        &self,
+        area: LayoutRect,
+        col: u16,
+        row: u16,
+    ) -> Option<SplitDragHandle> {
+        let mut path = Vec::new();
+        self.hit_test_horizontal_seam_inner(area, col, row, &mut path)
+    }
+
+    fn hit_test_horizontal_seam_inner(
+        &self,
+        area: LayoutRect,
+        col: u16,
+        row: u16,
+        path: &mut Vec<bool>,
+    ) -> Option<SplitDragHandle> {
+        if area.width == 0
+            || area.height == 0
+            || col < area.x
+            || col >= area.right()
+            || row < area.y
+            || row >= area.bottom()
+        {
+            return None;
+        }
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return None;
+        };
+        let (first_area, _divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+        path.push(false);
+        if let Some(hit) = first.hit_test_horizontal_seam_inner(first_area, col, row, path) {
+            return Some(hit);
+        }
+        path.pop();
+        path.push(true);
+        if let Some(hit) = second.hit_test_horizontal_seam_inner(second_area, col, row, path) {
+            return Some(hit);
+        }
+        path.pop();
+        if *axis == SplitAxis::Horizontal
+            && area.height >= 2
+            && second_area.height > 0
+            && row == second_area.y
+            && col >= second_area.x
+            && col < second_area.right()
+        {
+            return Some(SplitDragHandle {
+                path: path.clone(),
+                axis: SplitAxis::Horizontal,
+            });
+        }
+        None
+    }
+
+    pub fn drag_split(
+        &mut self,
+        area: LayoutRect,
+        handle: &SplitDragHandle,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        self.drag_split_inner(area, &handle.path, handle.axis, col, row)
+    }
+
+    fn drag_split_inner(
+        &mut self,
+        area: LayoutRect,
+        path: &[bool],
+        target_axis: SplitAxis,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        let SplitNode::Split {
+            axis,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return false;
+        };
+        if let Some((&go_second, rest)) = path.split_first() {
+            let (first_area, _divider, second_area) = Self::split_geometry(*axis, *ratio, area);
+            if go_second {
+                second.drag_split_inner(second_area, rest, target_axis, col, row)
+            } else {
+                first.drag_split_inner(first_area, rest, target_axis, col, row)
+            }
+        } else {
+            if *axis != target_axis {
+                return false;
+            }
+            match *axis {
+                SplitAxis::Vertical if area.width >= 3 => {
+                    *ratio = (col.saturating_sub(area.x) as f32 / (area.width - 1) as f32)
+                        .clamp(0.1, 0.9);
+                    true
+                }
+                SplitAxis::Horizontal if area.height >= 2 => {
+                    *ratio =
+                        (row.saturating_sub(area.y) as f32 / area.height as f32).clamp(0.1, 0.9);
+                    true
+                }
+                _ => false,
+            }
+        }
     }
 
     pub fn pane_ids(&self) -> Vec<PaneId> {
@@ -986,5 +1167,137 @@ mod additional_tests {
             height: 1,
         };
         assert!(!tree.set_divider_at(tiny, 0, 1, 0));
+    }
+
+    #[test]
+    fn split_drag_handle_vertical_and_horizontal_hit_and_drag_clamp() {
+        let area = LayoutRect {
+            x: 0,
+            y: 1,
+            width: 81,
+            height: 20,
+        };
+        let mut tree = SplitNode::Leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), SplitAxis::Vertical, PaneId(2)));
+        assert!(tree.split(PaneId(1), SplitAxis::Horizontal, PaneId(4)));
+        assert!(tree.split(PaneId(2), SplitAxis::Horizontal, PaneId(3)));
+        assert!(tree.split(PaneId(3), SplitAxis::Horizontal, PaneId(5)));
+
+        // Vertical divider at col 40, y in 1..21 -> root path []
+        let root_v = tree.hit_test_vertical_divider(area, 40, 8);
+        assert_eq!(
+            root_v,
+            Some(SplitDragHandle {
+                path: vec![],
+                axis: SplitAxis::Vertical,
+            })
+        );
+        assert_eq!(tree.hit_test_vertical_divider(area, 39, 8), None);
+        assert_eq!(tree.hit_test_vertical_divider(area, 41, 8), None);
+        assert_eq!(tree.hit_test_vertical_divider(area, 40, 0), None);
+        assert_eq!(tree.hit_test_vertical_divider(area, 40, 21), None);
+
+        // Horizontal seams:
+        // Left Horizontal (`path: [false]`) splits y=1..21 into 1..11 and 11..21 -> seam at row 11
+        let left_h = tree.hit_test_horizontal_seam(area, 10, 11);
+        assert_eq!(
+            left_h,
+            Some(SplitDragHandle {
+                path: vec![false],
+                axis: SplitAxis::Horizontal,
+            })
+        );
+        // Top of workspace is not a horizontal split seam
+        assert_eq!(tree.hit_test_horizontal_seam(area, 10, 1), None);
+
+        // Right outer Horizontal (`path: [true]`) seam at row 11, nested inner Horizontal (`path: [true, true]`) seam at row 16
+        let right_outer_h = tree.hit_test_horizontal_seam(area, 60, 11);
+        assert_eq!(
+            right_outer_h,
+            Some(SplitDragHandle {
+                path: vec![true],
+                axis: SplitAxis::Horizontal,
+            })
+        );
+        let right_inner_h = tree.hit_test_horizontal_seam(area, 60, 16);
+        assert_eq!(
+            right_inner_h,
+            Some(SplitDragHandle {
+                path: vec![true, true],
+                axis: SplitAxis::Horizontal,
+            })
+        );
+
+        // Dragging right outer horizontal split to row 6 -> (6 - 1) / 20 = 0.25, leaving root vertical & left horizontal untouched
+        assert!(tree.drag_split(area, right_outer_h.as_ref().unwrap(), 60, 6));
+        match &tree {
+            SplitNode::Split {
+                ratio: root_ratio,
+                first,
+                second,
+                ..
+            } => {
+                assert!((*root_ratio - 0.5).abs() < 1e-6);
+                match first.as_ref() {
+                    SplitNode::Split { ratio: l_ratio, .. } => {
+                        assert!((*l_ratio - 0.5).abs() < 1e-6);
+                    }
+                    other => panic!("expected left Split, got {other:?}"),
+                }
+                match second.as_ref() {
+                    SplitNode::Split { ratio: r_ratio, .. } => {
+                        assert!((*r_ratio - 0.25).abs() < 1e-6, "got {r_ratio}");
+                    }
+                    other => panic!("expected right Split, got {other:?}"),
+                }
+            }
+            other => panic!("expected root Split, got {other:?}"),
+        }
+
+        // Clamping to [0.1, 0.9] for both Vertical and Horizontal
+        let root_handle = root_v.unwrap();
+        assert!(tree.drag_split(area, &root_handle, 0, 5));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.1).abs() < 1e-6);
+        }
+        assert!(tree.drag_split(area, &root_handle, 999, 5));
+        if let SplitNode::Split { ratio, .. } = &tree {
+            assert!((*ratio - 0.9).abs() < 1e-6);
+        }
+
+        let left_handle = left_h.unwrap();
+        assert!(tree.drag_split(area, &left_handle, 5, 0));
+        if let SplitNode::Split { first, .. } = &tree
+            && let SplitNode::Split { ratio, .. } = first.as_ref()
+        {
+            assert!((*ratio - 0.1).abs() < 1e-6);
+        }
+        assert!(tree.drag_split(area, &left_handle, 5, 999));
+        if let SplitNode::Split { first, .. } = &tree
+            && let SplitNode::Split { ratio, .. } = first.as_ref()
+        {
+            assert!((*ratio - 0.9).abs() < 1e-6);
+        }
+
+        // Tiny / zero areas never panic and return None / false
+        for tiny in [
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            LayoutRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+        ] {
+            assert_eq!(tree.hit_test_vertical_divider(tiny, 0, 0), None);
+            assert_eq!(tree.hit_test_horizontal_seam(tiny, 0, 0), None);
+            assert!(!tree.drag_split(tiny, &root_handle, 1, 0));
+            assert!(!tree.drag_split(tiny, &left_handle, 1, 0));
+        }
     }
 }
