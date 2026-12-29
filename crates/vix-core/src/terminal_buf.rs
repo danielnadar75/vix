@@ -5076,6 +5076,12 @@ mod tests {
         session.vi_align_viewport(crate::command::ViewportAlign::Top);
         assert_eq!(session.display_offset(), history_size);
         assert_eq!(session.snapshot().vi_cursor.unwrap().0, 0);
+
+        // Zero-row headless session must not panic on vi_align_viewport.
+        let mut zero_rows = TerminalSession::new_headless(40, 0, "/bin/sh", BufferKind::Terminal);
+        zero_rows.vi_align_viewport(crate::command::ViewportAlign::Center);
+        zero_rows.vi_align_viewport(crate::command::ViewportAlign::Top);
+        zero_rows.vi_align_viewport(crate::command::ViewportAlign::Bottom);
     }
 
     #[test]

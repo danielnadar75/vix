@@ -223,11 +223,11 @@ impl ExplorerState {
             return false;
         }
         let fp = self.compute_dir_fingerprint();
-        self.last_fs_poll = Some(Instant::now());
         if fp != self.dir_fingerprint {
             self.refresh();
             return true;
         }
+        self.last_fs_poll = Some(Instant::now());
         false
     }
 
@@ -243,7 +243,6 @@ impl ExplorerState {
         {
             return false;
         }
-        self.last_fs_poll = Some(Instant::now());
         self.poll_fs_changes_now()
     }
 
@@ -913,5 +912,26 @@ mod tests {
         state.visible = true;
         assert!(state.poll_fs_changes_now());
         assert!(state.entries.iter().any(|e| e.name == "while_prompt.rs"));
+
+        // Throttled wrapper skips a second check before min_interval elapses
+        let throttled_file = root.join("throttled.rs");
+        fs::File::create(&throttled_file).unwrap();
+        assert!(!state.poll_fs_changes(Duration::from_secs(60)));
+        assert!(!state.entries.iter().any(|e| e.path == throttled_file));
+
+        // Resetting last_fs_poll to None lets app.poll_terminals() pick up the change
+        let mut app = crate::app::AppState::new(
+            crate::buffer::Buffer::empty(),
+            &crate::config::Config::default(),
+        );
+        app.explorer = state;
+        app.explorer.last_fs_poll = None;
+        assert!(app.poll_terminals());
+        assert!(
+            app.explorer
+                .entries
+                .iter()
+                .any(|e| e.path == throttled_file)
+        );
     }
 }
