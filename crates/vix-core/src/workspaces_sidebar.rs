@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::prompt::PromptState;
+use crate::prompt::{PromptState, SidebarFilterState};
 use crate::workspace_hub::{WorkspaceId, WorkspaceKind, WorkspaceRecord};
 use crate::worktree::WorktreeBaseMode;
 
@@ -75,6 +75,15 @@ pub struct WorkspacesPrompt {
     pub prompt: PromptState,
 }
 
+/// Cached snapshot of the last `rebuild()` call so live `/` filtering works standalone.
+#[derive(Debug, Clone)]
+struct WorkspacesSnapshot {
+    records: Vec<WorkspaceRecord>,
+    active_id: WorkspaceId,
+    live_ids: Vec<WorkspaceId>,
+    waiting_counts: Vec<(WorkspaceId, usize)>,
+}
+
 /// State of the `Workspaces` left-dock sidebar.
 #[derive(Debug, Clone)]
 pub struct WorkspacesSidebarState {
@@ -83,6 +92,8 @@ pub struct WorkspacesSidebarState {
     pub scroll: usize,
     pub viewport_height: usize,
     pub prompt: Option<WorkspacesPrompt>,
+    pub filter: SidebarFilterState,
+    cached_snapshot: Option<WorkspacesSnapshot>,
 }
 
 impl Default for WorkspacesSidebarState {
@@ -99,6 +110,8 @@ impl WorkspacesSidebarState {
             scroll: 0,
             viewport_height: 12,
             prompt: None,
+            filter: SidebarFilterState::new(),
+            cached_snapshot: None,
         }
     }
 
@@ -109,17 +122,45 @@ impl WorkspacesSidebarState {
         live_ids: &[WorkspaceId],
         waiting_counts: &[(WorkspaceId, usize)],
     ) {
+        self.cached_snapshot = Some(WorkspacesSnapshot {
+            records: records.to_vec(),
+            active_id: active_id.clone(),
+            live_ids: live_ids.to_vec(),
+            waiting_counts: waiting_counts.to_vec(),
+        });
+        self.apply_filter();
+    }
+
+    fn matches_workspace(&self, rec: &WorkspaceRecord, group_repo: Option<&str>) -> bool {
+        if !self.filter.has_query() {
+            return true;
+        }
+        self.filter.matches(&rec.name)
+            || rec
+                .branch_hint
+                .as_deref()
+                .is_some_and(|b| self.filter.matches(b))
+            || group_repo.is_some_and(|g| self.filter.matches(g))
+            || self.filter.matches(&rec.root_dir.to_string_lossy())
+    }
+
+    pub fn apply_filter(&mut self) {
+        let Some(snapshot) = self.cached_snapshot.clone() else {
+            return;
+        };
         let previous_id = self.selected_workspace_id().cloned();
-        let is_live = |id: &WorkspaceId| live_ids.iter().any(|live| live == id);
+        let is_live = |id: &WorkspaceId| snapshot.live_ids.iter().any(|live| live == id);
         let waiting_for = |id: &WorkspaceId| -> usize {
-            waiting_counts
+            snapshot
+                .waiting_counts
                 .iter()
                 .find(|(wid, _)| wid == id)
                 .map(|(_, c)| *c)
                 .unwrap_or(0)
         };
 
-        let mut locals: Vec<&WorkspaceRecord> = records
+        let mut locals: Vec<&WorkspaceRecord> = snapshot
+            .records
             .iter()
             .filter(|r| matches!(r.kind, WorkspaceKind::Local))
             .collect();
@@ -127,7 +168,7 @@ impl WorkspacesSidebarState {
 
         let mut worktrees_by_parent: std::collections::BTreeMap<PathBuf, Vec<&WorkspaceRecord>> =
             std::collections::BTreeMap::new();
-        for rec in records {
+        for rec in &snapshot.records {
             if let WorkspaceKind::Worktree { parent_repo } = &rec.kind {
                 worktrees_by_parent
                     .entry(parent_repo.clone())
@@ -148,62 +189,75 @@ impl WorkspacesSidebarState {
         };
 
         self.rows.clear();
-        if !locals.is_empty() {
-            self.rows
-                .push(WorkspacesSidebarItem::SectionHeader("PROJECTS".to_string()));
-        }
+        let mut project_rows: Vec<WorkspacesSidebarItem> = Vec::new();
 
         for local in locals {
-            self.rows.push(WorkspacesSidebarItem::WorkspaceRow {
-                id: local.id.clone(),
-                name: local.name.clone(),
-                root_dir: local.root_dir.clone(),
-                kind: local.kind.clone(),
-                branch_hint: local.branch_hint.clone(),
-                pinned: local.pinned,
-                is_active: &local.id == active_id,
-                is_live: is_live(&local.id),
-                waiting_count: waiting_for(&local.id),
-                group_repo: None,
-            });
+            if self.matches_workspace(local, None) {
+                project_rows.push(WorkspacesSidebarItem::WorkspaceRow {
+                    id: local.id.clone(),
+                    name: local.name.clone(),
+                    root_dir: local.root_dir.clone(),
+                    kind: local.kind.clone(),
+                    branch_hint: local.branch_hint.clone(),
+                    pinned: local.pinned,
+                    is_active: local.id == snapshot.active_id,
+                    is_live: is_live(&local.id),
+                    waiting_count: waiting_for(&local.id),
+                    group_repo: None,
+                });
+            }
 
             if let Some(children) = worktrees_by_parent.remove(&local.root_dir) {
                 let parent_name = local.name.clone();
                 for wt in children {
-                    self.rows.push(WorkspacesSidebarItem::WorkspaceRow {
+                    if self.matches_workspace(wt, Some(&parent_name)) {
+                        project_rows.push(WorkspacesSidebarItem::WorkspaceRow {
+                            id: wt.id.clone(),
+                            name: wt.name.clone(),
+                            root_dir: wt.root_dir.clone(),
+                            kind: wt.kind.clone(),
+                            branch_hint: wt.branch_hint.clone(),
+                            pinned: wt.pinned,
+                            is_active: wt.id == snapshot.active_id,
+                            is_live: is_live(&wt.id),
+                            waiting_count: waiting_for(&wt.id),
+                            group_repo: Some(parent_name.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !project_rows.is_empty() {
+            self.rows
+                .push(WorkspacesSidebarItem::SectionHeader("PROJECTS".to_string()));
+            self.rows.extend(project_rows);
+        }
+
+        for (parent_path, children) in worktrees_by_parent {
+            let repo_name = repo_display(&parent_path);
+            let mut orphan_rows: Vec<WorkspacesSidebarItem> = Vec::new();
+            for wt in children {
+                if self.matches_workspace(wt, Some(&repo_name)) {
+                    orphan_rows.push(WorkspacesSidebarItem::WorkspaceRow {
                         id: wt.id.clone(),
                         name: wt.name.clone(),
                         root_dir: wt.root_dir.clone(),
                         kind: wt.kind.clone(),
                         branch_hint: wt.branch_hint.clone(),
                         pinned: wt.pinned,
-                        is_active: &wt.id == active_id,
+                        is_active: wt.id == snapshot.active_id,
                         is_live: is_live(&wt.id),
                         waiting_count: waiting_for(&wt.id),
-                        group_repo: Some(parent_name.clone()),
+                        group_repo: Some(repo_name.clone()),
                     });
                 }
             }
-        }
-
-        for (parent_path, children) in worktrees_by_parent {
-            let repo_name = repo_display(&parent_path);
-            self.rows.push(WorkspacesSidebarItem::SectionHeader(format!(
-                "WORKTREES · {repo_name}"
-            )));
-            for wt in children {
-                self.rows.push(WorkspacesSidebarItem::WorkspaceRow {
-                    id: wt.id.clone(),
-                    name: wt.name.clone(),
-                    root_dir: wt.root_dir.clone(),
-                    kind: wt.kind.clone(),
-                    branch_hint: wt.branch_hint.clone(),
-                    pinned: wt.pinned,
-                    is_active: &wt.id == active_id,
-                    is_live: is_live(&wt.id),
-                    waiting_count: waiting_for(&wt.id),
-                    group_repo: Some(repo_name.clone()),
-                });
+            if !orphan_rows.is_empty() {
+                self.rows.push(WorkspacesSidebarItem::SectionHeader(format!(
+                    "WORKTREES · {repo_name}"
+                )));
+                self.rows.extend(orphan_rows);
             }
         }
 

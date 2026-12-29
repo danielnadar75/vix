@@ -779,6 +779,10 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::GitRefresh)
                     }
+                    KeyCode::Char('/') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::SidebarFilterStart)
+                    }
                     KeyCode::Tab if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::GitToggleView)
@@ -1160,6 +1164,10 @@ impl KeyMapper {
                         self.clear_pending();
                         Some(Command::ExplorerRefresh)
                     }
+                    KeyCode::Char('/') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::SidebarFilterStart)
+                    }
                     KeyCode::Char('a') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::ExplorerStartCreate)
@@ -1248,6 +1256,10 @@ impl KeyMapper {
                     KeyCode::Char('f') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::AgentsCycleFilter)
+                    }
+                    KeyCode::Char('/') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::SidebarFilterStart)
                     }
                     KeyCode::Tab if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
@@ -1373,6 +1385,10 @@ impl KeyMapper {
                     KeyCode::Char('p') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();
                         Some(Command::WorkspacesTogglePin)
+                    }
+                    KeyCode::Char('/') if !event.modifiers.has_non_shift() => {
+                        self.clear_pending();
+                        Some(Command::SidebarFilterStart)
                     }
                     KeyCode::Char('x') | KeyCode::Char('d') if !event.modifiers.has_non_shift() => {
                         self.clear_pending();

@@ -248,6 +248,58 @@ impl PromptState {
     }
 }
 
+/// Live `/` search/filter state shared across docked sidebars.
+#[derive(Debug, Clone, Default)]
+pub struct SidebarFilterState {
+    pub active: bool,
+    pub editing: bool,
+    pub prompt: PromptState,
+}
+
+impl SidebarFilterState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start_editing(&mut self) {
+        self.active = true;
+        self.editing = true;
+    }
+
+    pub fn confirm_nav(&mut self) {
+        self.editing = false;
+        self.active = !self.prompt.input().is_empty();
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.editing = false;
+        self.prompt.clear_input();
+    }
+
+    pub fn query(&self) -> &str {
+        self.prompt.input()
+    }
+
+    pub fn has_query(&self) -> bool {
+        !self.prompt.input().is_empty()
+    }
+
+    /// Smart-case substring match: case-sensitive when `query` contains any uppercase
+    /// character, otherwise case-insensitive substring match. Empty query matches all.
+    pub fn matches(&self, candidate: &str) -> bool {
+        let q = self.prompt.input();
+        if q.is_empty() {
+            return true;
+        }
+        if q.chars().any(|c| c.is_uppercase()) {
+            candidate.contains(q)
+        } else {
+            candidate.to_lowercase().contains(&q.to_lowercase())
+        }
+    }
+}
+
 const SET_OPTIONS: &[&str] = &[
     "rnu",
     "nornu",

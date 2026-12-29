@@ -1211,7 +1211,76 @@ impl AppState {
         crate::config::is_clipboard_sync_enabled(&self.clipboard)
     }
 
+    /// Returns the `/` filter state for whichever sidebar tab is currently active,
+    /// including when `GitDiff` or locked `[NAV]` mode is focused.
+    pub fn active_sidebar_filter(&self) -> Option<&crate::prompt::SidebarFilterState> {
+        match self.sidebar {
+            SidebarKind::Files => Some(&self.explorer.filter),
+            SidebarKind::Workspaces => Some(&self.workspaces_sidebar.filter),
+            SidebarKind::Git => Some(&self.git.filter),
+            SidebarKind::Agents => Some(&self.agents_panel.filter_query),
+            SidebarKind::None => {
+                if self.explorer.visible {
+                    Some(&self.explorer.filter)
+                } else if self.git.active {
+                    Some(&self.git.filter)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Returns `true` only when one of the four sidebar modes is focused and its
+    /// `/` filter bar is actively in `[EDIT]` mode.
+    pub fn is_sidebar_filter_editing(&self) -> bool {
+        match self.mode {
+            Mode::Explorer => self.explorer.filter.editing,
+            Mode::WorkspacesSidebar => self.workspaces_sidebar.filter.editing,
+            Mode::GitSidebar => self.git.filter.editing,
+            Mode::AgentsSidebar => self.agents_panel.filter_query.editing,
+            _ => false,
+        }
+    }
+
+    fn focused_sidebar_filter_mut(&mut self) -> Option<&mut crate::prompt::SidebarFilterState> {
+        match self.mode {
+            Mode::Explorer => Some(&mut self.explorer.filter),
+            Mode::WorkspacesSidebar => Some(&mut self.workspaces_sidebar.filter),
+            Mode::GitSidebar => Some(&mut self.git.filter),
+            Mode::AgentsSidebar => Some(&mut self.agents_panel.filter_query),
+            _ => None,
+        }
+    }
+
+    fn apply_focused_sidebar_filter(&mut self) {
+        match self.mode {
+            Mode::Explorer => self.explorer.refresh(),
+            Mode::WorkspacesSidebar => self.workspaces_sidebar.apply_filter(),
+            Mode::GitSidebar => {
+                self.git.apply_filter();
+                self.git.sync_diff_to_selected_file();
+            }
+            Mode::AgentsSidebar => self.agents_panel.apply_filter(),
+            _ => {}
+        }
+    }
+
+    fn exit_all_sidebar_filter_editing(&mut self) {
+        for filter in [
+            &mut self.explorer.filter,
+            &mut self.workspaces_sidebar.filter,
+            &mut self.git.filter,
+            &mut self.agents_panel.filter_query,
+        ] {
+            if filter.editing {
+                filter.confirm_nav();
+            }
+        }
+    }
+
     fn close_active_sidebar(&mut self) {
+        self.exit_all_sidebar_filter_editing();
         self.sidebar = SidebarKind::None;
         self.explorer.visible = false;
         self.explorer.prompt = None;
@@ -3815,7 +3884,72 @@ impl AppState {
         }
 
         match command {
+            Command::SidebarFilterStart => {
+                self.key_mapper.clear_pending();
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.start_editing();
+                }
+            }
+            Command::SidebarFilterChar(c) => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.push_char(c);
+                }
+                self.apply_focused_sidebar_filter();
+            }
+            Command::SidebarFilterBackspace => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.backspace();
+                }
+                self.apply_focused_sidebar_filter();
+            }
+            Command::SidebarFilterDelete => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.delete();
+                }
+                self.apply_focused_sidebar_filter();
+            }
+            Command::SidebarFilterMoveLeft => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.move_left();
+                }
+            }
+            Command::SidebarFilterMoveRight => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.move_right();
+                }
+            }
+            Command::SidebarFilterHome => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.move_home();
+                }
+            }
+            Command::SidebarFilterEnd => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.prompt.move_end();
+                }
+            }
+            Command::SidebarFilterConfirm => {
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    filter.confirm_nav();
+                }
+            }
+            Command::SidebarFilterCancel => {
+                self.key_mapper.clear_pending();
+                let mut should_reapply = false;
+                if let Some(filter) = self.focused_sidebar_filter_mut() {
+                    if filter.editing && filter.has_query() {
+                        filter.confirm_nav();
+                    } else {
+                        filter.clear();
+                        should_reapply = true;
+                    }
+                }
+                if should_reapply {
+                    self.apply_focused_sidebar_filter();
+                }
+            }
             Command::FocusEditor => {
+                self.exit_all_sidebar_filter_editing();
                 self.explorer.prompt = None;
                 self.agents_panel.prompt = None;
                 self.workspaces_sidebar.prompt = None;
@@ -3835,6 +3969,7 @@ impl AppState {
                     if matches!(self.mode, Mode::Insert | Mode::Terminal) {
                         self.commit_transient_modes();
                     }
+                    self.exit_all_sidebar_filter_editing();
                     self.sidebar = SidebarKind::Files;
                     self.explorer.visible = true;
                     self.explorer.prompt = None;
@@ -3859,6 +3994,7 @@ impl AppState {
                     if matches!(self.mode, Mode::Insert | Mode::Terminal) {
                         self.commit_transient_modes();
                     }
+                    self.exit_all_sidebar_filter_editing();
                     self.sidebar = SidebarKind::Workspaces;
                     self.explorer.visible = false;
                     self.explorer.prompt = None;
@@ -3920,6 +4056,7 @@ impl AppState {
                         if matches!(self.mode, Mode::Insert | Mode::Terminal) {
                             self.commit_transient_modes();
                         }
+                        self.exit_all_sidebar_filter_editing();
                         self.sidebar = SidebarKind::Git;
                         self.explorer.visible = false;
                         self.explorer.prompt = None;
@@ -9449,6 +9586,7 @@ impl AppState {
                     self.explorer.prompt = None;
                     self.git.active = false;
                     self.git.prompt = None;
+                    self.exit_all_sidebar_filter_editing();
                     self.sidebar = SidebarKind::Agents;
                     self.agents_panel.prompt = None;
                     self.workspaces_sidebar.prompt = None;
@@ -10658,6 +10796,114 @@ impl AppState {
                 }
                 None => {}
             }
+        }
+
+        if self.is_sidebar_filter_editing() {
+            if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.super_key {
+                match key.code {
+                    crate::key::KeyCode::Char('p' | 'P') => {
+                        return match self.mode {
+                            Mode::Explorer => self.dispatch(Command::ExplorerMove {
+                                down: false,
+                                count: 1,
+                            }),
+                            Mode::WorkspacesSidebar => {
+                                self.dispatch(Command::WorkspacesSidebarMove {
+                                    down: false,
+                                    count: 1,
+                                })
+                            }
+                            Mode::GitSidebar => self.dispatch(Command::GitMove {
+                                down: false,
+                                count: 1,
+                            }),
+                            Mode::AgentsSidebar => self.dispatch(Command::AgentsMoveUp),
+                            _ => DispatchOutcome::Continue,
+                        };
+                    }
+                    crate::key::KeyCode::Char('n' | 'N') => {
+                        return match self.mode {
+                            Mode::Explorer => self.dispatch(Command::ExplorerMove {
+                                down: true,
+                                count: 1,
+                            }),
+                            Mode::WorkspacesSidebar => {
+                                self.dispatch(Command::WorkspacesSidebarMove {
+                                    down: true,
+                                    count: 1,
+                                })
+                            }
+                            Mode::GitSidebar => self.dispatch(Command::GitMove {
+                                down: true,
+                                count: 1,
+                            }),
+                            Mode::AgentsSidebar => self.dispatch(Command::AgentsMoveDown),
+                            _ => DispatchOutcome::Continue,
+                        };
+                    }
+                    _ => return DispatchOutcome::Continue,
+                }
+            }
+            let cmd = match key.code {
+                crate::key::KeyCode::Enter => Some(Command::SidebarFilterConfirm),
+                crate::key::KeyCode::Esc => Some(Command::SidebarFilterCancel),
+                crate::key::KeyCode::Up => match self.mode {
+                    Mode::Explorer => Some(Command::ExplorerMove {
+                        down: false,
+                        count: 1,
+                    }),
+                    Mode::WorkspacesSidebar => Some(Command::WorkspacesSidebarMove {
+                        down: false,
+                        count: 1,
+                    }),
+                    Mode::GitSidebar => Some(Command::GitMove {
+                        down: false,
+                        count: 1,
+                    }),
+                    Mode::AgentsSidebar => Some(Command::AgentsMoveUp),
+                    _ => None,
+                },
+                crate::key::KeyCode::Down => match self.mode {
+                    Mode::Explorer => Some(Command::ExplorerMove {
+                        down: true,
+                        count: 1,
+                    }),
+                    Mode::WorkspacesSidebar => Some(Command::WorkspacesSidebarMove {
+                        down: true,
+                        count: 1,
+                    }),
+                    Mode::GitSidebar => Some(Command::GitMove {
+                        down: true,
+                        count: 1,
+                    }),
+                    Mode::AgentsSidebar => Some(Command::AgentsMoveDown),
+                    _ => None,
+                },
+                crate::key::KeyCode::Backspace => Some(Command::SidebarFilterBackspace),
+                crate::key::KeyCode::Delete => Some(Command::SidebarFilterDelete),
+                crate::key::KeyCode::Left => Some(Command::SidebarFilterMoveLeft),
+                crate::key::KeyCode::Right => Some(Command::SidebarFilterMoveRight),
+                crate::key::KeyCode::Home => Some(Command::SidebarFilterHome),
+                crate::key::KeyCode::End => Some(Command::SidebarFilterEnd),
+                crate::key::KeyCode::Char(c) if !key.modifiers.has_non_shift() => {
+                    Some(Command::SidebarFilterChar(c))
+                }
+                _ => None,
+            };
+            if let Some(c) = cmd {
+                return self.dispatch(c);
+            }
+            return DispatchOutcome::Continue;
+        }
+
+        if matches!(
+            self.mode,
+            Mode::Explorer | Mode::WorkspacesSidebar | Mode::GitSidebar | Mode::AgentsSidebar
+        ) && key.code == crate::key::KeyCode::Esc
+            && !key.modifiers.has_non_shift()
+            && self.active_sidebar_filter().is_some_and(|f| f.active)
+        {
+            return self.dispatch(Command::SidebarFilterCancel);
         }
 
         if matches!(
@@ -23544,5 +23790,266 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.mode, Mode::Insert);
         app.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
         assert!(!app.is_leader_pending());
+    }
+
+    #[test]
+    fn explorer_slash_filter_finds_nested_collapsed_files_and_restores_tree_on_esc() {
+        use crate::KeyCode;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("vix_explorer_filter_test_{ts}"));
+        std::fs::create_dir_all(root.join("nested/deep")).unwrap();
+        let target_file = root.join("nested/deep/target_widget.rs");
+        std::fs::write(&target_file, "pub struct Widget;\n").unwrap();
+        std::fs::write(root.join("other.rs"), "fn other() {}\n").unwrap();
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+        app.explorer.set_root(root.to_path_buf());
+        app.dispatch(Command::ToggleExplorer);
+        assert_eq!(app.mode, Mode::Explorer);
+        assert!(app.explorer.expanded.is_empty());
+
+        // Initially collapsed: only [nested, other.rs]
+        let names: Vec<&str> = app
+            .explorer
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["nested", "other.rs"]);
+
+        // Press `/` in Explorer -> editing mode
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        assert!(app.is_sidebar_filter_editing());
+        assert!(
+            app.active_sidebar_filter()
+                .is_some_and(|f| f.active && f.editing)
+        );
+
+        // Type `widget` -> nested/deep/target_widget.rs surfaces and is selected without mutating expanded
+        for ch in "widget".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert!(app.explorer.expanded.is_empty());
+        let filtered_names: Vec<&str> = app
+            .explorer
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(filtered_names, vec!["nested", "deep", "target_widget.rs"]);
+        assert_eq!(
+            app.explorer.selected_entry().map(|e| e.path.as_path()),
+            Some(target_file.as_path())
+        );
+
+        // Press Enter -> locks [NAV] (`editing == false, active == true`)
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(!app.is_sidebar_filter_editing());
+        assert!(
+            app.active_sidebar_filter()
+                .is_some_and(|f| f.active && !f.editing)
+        );
+        assert_eq!(app.mode, Mode::Explorer);
+
+        // Press Esc -> clears filter (`active == false`), stays in Mode::Explorer, restores collapsed tree
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Explorer);
+        assert!(
+            app.active_sidebar_filter()
+                .is_some_and(|f| !f.active && !f.editing)
+        );
+        let restored_names: Vec<&str> = app
+            .explorer
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(restored_names, vec!["nested", "other.rs"]);
+
+        // Press Esc again -> returns to Mode::Normal
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Normal);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidebar_slash_filter_works_across_workspaces_git_and_inbox() {
+        use crate::KeyCode;
+        use crate::git::{GitCommitEntry, GitFileEntry, GitSection, GitSidebarItem, GitViewMode};
+        use crate::osc::AgentState;
+        use crate::terminal_buf::BufferKind;
+        use crate::workspace_hub::{WorkspaceId, WorkspaceKind, WorkspaceRecord};
+
+        let mut app = AppState::new(Buffer::empty(), &Config::default());
+
+        // 1. WorkspacesSidebar
+        let ws_records = vec![
+            WorkspaceRecord {
+                id: WorkspaceId("ws_alpha".to_string()),
+                name: "alpha-api".to_string(),
+                root_dir: PathBuf::from("/tmp/alpha-api"),
+                kind: WorkspaceKind::Local,
+                branch_hint: Some("main".to_string()),
+                pinned: false,
+                last_opened_unix: 10,
+            },
+            WorkspaceRecord {
+                id: WorkspaceId("ws_beta".to_string()),
+                name: "beta-web".to_string(),
+                root_dir: PathBuf::from("/tmp/beta-web"),
+                kind: WorkspaceKind::Local,
+                branch_hint: Some("feat/dashboard".to_string()),
+                pinned: false,
+                last_opened_unix: 20,
+            },
+        ];
+        app.workspaces_sidebar
+            .rebuild(&ws_records, &WorkspaceId("ws_alpha".to_string()), &[], &[]);
+        app.dispatch(Command::ToggleWorkspacesSidebar);
+        assert_eq!(app.mode, Mode::WorkspacesSidebar);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "dash".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.workspaces_sidebar
+                .selected_workspace_id()
+                .map(|id| id.0.as_str()),
+            Some("ws_beta")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        assert!(
+            app.active_sidebar_filter()
+                .is_some_and(|f| f.active && !f.editing)
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.active_sidebar_filter().is_some_and(|f| !f.active));
+        assert_eq!(
+            app.workspaces_sidebar
+                .rows
+                .iter()
+                .filter(|r| r.is_selectable())
+                .count(),
+            2
+        );
+
+        // 2. GitSidebar (WorkingTree & Commits)
+        app.sidebar = SidebarKind::Git;
+        app.git.active = true;
+        app.mode = Mode::GitSidebar;
+        app.git.set_all_sidebar_items_for_test(vec![
+            GitSidebarItem::Header {
+                title: "Staged Changes".to_string(),
+                count: 1,
+                section: GitSection::Staged,
+            },
+            GitSidebarItem::File(GitFileEntry {
+                path: "src/billing.rs".to_string(),
+                status_char: 'M',
+                section: GitSection::Staged,
+            }),
+            GitSidebarItem::Header {
+                title: "Unstaged Changes".to_string(),
+                count: 1,
+                section: GitSection::Unstaged,
+            },
+            GitSidebarItem::File(GitFileEntry {
+                path: "src/auth.rs".to_string(),
+                status_char: 'M',
+                section: GitSection::Unstaged,
+            }),
+        ]);
+        app.git.view_mode = GitViewMode::WorkingTree;
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "auth".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.git.sidebar_items.len(), 2); // header + src/auth.rs
+        assert_eq!(
+            app.git.selected_sidebar_file().map(|f| f.path.as_str()),
+            Some("src/auth.rs")
+        );
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.git.sidebar_items.len(), 4);
+
+        app.git.view_mode = GitViewMode::Commits;
+        app.git.set_all_commits_for_test(vec![
+            GitCommitEntry {
+                sha: "1111111111111111111111111111111111111111".to_string(),
+                short_sha: "1111111".to_string(),
+                subject: "feat: add sidebar filter".to_string(),
+                author: "Alice".to_string(),
+                date: "1m ago".to_string(),
+            },
+            GitCommitEntry {
+                sha: "2222222222222222222222222222222222222222".to_string(),
+                short_sha: "2222222".to_string(),
+                subject: "fix: typo".to_string(),
+                author: "Bob".to_string(),
+                date: "2m ago".to_string(),
+            },
+        ]);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "bob".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.git.commits.len(), 1);
+        assert_eq!(app.git.commits[0].short_sha, "2222222");
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.git.commits.len(), 2);
+
+        // 3. AgentsSidebar (Inbox)
+        app.sidebar = SidebarKind::Agents;
+        app.mode = Mode::AgentsSidebar;
+        let summaries = vec![
+            crate::agents_panel::SessionEntry {
+                workspace_id: WorkspaceId("ws_alpha".to_string()),
+                workspace_name: "alpha-api".to_string(),
+                is_current_workspace: true,
+                doc_id: DocId(1),
+                kind: BufferKind::Agent,
+                title: "planner".to_string(),
+                status: AgentState::Blocked,
+                attention_kind: None,
+                status_msg: Some("Needs approval".to_string()),
+                progress: None,
+                needs_attention: true,
+                exited: None,
+                resumable: false,
+                is_active: false,
+            },
+            crate::agents_panel::SessionEntry {
+                workspace_id: WorkspaceId("ws_beta".to_string()),
+                workspace_name: "beta-web".to_string(),
+                is_current_workspace: false,
+                doc_id: DocId(2),
+                kind: BufferKind::Terminal,
+                title: "dev-server".to_string(),
+                status: AgentState::Idle,
+                attention_kind: None,
+                status_msg: None,
+                progress: None,
+                needs_attention: false,
+                exited: None,
+                resumable: false,
+                is_active: false,
+            },
+        ];
+        app.agents_panel.rebuild(&summaries);
+        app.handle_key(KeyEvent::plain(KeyCode::Char('/')));
+        for ch in "approval".chars() {
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.agents_panel.entries.len(), 1);
+        assert_eq!(app.agents_panel.entries[0].title, "planner");
+        app.handle_key(KeyEvent::plain(KeyCode::Enter));
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert_eq!(app.agents_panel.entries.len(), 2);
     }
 }

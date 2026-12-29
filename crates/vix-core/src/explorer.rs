@@ -1,4 +1,4 @@
-use crate::prompt::PromptState;
+use crate::prompt::{PromptState, SidebarFilterState};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 /// Minimum interval between automatic filesystem fingerprint checks in `ExplorerState`.
 pub const EXPLORER_FS_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum filesystem entries inspected during a recursive `/` filter walk.
+pub const MAX_FILTER_ENTRIES: usize = 10_000;
+/// Maximum directory depth walked during a recursive `/` filter walk.
+pub const MAX_FILTER_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplorerEntry {
@@ -51,6 +55,7 @@ pub struct ExplorerState {
     pub scroll_top: usize,
     pub viewport_height: usize,
     pub prompt: Option<ExplorerPrompt>,
+    pub filter: SidebarFilterState,
     pub expanded: HashSet<PathBuf>,
     dir_fingerprint: u64,
     last_fs_poll: Option<Instant>,
@@ -67,6 +72,7 @@ impl ExplorerState {
             scroll_top: 0,
             viewport_height: 10,
             prompt: None,
+            filter: SidebarFilterState::new(),
             expanded: HashSet::new(),
             dir_fingerprint: 0,
             last_fs_poll: None,
@@ -78,6 +84,7 @@ impl ExplorerState {
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = root;
         self.expanded.clear();
+        self.filter.clear();
         self.selected = 0;
         self.scroll_top = 0;
         self.refresh();
@@ -86,6 +93,38 @@ impl ExplorerState {
     pub fn refresh(&mut self) {
         let previous_path = self.selected_entry().map(|e| e.path.clone());
         self.entries.clear();
+
+        if self.filter.has_query() {
+            let mut visited = 0usize;
+            let mut direct_matches: Vec<PathBuf> = Vec::new();
+            let mut entries = std::mem::take(&mut self.entries);
+            self.visit_filtered(
+                &self.root,
+                0,
+                &mut entries,
+                &mut direct_matches,
+                &mut visited,
+            );
+            self.entries = entries;
+
+            if let Some(prev) = previous_path
+                && direct_matches.contains(&prev)
+                && let Some(idx) = self.entries.iter().position(|e| e.path == prev)
+            {
+                self.selected = idx;
+            } else if let Some(first_match) = direct_matches.first()
+                && let Some(idx) = self.entries.iter().position(|e| &e.path == first_match)
+            {
+                self.selected = idx;
+            } else {
+                self.selected = 0;
+            }
+
+            self.ensure_selected_visible();
+            self.dir_fingerprint = self.compute_dir_fingerprint();
+            self.last_fs_poll = Some(Instant::now());
+            return;
+        }
 
         fn visit(
             dir: &Path,
@@ -165,6 +204,97 @@ impl ExplorerState {
         self.ensure_selected_visible();
         self.dir_fingerprint = dir_fingerprint;
         self.last_fs_poll = Some(Instant::now());
+    }
+
+    fn visit_filtered(
+        &self,
+        dir: &Path,
+        depth: usize,
+        entries: &mut Vec<ExplorerEntry>,
+        direct_matches: &mut Vec<PathBuf>,
+        visited: &mut usize,
+    ) -> bool {
+        if *visited >= MAX_FILTER_ENTRIES || depth > MAX_FILTER_DEPTH {
+            return false;
+        }
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            return false;
+        };
+
+        let mut children: Vec<_> = read_dir
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == "." || name_str == ".." {
+                    return false;
+                }
+                if !self.show_hidden && name_str == ".git" {
+                    return false;
+                }
+                self.show_hidden || !name_str.starts_with('.')
+            })
+            .collect();
+
+        children.sort_by(|a, b| {
+            let a_is_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let b_is_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if a_is_dir != b_is_dir {
+                return b_is_dir.cmp(&a_is_dir);
+            }
+            let a_name = a.file_name().to_string_lossy().to_string();
+            let b_name = b.file_name().to_string_lossy().to_string();
+            (a_name.to_lowercase(), a_name).cmp(&(b_name.to_lowercase(), b_name))
+        });
+
+        let mut any_match = false;
+        for child in children {
+            if *visited >= MAX_FILTER_ENTRIES {
+                break;
+            }
+            *visited += 1;
+
+            let path = child.path();
+            let name = child.file_name().to_string_lossy().to_string();
+            let is_dir = child.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let rel = path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .to_string_lossy();
+            let self_matches = self.filter.matches(&name) || self.filter.matches(&rel);
+
+            let mut sub_entries = Vec::new();
+            let mut sub_matches = Vec::new();
+            let has_descendant_match = if is_dir && depth < MAX_FILTER_DEPTH {
+                self.visit_filtered(
+                    &path,
+                    depth + 1,
+                    &mut sub_entries,
+                    &mut sub_matches,
+                    visited,
+                )
+            } else {
+                false
+            };
+
+            if self_matches || has_descendant_match {
+                any_match = true;
+                entries.push(ExplorerEntry {
+                    path: path.clone(),
+                    name,
+                    is_dir,
+                    depth,
+                    expanded: is_dir && has_descendant_match,
+                });
+                if self_matches {
+                    direct_matches.push(path);
+                }
+                entries.extend(sub_entries);
+                direct_matches.extend(sub_matches);
+            }
+        }
+
+        any_match
     }
 
     fn compute_dir_fingerprint(&self) -> u64 {

@@ -44,6 +44,17 @@ impl AgentState {
             Self::Idle => 4,
         }
     }
+
+    /// Human-readable status label used for sidebar display and filtering.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "Blocked",
+            Self::Error => "Error",
+            Self::Working => "Working",
+            Self::Done => "Done",
+            Self::Idle => "Idle",
+        }
+    }
 }
 
 /// Reason a terminal or agent is requesting user attention.
