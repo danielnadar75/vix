@@ -35,15 +35,25 @@ ESSENTIAL KEYS:
     / / ? / * / # / n / N
                      Search forward/backward
 
-BUFFERS, SPLITS & PICKER:
-    :e, :bn, :bp, :bd, :ls
-                     Buffer management
-    :sp, :vsp, Ctrl+h/j/k/l, Ctrl+w ...
-                     Split creation and navigation
+TASK TABS, SPLIT BLOCKS & BUFFERS:
+    <leader>c / :tabnew [path]
+                     New Task Tab (:tabe, :tabedit aliases; Row 0 click selects)
+    <leader>T / :tabterm [cmd] / :tabagent [cmd]
+                     New Task Tab running a terminal or AI agent
+    <leader>1..9, <leader>h/l, gt/gT, ]t/[t
+                     Switch Task Tabs (:tabc[!], :tabo[!], :tabr [name])
+    :sp, :vsp, Ctrl+h/j/k/l, Ctrl+w h/j/k/l/v/s/q/o/T
+                     Split Blocks (Ctrl+w T breaks Block to new Task Tab)
+    <leader>z, Ctrl+w z
+                     Toggle Block Zoom inside the current Task Tab
+    Ctrl+w >/</+/-/, Ctrl+w =
+                     Resize or equalize Split Blocks (or drag dividers with mouse)
+    ]b / [b, <leader>b / <leader>fb, Ctrl+^ / :b#, :e, :bn, :bp, :bd, :ls
+                     Per-Block buffer switching & alternate buffer
     <leader>v / s / q, <leader>ff / fb / fw
                      Split shortcuts and Fuzzy Picker (files / buffers / workspaces)
     <leader>e, :Ex, vix <dir>
-                     Open file explorer
+                     Open file explorer (vix <file> launches zero-chrome Pure Editor mode)
     <leader>g, :Git  Open Git Paired Workbench
     <leader>t, :term / :vterm / :sterm / :agent
                      Open PTY terminal or AI agent buffer (Ctrl+Space: copy mode, c: comment)

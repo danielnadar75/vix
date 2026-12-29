@@ -24,6 +24,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "substitute",
     "syntax",
     "tabline",
+    "tabs",
     "telemetry",
     "terminal",
     "theme",
@@ -33,6 +34,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "windows",
     "workspaces",
     "wrap",
+    "zoom",
 ];
 
 pub const HELP_TEXT: &str = r#"*vix-help*
@@ -148,20 +150,44 @@ Configuration (~/.vixrc):
   Note: autocomplete, rename, and code actions are deferred non-goals and not yet supported.
 
 *buffers*
-:e, :bn, :bp, :b, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
-Closing the active buffer (:bd / :bd!) or active terminal selects the next buffer in tabline order (wrapping from last to first).
-Tabline / Buffer Switching:
-  <leader>h / <leader>l   Previous / next buffer (also gT / gt)
-  <leader>1 .. <leader>9  Jump directly to buffer 1..9 in tabline order
-                          (pressing <leader> temporarily reveals 1–9 jump badges on tabs)
+:e, :bn, :bp, :b <N>, :bd, :bd!, :ls, :w, :wa, :wq, :qa, :wqa, multi-file CLI
+Closing the active buffer (:bd / :bd!) or active terminal selects the next buffer in order (wrapping from last to first).
+Per-Block Buffer Switching:
+  ]b / [b                 Next / previous buffer in the focused Split Block
+  <leader>b / <leader>fb  Open Buffers fuzzy picker (Tab cycles All/Files/Agents/Terms)
+  Ctrl+^ / Ctrl+6 / :b#   Toggle per-Block alternate buffer
   :tabs all|files|agents|terms
-                          Filter visible tabline buffers by kind (files, agents, terminals)
+                          Filter visible tabline items by kind (files, agents, terminals)
 
-*splits* *windows*
-:sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w ..., <leader>v/s/q
+*tabs* *tabline*
+Task Tabs (Outer Workspace Tabs, Row 0 Pills):
+  <leader>c / :tabnew [path] / :tabe [path] / :tabedit [path]
+                          Open a new Task Tab (optional file path)
+  <leader>T / :tabterm [cmd] / :tabagent [cmd]
+                          Open a new Task Tab running a terminal or AI agent
+  <leader>1 .. <leader>9  Jump directly to Task Tab 1..9
+                          (pressing <leader> temporarily reveals 1–9 jump badges)
+  <leader>h / <leader>l   Previous / next Task Tab (also gT / gt / {count}gt)
+  ]t / [t                 Next / previous Task Tab (:tabn/:tabnext, :tabp/:tabprev)
+  :tabc[!] / :tabclose[!] Close current Task Tab
+  :tabo[!] / :tabonly[!]  Close all other Task Tabs
+  :tabr [name] / :tabrename [name]
+                          Set (or clear) custom Task Tab name
+  Ctrl+w T                Break the focused Split Block out into its own Task Tab
+  Mouse Click (Row 0)     Click any Task Tab pill to activate it
+
+*splits* *windows* *zoom*
+Split Blocks, Zoom & Resizing:
+  :sp, :vsp, :only, :q, Ctrl+h/j/k/l, Ctrl+w h/j/k/l/w/v/s/q/c/o, <leader>v/s/q
+  <leader>z / Ctrl+w z    Toggle Block Zoom (maximize focused Split Block within Task Tab)
+  Ctrl+w > / <            Widen / narrow focused Split Block (accepts [count])
+  Ctrl+w + / -            Increase / decrease focused Split Block height (accepts [count])
+  Ctrl+w =                Equalize all Split Blocks in the current Task Tab
+  Mouse Divider Drag      Drag any vertical or horizontal split divider to resize
+  Ctrl+w T                Break focused Split Block out to a new Task Tab
 
 *workspaces*
-Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
+Workspaces, Git Worktrees, Global Agent Inbox, Layout Persistence & Link Preview:
   <leader>w             2-state toggle for Workspaces sidebar (ws | files | git | inbox)
   <leader>fw            Open workspace switcher fuzzy picker
   ]w / [w               Switch to next / previous workspace
@@ -172,6 +198,16 @@ Workspaces, Git Worktrees, Global Agent Inbox & Link Preview:
                         Create linked Git worktree and switch
   :ws next / prev / close[!]
                         Cycle workspaces or close current workspace
+  Per-Workspace Layout Persistence:
+    Saved automatically under $XDG_STATE_HOME/vix/layouts/<ws_id>.json
+    (default ~/.local/state/vix/layouts/<ws_id>.json) across restarts and cold
+    workspace switches: Task Tabs, custom tab names, Split Block ratios, zoom
+    state, file cursors, and safe exited terminal/agent placeholders (resumable
+    in saved cwd via R in Agents/Terminals or :TermRestart).
+  Pure Editor Mode (vix <file>):
+    Launching with a single file starts with zero chrome (tabline = false unless
+    set in ~/.vixrc or revealed via :tabnew / :set tabline) and never loads or
+    overwrites the workspace's saved layout.
   Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
     j / k, gg / G       Navigate workspaces
     /                   Live filter workspaces (Enter locks [NAV], Esc clears)
@@ -237,7 +273,7 @@ Options:
   :set wrap, :set nowrap, :set wrap!   Toggle soft line wrapping
   :set rnu, :set relativenumber, :set nornu, :set norelativenumber, :set rnu!
   :set tabline (:set tl), :set notabline (:set notl), :set tabline! (:set tl!)
-                                       Toggle top buffer tabline (default: on)
+                                       Toggle top Task Tab bar (default: on in workbench; off in vix <file> Pure Editor mode until :tabnew or :set tabline)
   :set transparent_bg (:set trans / :set transbg), :set notransparent_bg (:set notrans / :set notransbg), :set transparent_bg! (:set trans! / :set transbg!)
                                        Preserve terminal emulator transparency on base surfaces (default: off)
   :set clipboard=unnamedplus|unnamed|  Sync default yanks to system clipboard (Tab completion)
@@ -256,8 +292,10 @@ Options:
 
 *commands*
 Full Ex Command & Prompt Editing/History/Autocomplete Reference:
-  :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :bn, :bp, :bd, :bd!, :ls
+  :w, :wa, :wq, :q, :qa, :qa!, :wqa, :x, :e, :e!, :b, :b#, :bn, :bp, :bd, :bd!, :ls
   :sp, :vsp, :only, :help (:h), :perf, :Ex (:Explorer), :Rg [query] (:rg, :Grep, :grep)
+  :tabnew (:tabe, :tabedit) [path], :tabterm [cmd], :tabagent [cmd]
+  :tabn (:tabnext), :tabp (:tabprev, :tabprevious), :tabc[!] (:tabclose[!]), :tabo[!] (:tabonly[!]), :tabr (:tabrename) [name]
   :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents
   :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
@@ -488,7 +526,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "lang" | "ft" | "filetype" => "syntax",
         "term" | "vterm" | "sterm" | "scrollback" | "osc" | "osc7501" | "osc7577" | "hook"
         | "mouse" => "terminal",
-        "agent" | "tabs" => "agents",
+        "agent" => "agents",
         _ => "",
     };
 
@@ -517,7 +555,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 34);
+        assert_eq!(HELP_TOPICS.len(), 36);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -659,6 +697,44 @@ mod tests {
             assert!(
                 HELP_TEXT.contains(needle),
                 "HELP_TEXT missing workspace/preview key {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_topics_include_tabs_and_zoom_sorted_and_resolved() {
+        assert!(
+            HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
+            "HELP_TOPICS must be strictly sorted alphabetically"
+        );
+        for required in ["tabs", "zoom"] {
+            assert!(
+                HELP_TOPICS.contains(&required),
+                "HELP_TOPICS must include {required}"
+            );
+        }
+        for topic in HELP_TOPICS {
+            assert!(
+                find_help_topic_line(topic).is_some(),
+                "find_help_topic_line(\"{topic}\") must resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn help_text_documents_v070_tabs_zoom_and_buffers() {
+        for needle in [
+            ":tabnew",
+            ":tabrename",
+            "Ctrl+w T",
+            "<leader>z",
+            "]b",
+            "[b",
+            "Ctrl+^",
+        ] {
+            assert!(
+                HELP_TEXT.contains(needle),
+                "HELP_TEXT missing v0.7.0 documentation needle: {needle}"
             );
         }
     }

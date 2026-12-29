@@ -49,8 +49,8 @@ d, c, y (including directional dj, dk, cj, ck, dh, dl), p, P, gp, gP (paste with
 v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
-.SS Splits, Tabline & <leader>
-<leader>w (toggle Workspaces sidebar), <leader>fw (workspace picker), ]w / [w (next/prev workspace), <leader>e (toggle file explorer), <leader>g (Git Paired Workbench), <leader>a (toggle Global Agent Inbox), <leader>t (open terminal buffer), <leader>v, <leader>s, <leader>q, <leader>h / <leader>l (prev/next buffer, also gT/gt), <leader>1\-9 (jump to tabline buffer 1\-9; pressing <leader> reveals 1\-9 jump badges on tabs)
+.SS Task Tabs, Split Blocks, Zoom & <leader>
+Vix organizes each workspace as \fBWorkspace \-> Task Tab \-> Split Block\fR. Task Tabs live on Row 0: <leader>c / :tabnew [path] (:tabe, :tabedit), <leader>T / :tabterm [cmd] / :tabagent [cmd], <leader>h / <leader>l (also gT/gt/{count}gt, ]t/[t, :tabp/:tabn), <leader>1\-9 (or mouse click on Row 0 pills; pressing <leader> reveals 1\-9 jump badges), :tabc[!] / :tabclose[!], :tabo[!] / :tabonly[!], :tabr [name] / :tabrename [name]. Split Blocks: <leader>v, <leader>s, <leader>q, <leader>z / Ctrl+w z (Block Zoom toggle), Ctrl+w >/</+/\-/= (resize/equalize; also mouse divider drag), Ctrl+w T (break Block to Task Tab). Per-Block buffer switching: ]b/[b, <leader>b/<leader>fb, Ctrl+^/Ctrl+6/:b# (alternate buffer). Other leader keys: <leader>w (toggle Workspaces sidebar), <leader>fw (workspace picker), ]w / [w (next/prev workspace), <leader>e (toggle file explorer), <leader>g (Git Paired Workbench), <leader>a (toggle Global Agent Inbox), <leader>t (open terminal buffer).
 .SS Fuzzy Picker
 <leader>ff (Files), <leader>fb (Buffers; press Tab to cycle type filter All/Files/Agents/Terms), :theme / :colo (Themes), :lang / :ft (Languages). Enter opens file/buffer or applies theme/language; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
 .SS Terminal & Agent Buffers
@@ -62,7 +62,7 @@ v, V, Ctrl+v, p/P (paste replaces selection)
 .SS File Explorer
 <leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u, / (live recursive filter; Enter locks, Esc clears). Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh; also auto-refreshes live on filesystem changes), a (create file or directory), r (rename), d (delete), y/x/p (copy/cut/paste with [copy]/[cut] badges), Y (copy relative path), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :bn, :bp, :b, :bd / :bd! (when closing the active buffer, activates the next tab in tabline order, wrapping from last to first), :ls, :Ex, :Explorer, :Git, :G, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :Agents, :ws [<name|path>|add <path>|wt <branch> [base]|next|prev|close[!]], :tabs all|files|agents|terms, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!, transbg|notransbg|transbg!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :tabnew (:tabe, :tabedit) [path], :tabterm [cmd], :tabagent [cmd], :tabn (:tabnext), :tabp (:tabprev, :tabprevious), :tabc[!] (:tabclose[!]), :tabo[!] (:tabonly[!]), :tabr (:tabrename) [name], :bn, :bp, :b, :b#, :bd / :bd! (when closing the active buffer, activates the next buffer in order, wrapping from last to first), :ls, :Ex, :Explorer, :Git, :G, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents, :ws [<name|path>|add <path>|wt <branch> [base]|next|prev|close[!]], :tabs all|files|agents|terms, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!, transbg|notransbg|transbg!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion for file paths, help topics, theme names, and language names)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
@@ -93,6 +93,9 @@ formatter = ["black", "-"]
 .TP
 \fB~/.vixrc\fR
 User configuration file.
+.TP
+\fB$XDG_STATE_HOME/vix/layouts/<ws_id>.json\fR
+Per-workspace persisted layout (default \fB~/.local/state/vix/layouts/<ws_id>.json\fR) storing Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in saved cwd via \fBR\fR in Agents/Terminals or \fB:TermRestart\fR). Skipped in \fBvix <file>\fR zero-chrome Pure Editor mode.
 .SH ENVIRONMENT
 .TP
 \fBVIX_LOG\fR

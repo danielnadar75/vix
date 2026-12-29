@@ -9,7 +9,9 @@
 # Enable soft line wrapping (default is true)
 # wrap = true
 
-# Show top buffer tabline (default is true; toggle with :set tabline / :set notabline / :set tabline!)
+# Show top Task Tab bar (default is true in workbench; off in `vix <file>` Pure Editor mode
+# unless explicitly set here or revealed via :tabnew / :set tabline).
+# Toggle at runtime with :set tabline / :set notabline / :set tabline!
 # Filter visible tabs at runtime with :tabs all|files|agents|terms
 # tabline = true
 
@@ -22,7 +24,16 @@
 # Also configurable at runtime via :set clipboard=unnamedplus | unnamed | ""
 # clipboard = "unnamedplus"
 
-# Tip: Terminal & Agent buffers are built-in:
+# Tip: Task Tabs, Split Blocks & Terminal/Agent buffers are built-in:
+#   <leader>c / :tabnew [path]                     New Task Tab (<leader>1..9, <leader>h/l, gt/gT, ]t/[t)
+#   <leader>T / :tabterm [cmd] / :tabagent [cmd]   New Task Tab running terminal or AI agent
+#   :tabc[!] / :tabo[!] / :tabr [name]             Close / isolate / rename Task Tab
+#   <leader>z / Ctrl+w z                           Toggle Block Zoom inside current Task Tab
+#   Ctrl+w >/</+/- / =  (or drag divider)          Resize or equalize Split Blocks
+#   Ctrl+w T                                       Break focused Split Block to its own Task Tab
+#   ]b / [b, <leader>b, Ctrl+^ / :b#               Per-Block buffer switching & alternate buffer
+#   Layouts persist per workspace in $XDG_STATE_HOME/vix/layouts/<ws_id>.json
+#   (skipped in single-file `vix <file>` Pure Editor mode).
 #   <leader>t / :term / :vterm / :sterm / :agent   Spawn PTY terminal or AI agent buffers
 #   <leader>a / :Agents                            Toggle Global Agent Inbox (Tab toggles all/current WS)
 #   <leader>w / <leader>fw / :ws wt <branch>       Workspaces dock, picker, and 1-key Git worktrees
