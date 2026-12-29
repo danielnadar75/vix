@@ -197,28 +197,26 @@ fn build_record(root: &Path, existing: Option<&WorkspaceRecord>) -> WorkspaceRec
 }
 
 fn cap_records(records: &mut Vec<WorkspaceRecord>, open_order: &[WorkspaceId]) {
-    let mut keep: Vec<WorkspaceRecord> = Vec::new();
-    let mut cold_unpinned: Vec<WorkspaceRecord> = Vec::new();
-    for rec in records.drain(..) {
-        if rec.pinned || open_order.contains(&rec.id) {
-            keep.push(rec);
-        } else {
-            cold_unpinned.push(rec);
-        }
+    let mut cold_unpinned: Vec<(usize, u64, &str)> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| !rec.pinned && !open_order.contains(&rec.id))
+        .map(|(idx, rec)| (idx, rec.last_opened_unix, rec.name.as_str()))
+        .collect();
+    if cold_unpinned.len() <= MAX_UNPINNED_RECORDS {
+        return;
     }
-    cold_unpinned.sort_by(|a, b| {
-        b.last_opened_unix
-            .cmp(&a.last_opened_unix)
-            .then_with(|| a.name.cmp(&b.name))
+    cold_unpinned.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(b.2)));
+    let mut evicted = vec![false; records.len()];
+    for &(idx, _, _) in &cold_unpinned[MAX_UNPINNED_RECORDS..] {
+        evicted[idx] = true;
+    }
+    let mut idx = 0;
+    records.retain(|_| {
+        let keep = !evicted[idx];
+        idx += 1;
+        keep
     });
-    cold_unpinned.truncate(MAX_UNPINNED_RECORDS);
-    keep.sort_by(|a, b| {
-        b.last_opened_unix
-            .cmp(&a.last_opened_unix)
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    records.extend(keep);
-    records.extend(cold_unpinned);
 }
 
 fn load_records(store_path: &Path) -> (Vec<WorkspaceRecord>, Option<String>) {
@@ -1469,9 +1467,14 @@ impl WorkspaceHub {
             .sum();
         self.active.in_workspace_hub = true;
         self.active.has_parked_workspaces = !self.parked.is_empty();
-        self.active.recent_workspaces_snapshot = self
-            .records
-            .iter()
+        let mut recent_records: Vec<&WorkspaceRecord> = self.records.iter().collect();
+        recent_records.sort_by(|a, b| {
+            b.last_opened_unix
+                .cmp(&a.last_opened_unix)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.active.recent_workspaces_snapshot = recent_records
+            .into_iter()
             .map(|r| {
                 let is_active = r.id == self.active_id;
                 let parked_state = self.parked.get(&r.id);
@@ -3113,6 +3116,128 @@ mod tests {
                 .any(|e| e.workspace_id == id_a),
             "poll_background must preserve parked workspace A entry in AllWorkspaces inbox"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspaces_sidebar_preserves_registration_order_across_switches_and_cap_eviction() {
+        let tmp = make_temp_dir("sidebar_stable_order");
+        let dir_a = tmp.join("ws_alpha");
+        let dir_b = tmp.join("ws_beta");
+        let dir_c = tmp.join("ws_gamma");
+        for d in [&dir_a, &dir_b, &dir_c] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let cfg = Config::default();
+        let initial = AppState::new_in(dir_a.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(initial);
+        let id_a = hub.active_id().clone();
+        let id_b = hub.add_and_switch(&dir_b).unwrap();
+        let id_c = hub.add_and_switch(&dir_c).unwrap();
+
+        // Set deterministic timestamps where gamma > beta > alpha.
+        for (id, ts) in [(&id_a, 100u64), (&id_b, 200u64), (&id_c, 300u64)] {
+            if let Some(rec) = hub.records.iter_mut().find(|r| &r.id == id) {
+                rec.last_opened_unix = ts;
+            }
+        }
+        // Switch between gamma and beta so MRU updates.
+        hub.switch_to_id(&id_c).unwrap();
+        hub.switch_to_id(&id_b).unwrap();
+        if let Some(rec) = hub.records.iter_mut().find(|r| r.id == id_c) {
+            rec.last_opened_unix = 500;
+        }
+        if let Some(rec) = hub.records.iter_mut().find(|r| r.id == id_b) {
+            rec.last_opened_unix = 400;
+        }
+        hub.sync_active_ui_snapshot();
+
+        let sidebar_ids = |h: &WorkspaceHub| -> Vec<WorkspaceId> {
+            h.active()
+                .workspaces_sidebar
+                .rows
+                .iter()
+                .filter_map(|r| r.workspace_id().cloned())
+                .collect()
+        };
+
+        // Sidebar rows MUST stay in registration order [alpha, beta, gamma].
+        assert_eq!(
+            sidebar_ids(&hub),
+            vec![id_a.clone(), id_b.clone(), id_c.clone()]
+        );
+
+        // Pinning gamma puts it first, preserving relative order of unpinned [alpha, beta].
+        hub.toggle_pin_workspace(&id_c).unwrap();
+        assert_eq!(
+            sidebar_ids(&hub),
+            vec![id_c.clone(), id_a.clone(), id_b.clone()]
+        );
+
+        // Unpin gamma and verify <leader>fw picker still orders MRU first within unpinned tier
+        // (active beta is tier 1; unpinned gamma (ts=500) precedes alpha (ts=100)).
+        hub.toggle_pin_workspace(&id_c).unwrap();
+        assert_eq!(
+            sidebar_ids(&hub),
+            vec![id_a.clone(), id_b.clone(), id_c.clone()]
+        );
+        let picker_names: Vec<&str> = hub
+            .active()
+            .workspace_picker_entries
+            .iter()
+            .map(|item| item.label.split_whitespace().next().unwrap_or(""))
+            .collect();
+        assert_eq!(picker_names, vec!["ws_beta", "ws_gamma", "ws_alpha"]);
+
+        // Welcome screen recent list also remains MRU ordered (gamma 500, beta 400, alpha 100).
+        let recent_ids: Vec<WorkspaceId> = hub
+            .active()
+            .recent_workspaces_snapshot
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        assert_eq!(recent_ids, vec![id_c.clone(), id_b.clone(), id_a.clone()]);
+
+        // Verify cap_records over MAX_UNPINNED_RECORDS + 3 evicts only the oldest cold unpinned
+        // entries without shuffling surviving slots.
+        let mut records = Vec::new();
+        let open_id = WorkspaceId("ws_open".to_string());
+        records.push(WorkspaceRecord {
+            id: open_id.clone(),
+            name: "open".to_string(),
+            root_dir: PathBuf::from("/tmp/open"),
+            kind: WorkspaceKind::Local,
+            branch_hint: None,
+            pinned: false,
+            last_opened_unix: 1,
+        });
+        let total_cold = MAX_UNPINNED_RECORDS + 3;
+        for i in 0..total_cold {
+            // Deliberately non-monotonic timestamps: i == 0, 1, 2 are oldest (ts 10, 11, 12)
+            // and the rest have shuffled timestamps > 100 so sorting would reorder them.
+            let ts = match i {
+                0 => 10,
+                1 => 11,
+                2 => 12,
+                _ => 1000 - (i as u64) * 7,
+            };
+            records.push(WorkspaceRecord {
+                id: WorkspaceId(format!("ws_{i:02}")),
+                name: format!("repo_{i:02}"),
+                root_dir: PathBuf::from(format!("/tmp/repo_{i:02}")),
+                kind: WorkspaceKind::Local,
+                branch_hint: None,
+                pinned: false,
+                last_opened_unix: ts,
+            });
+        }
+        let expected_surviving: Vec<String> = std::iter::once("ws_open".to_string())
+            .chain((3..total_cold).map(|i| format!("ws_{i:02}")))
+            .collect();
+        cap_records(&mut records, std::slice::from_ref(&open_id));
+        let actual_ids: Vec<String> = records.into_iter().map(|r| r.id.0).collect();
+        assert_eq!(actual_ids, expected_surviving);
 
         let _ = fs::remove_dir_all(&tmp);
     }

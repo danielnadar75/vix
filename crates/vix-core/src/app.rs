@@ -1769,6 +1769,30 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) fn next_doc_after_closing(&self, closing_id: DocId) -> Option<DocId> {
+        let mut visible_ids: Vec<DocId> = self
+            .visible_tabline_summaries()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        if visible_ids.len() >= 2
+            && let Some(pos) = visible_ids.iter().position(|&id| id == closing_id)
+        {
+            visible_ids.remove(pos);
+            return Some(visible_ids[pos % visible_ids.len()]);
+        }
+
+        let mut all_ids: Vec<DocId> = self.buffer_summaries().into_iter().map(|s| s.id).collect();
+        if all_ids.len() >= 2
+            && let Some(pos) = all_ids.iter().position(|&id| id == closing_id)
+        {
+            all_ids.remove(pos);
+            return Some(all_ids[pos % all_ids.len()]);
+        }
+
+        None
+    }
+
     pub fn session_entries(&self) -> Vec<crate::agents_panel::SessionEntry> {
         let ws_id = crate::workspace_hub::WorkspaceId::from_path(&self.root_dir);
         let ws_name = self.effective_workspace_name().to_string();
@@ -6901,8 +6925,8 @@ impl AppState {
                     self.preview_highlight_line = None;
                 }
 
-                let fallback_id = if let Some((&first_id, _)) = self.other_docs.iter().next() {
-                    first_id
+                let fallback_id = if let Some(next_id) = self.next_doc_after_closing(deleted_id) {
+                    next_id
                 } else {
                     let new_id = DocId(self.next_doc_id);
                     self.next_doc_id += 1;
@@ -23195,6 +23219,103 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.active_pane, preview_pane);
         assert_eq!(app.cursor.line, 11);
         assert!(app.pane_view(preview_pane).unwrap().is_preview);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delete_buffer_activates_next_neighbor_and_wraps_last_to_first() {
+        let base =
+            std::env::temp_dir().join(format!("vix_bd_neighbor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f1 = base.join("d1.txt");
+        let f2 = base.join("d2.txt");
+        let f3 = base.join("d3.txt");
+        let f4 = base.join("d4.txt");
+        std::fs::write(&f1, "d1").unwrap();
+        std::fs::write(&f2, "d2").unwrap();
+        std::fs::write(&f3, "d3").unwrap();
+        std::fs::write(&f4, "d4").unwrap();
+
+        let mut app = AppState::new_in(base.clone(), vec![Buffer::empty()], &Config::default());
+        app.dispatch(Command::OpenFile {
+            path: f1,
+            force: true,
+        });
+        let d1 = app.active_doc;
+        app.dispatch(Command::OpenFile {
+            path: f2,
+            force: true,
+        });
+        let d2 = app.active_doc;
+        app.dispatch(Command::OpenFile {
+            path: f3,
+            force: true,
+        });
+        let d3 = app.active_doc;
+        app.dispatch(Command::OpenFile {
+            path: f4,
+            force: true,
+        });
+        let d4 = app.active_doc;
+
+        // Open order is [D1, D2, D3, D4].
+        assert_eq!(
+            app.buffer_summaries()
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec![d1, d2, d3, d4]
+        );
+
+        // Switch to D2 and :bd -> active becomes D3.
+        app.dispatch(Command::SwitchBuffer(d2.0));
+        assert_eq!(app.active_doc, d2);
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, d3);
+
+        // Switch to D4 (last) and :bd -> wraps around to D1.
+        app.dispatch(Command::SwitchBuffer(d4.0));
+        assert_eq!(app.active_doc, d4);
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, d1);
+
+        // Active :tabs agents filter prefers next visible agent neighbor.
+        let s_agent1 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        let agent1 = app.attach_terminal_session(s_agent1, None);
+        let s_agent2 = crate::terminal_buf::TerminalSession::new_headless(
+            80,
+            24,
+            "/bin/sh",
+            crate::terminal_buf::BufferKind::Agent,
+        );
+        let agent2 = app.attach_terminal_session(s_agent2, None);
+        app.dispatch(Command::ExecuteExCommand("tabs agents".to_string()));
+        assert_eq!(app.tabline_filter, crate::TablineFilter::Agents);
+        app.dispatch(Command::SwitchBuffer(agent1.0));
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, agent2);
+
+        // Killing the last remaining agent falls back to remaining non-agent buffer (D1).
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.active_doc, d1);
+
+        // Close D3 so only D1 remains, then single-buffer :bd creates an empty fallback buffer.
+        app.dispatch(Command::SwitchBuffer(d3.0));
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.doc_count(), 1);
+        assert_eq!(app.active_doc, d1);
+
+        app.dispatch(Command::DeleteBuffer { force: true });
+        assert_eq!(app.doc_count(), 1);
+        assert_ne!(app.active_doc, d1);
+        assert_eq!(app.buffer.line_str(0), "");
 
         let _ = std::fs::remove_dir_all(&base);
     }
