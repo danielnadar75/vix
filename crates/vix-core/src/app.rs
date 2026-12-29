@@ -6042,6 +6042,30 @@ impl AppState {
                         spawn_agent: false,
                     });
                 }
+                Ok(ExCommand::TabNew(path)) => {
+                    return self.dispatch(Command::TabNew { path });
+                }
+                Ok(ExCommand::TabTerm { command, as_agent }) => {
+                    return self.dispatch(Command::TabTerm { command, as_agent });
+                }
+                Ok(ExCommand::TabClose { force }) => {
+                    return self.dispatch(Command::TabClose { force });
+                }
+                Ok(ExCommand::TabOnly { force }) => {
+                    return self.dispatch(Command::TabOnly { force });
+                }
+                Ok(ExCommand::TabRename(name)) => {
+                    return self.dispatch(Command::TabRename(name));
+                }
+                Ok(ExCommand::NextTab) => {
+                    return self.dispatch(Command::NextTab);
+                }
+                Ok(ExCommand::PrevTab) => {
+                    return self.dispatch(Command::PrevTab);
+                }
+                Ok(ExCommand::AlternateBuffer) => {
+                    return self.dispatch(Command::AlternateBuffer);
+                }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
                     return self.dispatch(Command::OpenPerf);
@@ -25674,6 +25698,56 @@ mod theme_picker_and_write_tests {
         assert_eq!(app.active_doc, agent_doc);
         assert!(!app.is_active_pane_zoomed());
         assert_eq!(app.tab_summaries()[2].pane_count, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn end_to_end_ex_commands_drive_task_tabs_and_alternate_buffer() {
+        let dir = make_task_tab_temp_dir("ex_cmds_e2e");
+        let a_path = dir.join("a.rs");
+        let b_path = dir.join("b.rs");
+        std::fs::write(&a_path, "fn a() {}\n").unwrap();
+        std::fs::write(&b_path, "fn b() {}\n").unwrap();
+
+        let (a_buf, _) = Buffer::open_or_new(&a_path).unwrap();
+        let mut app = AppState::new_in(dir.clone(), vec![a_buf], &Config::default());
+        assert_eq!(app.tab_count(), 1);
+
+        // :tabnew b.rs
+        app.dispatch(Command::ExecuteExCommand(format!(
+            "tabnew {}",
+            b_path.display()
+        )));
+        assert_eq!(app.tab_count(), 2);
+        assert_eq!(app.active_tab_index(), 2);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+
+        // :tabr api-work
+        app.dispatch(Command::ExecuteExCommand("tabr api-work".to_string()));
+        assert_eq!(app.tab_summaries()[1].display_name, "api-work");
+
+        // :tabp / :tabn
+        app.dispatch(Command::ExecuteExCommand("tabp".to_string()));
+        assert_eq!(app.active_tab_index(), 1);
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+
+        app.dispatch(Command::ExecuteExCommand("tabn".to_string()));
+        assert_eq!(app.active_tab_index(), 2);
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+
+        // :e a.rs inside Tab 2 sets alternate doc to b.rs, then :b# toggles back and forth
+        app.dispatch(Command::ExecuteExCommand(format!("e {}", a_path.display())));
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+        app.dispatch(Command::ExecuteExCommand("b#".to_string()));
+        assert_eq!(app.buffer.path(), Some(b_path.as_path()));
+        app.dispatch(Command::ExecuteExCommand("b #".to_string()));
+        assert_eq!(app.buffer.path(), Some(a_path.as_path()));
+
+        // :tabc closes Tab 2 and leaves Tab 1 active
+        app.dispatch(Command::ExecuteExCommand("tabc".to_string()));
+        assert_eq!(app.tab_count(), 1);
+        assert_eq!(app.active_tab_index(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
