@@ -1407,6 +1407,7 @@ impl AppState {
         }
         self.jump_list.index = self.jump_list.entries.len();
     }
+
     pub fn is_leader_pending(&self) -> bool {
         self.mode == Mode::Normal && self.key_mapper.is_leader_pending()
     }
