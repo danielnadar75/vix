@@ -134,13 +134,119 @@ pub(crate) fn resolve_theme(state: &AppState) -> Theme {
         .with_transparency(state.transparent_bg)
 }
 
-fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_area: Rect) -> bool {
+#[derive(Debug, Default, Clone)]
+pub struct MouseDragState {
+    active_drag: Option<vix_core::SplitDragHandle>,
+    pending_horizontal: Option<(vix_core::SplitDragHandle, u16)>,
+}
+
+pub fn route_mouse_event_with_drag(
+    state: &mut AppState,
+    m: vix_core::MouseEvent,
+    terminal_area: Rect,
+    drag: &mut MouseDragState,
+) -> bool {
     if state.has_modal_prompt() {
+        *drag = MouseDragState::default();
         return false;
     }
 
     let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
     let areas = compute_workspace_areas_full(terminal_area, sidebar_visible, state.tabline);
+    let ws_rect = vix_core::LayoutRect {
+        x: areas.workspace.x,
+        y: areas.workspace.y,
+        width: areas.workspace.width,
+        height: areas.workspace.height,
+    };
+
+    if matches!(m.kind, vix_core::MouseKind::Up(vix_core::MouseButton::Left))
+        && (drag.active_drag.take().is_some() || drag.pending_horizontal.take().is_some())
+    {
+        return false;
+    }
+
+    if matches!(
+        m.kind,
+        vix_core::MouseKind::Drag(vix_core::MouseButton::Left)
+    ) {
+        if let Some((_, down_row)) = drag.pending_horizontal.as_ref() {
+            if m.row != *down_row {
+                if let Some((handle, _)) = drag.pending_horizontal.take() {
+                    drag.active_drag = Some(handle);
+                }
+            } else {
+                return false;
+            }
+        }
+        if let Some(ref handle) = drag.active_drag {
+            if !state.git.active && state.drag_active_tab_split(ws_rect, handle, m.col, m.row) {
+                sync_viewport(state, terminal_area);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if matches!(
+        m.kind,
+        vix_core::MouseKind::Down(vix_core::MouseButton::Left)
+    ) {
+        drag.active_drag = None;
+        drag.pending_horizontal = None;
+    }
+
+    if let Some(tab_rect) = areas.tabline
+        && rect_contains(tab_rect, m.col, m.row)
+    {
+        if !matches!(
+            m.kind,
+            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
+        ) {
+            return false;
+        }
+        let theme = resolve_theme(state);
+        let hit = crate::render::compute_tabline_hit_layout(state, &theme, tab_rect);
+        if hit.prefix_end_col > tab_rect.x && m.col < hit.prefix_end_col {
+            return handle_sidebar_tab_click(state, vix_core::SidebarKind::Workspaces);
+        }
+        for (start, end, tab_idx_1based) in hit.pills {
+            if m.col >= start && m.col < end {
+                let in_sidebar_mode = matches!(
+                    state.mode,
+                    vix_core::Mode::Explorer
+                        | vix_core::Mode::GitSidebar
+                        | vix_core::Mode::AgentsSidebar
+                        | vix_core::Mode::WorkspacesSidebar
+                );
+                if state.sidebar == vix_core::SidebarKind::Git && state.git.active {
+                    let _ = state.dispatch(vix_core::Command::ToggleGit);
+                }
+                let _ = state.dispatch(vix_core::Command::SelectTabByIndex(tab_idx_1based));
+                if state
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|t| t.meta.exited.is_none())
+                {
+                    let _ = state.dispatch(vix_core::Command::EnterTerminalMode);
+                } else if in_sidebar_mode
+                    || matches!(
+                        state.mode,
+                        vix_core::Mode::Explorer
+                            | vix_core::Mode::GitSidebar
+                            | vix_core::Mode::AgentsSidebar
+                            | vix_core::Mode::WorkspacesSidebar
+                            | vix_core::Mode::Terminal
+                    )
+                {
+                    exit_transient_mode_for_focus(state);
+                    let _ = state.dispatch(vix_core::Command::FocusEditor);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
 
     if let Some(exp_rect) = areas.explorer
         && rect_contains(exp_rect, m.col, m.row)
@@ -164,12 +270,21 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
         return state.handle_git_diff_mouse(m.kind);
     }
 
-    let ws_rect = vix_core::LayoutRect {
-        x: areas.workspace.x,
-        y: areas.workspace.y,
-        width: areas.workspace.width,
-        height: areas.workspace.height,
-    };
+    if rect_contains(areas.workspace, m.col, m.row)
+        && !state.is_active_pane_zoomed()
+        && let Some(div_handle) = state
+            .layout
+            .hit_test_vertical_divider(ws_rect, m.col, m.row)
+    {
+        if matches!(
+            m.kind,
+            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
+        ) {
+            drag.active_drag = Some(div_handle);
+        }
+        return false;
+    }
+
     let pane_rects = state.effective_pane_rects(ws_rect);
     let show_header = should_show_pane_header(state, pane_rects.len());
     for (pane_id, lr) in pane_rects {
@@ -190,6 +305,12 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
                 vix_core::MouseKind::Down(vix_core::MouseButton::Left)
             ) {
                 return false;
+            }
+            if !state.is_active_pane_zoomed()
+                && let Some(seam_handle) =
+                    state.layout.hit_test_horizontal_seam(ws_rect, m.col, m.row)
+            {
+                drag.pending_horizontal = Some((seam_handle, m.row));
             }
             let in_sidebar_mode = matches!(
                 state.mode,
@@ -226,14 +347,24 @@ fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_are
     false
 }
 
+#[cfg(test)]
+fn route_mouse_event(state: &mut AppState, m: vix_core::MouseEvent, terminal_area: Rect) -> bool {
+    let mut drag = MouseDragState::default();
+    route_mouse_event_with_drag(state, m, terminal_area, &mut drag)
+}
+
 fn handle_hub_tui_input(
     hub: &mut WorkspaceHub,
     tui_input: TuiInput,
     terminal_area: Rect,
+    drag: &mut MouseDragState,
     recorder: Option<&FlightRecorder>,
 ) -> InputOutcome {
+    let prev_ws_id = hub.active_id().clone();
     match tui_input {
         TuiInput::Key(k) => {
+            let prev_tab = hub.active().active_tab_index();
+            let prev_pane_count = hub.active().pane_count();
             let (op_label, mode_str, recent) = {
                 let state = hub.active();
                 let op_label = if state.mode == vix_core::Mode::Terminal {
@@ -256,6 +387,14 @@ fn handle_hub_tui_input(
             let t0 = Instant::now();
 
             let outcome = hub.handle_key(k);
+            if hub.active_id() != &prev_ws_id
+                || hub.active().has_modal_prompt()
+                || hub.active().active_tab_index() != prev_tab
+                || hub.active().pane_count() != prev_pane_count
+                || hub.active().is_active_pane_zoomed()
+            {
+                *drag = MouseDragState::default();
+            }
 
             if let Some(r) = recorder {
                 r.end_op(
@@ -295,8 +434,11 @@ fn handle_hub_tui_input(
             }
             let t0 = Instant::now();
 
-            let dirty = route_mouse_event(hub.active_mut(), m, terminal_area);
+            let dirty = route_mouse_event_with_drag(hub.active_mut(), m, terminal_area, drag);
             hub.flush_pending_workspace_action();
+            if hub.active_id() != &prev_ws_id || hub.active().has_modal_prompt() {
+                *drag = MouseDragState::default();
+            }
 
             if !was_terminal && let Some(r) = recorder {
                 r.end_op(
@@ -327,6 +469,9 @@ fn handle_hub_tui_input(
             let t0 = Instant::now();
 
             let outcome = hub.dispatch(vix_core::Command::PasteText(text));
+            if hub.active_id() != &prev_ws_id || hub.active().has_modal_prompt() {
+                *drag = MouseDragState::default();
+            }
 
             if let Some(r) = recorder {
                 r.end_op(
@@ -379,6 +524,7 @@ pub fn run_hub_with_log(
     };
 
     let mut needs_redraw = true;
+    let mut drag_state = MouseDragState::default();
 
     loop {
         if needs_redraw {
@@ -416,6 +562,7 @@ pub fn run_hub_with_log(
                     &mut hub,
                     tui_input,
                     Rect::new(0, 0, sz.width, sz.height),
+                    &mut drag_state,
                     recorder.as_ref(),
                 );
                 if outcome.quit {
@@ -451,6 +598,7 @@ pub fn run_hub_with_log(
                         &mut hub,
                         tui_input,
                         Rect::new(0, 0, sz.width, sz.height),
+                        &mut drag_state,
                         recorder.as_ref(),
                     );
                     if outcome.quit {
@@ -504,16 +652,19 @@ mod tests {
         {
             let recorder = FlightRecorder::open(&log_path, DEFAULT_HANG_THRESHOLD).unwrap();
             let area = Rect::new(0, 0, 80, 24);
+            let mut drag = MouseDragState::default();
             handle_hub_tui_input(
                 &mut hub,
                 TuiInput::Key(KeyEvent::plain(KeyCode::Char('Q'))),
                 area,
+                &mut drag,
                 Some(&recorder),
             );
             handle_hub_tui_input(
                 &mut hub,
                 TuiInput::Paste("TOP_SECRET_TOKEN_999".to_string()),
                 area,
+                &mut drag,
                 Some(&recorder),
             );
             handle_hub_tui_input(
@@ -525,6 +676,7 @@ mod tests {
                     modifiers: vix_core::Modifiers::NONE,
                 }),
                 area,
+                &mut drag,
                 Some(&recorder),
             );
             recorder.log_session_end(&hub.active().perf.stats());
@@ -567,6 +719,7 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         sync_viewport(&mut state, area);
         let mut hub = WorkspaceHub::from_single(state);
+        let mut drag = MouseDragState::default();
 
         // Status bar row (row 22) is outside pane inner rect -> no redraw!
         let status_hit = handle_hub_tui_input(
@@ -578,6 +731,7 @@ mod tests {
                 modifiers: vix_core::Modifiers::NONE,
             }),
             area,
+            &mut drag,
             None,
         );
         assert!(!status_hit.quit);
@@ -593,6 +747,7 @@ mod tests {
                 modifiers: vix_core::Modifiers::NONE,
             }),
             area,
+            &mut drag,
             None,
         );
         assert!(!pane_hit.quit);
@@ -619,6 +774,7 @@ mod tests {
                 modifiers: vix_core::Modifiers::NONE,
             }),
             area,
+            &mut drag,
             None,
         );
         assert!(!modal_click.redraw);
@@ -652,11 +808,13 @@ mod tests {
         // Type query via handle_hub_tui_input -> schedules debounce -> needs_background_poll() == true
         let mut hub = WorkspaceHub::from_single(state);
         let area = Rect::new(0, 0, 100, 30);
+        let mut drag = MouseDragState::default();
         for ch in "beta_needle".chars() {
             let outcome = handle_hub_tui_input(
                 &mut hub,
                 TuiInput::Key(KeyEvent::plain(KeyCode::Char(ch))),
                 area,
+                &mut drag,
                 None,
             );
             assert!(outcome.redraw);
@@ -980,5 +1138,380 @@ mod tests {
             state.terminal.as_ref().unwrap().drain_captured_pty_writes(),
             vec![b"\x1b[<0;61;1M".to_vec()]
         );
+    }
+
+    #[test]
+    fn mouse_clicks_top_task_tabs_including_overflow_and_ws_prefix() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vix_tui_mouse_task_tabs_{ts}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=10 {
+            std::fs::write(dir.join(format!("t{i}.rs")), format!("// {i}\n")).unwrap();
+        }
+
+        let (b1, _) = Buffer::open_or_new(&dir.join("t1.rs")).unwrap();
+        let mut state = AppState::new_in(dir.clone(), vec![b1], &Config::default());
+        state.icon_style = "ascii".to_string();
+
+        // Tab 2: live TerminalSession
+        let mut s2 = TerminalSession::new_headless(80, 21, "agent-tab2", BufferKind::Agent);
+        s2.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session_in_new_tab(s2);
+
+        // Tab 3: file buffer
+        state.dispatch(vix_core::Command::TabNew {
+            path: Some(dir.join("t3.rs")),
+        });
+        state.dispatch(vix_core::Command::SelectTabByIndex(1));
+        assert_eq!(state.active_tab_index(), 1);
+        assert_eq!(state.mode, Mode::Normal);
+
+        let area = Rect::new(0, 0, 120, 24);
+        let mut drag = MouseDragState::default();
+        let hit = crate::render::compute_tabline_hit_layout(
+            &state,
+            &resolve_theme(&state),
+            Rect::new(0, 0, 120, 1),
+        );
+        let pill2 = hit
+            .pills
+            .iter()
+            .copied()
+            .find(|&(_, _, idx)| idx == 2)
+            .expect("expected Tab 2 pill");
+
+        // Clicking Tab 2 pill switches active_tab_index() == 2 and enters Mode::Terminal
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: pill2.0 + 1,
+                row: 0,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+        assert_eq!(state.active_tab_index(), 2);
+        assert_eq!(state.mode, Mode::Terminal);
+        assert!(
+            state
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty()
+        );
+
+        // Clicking [ws] prefix toggles Workspaces sidebar open
+        assert!(hit.prefix_end_col > 2);
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 2,
+                row: 0,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+        assert_eq!(state.sidebar, vix_core::SidebarKind::Workspaces);
+        assert_eq!(state.mode, Mode::WorkspacesSidebar);
+
+        // Clicking Tab 3 pill while Workspaces sidebar is focused switches to Tab 3 and focuses editor
+        let hit_sb = crate::render::compute_tabline_hit_layout(
+            &state,
+            &resolve_theme(&state),
+            Rect::new(0, 0, 120, 1),
+        );
+        let pill3 = hit_sb
+            .pills
+            .iter()
+            .copied()
+            .find(|&(_, _, idx)| idx == 3)
+            .expect("expected Tab 3 pill");
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: pill3.0 + 1,
+                row: 0,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+        assert_eq!(state.active_tab_index(), 3);
+        assert_eq!(state.mode, Mode::Normal);
+
+        // Close sidebar and open up to 10 Task Tabs on a narrow 50-col terminal (`start_tab > 0`)
+        state.dispatch(vix_core::Command::ToggleWorkspacesSidebar); // Normal -> WorkspacesSidebar
+        state.dispatch(vix_core::Command::ToggleWorkspacesSidebar); // closes sidebar
+        assert_eq!(state.sidebar, vix_core::SidebarKind::None);
+        for i in 4..=10 {
+            state.dispatch(vix_core::Command::TabNew {
+                path: Some(dir.join(format!("t{i}.rs"))),
+            });
+            state.dispatch(vix_core::Command::TabRename(format!("t{i}")));
+        }
+        assert_eq!(state.tab_count(), 10);
+        state.dispatch(vix_core::Command::SelectTabByIndex(8));
+        assert_eq!(state.active_tab_index(), 8);
+
+        let narrow_area = Rect::new(0, 0, 50, 24);
+        let hit_narrow = crate::render::compute_tabline_hit_layout(
+            &state,
+            &resolve_theme(&state),
+            Rect::new(0, 0, 50, 1),
+        );
+        assert!(
+            hit_narrow.pills[0].2 > 1,
+            "expected overflow scroll (start_tab > 0), got pills: {:?}",
+            hit_narrow.pills
+        );
+        let right_pill = hit_narrow
+            .pills
+            .iter()
+            .copied()
+            .find(|&(_, _, idx)| idx != 8)
+            .expect("expected another visible right-side tab pill on 50-col tabline");
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: right_pill.0,
+                row: 0,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            narrow_area,
+            &mut drag,
+        ));
+        assert_eq!(state.active_tab_index(), right_pill.2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_drags_vertical_divider_and_horizontal_header_without_pty_leak() {
+        let mut state = AppState::new(Buffer::empty(), &Config::default());
+        let mut s1 = TerminalSession::new_headless(80, 21, "pty-left", BufferKind::Terminal);
+        s1.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s1, None);
+
+        let mut s2 = TerminalSession::new_headless(39, 20, "pty-right", BufferKind::Terminal);
+        s2.feed_bytes(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        state.attach_terminal_session(s2, Some(vix_core::SplitAxis::Vertical));
+
+        let area = Rect::new(0, 0, 80, 24);
+        sync_viewport(&mut state, area);
+        let ws_rect = vix_core::LayoutRect {
+            x: 0,
+            y: 1,
+            width: 80,
+            height: 21,
+        };
+        let ids = state.layout.pane_ids();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(state.effective_dividers(ws_rect)[0].1.x, 40);
+
+        let mut drag = MouseDragState::default();
+        // Down(Left) on ▏ divider col 40, Drag(Left) to col 55, Up(Left)
+        let _ = route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 40,
+                row: 10,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        );
+        assert!(route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Drag(vix_core::MouseButton::Left),
+                col: 55,
+                row: 10,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+        assert!(!route_mouse_event_with_drag(
+            &mut state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Up(vix_core::MouseButton::Left),
+                col: 55,
+                row: 10,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut drag,
+        ));
+
+        let rects = state.effective_pane_rects(ws_rect);
+        assert_eq!(rects[0].1.width, 55);
+        assert_eq!(rects[1].1.width, 24);
+        assert_eq!(
+            state.pane_view(ids[0]).unwrap().terminal.unwrap().cols(),
+            55
+        );
+        assert_eq!(
+            state.pane_view(ids[1]).unwrap().terminal.unwrap().cols(),
+            24
+        );
+
+        // Neither PTY received any mouse sequences during divider drag or release
+        assert!(
+            state
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty()
+        );
+        state.focus_pane(ids[0]);
+        assert!(
+            state
+                .terminal
+                .as_ref()
+                .unwrap()
+                .drain_captured_pty_writes()
+                .is_empty()
+        );
+
+        // Horizontal top/bottom split:
+        // Simple Down(Left) + Up(Left) on bottom pane's header focuses bottom pane with unchanged 0.5 ratio;
+        // Down(Left) + Drag(Left) upward by 4 rows resizes bottom pane taller!
+        let mut h_state = AppState::new(Buffer::from_text("top\n", None), &Config::default());
+        h_state.dispatch(vix_core::Command::SplitPane {
+            axis: vix_core::SplitAxis::Horizontal,
+            path: None,
+        });
+        let h_ids = h_state.layout.pane_ids();
+        h_state.focus_pane(h_ids[0]);
+        sync_viewport(&mut h_state, area);
+
+        let before_rects = h_state.effective_pane_rects(ws_rect);
+        let bottom_hdr_row = before_rects[1].1.y;
+        let mut h_drag = MouseDragState::default();
+
+        // Simple click (Down + Up) on bottom pane's header
+        assert!(route_mouse_event_with_drag(
+            &mut h_state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 15,
+                row: bottom_hdr_row,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut h_drag,
+        ));
+        assert!(!route_mouse_event_with_drag(
+            &mut h_state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Up(vix_core::MouseButton::Left),
+                col: 15,
+                row: bottom_hdr_row,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut h_drag,
+        ));
+        assert_eq!(h_state.active_pane, h_ids[1]);
+        if let vix_core::SplitNode::Split { ratio, .. } = &h_state.layout {
+            assert!(
+                (*ratio - 0.5).abs() < 1e-6,
+                "simple header click must leave 0.5 ratio unchanged, got {ratio}"
+            );
+        } else {
+            panic!("expected SplitNode::Split");
+        }
+        assert_eq!(h_state.effective_pane_rects(ws_rect), before_rects);
+
+        // Now Down(Left) on bottom pane's header + Drag(Left) upward by 4 rows + Up(Left)
+        let _ = route_mouse_event_with_drag(
+            &mut h_state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 15,
+                row: bottom_hdr_row,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut h_drag,
+        );
+        assert!(route_mouse_event_with_drag(
+            &mut h_state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Drag(vix_core::MouseButton::Left),
+                col: 15,
+                row: bottom_hdr_row - 4,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut h_drag,
+        ));
+        let _ = route_mouse_event_with_drag(
+            &mut h_state,
+            vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Up(vix_core::MouseButton::Left),
+                col: 15,
+                row: bottom_hdr_row - 4,
+                modifiers: vix_core::Modifiers::NONE,
+            },
+            area,
+            &mut h_drag,
+        );
+
+        let after_rects = h_state.effective_pane_rects(ws_rect);
+        assert_eq!(
+            after_rects[1].1.height,
+            before_rects[1].1.height + 4,
+            "dragging bottom header upward by 4 rows must grow bottom pane by 4 rows"
+        );
+
+        // Tab snapshot stays synced across tab switches, and handle_hub_tui_input clears drag on modal open
+        h_state.dispatch(vix_core::Command::TabNew { path: None });
+        h_state.dispatch(vix_core::Command::SelectTabByIndex(1));
+        assert_eq!(h_state.effective_pane_rects(ws_rect), after_rects);
+
+        let mut hub = WorkspaceHub::from_single(h_state);
+        let mut hub_drag = MouseDragState::default();
+        let new_hdr_row = after_rects[1].1.y;
+        handle_hub_tui_input(
+            &mut hub,
+            TuiInput::Mouse(vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                col: 15,
+                row: new_hdr_row,
+                modifiers: vix_core::Modifiers::NONE,
+            }),
+            area,
+            &mut hub_drag,
+            None,
+        );
+        assert!(hub_drag.pending_horizontal.is_some());
+        hub.dispatch(vix_core::Command::ToggleAgentsPanel);
+        hub.dispatch(vix_core::Command::AgentsPromptNewAgent);
+        handle_hub_tui_input(
+            &mut hub,
+            TuiInput::Mouse(vix_core::MouseEvent {
+                kind: vix_core::MouseKind::Drag(vix_core::MouseButton::Left),
+                col: 15,
+                row: new_hdr_row - 2,
+                modifiers: vix_core::Modifiers::NONE,
+            }),
+            area,
+            &mut hub_drag,
+            None,
+        );
+        assert!(hub_drag.active_drag.is_none() && hub_drag.pending_horizontal.is_none());
     }
 }

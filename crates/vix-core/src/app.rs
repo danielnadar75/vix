@@ -1870,6 +1870,28 @@ impl AppState {
         }
     }
 
+    pub fn drag_active_tab_split(
+        &mut self,
+        area: LayoutRect,
+        handle: &crate::layout_tree::SplitDragHandle,
+        col: u16,
+        row: u16,
+    ) -> bool {
+        if self.is_active_pane_zoomed()
+            || (self.pane_count() > 1
+                && self
+                    .zoomed_pane
+                    .is_some_and(|z_id| self.layout.contains(z_id)))
+        {
+            return false;
+        }
+        let changed = self.layout.drag_split(area, handle, col, row);
+        if changed {
+            self.sync_active_tab_snapshot();
+        }
+        changed
+    }
+
     pub(crate) fn sync_active_tab_snapshot(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.layout = self.layout.clone();
