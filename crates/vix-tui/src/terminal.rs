@@ -211,8 +211,8 @@ pub fn sync_viewport(state: &mut AppState, terminal_area: Rect) {
     };
     state.set_workspace_area(ws_rect);
 
-    let pane_rects = state.layout.compute_rects(ws_rect);
-    let show_header = pane_rects.len() > 1;
+    let pane_rects = state.effective_pane_rects(ws_rect);
+    let show_header = crate::should_show_pane_header(state, pane_rects.len());
     let mut pane_inner_sizes = Vec::with_capacity(pane_rects.len());
     for &(pane_id, lr) in &pane_rects {
         let line_count = state
@@ -444,5 +444,45 @@ mod tests {
         let right = state.pane_view(ids[1]).unwrap().terminal.unwrap();
         assert_eq!((left.cols(), left.rows()), (40, 20));
         assert_eq!((right.cols(), right.rows()), (39, 20));
+    }
+
+    #[test]
+    fn sync_viewport_zoomed_pane_uses_full_width_minus_one_header_row_and_survives_tiny_terminals()
+    {
+        let mut state = AppState::new(Buffer::from_text("alpha\nbeta\n", None), &Config::default());
+        assert!(state.tabline);
+
+        let s2 = vix_core::TerminalSession::new_headless(
+            20,
+            10,
+            "/bin/sh",
+            vix_core::BufferKind::Terminal,
+        );
+        state.attach_terminal_session(s2, Some(vix_core::SplitAxis::Vertical));
+        let term_pane = state.active_pane;
+        let ids = state.layout.pane_ids();
+        let file_pane = ids[0];
+        assert_eq!(ids[1], term_pane);
+
+        // Zoom the terminal split on an 80x24 terminal (workspace is 80x21; zoomed header takes 1 row -> 80x20).
+        state.dispatch(Command::ToggleZoomPane);
+        assert!(state.is_active_pane_zoomed());
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        let term = state.terminal.as_ref().unwrap();
+        assert_eq!((term.cols(), term.rows()), (80, 20));
+
+        // Unzoom, focus file pane, zoom file pane -> full width minus 5-col gutter = 75, height = 20.
+        state.dispatch(Command::ToggleZoomPane);
+        state.focus_pane(file_pane);
+        state.dispatch(Command::ToggleZoomPane);
+        assert!(state.is_active_pane_zoomed());
+        sync_viewport(&mut state, Rect::new(0, 0, 80, 24));
+        assert_eq!((state.viewport.width, state.viewport.height), (75, 20));
+
+        // Tiny terminal dimensions never panic while zoomed (`0x0`, `6x3`).
+        sync_viewport(&mut state, Rect::new(0, 0, 0, 0));
+        assert_eq!((state.viewport.width, state.viewport.height), (0, 0));
+        sync_viewport(&mut state, Rect::new(0, 0, 6, 3));
+        assert_eq!((state.viewport.width, state.viewport.height), (1, 1));
     }
 }
