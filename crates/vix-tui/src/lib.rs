@@ -19,6 +19,7 @@ pub use render::{render, render_hub};
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
 pub use terminal::{TerminalGuard, sync_viewport};
 pub use theme::Theme;
+pub use vix_core::MouseDragState;
 
 use ratatui::layout::Rect;
 use std::time::{Duration, Instant};
@@ -33,111 +34,10 @@ struct InputOutcome {
     redraw: bool,
 }
 
-fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
-    rect.width > 0
-        && rect.height > 0
-        && col >= rect.x
-        && col < rect.x.saturating_add(rect.width)
-        && row >= rect.y
-        && row < rect.y.saturating_add(rect.height)
-}
-
-fn exit_transient_mode_for_focus(state: &mut AppState) {
-    match state.mode {
-        vix_core::Mode::Insert => {
-            let _ = state.dispatch(vix_core::Command::ExitInsertMode);
-        }
-        vix_core::Mode::Terminal => {
-            let _ = state.dispatch(vix_core::Command::ExitTerminalMode);
-        }
-        vix_core::Mode::Visual | vix_core::Mode::VisualLine | vix_core::Mode::VisualBlock => {
-            let _ = state.dispatch(vix_core::Command::ExitVisual);
-        }
-        vix_core::Mode::Command => {
-            let _ = state.dispatch(vix_core::Command::CancelCommandMode);
-        }
-        vix_core::Mode::Search => {
-            let _ = state.dispatch(vix_core::Command::CancelSearch);
-        }
-        _ => {}
-    }
-}
-
-fn handle_sidebar_tab_click(state: &mut AppState, target: vix_core::SidebarKind) -> bool {
-    match target {
-        vix_core::SidebarKind::Files => {
-            let files_active = state.sidebar == vix_core::SidebarKind::Files
-                || (state.sidebar == vix_core::SidebarKind::None && state.explorer.visible);
-            if files_active {
-                if state.mode == vix_core::Mode::Explorer {
-                    return false;
-                }
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::FocusExplorer);
-                true
-            } else {
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleExplorer);
-                true
-            }
-        }
-        vix_core::SidebarKind::Git => {
-            if state.sidebar == vix_core::SidebarKind::Git {
-                if state.mode == vix_core::Mode::GitSidebar {
-                    return false;
-                }
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::FocusGitSidebar);
-                true
-            } else {
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleGit);
-                true
-            }
-        }
-        vix_core::SidebarKind::Agents => {
-            if state.sidebar == vix_core::SidebarKind::Agents {
-                if state.mode == vix_core::Mode::AgentsSidebar {
-                    return false;
-                }
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
-                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
-                true
-            } else {
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleAgentsPanel);
-                true
-            }
-        }
-        vix_core::SidebarKind::Workspaces => {
-            if state.sidebar == vix_core::SidebarKind::Workspaces {
-                if state.mode == vix_core::Mode::WorkspacesSidebar {
-                    return false;
-                }
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
-                true
-            } else {
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::ToggleWorkspacesSidebar);
-                true
-            }
-        }
-        vix_core::SidebarKind::None => false,
-    }
-}
-
 pub(crate) fn resolve_theme(state: &AppState) -> Theme {
     Theme::by_name(&state.theme_name)
         .unwrap_or_default()
         .with_transparency(state.transparent_bg)
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct MouseDragState {
-    active_drag: Option<vix_core::SplitDragHandle>,
-    pending_horizontal: Option<(vix_core::SplitDragHandle, u16)>,
 }
 
 pub fn route_mouse_event_with_drag(
@@ -146,217 +46,7 @@ pub fn route_mouse_event_with_drag(
     terminal_area: Rect,
     drag: &mut MouseDragState,
 ) -> bool {
-    if state.has_modal_prompt() {
-        *drag = MouseDragState::default();
-        return false;
-    }
-
-    let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
-    let areas = compute_workspace_areas_full(terminal_area, sidebar_visible, state.tabline);
-    let ws_rect = vix_core::LayoutRect {
-        x: areas.workspace.x,
-        y: areas.workspace.y,
-        width: areas.workspace.width,
-        height: areas.workspace.height,
-    };
-
-    if matches!(m.kind, vix_core::MouseKind::Up(vix_core::MouseButton::Left)) {
-        let had_active = drag.active_drag.take().is_some();
-        let had_pending = drag.pending_horizontal.take().is_some();
-        if had_active || had_pending {
-            return false;
-        }
-    }
-
-    if matches!(
-        m.kind,
-        vix_core::MouseKind::Drag(vix_core::MouseButton::Left)
-    ) {
-        if let Some((_, down_row)) = drag.pending_horizontal.as_ref() {
-            if m.row != *down_row {
-                if let Some((handle, _)) = drag.pending_horizontal.take() {
-                    drag.active_drag = Some(handle);
-                }
-            } else {
-                return false;
-            }
-        }
-        if let Some(ref handle) = drag.active_drag {
-            if !state.git.active {
-                let prev_layout = state.layout.clone();
-                let _ = state.dispatch(vix_core::Command::DragSplit {
-                    area: ws_rect,
-                    handle: handle.clone(),
-                    col: m.col,
-                    row: m.row,
-                });
-                if state.layout != prev_layout {
-                    sync_viewport(state, terminal_area);
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-
-    if matches!(
-        m.kind,
-        vix_core::MouseKind::Down(vix_core::MouseButton::Left)
-    ) {
-        drag.active_drag = None;
-        drag.pending_horizontal = None;
-    }
-
-    if let Some(tab_rect) = areas.tabline
-        && rect_contains(tab_rect, m.col, m.row)
-    {
-        if !matches!(
-            m.kind,
-            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
-        ) {
-            return false;
-        }
-        let theme = resolve_theme(state);
-        let hit = crate::render::compute_tabline_hit_layout(state, &theme, tab_rect);
-        if hit.prefix_end_col > tab_rect.x && m.col < hit.prefix_end_col {
-            return handle_sidebar_tab_click(state, vix_core::SidebarKind::Workspaces);
-        }
-        for (start, end, tab_idx_1based) in hit.pills {
-            if m.col >= start && m.col < end {
-                let in_sidebar_mode = matches!(
-                    state.mode,
-                    vix_core::Mode::Explorer
-                        | vix_core::Mode::GitSidebar
-                        | vix_core::Mode::AgentsSidebar
-                        | vix_core::Mode::WorkspacesSidebar
-                );
-                if state.sidebar == vix_core::SidebarKind::Git && state.git.active {
-                    let _ = state.dispatch(vix_core::Command::ToggleGit);
-                }
-                state.key_mapper.clear_pending();
-                let _ = state.dispatch(vix_core::Command::SelectTabByIndex(tab_idx_1based));
-                if state
-                    .terminal
-                    .as_ref()
-                    .is_some_and(|t| t.meta.exited.is_none())
-                {
-                    let _ = state.dispatch(vix_core::Command::EnterTerminalMode);
-                } else if in_sidebar_mode
-                    || matches!(
-                        state.mode,
-                        vix_core::Mode::Explorer
-                            | vix_core::Mode::GitSidebar
-                            | vix_core::Mode::AgentsSidebar
-                            | vix_core::Mode::WorkspacesSidebar
-                            | vix_core::Mode::Terminal
-                    )
-                {
-                    exit_transient_mode_for_focus(state);
-                    let _ = state.dispatch(vix_core::Command::FocusEditor);
-                }
-                return true;
-            }
-        }
-        return false;
-    }
-
-    if let Some(exp_rect) = areas.explorer
-        && rect_contains(exp_rect, m.col, m.row)
-    {
-        let sl = compute_sidebar_layout(exp_rect, state.transparent_bg);
-        if matches!(
-            m.kind,
-            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
-        ) && let Some(tabs_row) = sl.tabs_row
-            && rect_contains(tabs_row, m.col, m.row)
-        {
-            if let Some(target) = sidebar_tab_at_col(tabs_row, m.col) {
-                return handle_sidebar_tab_click(state, target);
-            }
-            return false;
-        }
-        return state.handle_sidebar_mouse(m.kind);
-    }
-
-    if state.git.active && rect_contains(areas.workspace, m.col, m.row) {
-        return state.handle_git_diff_mouse(m.kind);
-    }
-
-    if rect_contains(areas.workspace, m.col, m.row)
-        && !state.has_zoomed_pane()
-        && let Some(div_handle) = state
-            .layout
-            .hit_test_vertical_divider(ws_rect, m.col, m.row)
-    {
-        if matches!(
-            m.kind,
-            vix_core::MouseKind::Down(vix_core::MouseButton::Left)
-        ) {
-            drag.active_drag = Some(div_handle);
-        }
-        return false;
-    }
-
-    let pane_rects = state.effective_pane_rects(ws_rect);
-    let show_header = should_show_pane_header(state, pane_rects.len());
-    for (pane_id, lr) in pane_rects {
-        let line_count = state
-            .pane_view(pane_id)
-            .map(|v| v.buffer.line_count())
-            .unwrap_or(1);
-        let inner = compute_pane_layout_with_header(
-            Rect::new(lr.x, lr.y, lr.width, lr.height),
-            line_count,
-            show_header,
-        );
-        if let Some(header) = inner.header
-            && rect_contains(header, m.col, m.row)
-        {
-            if !matches!(
-                m.kind,
-                vix_core::MouseKind::Down(vix_core::MouseButton::Left)
-            ) {
-                return false;
-            }
-            if !state.has_zoomed_pane()
-                && let Some(seam_handle) =
-                    state.layout.hit_test_horizontal_seam(ws_rect, m.col, m.row)
-            {
-                drag.pending_horizontal = Some((seam_handle, m.row));
-            }
-            let in_sidebar_mode = matches!(
-                state.mode,
-                vix_core::Mode::Explorer
-                    | vix_core::Mode::GitSidebar
-                    | vix_core::Mode::AgentsSidebar
-                    | vix_core::Mode::WorkspacesSidebar
-            );
-            if pane_id == state.active_pane && !in_sidebar_mode {
-                return false;
-            }
-            if pane_id != state.active_pane {
-                state.focus_pane(pane_id);
-            }
-            if state
-                .terminal
-                .as_ref()
-                .is_some_and(|t| t.meta.exited.is_none())
-            {
-                let _ = state.dispatch(vix_core::Command::EnterTerminalMode);
-            } else if in_sidebar_mode || state.mode == vix_core::Mode::Terminal {
-                exit_transient_mode_for_focus(state);
-                let _ = state.dispatch(vix_core::Command::FocusEditor);
-            }
-            return true;
-        }
-        if rect_contains(inner.content, m.col, m.row) {
-            let rel_col = m.col.saturating_sub(inner.content.x).saturating_add(1);
-            let rel_row = m.row.saturating_sub(inner.content.y).saturating_add(1);
-            return state.handle_pane_mouse(pane_id, m.kind, rel_col, rel_row, m.modifiers);
-        }
-    }
-
-    false
+    state.route_mouse_event(m, crate::layout::to_layout_rect(terminal_area), drag)
 }
 
 #[cfg(test)]
@@ -446,11 +136,8 @@ fn handle_hub_tui_input(
             }
             let t0 = Instant::now();
 
-            let dirty = route_mouse_event_with_drag(hub.active_mut(), m, terminal_area, drag);
-            hub.flush_pending_workspace_action();
-            if hub.active_id() != &prev_ws_id || hub.active().has_modal_prompt() {
-                *drag = MouseDragState::default();
-            }
+            let dirty =
+                hub.route_mouse_event(m, crate::layout::to_layout_rect(terminal_area), drag);
 
             if !was_terminal && let Some(r) = recorder {
                 r.end_op(
@@ -541,7 +228,12 @@ pub fn run_hub_with_log(
     loop {
         if needs_redraw {
             let sz = guard.terminal_mut().size()?;
-            sync_viewport(hub.active_mut(), Rect::new(0, 0, sz.width, sz.height));
+            hub.sync_viewport_area(vix_core::LayoutRect {
+                x: 0,
+                y: 0,
+                width: sz.width,
+                height: sz.height,
+            });
 
             let t0 = Instant::now();
             hub.active_mut().ensure_syntax_ready();

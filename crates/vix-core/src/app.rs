@@ -2974,6 +2974,19 @@ impl AppState {
         self.workspace_area = area;
     }
 
+    pub fn sync_viewport_area(&mut self, terminal_area: LayoutRect) {
+        crate::ui_layout::sync_app_viewport_area(self, terminal_area);
+    }
+
+    pub fn route_mouse_event(
+        &mut self,
+        m: crate::key::MouseEvent,
+        terminal_area: LayoutRect,
+        drag: &mut crate::ui_layout::MouseDragState,
+    ) -> bool {
+        crate::ui_layout::route_app_mouse_event(self, m, terminal_area, drag)
+    }
+
     pub fn render_pane_visual_rows(
         &self,
         pane_id: PaneId,

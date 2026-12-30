@@ -11,182 +11,23 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use vix_core::{AppState, MessageKind, Mode};
-
-fn truncate_to_width(s: &str, max_w: usize) -> String {
-    if max_w == 0 {
-        return String::new();
-    }
-    let clusters = iter_display_clusters(s);
-    let total_w: usize = clusters.iter().map(|&(_, _, w, _)| w).sum();
-    if total_w <= max_w {
-        let mut out = String::with_capacity(s.len());
-        for (_, _, w, cl) in clusters {
-            if w == 0 && cl.chars().all(char::is_control) {
-                continue;
-            }
-            if cl == "\t" {
-                out.push(' ');
-            } else {
-                out.push_str(cl);
-            }
-        }
-        return out;
-    }
-    let trimmed = s.trim_end();
-    if trimmed.len() < s.len() {
-        let trimmed_clusters = iter_display_clusters(trimmed);
-        let trimmed_w: usize = trimmed_clusters.iter().map(|&(_, _, w, _)| w).sum();
-        if trimmed_w <= max_w {
-            let mut out = String::with_capacity(trimmed.len());
-            for (_, _, w, cl) in trimmed_clusters {
-                if w == 0 && cl.chars().all(char::is_control) {
-                    continue;
-                }
-                if cl == "\t" {
-                    out.push(' ');
-                } else {
-                    out.push_str(cl);
-                }
-            }
-            return out;
-        }
-    }
-    let mut out = String::new();
-    let mut cur_w = 0usize;
-    let limit = max_w.saturating_sub(1);
-    for (_, _, w, cl) in clusters {
-        if w == 0 && cl.chars().all(char::is_control) {
-            continue;
-        }
-        if cur_w + w > limit {
-            break;
-        }
-        cur_w += w;
-        if cl == "\t" {
-            out.push(' ');
-        } else {
-            out.push_str(cl);
-        }
-    }
-    out.push('…');
-    out
-}
-
-/// Group text into display clusters (base char + combining marks / variation selectors / ZWJ
-/// emoji sequences) with `(byte_start, byte_end, display_width, cluster_str)`.
-fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
-    let mut out = Vec::new();
-    let mut iter = s.char_indices().peekable();
-    while let Some((start, c)) = iter.next() {
-        let mut end = start + c.len_utf8();
-        if c.is_control() {
-            let cluster = &s[start..end];
-            let w = usize::from(c == '\t');
-            out.push((start, end, w, cluster));
-            continue;
-        }
-        let mut prev_was_zwj = c == '\u{200d}';
-        while let Some(&(next_idx, nc)) = iter.peek() {
-            if nc.is_control() {
-                break;
-            }
-            let nw = unicode_width::UnicodeWidthChar::width(nc).unwrap_or(0);
-            if prev_was_zwj {
-                iter.next();
-                end = next_idx + nc.len_utf8();
-                prev_was_zwj = nc == '\u{200d}';
-            } else if nc == '\u{200d}' {
-                iter.next();
-                end = next_idx + nc.len_utf8();
-                prev_was_zwj = true;
-            } else if nw == 0 {
-                iter.next();
-                end = next_idx + nc.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let cluster = &s[start..end];
-        let w = unicode_width::UnicodeWidthStr::width(cluster);
-        out.push((start, end, w, cluster));
-    }
-    out
-}
-
-/// Collapse multi-line or tab-containing strings (such as regex error messages) into a crisp
-/// single line without raw control characters.
-fn sanitize_single_line(s: &str) -> String {
-    s.lines()
-        .map(|l| {
-            l.chars()
-                .filter_map(|c| {
-                    if c == '\t' {
-                        Some(' ')
-                    } else if c.is_control() {
-                        None
-                    } else {
-                        Some(c)
-                    }
-                })
-                .collect::<String>()
-        })
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+use vix_core::{
+    AppState, MessageKind, Mode, TablineBg, TablineFg, TablineHitLayout, TablineStyle,
+    build_tabline_plan, compute_tabline_hit_layout_rect, iter_display_clusters,
+    sanitize_single_line, truncate_styled_segments, truncate_to_width,
+};
 
 /// Truncate a sequence of styled spans to `max_w` display columns, preserving styles and never
 /// splitting multi-byte UTF-8 characters, CJK wide chars, combining marks, or ZWJ emoji.
 fn truncate_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<Span<'static>> {
-    if max_w == 0 {
-        return Vec::new();
-    }
-    let total_w: usize = spans
-        .iter()
-        .flat_map(|sp| iter_display_clusters(sp.content.as_ref()))
-        .map(|(_, _, w, _)| w)
-        .sum();
-    let needs_ellipsis = total_w > max_w;
-    let limit = if needs_ellipsis {
-        max_w.saturating_sub(1)
-    } else {
-        max_w
-    };
-
-    let mut out = Vec::new();
-    let mut used_w = 0usize;
-    let mut ellipsis_style = Style::default();
-
-    'outer: for sp in spans {
-        ellipsis_style = sp.style;
-        let mut buf = String::new();
-        for (_, _, w, cluster) in iter_display_clusters(sp.content.as_ref()) {
-            if w == 0 && cluster.chars().all(char::is_control) {
-                continue;
-            }
-            if used_w + w > limit {
-                if !buf.is_empty() {
-                    out.push(Span::styled(buf, sp.style));
-                }
-                break 'outer;
-            }
-            used_w += w;
-            if cluster == "\t" {
-                buf.push(' ');
-            } else {
-                buf.push_str(cluster);
-            }
-        }
-        if !buf.is_empty() {
-            out.push(Span::styled(buf, sp.style));
-        }
-    }
-    if needs_ellipsis {
-        out.push(Span::styled("…".to_string(), ellipsis_style));
-    }
-    out
+    let segs = spans
+        .into_iter()
+        .map(|sp| (sp.content.into_owned(), sp.style))
+        .collect();
+    truncate_styled_segments(segs, max_w, Style::default())
+        .into_iter()
+        .map(|(txt, style)| Span::styled(txt, style))
+        .collect()
 }
 
 /// Push `text` onto `out` truncated to `max_w` display columns, highlighting any cluster whose
@@ -3953,421 +3794,39 @@ fn render_picker_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, them
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TablineHitLayout {
-    pub(crate) prefix_end_col: u16,
-    pub(crate) pills: Vec<(u16, u16, usize)>,
+fn tabline_style_to_ratatui(style: TablineStyle, theme: &Theme) -> Style {
+    let bg = match style.bg {
+        TablineBg::Crust => theme.bg_crust,
+        TablineBg::Base => theme.bg_base,
+    };
+    let fg = match style.fg {
+        TablineFg::Primary => theme.fg_primary,
+        TablineFg::Secondary => theme.fg_secondary,
+        TablineFg::Muted => theme.fg_muted,
+        TablineFg::NormalAccent => theme.normal_accent,
+        TablineFg::CommandAccent => theme.command_accent,
+        TablineFg::TerminalAccent => theme.terminal_accent,
+        TablineFg::AgentsAccent => theme.agents_accent,
+        TablineFg::ErrorFg => theme.error_fg,
+        TablineFg::DiffAddFg => theme.diff_add_fg,
+        TablineFg::Icon(role) => crate::icons::icon_role_color(role, theme),
+    };
+    let mut out = Style::default().bg(bg).fg(fg);
+    if style.bold {
+        out = out.add_modifier(Modifier::BOLD);
+    }
+    if style.italic {
+        out = out.add_modifier(Modifier::ITALIC);
+    }
+    out
 }
 
-struct TablineRenderPlan {
-    spans: Vec<Span<'static>>,
-    hit_layout: TablineHitLayout,
-}
-
-fn build_tabline_render_plan(state: &AppState, theme: &Theme, tab_rect: Rect) -> TablineRenderPlan {
-    if tab_rect.width == 0 || tab_rect.height == 0 {
-        return TablineRenderPlan {
-            spans: Vec::new(),
-            hit_layout: TablineHitLayout {
-                prefix_end_col: tab_rect.x,
-                pills: Vec::new(),
-            },
-        };
-    }
-
-    use vix_core::{AgentState, BufferKind, TablineFilter};
-
-    let sidebar_visible = state.sidebar != vix_core::SidebarKind::None || state.explorer.visible;
-    let sidebar_width = compute_workspace_areas_full(
-        Rect::new(tab_rect.x, tab_rect.y, tab_rect.width, 4),
-        sidebar_visible,
-        true,
-    )
-    .explorer
-    .map_or(0, |r| r.width);
-
-    let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
-    let max_w = tab_rect.width as usize;
-    let mut prefix_spans: Vec<Span<'static>> = Vec::new();
-
-    if max_w >= 36 {
-        let root_name = state.effective_workspace_name();
-        let branch = state.git.branch.trim();
-        let all_summaries = state.buffer_summaries();
-        let bg_urgent = all_summaries
-            .iter()
-            .filter(|b| {
-                !b.is_active
-                    && (b.needs_attention
-                        || matches!(
-                            b.agent_status,
-                            Some(AgentState::Blocked | AgentState::Error)
-                        ))
-            })
-            .count()
-            + state.cross_workspace_urgent_count;
-
-        let mut suffix_spans: Vec<Span<'static>> = Vec::new();
-        if let Some((idx, total)) = state.workspace_slot_pos
-            && total > 1
-        {
-            suffix_spans.push(Span::styled(format!(" [{idx}/{total}]"), crust_muted));
-        }
-        if bg_urgent > 0 {
-            let dot = if state.icon_style == "ascii" {
-                "*"
-            } else {
-                "•"
-            };
-            suffix_spans.push(Span::styled(
-                format!(" {dot}"),
-                Style::default()
-                    .bg(theme.bg_crust)
-                    .fg(theme.command_accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            suffix_spans.push(Span::styled(
-                format!(" {bg_urgent}"),
-                Style::default().bg(theme.bg_crust).fg(theme.fg_secondary),
-            ));
-        }
-
-        let name_spans = vec![Span::styled(
-            format!("  {root_name}"),
-            Style::default()
-                .bg(theme.bg_crust)
-                .fg(theme.fg_primary)
-                .add_modifier(Modifier::BOLD),
-        )];
-        let branch_spans = if !branch.is_empty() {
-            vec![Span::styled(format!(" {branch}"), crust_muted)]
-        } else {
-            Vec::new()
-        };
-
-        let target_cap = if sidebar_width > 0 && (sidebar_width as usize) < max_w.saturating_sub(12)
-        {
-            (sidebar_width as usize).saturating_sub(1)
-        } else {
-            (max_w / 3).max(26).min(max_w.saturating_sub(12))
-        };
-        let suffix_w: usize = suffix_spans
-            .iter()
-            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
-            .sum();
-        let name_budget = target_cap.saturating_sub(suffix_w).max(6);
-        let mut ws_spans = truncate_spans_to_width(name_spans, name_budget);
-        let used_name: usize = ws_spans
-            .iter()
-            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
-            .sum();
-        if !branch_spans.is_empty() && used_name + suffix_w + 3 < target_cap {
-            let branch_budget = target_cap.saturating_sub(used_name + suffix_w);
-            ws_spans.extend(truncate_spans_to_width(branch_spans, branch_budget));
-        }
-        ws_spans.extend(suffix_spans);
-
-        if sidebar_width > 0 && (sidebar_width as usize) < max_w.saturating_sub(12) {
-            let target_w = sidebar_width as usize;
-            let clipped = truncate_spans_to_width(ws_spans, target_w.saturating_sub(1));
-            let used: usize = clipped
-                .iter()
-                .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
-                .sum();
-            prefix_spans.extend(clipped);
-            if used < target_w {
-                prefix_spans.push(Span::styled(" ".repeat(target_w - used), crust_muted));
-            }
-        } else {
-            let clipped = truncate_spans_to_width(ws_spans, target_cap);
-            prefix_spans.extend(clipped);
-            prefix_spans.push(Span::styled("  ".to_string(), crust_muted));
-        }
-    }
-
-    if state.tabline_filter != TablineFilter::All {
-        prefix_spans.push(Span::styled(
-            format!(" [{}] ", state.tabline_filter.label()),
-            Style::default()
-                .bg(theme.bg_crust)
-                .fg(theme.agents_accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        prefix_spans.push(Span::styled(" ".to_string(), crust_muted));
-    }
-
-    let visible_tabs = state.visible_tab_summaries();
-    let tab_summaries = if visible_tabs.is_empty() && state.tabline_filter == TablineFilter::All {
-        state.tab_summaries()
-    } else {
-        visible_tabs
-    };
-
-    let mut rendered_tabs: Vec<(bool, Option<usize>, Vec<Span<'static>>)> = Vec::new();
-    if tab_summaries.is_empty() {
-        rendered_tabs.push((
-            false,
-            None,
-            vec![Span::styled("  (none)  ".to_string(), crust_muted)],
-        ));
-    }
-
-    for (tab_idx, summary) in tab_summaries.into_iter().enumerate() {
-        let label = if summary.is_custom_title {
-            sanitize_single_line(&summary.display_name)
-        } else if summary.display_name.is_empty() || summary.display_name == "[No Name]" {
-            "[No Name]".to_string()
-        } else if summary.primary_kind == BufferKind::File {
-            let raw_base = std::path::Path::new(&summary.display_name)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .unwrap_or(&summary.display_name);
-            sanitize_single_line(raw_base)
-        } else {
-            sanitize_single_line(&summary.display_name)
-        };
-
-        let tab_bg = if summary.is_active {
-            theme.bg_base
-        } else {
-            theme.bg_crust
-        };
-        let label_style = {
-            let mut s = if summary.is_active {
-                Style::default()
-                    .bg(tab_bg)
-                    .fg(theme.fg_primary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().bg(tab_bg).fg(theme.fg_muted)
-            };
-            if summary.is_preview {
-                s = s.add_modifier(Modifier::ITALIC);
-            }
-            s
-        };
-
-        let mut tab_spans = vec![Span::styled("  ".to_string(), label_style)];
-        if state.is_leader_pending() && tab_idx < 9 {
-            tab_spans.push(Span::styled(
-                format!("{} ", summary.index),
-                Style::default()
-                    .bg(tab_bg)
-                    .fg(theme.command_accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-
-        match summary.primary_kind {
-            BufferKind::Agent => {
-                let (dot, dot_fg) = match summary.agent_status {
-                    Some(AgentState::Blocked) => ("!", theme.command_accent),
-                    Some(AgentState::Error) => ("✖", theme.error_fg),
-                    Some(AgentState::Working) => ("◐", theme.terminal_accent),
-                    Some(AgentState::Done) => ("✓", theme.diff_add_fg),
-                    Some(AgentState::Idle) | None => {
-                        if summary.needs_attention {
-                            ("!", theme.command_accent)
-                        } else {
-                            ("○", theme.fg_muted)
-                        }
-                    }
-                };
-                let exited = if summary.exited.is_some() { " [x]" } else { "" };
-                tab_spans.push(Span::styled(
-                    format!("{dot} "),
-                    Style::default()
-                        .bg(tab_bg)
-                        .fg(dot_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                tab_spans.push(Span::styled(format!("{label}{exited}"), label_style));
-            }
-            BufferKind::Terminal => {
-                let shell_icon = if state.icon_style == "ascii" {
-                    ">_"
-                } else {
-                    "\u{f489}"
-                };
-                let shell_fg = if summary.needs_attention {
-                    theme.command_accent
-                } else {
-                    theme.terminal_accent
-                };
-                let attn = if summary.needs_attention { "!" } else { "" };
-                let exited = if summary.exited.is_some() { " [x]" } else { "" };
-                tab_spans.push(Span::styled(
-                    format!("{shell_icon}{attn} "),
-                    Style::default()
-                        .bg(tab_bg)
-                        .fg(shell_fg)
-                        .add_modifier(Modifier::BOLD),
-                ));
-                tab_spans.push(Span::styled(format!("{label}{exited}"), label_style));
-            }
-            BufferKind::File => {
-                if state.icon_style != "ascii" {
-                    let icon =
-                        crate::icons::entry_icon(false, false, &label, &state.icon_style, theme);
-                    let glyph = icon.glyph.trim();
-                    if !glyph.is_empty() {
-                        tab_spans.push(Span::styled(
-                            format!("{glyph} "),
-                            Style::default().bg(tab_bg).fg(icon.color),
-                        ));
-                    }
-                }
-                tab_spans.push(Span::styled(label, label_style));
-            }
-        }
-
-        if summary.is_dirty {
-            let dirty_mark = if state.icon_style == "ascii" {
-                " *"
-            } else {
-                " •"
-            };
-            tab_spans.push(Span::styled(
-                dirty_mark.to_string(),
-                Style::default()
-                    .bg(tab_bg)
-                    .fg(theme.command_accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-
-        if summary.pane_count > 1 {
-            tab_spans.push(Span::styled(
-                format!(" +{}", summary.pane_count - 1),
-                Style::default().bg(tab_bg).fg(theme.fg_muted),
-            ));
-        }
-
-        if summary.is_zoomed {
-            let zoom_mark = if state.icon_style == "ascii" {
-                " [Z]"
-            } else {
-                " ⤢"
-            };
-            tab_spans.push(Span::styled(
-                zoom_mark.to_string(),
-                Style::default()
-                    .bg(tab_bg)
-                    .fg(theme.normal_accent)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-
-        tab_spans.push(Span::styled("  ".to_string(), label_style));
-
-        rendered_tabs.push((summary.is_active, Some(summary.index), tab_spans));
-    }
-
-    let span_list_width = |list: &[Span<'static>]| -> usize {
-        list.iter()
-            .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
-            .sum()
-    };
-
-    let prefix_w = span_list_width(&prefix_spans);
-    let tab_widths: Vec<usize> = rendered_tabs
-        .iter()
-        .map(|(_, _, spans)| span_list_width(spans))
-        .collect();
-    let active_tab_idx = rendered_tabs
-        .iter()
-        .position(|(active, _, _)| *active)
-        .unwrap_or(0);
-
-    let mut start_tab = 0usize;
-    if active_tab_idx > 0 && max_w > prefix_w + 4 {
-        let tab_budget = max_w - prefix_w;
-        let mut needed: usize =
-            tab_widths[..=active_tab_idx].iter().sum::<usize>() + active_tab_idx;
-        while start_tab < active_tab_idx {
-            let lead_w = if start_tab > 0 { 2 } else { 0 };
-            if needed + lead_w <= tab_budget {
-                break;
-            }
-            needed = needed.saturating_sub(tab_widths[start_tab] + 1);
-            start_tab += 1;
-        }
-    }
-
-    let mut cur_w = prefix_w;
-    let mut all_spans = prefix_spans;
-    if start_tab > 0 {
-        all_spans.push(Span::styled("… ".to_string(), crust_muted));
-        cur_w += 2;
-    }
-
-    let mut raw_pills: Vec<(usize, usize, usize)> = Vec::new();
-    for (offset, (_, summary_index_opt, tab_spans)) in
-        rendered_tabs.into_iter().skip(start_tab).enumerate()
-    {
-        if offset > 0 {
-            all_spans.push(Span::styled(" ".to_string(), crust_muted));
-            cur_w += 1;
-        }
-        let pill_start_rel = cur_w;
-        let pill_w = span_list_width(&tab_spans);
-        cur_w += pill_w;
-        if let Some(summary_index) = summary_index_opt
-            && pill_w > 0
-        {
-            raw_pills.push((pill_start_rel, cur_w, summary_index));
-        }
-        all_spans.extend(tab_spans);
-    }
-
-    let spans = truncate_spans_to_width(all_spans, max_w);
-    let actual_rendered_w: usize = spans
-        .iter()
-        .map(|sp| unicode_width::UnicodeWidthStr::width(sp.content.as_ref()))
-        .sum();
-    let prefix_end_col = tab_rect
-        .x
-        .saturating_add(prefix_w.min(actual_rendered_w) as u16)
-        .min(tab_rect.right());
-    let visible_limit = if cur_w > max_w {
-        actual_rendered_w.saturating_sub(1)
-    } else {
-        actual_rendered_w
-    };
-    let mut pills = Vec::with_capacity(raw_pills.len());
-    for (start_rel, end_rel, summary_index) in raw_pills {
-        if start_rel >= visible_limit {
-            break;
-        }
-        let start_col = tab_rect
-            .x
-            .saturating_add(start_rel.min(actual_rendered_w) as u16)
-            .min(tab_rect.right());
-        let end_col = tab_rect
-            .x
-            .saturating_add(end_rel.min(actual_rendered_w) as u16)
-            .min(tab_rect.right());
-        if start_col < end_col {
-            pills.push((start_col, end_col, summary_index));
-        }
-    }
-
-    TablineRenderPlan {
-        spans,
-        hit_layout: TablineHitLayout {
-            prefix_end_col,
-            pills,
-        },
-    }
-}
-
-pub(crate) fn compute_tabline_hit_layout(
+pub fn compute_tabline_hit_layout(
     state: &AppState,
-    theme: &Theme,
+    _theme: &Theme,
     tab_rect: Rect,
 ) -> TablineHitLayout {
-    build_tabline_render_plan(state, theme, tab_rect).hit_layout
+    compute_tabline_hit_layout_rect(state, crate::layout::to_layout_rect(tab_rect))
 }
 
 fn append_zoom_badge(base_right: &str, state: &AppState, is_active_view: bool) -> String {
@@ -4395,8 +3854,13 @@ fn render_tabline(frame: &mut Frame<'_>, tab_rect: Rect, state: &AppState, theme
     let crust_muted = Style::default().bg(theme.bg_crust).fg(theme.fg_muted);
     fill_rect(frame.buffer_mut(), tab_rect, crust_muted);
 
-    let plan = build_tabline_render_plan(state, theme, tab_rect);
-    frame.render_widget(Paragraph::new(Line::from(plan.spans)), tab_rect);
+    let plan = build_tabline_plan(state, crate::layout::to_layout_rect(tab_rect));
+    let spans: Vec<Span<'static>> = plan
+        .spans
+        .into_iter()
+        .map(|sp| Span::styled(sp.text, tabline_style_to_ratatui(sp.style, theme)))
+        .collect();
+    frame.render_widget(Paragraph::new(Line::from(spans)), tab_rect);
 }
 
 fn push_segment_with_match_paren(
