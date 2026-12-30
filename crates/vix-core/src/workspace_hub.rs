@@ -119,7 +119,7 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn canonicalize_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -345,6 +345,8 @@ pub struct WorkspaceHub {
     global_toast: Option<GlobalAttentionToast>,
     daemon_mode: bool,
     pending_daemon_request: Option<HubDaemonRequest>,
+    pub daemon_bootstrap_unattached: bool,
+    pub ephemeral_ids: HashSet<WorkspaceId>,
 }
 
 impl WorkspaceHub {
@@ -365,6 +367,8 @@ impl WorkspaceHub {
             global_toast: None,
             daemon_mode: false,
             pending_daemon_request: None,
+            daemon_bootstrap_unattached: false,
+            ephemeral_ids: HashSet::new(),
         };
         hub.sync_active_ui_snapshot();
         hub
@@ -409,6 +413,8 @@ impl WorkspaceHub {
             global_toast: None,
             daemon_mode: false,
             pending_daemon_request: None,
+            daemon_bootstrap_unattached: false,
+            ephemeral_ids: HashSet::new(),
         };
         if let Some(warn) = load_warning {
             hub.active.set_message(MessageKind::Error, warn);
@@ -440,6 +446,63 @@ impl WorkspaceHub {
         }
         hub.sync_active_ui_snapshot();
         hub
+    }
+
+    pub fn mark_daemon_bootstrap(&mut self) {
+        self.daemon_bootstrap_unattached = true;
+        self.ephemeral_ids.insert(self.active_id.clone());
+    }
+
+    pub fn clear_daemon_bootstrap_on_bare_attach(&mut self) {
+        self.daemon_bootstrap_unattached = false;
+    }
+
+    pub fn attach_workspace(
+        &mut self,
+        dir: &Path,
+        persist_record: bool,
+    ) -> Result<WorkspaceId, String> {
+        if !dir.is_dir() {
+            return Err("target is not a directory".to_string());
+        }
+        let canon = canonicalize_or_self(dir);
+        let target_id = WorkspaceId::from_path(&canon);
+        let mut drop_bootstrap_id = None;
+        if self.daemon_bootstrap_unattached {
+            self.daemon_bootstrap_unattached = false;
+            if target_id != self.active_id
+                && self.parked.is_empty()
+                && !self.active.any_doc_dirty()
+                && !self.active.has_live_terminals()
+            {
+                drop_bootstrap_id = Some(self.active_id.clone());
+            }
+        }
+
+        let already_registered = self.records.iter().any(|r| r.id == target_id);
+        if persist_record || already_registered {
+            if self.store_path.is_some() {
+                self.persist_enabled = true;
+            }
+            self.add_and_switch(&canon)?;
+        } else {
+            let was_enabled = self.persist_enabled;
+            self.persist_enabled = false;
+            self.add_and_switch(&canon)?;
+            self.persist_enabled = was_enabled;
+            self.ephemeral_ids.insert(target_id.clone());
+        }
+
+        if let Some(boot_id) = drop_bootstrap_id {
+            self.parked.remove(&boot_id);
+            self.open_order.retain(|id| id != &boot_id);
+            if self.ephemeral_ids.remove(&boot_id) {
+                self.records.retain(|r| r.id != boot_id);
+            }
+            self.sync_active_ui_snapshot();
+        }
+
+        Ok(self.active_id.clone())
     }
 
     pub fn active(&self) -> &AppState {
@@ -692,10 +755,16 @@ impl WorkspaceHub {
     }
 
     fn save_records_to_store(&mut self) {
-        if let Some(path) = self.store_path.clone()
-            && let Err(e) = persist_records(&path, &self.records)
-        {
-            self.report_persistence_error(e);
+        if let Some(path) = self.store_path.clone() {
+            let records_to_save: Vec<WorkspaceRecord> = self
+                .records
+                .iter()
+                .filter(|r| !self.ephemeral_ids.contains(&r.id))
+                .cloned()
+                .collect();
+            if let Err(e) = persist_records(&path, &records_to_save) {
+                self.report_persistence_error(e);
+            }
         }
     }
 
@@ -861,6 +930,10 @@ impl WorkspaceHub {
     }
 
     pub fn add_and_switch(&mut self, dir: &Path) -> Result<WorkspaceId, String> {
+        if self.store_path.is_some() {
+            self.persist_enabled = true;
+        }
+        self.ephemeral_ids.remove(&WorkspaceId::from_path(dir));
         if !dir.is_dir() {
             return Err(format!("Not a directory: '{}'", dir.display()));
         }
@@ -877,6 +950,9 @@ impl WorkspaceHub {
         base_ref: Option<&str>,
         spawn_agent: bool,
     ) -> Result<WorkspaceId, String> {
+        if self.store_path.is_some() {
+            self.persist_enabled = true;
+        }
         let info = crate::worktree::inspect_worktree_repo(repo_cwd)?;
         let wt_path =
             crate::worktree::create_git_worktree_with_info(repo_cwd, &info, branch, base_ref)?;
@@ -906,6 +982,10 @@ impl WorkspaceHub {
     }
 
     pub fn rename_workspace(&mut self, id: &WorkspaceId, name: &str) -> Result<(), String> {
+        if self.store_path.is_some() {
+            self.persist_enabled = true;
+        }
+        self.ephemeral_ids.remove(id);
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("Workspace name cannot be empty".to_string());
@@ -920,6 +1000,10 @@ impl WorkspaceHub {
     }
 
     pub fn toggle_pin_workspace(&mut self, id: &WorkspaceId) -> Result<bool, String> {
+        if self.store_path.is_some() {
+            self.persist_enabled = true;
+        }
+        self.ephemeral_ids.remove(id);
         let Some(rec) = self.records.iter_mut().find(|r| &r.id == id) else {
             return Err(format!("Unknown workspace '{}'", id.0));
         };
@@ -981,6 +1065,9 @@ impl WorkspaceHub {
     }
 
     pub fn unregister_workspace(&mut self, id: &WorkspaceId) -> Result<(), String> {
+        if self.store_path.is_some() {
+            self.persist_enabled = true;
+        }
         if self.records.len() <= 1 && &self.active_id == id {
             return Err("Cannot remove the only remaining workspace".to_string());
         }

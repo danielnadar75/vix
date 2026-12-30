@@ -148,7 +148,7 @@ fn build_startup_hub_in(
             let root_dir =
                 discover_git_workspace_root(&canon_dir).unwrap_or_else(|| canon_dir.clone());
             let mut state = AppState::new_in(root_dir, vec![Buffer::empty()], config);
-            state.open_explorer_at(canon_dir);
+            let _ = state.dispatch(vix_core::Command::OpenExplorerAt(canon_dir));
             return Ok((
                 WorkspaceHub::open_startup(state, config.clone(), store_path, true),
                 0,
@@ -221,7 +221,7 @@ fn build_startup_state(file_args: &[String], config: &Config) -> Result<AppState
         if path.is_dir() {
             let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             let mut state = AppState::from_buffers(vec![Buffer::empty()], config);
-            state.open_explorer_at(canonical);
+            let _ = state.dispatch(vix_core::Command::OpenExplorerAt(canonical));
             return Ok(state);
         }
     }
@@ -334,6 +334,7 @@ fn main() {
                 let effective_log = log_path.clone().or_else(|| config.log_path.clone());
                 let (mut hub, _) =
                     build_startup_hub(&[], &config, default_workspaces_store_path())?;
+                hub.mark_daemon_bootstrap();
                 hub.active_mut().log_path = effective_log.as_ref().map(|p| p.display().to_string());
                 if let Err(e) = config_res {
                     hub.active_mut().set_message(

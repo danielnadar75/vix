@@ -299,6 +299,7 @@ pub enum Command {
     },
     FocusEditor,
     ToggleExplorer,
+    OpenExplorerAt(std::path::PathBuf),
     CloseExplorer,
     FocusExplorer,
     ExplorerMove {
@@ -1939,6 +1940,7 @@ mod tests {
 
         let explorer_cmds = vec![
             Command::ToggleExplorer,
+            Command::OpenExplorerAt(std::path::PathBuf::from("/tmp")),
             Command::CloseExplorer,
             Command::FocusExplorer,
             Command::FocusEditor,

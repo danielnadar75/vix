@@ -59,6 +59,7 @@ pub enum ClientExitOutcome {
         binary_version: String,
         has_live_state: bool,
         reason: String,
+        daemon_instance_id: Option<String>,
     },
 }
 
@@ -203,16 +204,23 @@ pub fn query_daemon_sessions(socket_path: &Path) -> Result<Option<DaemonStatusRe
     }
 }
 
-pub fn request_kill_server(
+pub fn request_kill_server_matching(
     socket_path: &Path,
     force: bool,
+    expected_daemon_id: Option<&str>,
 ) -> Result<Option<(bool, String)>, String> {
     let Some(mut stream) = connect_control_socket(socket_path)? else {
         return Ok(None);
     };
 
-    write_ipc_message(&mut stream, &ClientToDaemon::KillServer { force })
-        .map_err(|e| format!("failed to send KillServer request: {e}"))?;
+    write_ipc_message(
+        &mut stream,
+        &ClientToDaemon::KillServer {
+            force,
+            expected_daemon_id: expected_daemon_id.map(|s| s.to_string()),
+        },
+    )
+    .map_err(|e| format!("failed to send KillServer request: {e}"))?;
 
     match read_ipc_message::<_, DaemonToClient>(&mut stream) {
         Ok(Some(DaemonToClient::KillServerAck { ok, message })) => Ok(Some((ok, message))),
@@ -220,6 +228,13 @@ pub fn request_kill_server(
         Ok(None) => Err("daemon closed connection before sending KillServerAck".to_string()),
         Err(e) => Err(format!("failed reading KillServerAck from daemon: {e}")),
     }
+}
+
+pub fn request_kill_server(
+    socket_path: &Path,
+    force: bool,
+) -> Result<Option<(bool, String)>, String> {
+    request_kill_server_matching(socket_path, force, None)
 }
 
 enum ReaderEvent {
@@ -299,11 +314,13 @@ fn perform_attach_handshake(
             binary_version,
             has_live_state,
             reason,
+            daemon_instance_id,
         })) => HandshakeOutcome::Exited(ClientExitOutcome::Rejected {
             protocol_version,
             binary_version,
             has_live_state,
             reason,
+            daemon_instance_id,
         }),
         Ok(Some(DaemonToClient::SessionEnded)) => {
             HandshakeOutcome::Exited(ClientExitOutcome::SessionEnded)
@@ -517,12 +534,14 @@ impl ClientSession {
                 binary_version,
                 has_live_state,
                 reason,
+                daemon_instance_id,
             }) => {
                 poll.exit = Some(ClientExitOutcome::Rejected {
                     protocol_version,
                     binary_version,
                     has_live_state,
                     reason,
+                    daemon_instance_id,
                 });
             }
             ReaderEvent::Message(
@@ -1247,6 +1266,7 @@ mod tests {
                     binary_version: "0.7.9".to_string(),
                     has_live_state: true,
                     reason: "version mismatch: 1 dirty buffer".to_string(),
+                    daemon_instance_id: None,
                 },
             )
             .expect("write AttachRejected");
@@ -1263,6 +1283,7 @@ mod tests {
                 binary_version: "0.7.9".to_string(),
                 has_live_state: true,
                 reason: "version mismatch: 1 dirty buffer".to_string(),
+                daemon_instance_id: None,
             }
         );
     }

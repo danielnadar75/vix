@@ -427,6 +427,7 @@ struct DaemonServerInner {
     shutdown_requested: Arc<AtomicBool>,
     clients: BTreeMap<ClientId, ClientConn>,
     next_client_id: ClientId,
+    daemon_instance_id: String,
     active_seq_counter: u64,
     active_sizing_client: Option<ClientId>,
     last_viewport_rect: LayoutRect,
@@ -500,6 +501,15 @@ impl DaemonServer {
                         ),
                     ));
                 }
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to overwrite existing non-socket file '{}'",
+                            socket_path.display()
+                        ),
+                    ));
+                }
                 if meta.file_type().is_socket() && UnixStream::connect(&socket_path).is_ok() {
                     return Ok(DaemonBindOutcome::AlreadyRunning);
                 }
@@ -546,6 +556,14 @@ impl DaemonServer {
             inner: Box::new(DaemonServerInner {
                 socket_path,
                 bound_socket_identity,
+                daemon_instance_id: format!(
+                    "{}-{}-1",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ),
                 listener,
                 hub,
                 write_stall_timeout: DEFAULT_WRITE_STALL_TIMEOUT,
@@ -969,13 +987,21 @@ impl DaemonServerInner {
                             binary_version: my_bin_ver.to_string(),
                             has_live_state: live_summary.is_some(),
                             reason,
+                            daemon_instance_id: Some(self.daemon_instance_id.clone()),
                         });
                     }
                     return MsgProcessOutcome::none();
                 }
 
                 if let Some(ws_target) = target_workspace {
-                    self.apply_attach_target_workspace(&launch_cwd, &ws_target);
+                    self.apply_attach_target_workspace(
+                        &launch_cwd,
+                        &ws_target,
+                        open_explorer_dir.is_some(),
+                        open_files.is_empty(),
+                    );
+                } else {
+                    self.hub.clear_daemon_bootstrap_on_bare_attach();
                 }
                 if !open_files.is_empty() {
                     self.apply_attach_open_files(&launch_cwd, &open_files);
@@ -1123,7 +1149,21 @@ impl DaemonServerInner {
                 }
                 MsgProcessOutcome::none()
             }
-            ClientToDaemon::KillServer { force } => {
+            ClientToDaemon::KillServer {
+                force,
+                expected_daemon_id,
+            } => {
+                if let Some(expected) = expected_daemon_id.as_deref()
+                    && expected != self.daemon_instance_id
+                {
+                    if let Some(client) = self.clients.get_mut(&cid) {
+                        client.queue_control(DaemonToClient::KillServerAck {
+                            ok: false,
+                            message: "daemon_instance_mismatch".to_string(),
+                        });
+                    }
+                    return MsgProcessOutcome::none();
+                }
                 if !force && let Some(reason) = self.hub.any_dirty_or_live() {
                     if let Some(client) = self.clients.get_mut(&cid) {
                         client.queue_control(DaemonToClient::KillServerAck {
@@ -1197,7 +1237,13 @@ impl DaemonServerInner {
         }
     }
 
-    fn apply_attach_target_workspace(&mut self, launch_cwd: &Path, target: &Path) {
+    fn apply_attach_target_workspace(
+        &mut self,
+        launch_cwd: &Path,
+        target: &Path,
+        has_explorer_dir: bool,
+        no_open_files: bool,
+    ) {
         let expanded = expand_tilde(target);
         let resolved = if expanded.is_absolute() || launch_cwd.as_os_str().is_empty() {
             expanded
@@ -1206,16 +1252,22 @@ impl DaemonServerInner {
         };
 
         if resolved.is_dir() {
-            if let Err(err) = self.hub.add_and_switch(&resolved) {
+            let persist_record = has_explorer_dir
+                || crate::discover_git_workspace_root(&resolved).is_some()
+                || (no_open_files
+                    && crate::workspace_hub::canonicalize_or_self(launch_cwd)
+                        != crate::workspace_hub::canonicalize_or_self(&resolved));
+            if let Err(err) = self.hub.attach_workspace(&resolved, persist_record) {
                 self.hub.active_mut().set_message(MessageKind::Error, err);
             }
             return;
         }
 
-        if let Some(target_str) = target.to_str()
-            && let Err(err) = self.hub.switch_or_add(target_str)
-        {
-            self.hub.active_mut().set_message(MessageKind::Error, err);
+        if let Some(target_str) = target.to_str() {
+            self.hub.clear_daemon_bootstrap_on_bare_attach();
+            if let Err(err) = self.hub.switch_or_add(target_str) {
+                self.hub.active_mut().set_message(MessageKind::Error, err);
+            }
         }
     }
 
@@ -1641,12 +1693,21 @@ mod tests {
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir(&sock_path).unwrap();
 
-        // Leave a stale dummy file at vixd.sock with vixd.lock unlocked -> server3 cleans up & rebinds.
+        // Leave a stale dummy file at vixd.sock with vixd.lock unlocked -> fails without deleting.
         fs::write(&sock_path, b"stale leftover").expect("write stale dummy file");
+        let hub3 = make_hub_in(tmp.path(), "fn gamma() {}\n");
+        let err =
+            DaemonServer::bind(sock_path.clone(), hub3).expect_err("should refuse regular file");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&sock_path).unwrap(), b"stale leftover");
+
+        // Now remove the file, create a genuine stale socket, and verify recovery.
+        fs::remove_file(&sock_path).unwrap();
+        drop(UnixListener::bind(&sock_path).unwrap());
         let hub3 = make_hub_in(tmp.path(), "fn gamma() {}\n");
         let server3 = match DaemonServer::bind(sock_path.clone(), hub3).expect("bind server3") {
             DaemonBindOutcome::Bound(srv) => srv,
-            DaemonBindOutcome::AlreadyRunning => panic!("expected server3 to recover stale file"),
+            DaemonBindOutcome::AlreadyRunning => panic!("expected server3 to recover stale socket"),
         };
         let rebound_meta = fs::symlink_metadata(&sock_path).expect("rebound metadata");
         assert!(rebound_meta.file_type().is_socket());
@@ -2213,6 +2274,7 @@ mod tests {
                 binary_version,
                 has_live_state,
                 reason,
+                ..
             } => {
                 assert_eq!(protocol_version, DAEMON_PROTOCOL_VERSION);
                 assert_eq!(binary_version, env!("CARGO_PKG_VERSION"));
@@ -2288,7 +2350,14 @@ mod tests {
         );
 
         // KillServer { force: false } must STILL refuse because parked workspace 1 has dirty+live state!
-        write_ipc_message(&mut ctl, &ClientToDaemon::KillServer { force: false }).unwrap();
+        write_ipc_message(
+            &mut ctl,
+            &ClientToDaemon::KillServer {
+                force: false,
+                expected_daemon_id: None,
+            },
+        )
+        .unwrap();
         match read_ipc_message::<_, DaemonToClient>(&mut ctl).unwrap() {
             Some(DaemonToClient::KillServerAck { ok, message }) => {
                 assert!(
@@ -2302,7 +2371,14 @@ mod tests {
 
         // KillServer { force: true } returns KillServerAck { ok: true, .. }, broadcasts SessionEnded,
         // unlinks vixd.sock, and exits DaemonServer::run cleanly.
-        write_ipc_message(&mut ctl, &ClientToDaemon::KillServer { force: true }).unwrap();
+        write_ipc_message(
+            &mut ctl,
+            &ClientToDaemon::KillServer {
+                force: true,
+                expected_daemon_id: None,
+            },
+        )
+        .unwrap();
         match read_ipc_message::<_, DaemonToClient>(&mut ctl).unwrap() {
             Some(DaemonToClient::KillServerAck { ok, .. }) => {
                 assert!(ok, "force KillServer must succeed");

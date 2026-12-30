@@ -155,6 +155,8 @@ pub enum ClientToDaemon {
     ListSessions,
     KillServer {
         force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_daemon_id: Option<String>,
     },
 }
 
@@ -169,6 +171,8 @@ pub enum DaemonToClient {
         binary_version: String,
         has_live_state: bool,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        daemon_instance_id: Option<String>,
     },
     Frame(Box<UiFrameDelta>),
     ClipboardOsc52(String),
@@ -1046,8 +1050,14 @@ mod tests {
             },
             ClientToDaemon::Detach,
             ClientToDaemon::ListSessions,
-            ClientToDaemon::KillServer { force: false },
-            ClientToDaemon::KillServer { force: true },
+            ClientToDaemon::KillServer {
+                force: false,
+                expected_daemon_id: None,
+            },
+            ClientToDaemon::KillServer {
+                force: true,
+                expected_daemon_id: None,
+            },
         ];
 
         let mut wire_client = Vec::new();
@@ -1083,6 +1093,7 @@ mod tests {
                 binary_version: "0.7.9".to_string(),
                 has_live_state: true,
                 reason: "active agent running".to_string(),
+                daemon_instance_id: None,
             },
             DaemonToClient::Frame(Box::new(delta)),
             DaemonToClient::ClipboardOsc52("\x1b]52;c;aGVsbG8=\x07".to_string()),

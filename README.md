@@ -113,9 +113,13 @@ vix ls --json               # Machine-readable JSON session report
 vix kill-server             # Stop vixd (refuses if unsaved buffers or live sessions exist)
 vix kill-server --force     # Force-stop vixd and terminate active sessions
 
-# Run standalone in-process without vixd, or use a custom Unix socket
+# Run standalone in-process without vixd
 vix --no-daemon [file ...]
-VIX_SOCKET=/tmp/custom-vixd.sock vix --socket /tmp/custom-vixd.sock
+
+# Or use a custom Unix socket (requires a private 0700 directory)
+mkdir -m 0700 -p /tmp/vix-dev
+VIX_SOCKET=/tmp/vix-dev/vixd.sock vix
+vix --socket /tmp/vix-dev/vixd.sock ls
 
 # Update vix in-place to latest GitHub release (or specific version)
 vix --update [version]
@@ -353,7 +357,7 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), theme names (`:theme` / `:colorscheme` / `:colo`), and language names (`:lang` / `:ft` / `:filetype`) |
 
 ### Workspaces, Persistent Sessions (`vixd`), Task Tabs, Split Blocks & Buffers
-`vix` organizes each workspace as **`Workspace → Task Tab → Split Block`**. Launching `vix`, `vix <dir>`, or `vix <file1> <file2> ...` automatically starts (if needed) and attaches to the local **`vixd`** background session server over a `0700`-secured Unix domain socket (`$XDG_RUNTIME_DIR/vix/vixd.sock` or `~/.local/state/vix/run/vixd.sock`, overridable via `--socket <PATH>` or `VIX_SOCKET`). Press **`<leader>D`** or run **`:detach`** (`:det`) at any time to exit the TUI client while all workspaces, Task Tabs, Split Blocks, live PTY terminals/AI agents, LSP servers, and unsaved buffers stay alive in the background — then resume instantly with `vix attach [target]` (`vix a [target]`) or `vix`. Inspect active workspaces and sessions from the shell with `vix ls [--json]`, stop the daemon with `vix kill-server [--force]` (or `:kill-server[!]`), or pass `--no-daemon` to run standalone in-process.
+`vix` organizes each workspace as **`Workspace → Task Tab → Split Block`**. Launching `vix`, `vix <dir>`, or `vix <file1> <file2> ...` automatically starts (if needed) and attaches to the local **`vixd`** background session server over a `0700`-secured Unix domain socket (`$XDG_RUNTIME_DIR/vix/vixd.sock` or `<state_dir>/run/vixd.sock` (falling back through `$VIX_STATE_DIR`, `$XDG_STATE_HOME/vix`, `~/.local/state/vix`, `/tmp/vix-<uid>`), overridable via `--socket <PATH>` or `VIX_SOCKET`). Press **`<leader>D`** or run **`:detach`** (`:det`) at any time to exit the TUI client while all workspaces, Task Tabs, Split Blocks, live PTY terminals/AI agents, LSP servers, and unsaved buffers stay alive in the background — then resume instantly with `vix attach [target]` (`vix a [target]`) or `vix`. Inspect active workspaces and sessions from the shell with `vix ls [--json]`, stop the daemon with `vix kill-server [--force]` (or `:kill-server[!]`), or pass `--no-daemon` to run standalone in-process.
 
 Layouts also persist automatically per workspace on disk under `$XDG_STATE_HOME/vix/layouts/<ws_id>.json` (default `~/.local/state/vix/layouts/<ws_id>.json`) across full daemon restarts and cold workspace switches — saving Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in their saved `cwd` via `R` in Agents/Terminals or `:TermRestart`). Launching `vix <file>` with a single file (or via `$EDITOR="vix"` for `COMMIT_EDITMSG` / `git-rebase-todo`) runs in-process in **Pure Editor mode** (`tabline = false` unless set in `~/.vixrc` or revealed via `:tabnew` / `:set tabline`), never spawns `vixd`, and never loads or overwrites the workspace's saved layout.
 

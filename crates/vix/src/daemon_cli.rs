@@ -418,12 +418,32 @@ pub fn resolve_socket_path(cli_socket: Option<&Path>) -> PathBuf {
         .unwrap_or_else(resolve_default_socket_path)
 }
 
-pub fn format_detach_banner(workspace_count: usize, live_session_count: usize) -> String {
-    format!(
-        "[detached from vixd · {workspace_count} workspace(s), {live_session_count} active session(s) — run 'vix attach' to resume]"
-    )
+pub fn format_detach_banner(
+    workspace_count: usize,
+    live_session_count: usize,
+    selected_socket: &std::path::Path,
+    default_socket: &std::path::Path,
+) -> String {
+    if selected_socket == default_socket {
+        format!(
+            "[detached from vixd · {workspace_count} workspace(s), {live_session_count} active session(s) — run 'vix attach' to resume]"
+        )
+    } else {
+        let sock_str = selected_socket.to_string_lossy();
+        let safe = sock_str
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:@=-".contains(c));
+        let quoted = if safe && !sock_str.contains(' ') {
+            sock_str.to_string()
+        } else {
+            format!("'{}'", sock_str.replace("'", "'\''"))
+        };
+        format!(
+            "[detached from vixd · {workspace_count} workspace(s), {live_session_count} active session(s) — run 'vix --socket {} attach' to resume]",
+            quoted
+        )
+    }
 }
-
 pub fn prevalidate_attach_files(open_files: &[PathBuf]) -> Result<(), String> {
     for path in open_files {
         if path.is_dir() {
@@ -434,11 +454,18 @@ pub fn prevalidate_attach_files(open_files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn spawn_background_daemon(socket_path: &Path, log_path: Option<&Path>) -> io::Result<()> {
+pub fn spawn_background_daemon(
+    socket_path: &Path,
+    log_path: Option<&Path>,
+    initial_cwd: Option<&Path>,
+) -> io::Result<()> {
     ensure_secure_socket_parent(socket_path)?;
 
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
+    if let Some(dir) = initial_cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
     cmd.arg("--daemon")
         .arg("--socket")
         .arg(socket_path)
@@ -478,6 +505,7 @@ pub fn recover_from_version_mismatch<F>(
     daemon_version: &str,
     has_live_state: bool,
     reason: &str,
+    daemon_instance_id: Option<&str>,
     spawn_daemon: F,
 ) -> Result<UnixStream, String>
 where
@@ -487,7 +515,10 @@ where
         return Err(active_version_mismatch_error(daemon_version, reason));
     }
 
-    match request_kill_server(socket_path, false) {
+    match vix_tui::client::request_kill_server_matching(socket_path, false, daemon_instance_id) {
+        Ok(Some((false, msg))) if msg == "daemon_instance_mismatch" => {
+            // Daemon is already upgraded and has a different instance id, just connect.
+        }
         Ok(Some((false, msg))) => return Err(active_version_mismatch_error(daemon_version, &msg)),
         Err(err) => {
             return Err(format!(
@@ -496,10 +527,10 @@ where
         }
         Ok(Some((true, _))) | Ok(None) => {
             wait_for_socket_unlink(socket_path, SHUTDOWN_UNLINK_TIMEOUT);
+            spawn_daemon(socket_path).map_err(|e| format!("failed spawning upgraded vixd: {e}"))?;
         }
     }
 
-    spawn_daemon(socket_path).map_err(|e| format!("failed spawning upgraded vixd: {e}"))?;
     connect_to_daemon_with_backoff(socket_path, AUTO_SPAWN_CONNECT_TIMEOUT).map_err(|e| {
         format!(
             "failed connecting to upgraded vixd at '{}': {e}",
@@ -604,7 +635,10 @@ pub fn run_kill_server(socket_path: &Path, force: bool) -> Result<String, (i32, 
     }
 }
 
-fn handle_client_exit(outcome: ClientExitOutcome) -> Result<Option<String>, (i32, String)> {
+fn handle_client_exit(
+    outcome: ClientExitOutcome,
+    socket_path: &Path,
+) -> Result<Option<String>, (i32, String)> {
     match outcome {
         ClientExitOutcome::Detached {
             workspace_count,
@@ -612,6 +646,8 @@ fn handle_client_exit(outcome: ClientExitOutcome) -> Result<Option<String>, (i32
         } => Ok(Some(format_detach_banner(
             workspace_count,
             live_session_count,
+            socket_path,
+            &resolve_socket_path(None),
         ))),
         ClientExitOutcome::SessionEnded => Ok(None),
         ClientExitOutcome::ConnectionLost(reason) => {
@@ -638,6 +674,7 @@ fn attach_with_version_recovery(
             binary_version,
             has_live_state,
             reason,
+            daemon_instance_id,
             ..
         } => {
             let log_for_spawn = opts.log_path.clone();
@@ -646,15 +683,16 @@ fn attach_with_version_recovery(
                 &binary_version,
                 has_live_state,
                 &reason,
-                |sock| spawn_background_daemon(sock, log_for_spawn.as_deref()),
+                daemon_instance_id.as_deref(),
+                |sock| spawn_background_daemon(sock, log_for_spawn.as_deref(), None),
             )
             .map_err(|msg| (1, format!("vix: {msg}")))?;
 
             let second = run_attached_client(upgraded_stream, opts)
                 .map_err(|e| (1, format!("vix error: {e}")))?;
-            handle_client_exit(second)
+            handle_client_exit(second, socket_path)
         }
-        other => handle_client_exit(other),
+        other => handle_client_exit(other, socket_path),
     }
 }
 
@@ -713,8 +751,12 @@ pub fn run_auto_spawn_and_attach(
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            spawn_background_daemon(socket_path, log_path.as_deref())
-                .map_err(|spawn_err| (1, format!("vix: failed to start vixd: {spawn_err}")))?;
+            spawn_background_daemon(
+                socket_path,
+                log_path.as_deref(),
+                target_workspace.as_deref(),
+            )
+            .map_err(|spawn_err| (1, format!("vix: failed to start vixd: {spawn_err}")))?;
             connect_to_daemon_with_backoff(socket_path, AUTO_SPAWN_CONNECT_TIMEOUT).map_err(
                 |conn_err| {
                     (
@@ -802,7 +844,7 @@ mod tests {
     #[test]
     fn version_mismatch_auto_restarts_clean_daemon_and_preserves_dirty_daemon() {
         assert_eq!(
-            format_detach_banner(2, 1),
+            format_detach_banner(2, 1, Path::new("/def"), Path::new("/def")),
             "[detached from vixd · 2 workspace(s), 1 active session(s) — run 'vix attach' to resume]"
         );
 
@@ -827,6 +869,7 @@ mod tests {
             "0.7.9",
             false,
             "binary version mismatch (client=v0.8.0, daemon=v0.7.9)",
+            None,
             |sock| {
                 let srv2 =
                     DaemonServer::bind(sock.to_path_buf(), make_hub(&ws_clean_respawn, false))?;
@@ -877,6 +920,7 @@ mod tests {
             "0.7.9",
             true,
             "ws_dirty (1 unsaved buffer(s))",
+            None,
             |_| {
                 respawn_called = true;
                 Ok(())
@@ -893,11 +937,12 @@ mod tests {
 
         // TOCTOU race check: even if `has_live_state` was reported false just before buffer dirtied,
         // `request_kill_server(..., false)` refuses and preserves the dirty daemon!
-        let err_race = recover_from_version_mismatch(&sock_dirty, "0.7.9", false, "stale", |_| {
-            respawn_called = true;
-            Ok(())
-        })
-        .expect_err("non-force KillServer must refuse if daemon became dirty");
+        let err_race =
+            recover_from_version_mismatch(&sock_dirty, "0.7.9", false, "stale", None, |_| {
+                respawn_called = true;
+                Ok(())
+            })
+            .expect_err("non-force KillServer must refuse if daemon became dirty");
         assert!(!respawn_called);
         assert!(err_race.contains("vix kill-server"), "err_race={err_race}");
 

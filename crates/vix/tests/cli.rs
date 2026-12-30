@@ -1263,10 +1263,15 @@ fn cli_daemon_e2e_spawn_ls_concurrent_race_dirty_guard_and_kill_server() {
         .map(|row| row.iter().map(|c| c.ch).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
+    let expected = format!(
+        "[detached from vixd · 1 workspace(s), 0 active session(s) — run 'vix --socket {} attach' to resume]",
+        guard.sock_path.display()
+    );
     assert!(
-        screen_text.contains(
-            "[detached from vixd · 1 workspace(s), 0 active session(s) — run 'vix attach' to resume]"
-        ),
+        screen_text
+            .replace("\n", "")
+            .replace("\r", "")
+            .contains(&expected),
         "expected clean detach banner on primary screen after LeaveAlternateScreen, got:\n{screen_text}"
     );
     drop(pty);
