@@ -120,7 +120,7 @@ User configuration file.
 Per-workspace persisted layout (default \fB~/.local/state/vix/layouts/<ws_id>.json\fR) storing Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in saved cwd via \fBR\fR in Agents/Terminals or \fB:TermRestart\fR). Skipped in \fBvix <file>\fR zero-chrome Pure Editor mode.
 .TP
 \fB$XDG_RUNTIME_DIR/vix/vixd.sock\fR
-Default Unix domain socket for the persistent \fBvixd\fR session server (falls back to \fB~/.local/state/vix/run/vixd.sock\fR when \fBXDG_RUNTIME_DIR\fR is unset; overridable via \fB\-\-socket\fR or \fBVIX_SOCKET\fR).
+Default Unix domain socket for the persistent \fBvixd\fR session server. When \fBVIX_SOCKET\fR and \fBXDG_RUNTIME_DIR\fR are unset, \fBvixd\fR resolves \fB<state_dir>/run/vixd.sock\fR using the workspace state-directory precedence: \fB$VIX_STATE_DIR/run/vixd.sock\fR, then \fB$XDG_STATE_HOME/vix/run/vixd.sock\fR (e.g. \fBXDG_STATE_HOME=/tmp/vix-state\fR yields \fB/tmp/vix-state/vix/run/vixd.sock\fR), then \fB~/.local/state/vix/run/vixd.sock\fR (falling back to \fB/tmp/vix-<uid>/vixd.sock\fR if the path exceeds the Unix socket byte limit).
 .SH ENVIRONMENT
 .TP
 \fBVIX_SOCKET\fR

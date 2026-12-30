@@ -263,8 +263,8 @@ Persistent Background Sessions (vixd):
                         Start the headless background vixd server explicitly.
   --socket <PATH> / VIX_SOCKET
                         Override the Unix domain socket path (default:
-                        $XDG_RUNTIME_DIR/vix/vixd.sock or
-                        ~/.local/state/vix/run/vixd.sock).
+                        $XDG_RUNTIME_DIR/vix/vixd.sock or <state_dir>/run/vixd.sock
+                        ($VIX_STATE_DIR -> $XDG_STATE_HOME/vix -> ~/.local/state/vix -> /tmp/vix-<uid>)).
 
 *explorer*
 File Explorer:

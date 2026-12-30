@@ -5127,6 +5127,12 @@ impl AppState {
                     self.key_mapper.clear_pending();
                 }
             }
+            Command::OpenExplorerAt(dir) => {
+                if matches!(self.mode, Mode::Insert | Mode::Terminal) {
+                    self.commit_transient_modes();
+                }
+                self.open_explorer_at(dir);
+            }
             Command::ToggleWorkspacesSidebar => {
                 if self.sidebar == SidebarKind::Workspaces {
                     if self.mode == Mode::Normal {
