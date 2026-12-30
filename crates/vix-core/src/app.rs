@@ -37,7 +37,7 @@ pub struct Viewport {
     pub height: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MessageKind {
     Info,
     Error,
@@ -107,7 +107,7 @@ pub struct CompletionState {
     pub index: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SidebarKind {
     None,
     Workspaces,
@@ -116,7 +116,7 @@ pub enum SidebarKind {
     Agents,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct AttentionToast {
     pub doc_id: DocId,
     pub title: String,
@@ -2976,6 +2976,10 @@ impl AppState {
 
     pub fn sync_viewport_area(&mut self, terminal_area: LayoutRect) {
         crate::ui_layout::sync_app_viewport_area(self, terminal_area);
+    }
+
+    pub fn build_ui_frame(&self, terminal_area: LayoutRect) -> crate::ui_frame::UiFrame {
+        crate::ui_frame::build_app_ui_frame(self, terminal_area)
     }
 
     pub fn route_mouse_event(

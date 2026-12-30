@@ -4,7 +4,7 @@ use std::process::Command as ProcessCommand;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorktreeBaseMode {
     Head,
     OriginMain,

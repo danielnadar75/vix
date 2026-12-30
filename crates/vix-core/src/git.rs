@@ -1,5 +1,6 @@
 use crate::command::ViewportAlign;
 use crate::prompt::{PromptState, SidebarFilterState};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,7 +8,7 @@ pub const READ_ONLY_COMMIT_MSG: &str = "Read-only commit view (press Tab for Wor
 pub const UNTRACKED_PREVIEW_MAX_BYTES: usize = 65_536;
 pub const UNTRACKED_PREVIEW_MAX_LINES: usize = 500;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GitSection {
     Staged,
     Unstaged,
@@ -15,7 +16,7 @@ pub enum GitSection {
     Committed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GitViewMode {
     #[default]
     WorkingTree,
@@ -55,7 +56,7 @@ pub enum GitSidebarItem {
     File(GitFileEntry),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiffLineKind {
     Context,
     Added,

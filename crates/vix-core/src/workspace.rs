@@ -5,6 +5,7 @@ use crate::layout_tree::{DocId, PaneId, SplitNode, TabId};
 use crate::osc::AgentState;
 use crate::syntax::{LanguageId, SyntaxState};
 use crate::terminal_buf::{BufferKind, TerminalSession};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -84,7 +85,7 @@ pub struct WorkspaceTab {
     pub preview_doc: Option<DocId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabSummary {
     pub id: TabId,
     pub index: usize,

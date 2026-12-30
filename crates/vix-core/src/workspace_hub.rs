@@ -51,7 +51,7 @@ pub struct WorkspaceRecord {
     pub last_opened_unix: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecentWorkspaceEntry {
     pub id: WorkspaceId,
     pub name: String,
@@ -62,7 +62,7 @@ pub struct RecentWorkspaceEntry {
     pub is_live: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GlobalAttentionToast {
     pub workspace_id: WorkspaceId,
     pub workspace_name: String,
@@ -745,6 +745,13 @@ impl WorkspaceHub {
 
     pub fn sync_viewport_area(&mut self, terminal_area: crate::layout_tree::LayoutRect) {
         self.active.sync_viewport_area(terminal_area);
+    }
+
+    pub fn build_ui_frame(
+        &self,
+        terminal_area: crate::layout_tree::LayoutRect,
+    ) -> crate::ui_frame::UiFrame {
+        crate::ui_frame::build_hub_ui_frame(self, terminal_area)
     }
 
     pub fn route_mouse_event(

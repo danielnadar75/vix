@@ -5,10 +5,11 @@ use crate::layout_tree::{LayoutRect, SplitDragHandle};
 use crate::lsp::ui_state::wrap_hover_lines;
 use crate::osc::AgentState;
 use crate::terminal_buf::BufferKind;
+use serde::{Deserialize, Serialize};
 
 const HOVER_POPUP_CHROME_ROWS: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkspaceAreasRect {
     pub tabline: Option<LayoutRect>,
     pub explorer: Option<LayoutRect>,
@@ -17,7 +18,7 @@ pub struct WorkspaceAreasRect {
     pub command: LayoutRect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SidebarLayoutRect {
     pub full: LayoutRect,
     pub tabs_row: Option<LayoutRect>,
@@ -27,7 +28,7 @@ pub struct SidebarLayoutRect {
     pub divider: Option<LayoutRect>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneInnerLayoutRect {
     pub pane: LayoutRect,
     pub header: Option<LayoutRect>,
@@ -37,7 +38,7 @@ pub struct PaneInnerLayoutRect {
     pub gutter_digits: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PaneLayoutRect {
     pub pane: LayoutRect,
     pub gutter: LayoutRect,
@@ -382,7 +383,7 @@ pub fn compute_layout_rect(area: LayoutRect, line_count: usize) -> PaneLayoutRec
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IconColorRole {
     NormalAccent,
     GutterFg,
@@ -673,13 +674,13 @@ pub fn truncate_styled_segments<S: Copy>(
     out
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TablineBg {
     Crust,
     Base,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TablineFg {
     Primary,
     Secondary,
@@ -693,7 +694,7 @@ pub enum TablineFg {
     Icon(IconColorRole),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TablineStyle {
     pub fg: TablineFg,
     pub bg: TablineBg,
@@ -712,19 +713,19 @@ impl TablineStyle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TablineSpan {
     pub text: String,
     pub style: TablineStyle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TablineHitLayout {
     pub prefix_end_col: u16,
     pub pills: Vec<(u16, u16, usize)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TablinePlan {
     pub spans: Vec<TablineSpan>,
     pub hit_layout: TablineHitLayout,

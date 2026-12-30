@@ -1,5 +1,6 @@
 use crate::global_search::PreviewLine;
 use crate::lsp::protocol::DiagnosticSeverity;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -108,7 +109,7 @@ pub fn sanitize_lsp_text(raw: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HoverPopupState {
     pub lines: Vec<String>,
     pub scroll: usize,
@@ -148,13 +149,13 @@ impl HoverPopupState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiagnosticScope {
     Buffer,
     Workspace,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LspPickerKind {
     Locations { title: String },
     Diagnostics { scope: DiagnosticScope },

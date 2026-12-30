@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 
 /// Kind of buffer managed by the workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum BufferKind {
     #[default]
     File,
@@ -109,7 +109,7 @@ impl TerminalMeta {
 }
 
 /// Terminal-agnostic color representation decoupled from any renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TermColor {
     #[default]
     Default,
@@ -126,21 +126,79 @@ pub struct TerminalFileTarget {
     pub col: Option<usize>,
 }
 
+fn default_cell_char() -> char {
+    ' '
+}
+
+fn is_default_cell_char(c: &char) -> bool {
+    *c == ' '
+}
+
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
+fn is_default_term_color(c: &TermColor) -> bool {
+    matches!(c, TermColor::Default)
+}
+
+mod serde_opt_arc_str {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<Arc<str>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(s) => serializer.serialize_some(&**s),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<str>>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        Ok(opt.map(Arc::from))
+    }
+}
+
 /// Single rendered cell snapshot from the terminal grid.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TermCell {
+    #[serde(
+        default = "default_cell_char",
+        skip_serializing_if = "is_default_cell_char"
+    )]
     pub ch: char,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zerowidth: Option<Vec<char>>,
+    #[serde(default, skip_serializing_if = "is_default_term_color")]
     pub fg: TermColor,
+    #[serde(default, skip_serializing_if = "is_default_term_color")]
     pub bg: TermColor,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub underline: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub dim: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub inverse: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub wide_spacer: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub selected: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
     pub search_match: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_opt_arc_str"
+    )]
     pub hyperlink: Option<std::sync::Arc<str>>,
 }
 
@@ -181,7 +239,7 @@ impl Default for TermCell {
 }
 
 /// Immutable snapshot of the visible terminal grid for rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TermSnapshot {
     pub rows: usize,
     pub cols: usize,
@@ -282,7 +340,7 @@ pub enum ViMotionOutcome {
 }
 
 /// Eviction-safe scrollback anchor for an inline review comment on a terminal/agent session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TerminalCommentAnchor {
     pub comment_id: u64,
     pub monotonic_row: u64,

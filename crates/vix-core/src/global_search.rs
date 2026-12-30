@@ -49,7 +49,7 @@ const BOUNDED_LINE_WINDOW_THRESHOLD: usize = 4096;
 const BOUNDED_LINE_CONTEXT_BYTES: usize = 512;
 
 /// Scope filter controlling which sources participate in unified global search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum GlobalSearchFilter {
     #[default]
     All,
@@ -92,7 +92,7 @@ impl GlobalSearchFilter {
 }
 
 /// Case-sensitivity mode for unified global search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SearchCaseMode {
     #[default]
     Smart,
@@ -175,7 +175,7 @@ impl GlobalSearchHit {
 }
 
 /// One line inside the cached preview pane for the currently selected search hit.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PreviewLine {
     /// 1-based line number for display.
     pub line_num: usize,

@@ -5,7 +5,7 @@ use crate::command::{
 use serde::{Deserialize, Serialize};
 
 /// Editor interaction modes.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Mode {
     GitSidebar,
     GitDiff,
