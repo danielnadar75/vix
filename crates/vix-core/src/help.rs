@@ -212,6 +212,28 @@ Workspaces, Git Worktrees, Global Agent Inbox, Layout Persistence & Link Preview
     git-rebase-todo) runs in-process with zero chrome (tabline = false unless
     set in ~/.vixrc or revealed via :tabnew / :set tabline), never spawns vixd,
     and never loads or overwrites the workspace's saved layout.
+  Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
+    j / k, gg / G       Navigate workspaces
+    /                   Live filter workspaces (Enter locks [NAV], Esc clears)
+    Enter               Switch to selected workspace
+    a                   Add folder to workspace list
+    w                   Create new Git worktree (Tab: toggle origin/main when present, Ctrl+a: +agent)
+    r / p / x           Rename / toggle pin / remove or delete worktree
+    q                   Close sidebar
+    Esc                 Return focus to editor (keep sidebar open)
+
+  Global Agent Inbox (<leader>a, :Agents):
+    Tab                 Toggle scope between all workspaces and current workspace
+    ]a / [a             Jump to next / previous waiting agent session (from Normal/Visual mode)
+    f                   Cycle filter (All / Agents / Terminals)
+    Enter, n, a, r, R, x, q
+                        Open, new terminal, new agent, rename, restart, kill, close
+
+  Terminal File-Link Preview:
+    Click / gf          Open referenced file path in a transient right-side preview
+                        split (italic tab label + 'preview  q:close' header badge;
+                        gf requires Terminal Vi Copy Mode: Ctrl+Space or Ctrl+\ Ctrl+n)
+    q                   Dismiss clean preview split and return focus
 
 *daemon* *vixd* *detach*
 Persistent Background Sessions (vixd):
@@ -243,28 +265,6 @@ Persistent Background Sessions (vixd):
                         Override the Unix domain socket path (default:
                         $XDG_RUNTIME_DIR/vix/vixd.sock or
                         ~/.local/state/vix/run/vixd.sock).
-  Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
-    j / k, gg / G       Navigate workspaces
-    /                   Live filter workspaces (Enter locks [NAV], Esc clears)
-    Enter               Switch to selected workspace
-    a                   Add folder to workspace list
-    w                   Create new Git worktree (Tab: toggle origin/main when present, Ctrl+a: +agent)
-    r / p / x           Rename / toggle pin / remove or delete worktree
-    q                   Close sidebar
-    Esc                 Return focus to editor (keep sidebar open)
-
-  Global Agent Inbox (<leader>a, :Agents):
-    Tab                 Toggle scope between all workspaces and current workspace
-    ]a / [a             Jump to next / previous waiting agent session (from Normal/Visual mode)
-    f                   Cycle filter (All / Agents / Terminals)
-    Enter, n, a, r, R, x, q
-                        Open, new terminal, new agent, rename, restart, kill, close
-
-  Terminal File-Link Preview:
-    Click / gf          Open referenced file path in a transient right-side preview
-                        split (italic tab label + 'preview  q:close' header badge;
-                        gf requires Terminal Vi Copy Mode: Ctrl+Space or Ctrl+\ Ctrl+n)
-    q                   Dismiss clean preview split and return focus
 
 *explorer*
 File Explorer:
@@ -811,5 +811,18 @@ mod tests {
                 "HELP_TEXT missing daemon documentation needle: {needle}"
             );
         }
+        let ws_line = find_help_topic_line("workspaces").unwrap();
+        let daemon_line = find_help_topic_line("daemon").unwrap();
+        let explorer_line = find_help_topic_line("explorer").unwrap();
+        let ws_preview_line = HELP_TEXT
+            .lines()
+            .position(|l| l.contains("Terminal File-Link Preview:"))
+            .expect("Terminal File-Link Preview subsection must exist");
+        assert!(
+            ws_line < ws_preview_line
+                && ws_preview_line < daemon_line
+                && daemon_line < explorer_line,
+            "*workspaces* section must remain contiguous before *daemon* (*workspaces*={ws_line}, preview={ws_preview_line}, *daemon*={daemon_line}, *explorer*={explorer_line})"
+        );
     }
 }
