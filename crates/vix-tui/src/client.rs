@@ -24,12 +24,14 @@ use crate::terminal::{TerminalGuard, cursor_style_for_ui_frame};
 
 const INITIAL_CONNECT_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_CONNECT_BACKOFF: Duration = Duration::from_millis(80);
+const SOCKET_CHMOD_RACE_RETRIES: usize = 5;
+const SOCKET_CHMOD_RACE_SLEEP: Duration = Duration::from_millis(2);
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const INITIAL_FRAME_WAIT: Duration = Duration::from_millis(50);
 const POST_INPUT_FRAME_WAIT: Duration = Duration::from_millis(4);
 const ACTIVE_INPUT_POLL: Duration = Duration::from_millis(4);
-const IDLE_INPUT_POLL: Duration = Duration::from_millis(50);
+const IDLE_INPUT_POLL: Duration = Duration::from_millis(16);
 const ACTIVE_POLL_WINDOW: Duration = Duration::from_millis(250);
 const MAX_INPUT_DRAIN_BATCH: usize = 16;
 
@@ -82,17 +84,19 @@ fn is_transient_socket_chmod_race(socket_path: &Path) -> bool {
 }
 
 fn verify_socket_allowing_bind_chmod_race(socket_path: &Path) -> io::Result<()> {
-    match verify_secure_socket_for_connect(socket_path) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if err.kind() == io::ErrorKind::PermissionDenied
-                && is_transient_socket_chmod_race(socket_path) =>
-        {
-            thread::sleep(Duration::from_millis(1));
-            verify_secure_socket_for_connect(socket_path)
+    for _ in 0..SOCKET_CHMOD_RACE_RETRIES {
+        match verify_secure_socket_for_connect(socket_path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && is_transient_socket_chmod_race(socket_path) =>
+            {
+                thread::sleep(SOCKET_CHMOD_RACE_SLEEP);
+            }
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
+    verify_secure_socket_for_connect(socket_path)
 }
 
 fn is_retryable_connect_error(kind: io::ErrorKind) -> bool {
@@ -258,7 +262,7 @@ fn perform_attach_handshake(
     cols: u16,
     rows: u16,
     opts: &AttachOptions,
-) -> io::Result<HandshakeOutcome> {
+) -> HandshakeOutcome {
     let _ = stream.set_read_timeout(Some(HANDSHAKE_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT));
 
@@ -273,50 +277,46 @@ fn perform_attach_handshake(
     };
 
     if let Err(err) = write_ipc_message(&mut stream, &attach_msg) {
-        return Ok(HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(
-            format!("failed sending Attach handshake: {err}"),
+        return HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(format!(
+            "failed sending Attach handshake: {err}"
         )));
     }
 
     match read_ipc_message::<_, DaemonToClient>(&mut stream) {
         Ok(Some(DaemonToClient::AttachAck { .. })) => {
             let _ = stream.set_read_timeout(None);
-            let _ = stream.set_write_timeout(None);
-            Ok(HandshakeOutcome::Accepted(PendingAttachedStream {
-                stream,
-                cols,
-                rows,
-            }))
+            let _ = stream.set_write_timeout(Some(HANDSHAKE_IO_TIMEOUT));
+            HandshakeOutcome::Accepted(PendingAttachedStream { stream, cols, rows })
         }
         Ok(Some(DaemonToClient::AttachRejected {
             protocol_version,
             binary_version,
             has_live_state,
             reason,
-        })) => Ok(HandshakeOutcome::Exited(ClientExitOutcome::Rejected {
+        })) => HandshakeOutcome::Exited(ClientExitOutcome::Rejected {
             protocol_version,
             binary_version,
             has_live_state,
             reason,
-        })),
+        }),
         Ok(Some(DaemonToClient::SessionEnded)) => {
-            Ok(HandshakeOutcome::Exited(ClientExitOutcome::SessionEnded))
+            HandshakeOutcome::Exited(ClientExitOutcome::SessionEnded)
         }
         Ok(Some(DaemonToClient::Detached {
             workspace_count,
             live_session_count,
-        })) => Ok(HandshakeOutcome::Exited(ClientExitOutcome::Detached {
+        })) => HandshakeOutcome::Exited(ClientExitOutcome::Detached {
             workspace_count,
             live_session_count,
-        })),
-        Ok(Some(other)) => Ok(HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(
-            format!("unexpected daemon handshake response: {other:?}"),
+        }),
+        Ok(Some(other)) => HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(format!(
+            "unexpected daemon handshake response: {other:?}"
         ))),
-        Ok(None) => Ok(HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(
+        Ok(None) => HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(
             "daemon closed connection during attach handshake".to_string(),
-        ))),
-        Err(err) => Ok(HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(
-            format!("attach handshake failed: {err}"),
+        )),
+        Err(err) => HandshakeOutcome::Exited(ClientExitOutcome::ConnectionLost(format!(
+            "attach handshake failed: {err}"
         ))),
     }
 }
@@ -397,7 +397,7 @@ impl ClientSession {
         rows: u16,
         opts: &AttachOptions,
     ) -> io::Result<Result<Self, ClientExitOutcome>> {
-        match perform_attach_handshake(stream, cols, rows, opts)? {
+        match perform_attach_handshake(stream, cols, rows, opts) {
             HandshakeOutcome::Accepted(pending) => Ok(Ok(pending.into_session()?)),
             HandshakeOutcome::Exited(outcome) => Ok(Err(outcome)),
         }
@@ -429,12 +429,20 @@ impl ClientSession {
         if let Err(err) = write_ipc_message(&mut self.writer, &msg) {
             let mut sink = io::sink();
             let drained = self.poll_events(Duration::from_millis(5), &mut sink);
+            self.closed_flag.store(true, Ordering::Release);
+            let _ = self.writer.shutdown(Shutdown::Both);
             if let Some(exit) = drained.exit {
                 return Err(exit);
             }
-            return Err(ClientExitOutcome::ConnectionLost(format!(
-                "daemon write failed: {err}"
-            )));
+            let reason = if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                format!("daemon write timed out: {err}")
+            } else {
+                format!("daemon write failed: {err}")
+            };
+            return Err(ClientExitOutcome::ConnectionLost(reason));
         }
         Ok(())
     }
@@ -619,7 +627,7 @@ pub fn run_attached_client(
 ) -> io::Result<ClientExitOutcome> {
     let (probe_cols, probe_rows) = crossterm::terminal::size().unwrap_or((80, 24));
 
-    let pending = match perform_attach_handshake(stream, probe_cols, probe_rows, &opts)? {
+    let pending = match perform_attach_handshake(stream, probe_cols, probe_rows, &opts) {
         HandshakeOutcome::Accepted(pending) => pending,
         HandshakeOutcome::Exited(outcome) => return Ok(outcome),
     };
@@ -632,8 +640,8 @@ pub fn run_attached_client(
         None
     };
 
-    let mut guard = TerminalGuard::new()?;
     let mut session = pending.into_session()?;
+    let mut guard = TerminalGuard::new()?;
 
     let init_sz = guard.terminal_mut().size()?;
     if (init_sz.width, init_sz.height) != session.size()
@@ -642,8 +650,8 @@ pub fn run_attached_client(
             height: init_sz.height,
         })
     {
-        session.shutdown();
         drop(guard);
+        session.shutdown();
         return Ok(exit);
     }
 
@@ -730,8 +738,8 @@ pub fn run_attached_client(
         };
     };
 
-    session.shutdown();
     drop(guard);
+    session.shutdown();
     drop(recorder);
 
     Ok(outcome)
@@ -1383,5 +1391,147 @@ mod tests {
                 && !content.contains("InputMouse"),
             "terminal input leaked into client flight log: {content}"
         );
+    }
+
+    #[test]
+    fn attach_retains_write_timeout_and_write_stall_or_broken_pipe_yields_connection_lost() {
+        // 1. Stalled daemon (never reads after AttachAck): post-handshake stream MUST retain
+        // SO_SNDTIMEO = Some(HANDSHAKE_IO_TIMEOUT), clear SO_RCVTIMEO = None, and convert
+        // socket buffer full write timeout (WouldBlock / TimedOut) into ConnectionLost cleanly.
+        let (client_stream, mut stalled_daemon) = UnixStream::pair().expect("socketpair");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let stalled_thread = thread::spawn(move || {
+            let attach: ClientToDaemon = read_ipc_message(&mut stalled_daemon).unwrap().unwrap();
+            assert!(matches!(attach, ClientToDaemon::Attach { .. }));
+            write_ipc_message(
+                &mut stalled_daemon,
+                &DaemonToClient::AttachAck {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+            )
+            .unwrap();
+            // Hold socket open without ever reading so client outbound buffer fills up.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stalled_daemon);
+        });
+
+        let mut session = ClientSession::attach(client_stream, 80, 24, &AttachOptions::default())
+            .expect("attach io")
+            .expect("AttachAck");
+
+        assert_eq!(
+            session.writer.write_timeout().expect("query write_timeout"),
+            Some(HANDSHAKE_IO_TIMEOUT),
+            "post-AttachAck client writer must retain SO_SNDTIMEO"
+        );
+        assert_eq!(
+            session.writer.read_timeout().expect("query read_timeout"),
+            None,
+            "post-AttachAck socket must clear SO_RCVTIMEO for blocking reader thread"
+        );
+
+        // Shorten SO_SNDTIMEO to 25ms for fast deterministic timeout verification.
+        session
+            .writer
+            .set_write_timeout(Some(Duration::from_millis(25)))
+            .expect("set 25ms write timeout");
+
+        let chunk = "x".repeat(64 * 1024);
+        let t_stall = Instant::now();
+        let mut stall_outcome = None;
+        for _ in 0..256 {
+            match session.send_input(TuiInput::Paste(chunk.clone())) {
+                Ok(()) => continue,
+                Err(exit) => {
+                    stall_outcome = Some(exit);
+                    break;
+                }
+            }
+        }
+        assert!(
+            t_stall.elapsed() < Duration::from_secs(2),
+            "write timeout must not hang"
+        );
+        match stall_outcome {
+            Some(ClientExitOutcome::ConnectionLost(msg)) => {
+                assert!(
+                    msg.contains("timed out") || msg.contains("write failed"),
+                    "unexpected ConnectionLost message: {msg}"
+                );
+            }
+            other => panic!("expected ConnectionLost on stalled daemon write, got {other:?}"),
+        }
+
+        let t_shutdown = Instant::now();
+        session.shutdown();
+        drop(session);
+        assert!(
+            t_shutdown.elapsed() < Duration::from_millis(500),
+            "shutdown/drop must wake reader thread without hanging even while peer is stalled"
+        );
+        let _ = release_tx.send(());
+        stalled_thread.join().expect("join stalled_thread");
+
+        // 2. BrokenPipe / abrupt peer close on outbound write also yields ConnectionLost cleanly.
+        let (client_stream2, mut closed_daemon) = UnixStream::pair().expect("socketpair 2");
+        let closed_thread = thread::spawn(move || {
+            let _attach: ClientToDaemon = read_ipc_message(&mut closed_daemon).unwrap().unwrap();
+            write_ipc_message(
+                &mut closed_daemon,
+                &DaemonToClient::AttachAck {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+            )
+            .unwrap();
+            drop(closed_daemon);
+        });
+
+        let mut session2 = ClientSession::attach(client_stream2, 80, 24, &AttachOptions::default())
+            .expect("attach 2 io")
+            .expect("AttachAck 2");
+        closed_thread.join().expect("join closed_thread");
+
+        let mut pipe_outcome = None;
+        for _ in 0..16 {
+            if let Err(exit) = session2.send_input(TuiInput::Paste(chunk.clone())) {
+                pipe_outcome = Some(exit);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            matches!(pipe_outcome, Some(ClientExitOutcome::ConnectionLost(_))),
+            "expected ConnectionLost on broken pipe, got {pipe_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn bind_chmod_race_verifier_retries_transient_window_and_rejects_permanent_or_dir_violations() {
+        let tmp = ShortTempDir::new("rc");
+        let sock_path = tmp.path().join("run").join("vixd.sock");
+        ensure_secure_socket_parent(&sock_path).unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, Permissions::from_mode(0o644)).unwrap();
+
+        let sock_bg = sock_path.clone();
+        let chmod_worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(4));
+            fs::set_permissions(&sock_bg, Permissions::from_mode(0o600)).unwrap();
+        });
+
+        verify_socket_allowing_bind_chmod_race(&sock_path)
+            .expect("5x2ms retry window should bridge a 4ms bind->chmod preemption gap");
+        chmod_worker.join().unwrap();
+
+        // Permanently 0644 socket must still fail with PermissionDenied after the 10ms budget.
+        fs::set_permissions(&sock_path, Permissions::from_mode(0o644)).unwrap();
+        let err = verify_socket_allowing_bind_chmod_race(&sock_path)
+            .expect_err("permanently 0644 socket must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        drop(listener);
     }
 }
