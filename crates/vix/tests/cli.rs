@@ -870,6 +870,8 @@ fn cli_daemon_e2e_spawn_ls_concurrent_race_dirty_guard_and_kill_server() {
             let state_dir = root.join("st");
             let home_dir = root.join("hm");
             let ws_dir = root.join("ws");
+            fs::create_dir_all(&root).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             fs::create_dir_all(&sock_dir).unwrap();
             fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
             fs::create_dir_all(&state_dir).unwrap();
