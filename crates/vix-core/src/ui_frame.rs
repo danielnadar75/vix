@@ -33,6 +33,7 @@ use crate::workspaces_sidebar::{WorkspacesPromptKind, WorkspacesSidebarItem};
 use crate::worktree::WorktreeBaseMode;
 use crate::wrap::{VisualRow, cursor_visual_pos};
 use serde::{Deserialize, Serialize};
+#[doc(hidden)]
 pub use serde_json;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -410,11 +411,19 @@ pub enum CommandBarFrame {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HoverPopupLineFrame {
+    pub text: String,
+    pub is_code: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HoverPopupFrame {
-    pub pane_content_rect: LayoutRect,
-    pub cursor_screen_x: u16,
-    pub cursor_screen_y: u16,
-    pub hover: HoverPopupState,
+    pub rect: LayoutRect,
+    pub inner_rect: LayoutRect,
+    pub focused: bool,
+    pub visible_start: usize,
+    pub total_lines: usize,
+    pub lines: Vec<HoverPopupLineFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2547,6 +2556,99 @@ fn build_command_bar_frame(
     }
 }
 
+pub fn build_hover_popup_frame_for_rect(
+    pane_rect: LayoutRect,
+    cursor_screen_x: u16,
+    cursor_screen_y: u16,
+    hover: &HoverPopupState,
+) -> Option<HoverPopupFrame> {
+    if hover.lines.is_empty() || pane_rect.width < 5 || pane_rect.height < 5 {
+        return None;
+    }
+
+    let max_w = (pane_rect.width as usize).saturating_sub(2).min(100);
+    if max_w == 0 {
+        return None;
+    }
+    let wrapped = crate::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
+    let total_lines = wrapped.len();
+    let desired_h = total_lines.saturating_add(2).min(u16::MAX as usize) as u16;
+    let space_above = cursor_screen_y.saturating_sub(pane_rect.y);
+    let space_below = pane_rect
+        .bottom()
+        .saturating_sub(cursor_screen_y.saturating_add(1));
+
+    let (best_space, use_below) = if space_below >= desired_h {
+        (space_below, true)
+    } else if space_above >= desired_h {
+        (space_above, false)
+    } else if space_below >= space_above {
+        (space_below, true)
+    } else {
+        (space_above, false)
+    };
+
+    if best_space < 3 {
+        return None;
+    }
+
+    let popup_h = desired_h.min(best_space);
+    let popup_w = max_w as u16 + 2;
+    let y = if use_below {
+        cursor_screen_y.saturating_add(1)
+    } else {
+        cursor_screen_y.saturating_sub(popup_h)
+    };
+
+    let actual_popup_w = popup_w.min(pane_rect.width);
+    let max_x = pane_rect.x + pane_rect.width.saturating_sub(actual_popup_w);
+    let popup_x = cursor_screen_x.clamp(pane_rect.x, max_x);
+    let rect = LayoutRect {
+        x: popup_x,
+        y,
+        width: actual_popup_w,
+        height: popup_h,
+    };
+    let inner_rect = LayoutRect {
+        x: rect.x.saturating_add(1),
+        y: rect.y.saturating_add(1),
+        width: rect.width.saturating_sub(2),
+        height: rect.height.saturating_sub(2),
+    };
+
+    if inner_rect.height == 0 || inner_rect.width == 0 {
+        return Some(HoverPopupFrame {
+            rect,
+            inner_rect,
+            focused: hover.focused,
+            visible_start: 0,
+            total_lines,
+            lines: Vec::new(),
+        });
+    }
+
+    let inner_h = inner_rect.height as usize;
+    let max_scroll = total_lines.saturating_sub(inner_h);
+    let visible_start = hover.scroll.min(max_scroll);
+    let end = (visible_start + inner_h).min(total_lines);
+    let lines = wrapped[visible_start..end]
+        .iter()
+        .map(|(line, is_code)| HoverPopupLineFrame {
+            text: truncate_to_width(line, inner_rect.width as usize),
+            is_code: *is_code,
+        })
+        .collect();
+
+    Some(HoverPopupFrame {
+        rect,
+        inner_rect,
+        focused: hover.focused,
+        visible_start,
+        total_lines,
+        lines,
+    })
+}
+
 fn build_hover_popup_frame(state: &AppState, ws_rect: LayoutRect) -> Option<HoverPopupFrame> {
     let hover = state.hover_popup()?;
     let view = state.pane_view(state.active_pane)?;
@@ -2559,12 +2661,32 @@ fn build_hover_popup_frame(state: &AppState, ws_rect: LayoutRect) -> Option<Hove
         inner.text.width as usize,
         inner.text.height as usize,
     )?;
-    Some(HoverPopupFrame {
-        pane_content_rect: inner.content,
-        cursor_screen_x: inner.text.x + cx,
-        cursor_screen_y: inner.text.y + cy,
-        hover: hover.clone(),
-    })
+    build_hover_popup_frame_for_rect(inner.content, inner.text.x + cx, inner.text.y + cy, hover)
+}
+
+fn multiline_comment_popup_cursor(
+    content_rect: LayoutRect,
+    input: &str,
+    cursor_display_width: usize,
+) -> Option<(u16, u16)> {
+    let has_footer = content_rect.height >= 3;
+    let input_h = if has_footer {
+        content_rect.height.saturating_sub(2)
+    } else {
+        content_rect.height.saturating_sub(1)
+    };
+    let in_pad = u16::from(content_rect.width >= 12);
+    let text_w = content_rect.width.saturating_sub(in_pad * 2);
+    if input_h == 0 || text_w == 0 {
+        return None;
+    }
+    let (_, wx, wy) = wrap_input_with_cursor(input, cursor_display_width, text_w as usize);
+    let vis_rows = input_h as usize;
+    let scroll_y = if wy >= vis_rows { wy + 1 - vis_rows } else { 0 };
+    Some((
+        content_rect.x + in_pad + (wx as u16).min(text_w.saturating_sub(1)),
+        content_rect.y + 1 + ((wy - scroll_y) as u16).min(input_h.saturating_sub(1)),
+    ))
 }
 
 fn build_git_prompt_frame(
@@ -2620,7 +2742,12 @@ fn build_git_prompt_frame(
         return (None, None);
     }
 
-    let has_footer = ch >= 3;
+    let content_rect = LayoutRect {
+        x: cx,
+        y: cy,
+        width: cw,
+        height: ch,
+    };
     match &prompt.kind {
         GitPromptKind::Commit => {
             let prefix = if cw >= 8 { "  > " } else { "> " };
@@ -2645,26 +2772,7 @@ fn build_git_prompt_frame(
             let title = format!("Add Review Comment ({file}:{line})");
             let input = prompt.prompt.input().to_string();
             let cursor_display_width = prompt.prompt.cursor_display_width();
-            let mut cur = None;
-            if ch >= 2 {
-                let input_h = if has_footer {
-                    ch.saturating_sub(2)
-                } else {
-                    ch.saturating_sub(1)
-                };
-                let in_pad = u16::from(cw >= 12);
-                let text_w = cw.saturating_sub(in_pad * 2);
-                if input_h > 0 && text_w > 0 {
-                    let (_, wx, wy) =
-                        wrap_input_with_cursor(&input, cursor_display_width, text_w as usize);
-                    let vis_rows = input_h as usize;
-                    let scroll_y = if wy >= vis_rows { wy + 1 - vis_rows } else { 0 };
-                    cur = Some((
-                        cx + in_pad + (wx as u16).min(text_w.saturating_sub(1)),
-                        cy + 1 + ((wy - scroll_y) as u16).min(input_h.saturating_sub(1)),
-                    ));
-                }
-            }
+            let cur = multiline_comment_popup_cursor(content_rect, &input, cursor_display_width);
             (
                 Some(GitPromptModalFrame::Comment {
                     title,
@@ -2678,26 +2786,7 @@ fn build_git_prompt_frame(
             let title = format!("Edit Review Comment #{comment_id}");
             let input = prompt.prompt.input().to_string();
             let cursor_display_width = prompt.prompt.cursor_display_width();
-            let mut cur = None;
-            if ch >= 2 {
-                let input_h = if has_footer {
-                    ch.saturating_sub(2)
-                } else {
-                    ch.saturating_sub(1)
-                };
-                let in_pad = u16::from(cw >= 12);
-                let text_w = cw.saturating_sub(in_pad * 2);
-                if input_h > 0 && text_w > 0 {
-                    let (_, wx, wy) =
-                        wrap_input_with_cursor(&input, cursor_display_width, text_w as usize);
-                    let vis_rows = input_h as usize;
-                    let scroll_y = if wy >= vis_rows { wy + 1 - vis_rows } else { 0 };
-                    cur = Some((
-                        cx + in_pad + (wx as u16).min(text_w.saturating_sub(1)),
-                        cy + 1 + ((wy - scroll_y) as u16).min(input_h.saturating_sub(1)),
-                    ));
-                }
-            }
+            let cur = multiline_comment_popup_cursor(content_rect, &input, cursor_display_width);
             (
                 Some(GitPromptModalFrame::Comment {
                     title,
@@ -3027,27 +3116,16 @@ fn build_term_comment_popup_frame(
     };
     let input = prompt.prompt.input().to_string();
     let cursor_display_width = prompt.prompt.cursor_display_width();
-
-    let has_footer = content_h >= 3;
-    let input_h = if has_footer {
-        content_h.saturating_sub(2)
-    } else {
-        content_h.saturating_sub(1)
-    };
-    let mut cur = None;
-    if input_h > 0 {
-        let in_pad = u16::from(content_w >= 12);
-        let text_w = content_w.saturating_sub(in_pad * 2);
-        if text_w > 0 {
-            let (_, cx, cy) = wrap_input_with_cursor(&input, cursor_display_width, text_w as usize);
-            let vis_rows = input_h as usize;
-            let scroll_y = if cy >= vis_rows { cy + 1 - vis_rows } else { 0 };
-            cur = Some((
-                content_x + in_pad + (cx as u16).min(text_w.saturating_sub(1)),
-                content_y + 1 + ((cy - scroll_y) as u16).min(input_h.saturating_sub(1)),
-            ));
-        }
-    }
+    let cur = multiline_comment_popup_cursor(
+        LayoutRect {
+            x: content_x,
+            y: content_y,
+            width: content_w,
+            height: content_h,
+        },
+        &input,
+        cursor_display_width,
+    );
 
     (
         Some(TermCommentPopupFrame {
@@ -3601,20 +3679,35 @@ mod tests {
     use crate::{AppState, Buffer, ExplorerEntry, WorkspaceHub};
     use std::path::PathBuf;
 
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir =
+                std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn ui_frame_is_strictly_viewport_scoped_on_10k_line_buffer_and_scrollback() {
-        let base_tmp = unique_temp_dir("vix_uiframe_vp");
-        let ws_root = base_tmp.join("alpha_repo");
+        let base_tmp = TempDirGuard::new("vix_uiframe_vp");
+        let ws_root = base_tmp.path().join("alpha_repo");
         std::fs::create_dir_all(&ws_root).unwrap();
 
         let mut rust_src = String::with_capacity(600_000);
@@ -3715,15 +3808,13 @@ mod tests {
             "UiFrame JSON with 500-entry explorer ({} bytes) must be < 32_768 bytes",
             sidebar_json.len()
         );
-
-        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 
     #[test]
     fn daemon_encoder_and_client_cache_emit_unchanged_for_idle_splits_and_update_on_any_pane_change()
      {
-        let base_tmp = unique_temp_dir("vix_uiframe_delta");
-        let ws_root = base_tmp.join("beta_repo");
+        let base_tmp = TempDirGuard::new("vix_uiframe_delta");
+        let ws_root = base_tmp.path().join("beta_repo");
         std::fs::create_dir_all(&ws_root).unwrap();
 
         let file_path = ws_root.join("lib.rs");
@@ -3880,8 +3971,6 @@ mod tests {
         // Frame 3e: ToggleZoomPane (now zoomed to 1 pane, rect & is_zoomed change -> emits Full)
         hub.dispatch(Command::ToggleZoomPane);
         assert_right_changed(&mut hub);
-
-        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 
     #[test]
@@ -4047,7 +4136,27 @@ mod tests {
         let picker_json = serde_json::to_string(&picker_frame).unwrap();
         assert!(picker_json.len() < 32_768);
 
-        // 3) Tiny terminal sizes never panic
+        // 3) HoverPopupState with 5,000 lines stays strictly viewport-scoped (< 32 KiB)
+        state.picker = None;
+        state.mode = crate::Mode::Normal;
+        state.hover_popup = Some(crate::lsp::ui_state::HoverPopupState {
+            lines: (0..5_000)
+                .map(|i| format!("hover doc line {i}: detailed rustdoc explanation for symbol"))
+                .collect(),
+            scroll: 120,
+            max_scroll: None,
+            focused: true,
+            anchor_line: 0,
+            anchor_col: 0,
+        });
+        state.sync_viewport_area(area);
+        let frame = state.build_ui_frame(area);
+        let hp = frame.hover_popup.as_ref().expect("hover popup frame");
+        assert!(hp.lines.len() <= 20);
+        assert_eq!(hp.total_lines, 5_000);
+        assert!(serde_json::to_string(&frame).unwrap().len() < 32_768);
+
+        // 4) Tiny terminal sizes never panic (even with active hover popup and picker)
         for &(w, h) in &[(0, 0), (1, 1), (4, 2), (12, 5)] {
             let tiny = LayoutRect {
                 x: 0,

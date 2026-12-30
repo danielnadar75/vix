@@ -107,14 +107,14 @@ pub use ui_frame::{
     DaemonFrameEncoder, EditorPaneFrame, ExplorerPromptModalFrame, ExplorerRowFrame,
     GitCommitRowFrame, GitDiffFrame, GitDiffRowFrame, GitDiffRowKindFrame, GitPromptModalFrame,
     GitSidebarBodyFrame, GitStatusRowFrame, GlobalSearchBadgeKind, GlobalSearchModalFrame,
-    GlobalSearchPreviewFrame, GlobalSearchRowFrame, HoverPopupFrame, LspPickerModalFrame,
-    LspPickerRowFrame, PaneContentFrame, PaneFrame, PaneHeaderFrame, PaneSlotDelta,
-    PickerModalFrame, PickerRowFrame, ScreenCursor, SidebarBodyFrame, SidebarFrame,
+    GlobalSearchPreviewFrame, GlobalSearchRowFrame, HoverPopupFrame, HoverPopupLineFrame,
+    LspPickerModalFrame, LspPickerRowFrame, PaneContentFrame, PaneFrame, PaneHeaderFrame,
+    PaneSlotDelta, PickerModalFrame, PickerRowFrame, ScreenCursor, SidebarBodyFrame, SidebarFrame,
     SidebarSubHeaderFrame, StatusBarFrame, TermCommentPopupFrame, TerminalCommentStripFrame,
     TerminalPaneFrame, UiFrame, UiFrameDelta, WelcomeFrame, WelcomeRecentEntry, WorkspaceBodyDelta,
     WorkspaceBodyFrame, WorkspacesPromptModalFrame, WorkspacesSidebarRowFrame,
-    cursor_shape_for_state, tail_window_to_width, terminal_session_status_badges,
-    wrap_comment_visual_lines, wrap_input_with_cursor,
+    build_hover_popup_frame_for_rect, cursor_shape_for_state, tail_window_to_width,
+    terminal_session_status_badges, wrap_comment_visual_lines, wrap_input_with_cursor,
 };
 pub mod ui_layout;
 pub use ui_layout::{

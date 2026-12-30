@@ -2,7 +2,7 @@
 
 ## 1. Intent & Why
 
-Today `vix` runs strictly in-process: if the user closes their terminal window, accidentally drops a Ghostty tab, or wants to step out of the editor and come back later, every running coding agent (`claude`, `codex`, `opencode`), interactive shell PTY, active LSP server, and unsaved buffer dies with the TUI process. This forces users to run an external terminal multiplexer (`tmux` / `herdr`) *outside* `vix`, duplicating tabs, splits, and session management across two tools.
+Today `vix` runs strictly in-process: if the user closes their terminal window, accidentally drops a Ghostty tab, or wants to step out of the editor and come back later, every running coding agent (`claude`, `codex`, `opencode`), interactive shell PTY, active LSP server, and unsaved buffer dies with the TUI process. This forces users to run an external terminal multiplexer *outside* `vix`, duplicating tabs, splits, and session management across two tools.
 
 **`v0.8.0` eliminates the need for an external local multiplexer** by turning the single `vix` binary into both a lightweight stateless TUI client and a persistent background session daemon (`vix --daemon`, referred to architecturally as **`vixd`**), connected over a local Unix domain socket using a **viewport-scoped, revision-delta semantic `UiFrame` protocol**:
 
@@ -40,9 +40,9 @@ Today `vix` runs strictly in-process: if the user closes their terminal window, 
 
 | Approach | Summary | Trade-offs & Why Chosen / Rejected |
 | :--- | :--- | :--- |
-| **1. Raw Terminal-Cell Frame Stream (`tmux`-style)** | Link `vix-tui` into `vixd`, rasterize into `ratatui::Buffer` on the daemon, and stream dirty character cells over `vixd.sock`. | Smallest short-term diff, **but** forces presentation dependencies into the server, couples wire frames to fixed character cells + server-side theme/icon settings, complicates multi-size clients & `v0.9.0` local+remote workspace compositing, and is a dead end for a native GUI client. **Rejected.** |
+| **1. Raw Terminal-Cell Frame Stream (terminal-multiplexer style)** | Link `vix-tui` into `vixd`, rasterize into `ratatui::Buffer` on the daemon, and stream dirty character cells over `vixd.sock`. | Smallest short-term diff, **but** forces presentation dependencies into the server, couples wire frames to fixed character cells + server-side theme/icon settings, complicates multi-size clients & `v0.9.0` local+remote workspace compositing, and is a dead end for a native GUI client. **Rejected.** |
 | **2. Per-Workspace Daemon (`1 socket per repo`)** | Run a separate `vixd-<ws_id>.sock` process per repository; client switches sockets on workspace switch. | Per-repo crash isolation, **but** breaks detached background `Global Agent Inbox` aggregation (`OSC 7501`/`OSC 99` urgency across parked workspaces) and requires N sockets to poll `]a`. **Rejected.** |
-| **3. Single Per-User `vixd` (`WorkspaceHub` in pure `vix-core`) + Viewport-Scoped Semantic `UiFrameDelta` (Chosen)** | One per-user `vixd` hosts `WorkspaceHub` in pure `vix-core`, computes `LayoutRect` viewports, and streams viewport-scoped semantic `UiFrameDelta`s + OSC 52 events to stateless `vix-tui` clients. | Industry-standard headless editor split (`Neovim --embed` / `Zed` remote server): pure `vix-core` daemon, ~150–400B keystroke deltas, local client theme/icon rendering, multi-client friendly, `v0.9.0` SSH ready, and validated against all 135 existing `vix-tui` tests in PR 1 before adding sockets. **Chosen.** |
+| **3. Single Per-User `vixd` (`WorkspaceHub` in pure `vix-core`) + Viewport-Scoped Semantic `UiFrameDelta` (Chosen)** | One per-user `vixd` hosts `WorkspaceHub` in pure `vix-core`, computes `LayoutRect` viewports, and streams viewport-scoped semantic `UiFrameDelta`s + OSC 52 events to stateless `vix-tui` clients. | Industry-standard headless editor split (embedded headless UI-RPC architectures and modern remote-capable editors): pure `vix-core` daemon, ~150–400B keystroke deltas, local client theme/icon rendering, multi-client friendly, `v0.9.0` SSH ready, and validated against all 135 existing `vix-tui` tests in PR 1 before adding sockets. **Chosen.** |
 
 ---
 

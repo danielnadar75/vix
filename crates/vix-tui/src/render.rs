@@ -14,12 +14,13 @@ use vix_core::{
     AgentsPromptModalFrame, AgentsSidebarRowFrame, AppState, CommandBarFrame, EditorPaneFrame,
     ExplorerPromptModalFrame, GitDiffFrame, GitDiffRowKindFrame, GitPromptModalFrame,
     GitSidebarBodyFrame, GitStatusRowFrame, GlobalSearchBadgeKind, GlobalSearchModalFrame,
-    LspPickerModalFrame, MessageKind, Mode, PaneContentFrame, PaneHeaderFrame, PickerModalFrame,
-    SidebarBodyFrame, SidebarFrame, SidebarSubHeaderFrame, StatusBarFrame, TablineBg, TablineFg,
-    TablineHitLayout, TablinePlan, TablineStyle, TermCommentPopupFrame, TerminalPaneFrame, UiFrame,
-    WorkspaceBodyFrame, WorkspacesPromptModalFrame, WorkspacesSidebarRowFrame,
-    compute_tabline_hit_layout_rect, iter_display_clusters, sanitize_single_line,
-    tail_window_to_width, truncate_styled_segments, truncate_to_width, wrap_input_with_cursor,
+    HoverPopupFrame, LspPickerModalFrame, MessageKind, Mode, PaneContentFrame, PaneHeaderFrame,
+    PickerModalFrame, SidebarBodyFrame, SidebarFrame, SidebarSubHeaderFrame, StatusBarFrame,
+    TablineBg, TablineFg, TablineHitLayout, TablinePlan, TablineStyle, TermCommentPopupFrame,
+    TerminalPaneFrame, UiFrame, WorkspaceBodyFrame, WorkspacesPromptModalFrame,
+    WorkspacesSidebarRowFrame, compute_tabline_hit_layout_rect, iter_display_clusters,
+    sanitize_single_line, tail_window_to_width, truncate_styled_segments, truncate_to_width,
+    wrap_input_with_cursor,
 };
 
 /// Truncate a sequence of styled spans to `max_w` display columns, preserving styles and never
@@ -1818,64 +1819,11 @@ fn render_attention_toast(
     );
 }
 
-fn render_hover_popup(
-    frame: &mut Frame<'_>,
-    pane_rect: Rect,
-    cursor_screen_y: u16,
-    cursor_screen_x: u16,
-    hover: &vix_core::lsp::ui_state::HoverPopupState,
-    theme: &Theme,
-) {
-    if hover.lines.is_empty() || pane_rect.width < 5 || pane_rect.height < 5 {
+fn render_hover_popup(frame: &mut Frame<'_>, hp: &HoverPopupFrame, theme: &Theme) {
+    let rect = from_layout_rect(hp.rect);
+    if rect.width == 0 || rect.height == 0 {
         return;
     }
-
-    let max_w = (pane_rect.width as usize).saturating_sub(2).min(100);
-    if max_w == 0 {
-        return;
-    }
-    let wrapped = vix_core::lsp::ui_state::wrap_hover_lines(&hover.lines, max_w);
-    let mut display_lines = Vec::with_capacity(wrapped.len());
-    for (line, is_code) in wrapped {
-        let bg = if is_code {
-            theme.hover_code_bg
-        } else {
-            theme.bg_elevated
-        };
-        display_lines.push((line, bg));
-    }
-
-    let desired_h = (display_lines.len() + 2) as u16;
-    let space_above = cursor_screen_y.saturating_sub(pane_rect.y);
-    let space_below = (pane_rect.y + pane_rect.height).saturating_sub(cursor_screen_y + 1);
-
-    let (best_space, use_below) = if space_below >= desired_h {
-        (space_below, true)
-    } else if space_above >= desired_h {
-        (space_above, false)
-    } else if space_below >= space_above {
-        (space_below, true)
-    } else {
-        (space_above, false)
-    };
-
-    if best_space < 3 {
-        return;
-    }
-
-    let popup_h = desired_h.min(best_space);
-    let popup_w = max_w as u16 + 2;
-
-    let y = if use_below {
-        cursor_screen_y + 1
-    } else {
-        cursor_screen_y.saturating_sub(popup_h)
-    };
-
-    let actual_popup_w = popup_w.min(pane_rect.width);
-    let max_x = pane_rect.x + pane_rect.width.saturating_sub(actual_popup_w);
-    let popup_x = cursor_screen_x.clamp(pane_rect.x, max_x);
-    let rect = Rect::new(popup_x, y, actual_popup_w, popup_h);
 
     frame.render_widget(ratatui::widgets::Clear, rect);
     fill_rect(
@@ -1884,32 +1832,29 @@ fn render_hover_popup(
         Style::default().bg(theme.bg_elevated).fg(theme.fg_primary),
     );
 
-    let inner = Rect::new(
-        rect.x + 1,
-        rect.y + 1,
-        rect.width.saturating_sub(2),
-        rect.height.saturating_sub(2),
-    );
+    let inner = from_layout_rect(hp.inner_rect);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
     let inner_h = inner.height as usize;
-    let max_scroll = display_lines.len().saturating_sub(inner_h);
-    let start = hover.scroll.min(max_scroll);
-    let end = (start + inner_h).min(display_lines.len());
-
-    for (i, (line, bg)) in display_lines[start..end].iter().enumerate() {
+    for (i, line) in hp.lines.iter().take(inner_h).enumerate() {
         let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
-        let row_style = Style::default().bg(*bg).fg(theme.fg_primary);
+        let bg = if line.is_code {
+            theme.hover_code_bg
+        } else {
+            theme.bg_elevated
+        };
+        let row_style = Style::default().bg(bg).fg(theme.fg_primary);
         fill_rect(frame.buffer_mut(), row_rect, row_style);
-        let disp = truncate_to_width(line, inner.width as usize);
+        let disp = truncate_to_width(&line.text, inner.width as usize);
         frame.render_widget(Paragraph::new(Span::styled(disp, row_style)), row_rect);
     }
 
     let footer_row = Rect::new(inner.x, rect.bottom().saturating_sub(1), inner.width, 1);
-    let scroll_ind = if display_lines.len() > inner_h {
-        format!("[{}-{}/{}] ", start + 1, end, display_lines.len())
+    let end = hp.visible_start.saturating_add(hp.lines.len());
+    let scroll_ind = if hp.total_lines > inner_h {
+        format!("[{}-{}/{}] ", hp.visible_start + 1, end, hp.total_lines)
     } else {
         String::new()
     };
@@ -1921,7 +1866,7 @@ fn render_hover_popup(
     if !scroll_ind.is_empty() {
         hint_spans.push(Span::styled(scroll_ind, muted));
     }
-    if hover.focused {
+    if hp.focused {
         hint_spans.push(Span::styled("j/k".to_string(), sec));
         hint_spans.push(Span::styled(" scroll  ".to_string(), muted));
         hint_spans.push(Span::styled("esc".to_string(), sec));
@@ -4655,14 +4600,7 @@ pub fn render_ui_frame(frame: &mut Frame<'_>, ui: &UiFrame, theme: &Theme) {
     }
 
     if let Some(ref hp) = ui.hover_popup {
-        render_hover_popup(
-            frame,
-            from_layout_rect(hp.pane_content_rect),
-            hp.cursor_screen_y,
-            hp.cursor_screen_x,
-            &hp.hover,
-            theme,
-        );
+        render_hover_popup(frame, hp, theme);
     }
 
     // Render floating attention toast BEFORE modal popups so active popups always dim & paint on top.
@@ -4730,7 +4668,14 @@ mod tests {
             .draw(|f| {
                 // pane is 8 cols wide, from x=2 to x=10
                 let pane_rect = Rect::new(2, 2, 8, 8);
-                render_hover_popup(f, pane_rect, 5, 5, &hover, &theme);
+                if let Some(hp) = vix_core::build_hover_popup_frame_for_rect(
+                    to_layout_rect(pane_rect),
+                    5,
+                    5,
+                    &hover,
+                ) {
+                    render_hover_popup(f, &hp, &theme);
+                }
             })
             .unwrap();
 
@@ -10864,13 +10809,34 @@ mod tests {
             WorktreeBaseMode,
         };
 
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_dir = std::env::temp_dir().join(format!("vix_tui_uiframe_wire_parity_{ts}"));
-        let ws_alpha = base_dir.join("alpha");
-        let ws_beta = base_dir.join("beta");
+        struct TempDirGuard(std::path::PathBuf);
+
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Self {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let dir =
+                    std::env::temp_dir().join(format!("{prefix}_{}_{ts}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base_dir = TempDirGuard::new("vix_tui_uiframe_wire_parity");
+        let ws_alpha = base_dir.path().join("alpha");
+        let ws_beta = base_dir.path().join("beta");
         std::fs::create_dir_all(ws_alpha.join("src")).unwrap();
         std::fs::create_dir_all(&ws_beta).unwrap();
 
@@ -11397,24 +11363,43 @@ mod tests {
         assert_wire_parity(&mut hub, 110, 28, "Step D1: Picker modal");
         hub.dispatch(Command::ClosePicker);
 
-        // D2: GlobalSearch modal (both EDIT and NAV modes)
+        // D2: GlobalSearch modal (both EDIT and NAV modes, testing both exact
+        // `"target"` byte range and mid-ZWJ byte range cluster safety)
         {
             let state = hub.active_mut();
             state.open_global_search_in(ws_alpha.clone(), None);
             let gs = state.global_search.as_mut().unwrap();
             gs.prompt.open("target");
-            gs.hits = vec![GlobalSearchHit {
-                target: SearchTarget::DiskFile {
-                    path: rust_path.clone(),
-                    rel_path: "src/engine.rs".to_string(),
-                    line_byte_offset: 0,
+            let hit_line = "    let label = \"界 👨‍👩‍👧‍👦 target\";";
+            let target_start = hit_line.find("target").unwrap();
+            let target_range = (target_start, target_start + "target".len());
+            let mid_zwj_range = (25, 31);
+            gs.hits = vec![
+                GlobalSearchHit {
+                    target: SearchTarget::DiskFile {
+                        path: rust_path.clone(),
+                        rel_path: "src/engine.rs".to_string(),
+                        line_byte_offset: 0,
+                    },
+                    line: 1,
+                    match_byte_range: target_range,
+                    line_text: hit_line.to_string(),
+                    snippet_byte_offset: 0,
+                    matched_text: "target".to_string(),
                 },
-                line: 1,
-                match_byte_range: (25, 31),
-                line_text: "    let label = \"界 👨‍👩‍👧‍👦 target\";".to_string(),
-                snippet_byte_offset: 0,
-                matched_text: "target".to_string(),
-            }];
+                GlobalSearchHit {
+                    target: SearchTarget::DiskFile {
+                        path: rust_path.clone(),
+                        rel_path: "src/engine.rs".to_string(),
+                        line_byte_offset: 0,
+                    },
+                    line: 1,
+                    match_byte_range: mid_zwj_range,
+                    line_text: hit_line.to_string(),
+                    snippet_byte_offset: 0,
+                    matched_text: "👨‍👩‍👧‍👦".to_string(),
+                },
+            ];
             gs.preview = Some(SearchPreview {
                 title: "src/engine.rs:2".to_string(),
                 lines: vec![
@@ -11426,9 +11411,15 @@ mod tests {
                     },
                     PreviewLine {
                         line_num: 2,
-                        text: "    let label = \"界 👨‍👩‍👧‍👦 target\";".to_string(),
+                        text: hit_line.to_string(),
                         is_match: true,
-                        match_byte_range: Some((25, 31)),
+                        match_byte_range: Some(target_range),
+                    },
+                    PreviewLine {
+                        line_num: 3,
+                        text: hit_line.to_string(),
+                        is_match: false,
+                        match_byte_range: Some(mid_zwj_range),
                     },
                 ],
             });
@@ -11438,7 +11429,7 @@ mod tests {
         assert_wire_parity(&mut hub, 110, 28, "Step D2b: GlobalSearch NAV modal");
         hub.dispatch(Command::CloseGlobalSearch);
 
-        // D3: HoverPopup over active editor pane
+        // D3: HoverPopup over active editor pane (both unfocused and focused)
         {
             let state = hub.active_mut();
             state.focus_pane(editor_pane);
@@ -11452,12 +11443,14 @@ mod tests {
                 ],
                 scroll: 0,
                 max_scroll: None,
-                focused: true,
+                focused: false,
                 anchor_line: 0,
                 anchor_col: 0,
             });
         }
-        assert_wire_parity(&mut hub, 110, 28, "Step D3: HoverPopup");
+        assert_wire_parity(&mut hub, 110, 28, "Step D3a: HoverPopup unfocused");
+        hub.active_mut().hover_popup.as_mut().unwrap().focused = true;
+        assert_wire_parity(&mut hub, 110, 28, "Step D3b: HoverPopup focused");
         hub.active_mut().hover_popup = None;
 
         // D4: NewWorktree floating prompt + tiny terminal sizes (`0x0`, `4x2`, `12x5`)
@@ -11487,7 +11480,5 @@ mod tests {
                 &format!("Step D5: Tiny terminal {tw}x{th}"),
             );
         }
-
-        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
