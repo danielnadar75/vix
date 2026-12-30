@@ -1,3 +1,4 @@
+pub mod client;
 pub mod clipboard;
 pub mod icons;
 pub mod input;
@@ -7,6 +8,10 @@ pub mod telemetry;
 pub mod terminal;
 pub mod theme;
 
+pub use client::{
+    AttachOptions, ClientExitOutcome, connect_to_daemon_with_backoff, query_daemon_sessions,
+    request_kill_server, run_attached_client,
+};
 pub use clipboard::{encode_base64, format_osc52, write_osc52};
 pub use input::{TuiInput, map_crossterm_event, map_crossterm_event_with_kitty};
 pub use layout::{
