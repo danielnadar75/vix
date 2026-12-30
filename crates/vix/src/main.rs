@@ -6,6 +6,7 @@ use vix_core::{
     discover_git_workspace_root, expand_tilde,
 };
 
+mod daemon_cli;
 mod hook_cli;
 mod review_cli;
 mod update;
@@ -18,10 +19,16 @@ fn print_help() {
 
 USAGE:
     vix [OPTIONS] [FILE ...]
+    vix attach [OPTIONS] [WORKSPACE]
+    vix ls [--json] [--socket <PATH>]
+    vix kill-server [--force] [--socket <PATH>]
 
 OPTIONS:
     -h, --help       Print help information
     -V, --version    Print version information
+    --daemon         Run headless vixd background session daemon
+    --no-daemon      Run standalone in-process without vixd
+    --socket <PATH>  Override vixd Unix domain socket path (or VIX_SOCKET)
     --skill          Print bundled AI agent skill (skills/vix/SKILL.md) to stdout
     --log <PATH>     Enable JSONL telemetry logging to PATH (or VIX_LOG)
 
@@ -77,6 +84,9 @@ OPTIONS & HELP:
     :h [topic]       Alias for :help
     :perf            Open performance telemetry buffer
     --update [VER]   Update vix to a specific version or latest
+    attach [WS]      Attach to running vixd daemon (`vix a`, `<leader>D` / `:detach` to detach)
+    ls [--json]      List running vixd workspaces, dirty buffers, and live sessions
+    kill-server      Stop running vixd daemon (`--force` to terminate active sessions)
     review ...       Manage file & terminal review comments (run `vix review help`)
     hook ...         Emit OSC 7501/7577 agent hooks (run `vix hook --help`)
 
@@ -92,17 +102,7 @@ MANUAL:
     );
 }
 
-fn print_usage() {
-    eprintln!("Usage: vix [OPTIONS] [<path> ...]");
-    eprintln!("Options:");
-    eprintln!("  -h, --help      Print help information");
-    eprintln!("  -V, --version   Print version information");
-    eprintln!("  --skill         Print bundled AI agent skill (SKILL.md)");
-    eprintln!("  --update [VER]  Update vix to a specific version or latest");
-    eprintln!("  --log <PATH>    Write JSONL telemetry to PATH");
-}
-
-fn is_ephemeral_git_file(path: &Path) -> bool {
+pub(crate) fn is_ephemeral_git_file(path: &Path) -> bool {
     let mut in_git_dir = false;
     for comp in path.components() {
         if comp.as_os_str() == ".git" {
@@ -119,11 +119,11 @@ fn is_ephemeral_git_file(path: &Path) -> bool {
     )
 }
 
-fn canonicalize_or_self(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn resolve_against_cwd(arg: &str, cwd: &Path) -> PathBuf {
+pub(crate) fn resolve_against_cwd(arg: &str, cwd: &Path) -> PathBuf {
     let expanded = expand_tilde(Path::new(arg));
     if expanded.is_absolute() {
         expanded
@@ -271,132 +271,233 @@ fn main() {
         }
     }
 
-    let mut args = env::args().skip(1).peekable();
-    let mut file_args = Vec::new();
-    let mut log_path: Option<PathBuf> = None;
-
-    if env::var_os("VIX_LOG").is_some() {
-        let p = env::var("VIX_LOG").unwrap();
-        if !p.is_empty() {
-            log_path = Some(expand_tilde(Path::new(&p)));
+    let vix_log_env = env::var("VIX_LOG").ok();
+    let parsed = match daemon_cli::parse_main_args(&raw_args[1..], vix_log_env.as_deref()) {
+        Ok(p) => p,
+        Err((code, msg)) => {
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+            process::exit(code);
         }
-    }
-
-    while let Some(arg) = args.next() {
-        if arg == "-h" || arg == "--help" {
-            print_help();
-            process::exit(0);
-        } else if arg == "-V" || arg == "--version" {
-            println!("vix {}", env!("CARGO_PKG_VERSION"));
-            process::exit(0);
-        } else if arg == "--skill" {
-            if !file_args.is_empty() || args.peek().is_some() {
-                print_usage();
-                process::exit(2);
-            }
-            print!("{}", SKILL_MD);
-            process::exit(0);
-        } else if arg.starts_with("--update=") {
-            let v = arg.trim_start_matches("--update=");
-            if v.is_empty() {
-                print_usage();
-                process::exit(2);
-            }
-            match update::run_update(Some(v)) {
-                Ok(msg) => {
-                    println!("{}", msg);
-                    process::exit(0);
-                }
-                Err(e) => {
-                    eprintln!("vix update error: {}", e);
-                    process::exit(1);
-                }
-            }
-        } else if arg == "--update" {
-            let ver = if let Some(peek) = args.peek() {
-                if !peek.starts_with('-') {
-                    args.next()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            match update::run_update(ver.as_deref()) {
-                Ok(msg) => {
-                    println!("{}", msg);
-                    process::exit(0);
-                }
-                Err(e) => {
-                    eprintln!("vix update error: {}", e);
-                    process::exit(1);
-                }
-            }
-        } else if arg.starts_with("--log=") {
-            let p = arg.trim_start_matches("--log=");
-            if p.is_empty() {
-                print_usage();
-                process::exit(2);
-            }
-            log_path = Some(expand_tilde(Path::new(p)));
-        } else if arg == "--log" {
-            if let Some(p) = args.next() {
-                if p.is_empty() || p.starts_with('-') {
-                    print_usage();
-                    process::exit(2);
-                }
-                log_path = Some(expand_tilde(Path::new(&p)));
-            } else {
-                print_usage();
-                process::exit(2);
-            }
-        } else if arg.starts_with('-') {
-            print_usage();
-            process::exit(2);
-        } else {
-            file_args.push(arg);
-        }
-    }
-
-    let config_res = Config::load_default();
-    let config = match &config_res {
-        Ok(c) => c.clone(),
-        Err(_) => Config::default(),
     };
 
-    if log_path.is_none() {
-        log_path = config.log_path.clone();
-    }
-
-    let (mut hub, new_buffers_count) =
-        match build_startup_hub(&file_args, &config, default_workspaces_store_path()) {
-            Ok(res) => res,
+    match parsed {
+        daemon_cli::ParsedCli::Help => {
+            print_help();
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::Version => {
+            println!("vix {}", env!("CARGO_PKG_VERSION"));
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::Skill => {
+            print!("{}", SKILL_MD);
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::Update(ver) => match update::run_update(ver.as_deref()) {
+            Ok(msg) => {
+                println!("{msg}");
+                process::exit(0);
+            }
             Err(e) => {
-                eprintln!("vix: {}", e);
+                eprintln!("vix update error: {e}");
                 process::exit(1);
             }
-        };
-    hub.active_mut().log_path = log_path.as_ref().map(|p| p.display().to_string());
+        },
+        daemon_cli::ParsedCli::AttachHelp => {
+            println!("{}", daemon_cli::ATTACH_HELP);
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::ListSessionsHelp => {
+            println!("{}", daemon_cli::LS_HELP);
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::KillServerHelp => {
+            println!("{}", daemon_cli::KILL_SERVER_HELP);
+            process::exit(0);
+        }
+        daemon_cli::ParsedCli::DaemonServer {
+            socket_path,
+            log_path,
+        } => {
+            let sock = daemon_cli::resolve_socket_path(socket_path.as_deref());
+            let res = daemon_cli::run_daemon_server(sock, || {
+                let config_res = Config::load_default();
+                let config = match &config_res {
+                    Ok(c) => c.clone(),
+                    Err(_) => Config::default(),
+                };
+                let effective_log = log_path.clone().or_else(|| config.log_path.clone());
+                let (mut hub, _) =
+                    build_startup_hub(&[], &config, default_workspaces_store_path())?;
+                hub.active_mut().log_path = effective_log.as_ref().map(|p| p.display().to_string());
+                if let Err(e) = config_res {
+                    hub.active_mut().set_message(
+                        MessageKind::Error,
+                        format!("~/.vixrc error (using default leader): {e}"),
+                    );
+                }
+                Ok(hub)
+            });
+            match res {
+                Ok(()) => process::exit(0),
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("{msg}");
+                    }
+                    process::exit(code);
+                }
+            }
+        }
+        daemon_cli::ParsedCli::ListSessions { json, socket_path } => {
+            let sock = daemon_cli::resolve_socket_path(socket_path.as_deref());
+            match daemon_cli::run_ls(&sock, json) {
+                Ok(out) => {
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    process::exit(0);
+                }
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("{msg}");
+                    }
+                    process::exit(code);
+                }
+            }
+        }
+        daemon_cli::ParsedCli::KillServer { force, socket_path } => {
+            let sock = daemon_cli::resolve_socket_path(socket_path.as_deref());
+            match daemon_cli::run_kill_server(&sock, force) {
+                Ok(out) => {
+                    if !out.is_empty() {
+                        println!("{out}");
+                    }
+                    process::exit(0);
+                }
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("{msg}");
+                    }
+                    process::exit(code);
+                }
+            }
+        }
+        daemon_cli::ParsedCli::Attach {
+            target,
+            socket_path,
+            mut log_path,
+        } => {
+            if log_path.is_none()
+                && let Ok(cfg) = Config::load_default()
+            {
+                log_path = cfg.log_path;
+            }
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let sock = daemon_cli::resolve_socket_path(socket_path.as_deref());
+            match daemon_cli::run_attach_subcommand(&sock, target, &cwd, log_path) {
+                Ok(Some(banner)) => {
+                    println!("{banner}");
+                    process::exit(0);
+                }
+                Ok(None) => process::exit(0),
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("{msg}");
+                    }
+                    process::exit(code);
+                }
+            }
+        }
+        daemon_cli::ParsedCli::Editor {
+            file_args,
+            no_daemon,
+            socket_path,
+            mut log_path,
+        } => {
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            match daemon_cli::classify_launch_mode(&file_args, no_daemon, &cwd) {
+                daemon_cli::LaunchMode::DaemonAttach {
+                    target_workspace,
+                    open_files,
+                    open_explorer_dir,
+                } => {
+                    if log_path.is_none()
+                        && let Ok(cfg) = Config::load_default()
+                    {
+                        log_path = cfg.log_path;
+                    }
+                    let sock = daemon_cli::resolve_socket_path(socket_path.as_deref());
+                    match daemon_cli::run_auto_spawn_and_attach(
+                        &sock,
+                        &cwd,
+                        target_workspace,
+                        open_files,
+                        open_explorer_dir,
+                        log_path,
+                    ) {
+                        Ok(Some(banner)) => {
+                            println!("{banner}");
+                            process::exit(0);
+                        }
+                        Ok(None) => process::exit(0),
+                        Err((code, msg)) => {
+                            if !msg.is_empty() {
+                                eprintln!("{msg}");
+                            }
+                            process::exit(code);
+                        }
+                    }
+                }
+                daemon_cli::LaunchMode::InProcess => {
+                    let config_res = Config::load_default();
+                    let config = match &config_res {
+                        Ok(c) => c.clone(),
+                        Err(_) => Config::default(),
+                    };
 
-    if let Err(e) = config_res {
-        hub.active_mut().set_message(
-            MessageKind::Error,
-            format!("~/.vixrc error (using default leader): {e}"),
-        );
-    } else if file_args.len() > 1 {
-        hub.active_mut().set_message(
-            MessageKind::Info,
-            format!("{} files loaded", file_args.len()),
-        );
-    } else if file_args.len() == 1 && new_buffers_count == 1 {
-        let name = hub.active().buffer.display_name();
-        hub.active_mut()
-            .set_message(MessageKind::Info, format!("\"{}\" [New]", name));
-    }
+                    if log_path.is_none() {
+                        log_path = config.log_path.clone();
+                    }
 
-    if let Err(e) = vix_tui::run_hub_with_log(hub, log_path.as_deref()) {
-        eprintln!("vix error: {}", e);
-        process::exit(1);
+                    let (mut hub, new_buffers_count) = match build_startup_hub_in(
+                        &file_args,
+                        &cwd,
+                        &config,
+                        default_workspaces_store_path(),
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            eprintln!("vix: {e}");
+                            process::exit(1);
+                        }
+                    };
+                    hub.active_mut().log_path = log_path.as_ref().map(|p| p.display().to_string());
+
+                    if let Err(e) = config_res {
+                        hub.active_mut().set_message(
+                            MessageKind::Error,
+                            format!("~/.vixrc error (using default leader): {e}"),
+                        );
+                    } else if file_args.len() > 1 {
+                        hub.active_mut().set_message(
+                            MessageKind::Info,
+                            format!("{} files loaded", file_args.len()),
+                        );
+                    } else if file_args.len() == 1 && new_buffers_count == 1 {
+                        let name = hub.active().buffer.display_name();
+                        hub.active_mut()
+                            .set_message(MessageKind::Info, format!("\"{}\" [New]", name));
+                    }
+
+                    if let Err(e) = vix_tui::run_hub_with_log(hub, log_path.as_deref()) {
+                        eprintln!("vix error: {e}");
+                        process::exit(1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -592,6 +693,148 @@ mod tests {
         .unwrap();
         assert!(!hub_multi.active().single_file_launch);
         assert!(hub_multi.active().tabline);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_routing_classification_preserves_single_file_and_git_editor_in_process_bypass() {
+        use crate::daemon_cli::{LaunchMode, ParsedCli, classify_launch_mode, parse_main_args};
+
+        let base =
+            std::env::temp_dir().join(format!("vix_cli_routing_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let src_dir = repo.join("src");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(repo.join("foo.rs"), "fn foo() {}\n").unwrap();
+        std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(repo.join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(git_dir.join("COMMIT_EDITMSG"), "feat: msg\n").unwrap();
+        std::fs::write(repo.join("git-rebase-todo"), "pick deadbeef init\n").unwrap();
+
+        let canon_repo = repo.canonicalize().unwrap();
+        let canon_src = src_dir.canonicalize().unwrap();
+
+        let route = |argv: &[&str]| -> LaunchMode {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            match parse_main_args(&owned, None).expect("parse_main_args ok") {
+                ParsedCli::Editor {
+                    file_args,
+                    no_daemon,
+                    ..
+                } => classify_launch_mode(&file_args, no_daemon, &repo),
+                other => panic!("expected ParsedCli::Editor for {argv:?}, got {other:?}"),
+            }
+        };
+
+        // 1. Single-file & ephemeral Git editor invocations + `--no-daemon` stay strictly InProcess.
+        assert_eq!(route(&["foo.rs"]), LaunchMode::InProcess);
+        assert_eq!(route(&["new_file.txt"]), LaunchMode::InProcess);
+        assert_eq!(route(&[".git/COMMIT_EDITMSG"]), LaunchMode::InProcess);
+        assert_eq!(route(&["git-rebase-todo"]), LaunchMode::InProcess);
+        assert_eq!(route(&["--no-daemon"]), LaunchMode::InProcess);
+        assert_eq!(route(&["--no-daemon", "."]), LaunchMode::InProcess);
+        assert_eq!(
+            route(&["--no-daemon", "a.rs", "b.rs"]),
+            LaunchMode::InProcess
+        );
+
+        // 2. `--` end-of-options (`vix -- attach`) treats `"attach"` as a single file (InProcess).
+        assert_eq!(route(&["--", "attach"]), LaunchMode::InProcess);
+
+        // 3. Empty args, `<dir>`, and 2+ files classify as DaemonAttach.
+        assert_eq!(
+            route(&[]),
+            LaunchMode::DaemonAttach {
+                target_workspace: Some(canon_repo.clone()),
+                open_files: Vec::new(),
+                open_explorer_dir: None,
+            }
+        );
+        assert_eq!(
+            route(&["."]),
+            LaunchMode::DaemonAttach {
+                target_workspace: Some(canon_repo.clone()),
+                open_files: Vec::new(),
+                open_explorer_dir: Some(canon_repo.clone()),
+            }
+        );
+        assert_eq!(
+            route(&["src/"]),
+            LaunchMode::DaemonAttach {
+                target_workspace: Some(canon_repo.clone()),
+                open_files: Vec::new(),
+                open_explorer_dir: Some(canon_src),
+            }
+        );
+        assert_eq!(
+            route(&["a.rs", "b.rs"]),
+            LaunchMode::DaemonAttach {
+                target_workspace: Some(canon_repo),
+                open_files: vec![repo.join("a.rs"), repo.join("b.rs")],
+                open_explorer_dir: None,
+            }
+        );
+
+        // 4. Explicit daemon subcommands parse cleanly.
+        let parse = |argv: &[&str]| {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            parse_main_args(&owned, None).expect("parse daemon subcmd")
+        };
+        assert_eq!(
+            parse(&["attach"]),
+            ParsedCli::Attach {
+                target: None,
+                socket_path: None,
+                log_path: None,
+            }
+        );
+        assert_eq!(
+            parse(&["a", "my-ws", "--socket", "/tmp/s.sock"]),
+            ParsedCli::Attach {
+                target: Some("my-ws".to_string()),
+                socket_path: Some(PathBuf::from("/tmp/s.sock")),
+                log_path: None,
+            }
+        );
+        assert_eq!(
+            parse(&["ls", "--json", "--socket=/tmp/s.sock"]),
+            ParsedCli::ListSessions {
+                json: true,
+                socket_path: Some(PathBuf::from("/tmp/s.sock")),
+            }
+        );
+        assert_eq!(
+            parse(&["kill-server", "-f"]),
+            ParsedCli::KillServer {
+                force: true,
+                socket_path: None,
+            }
+        );
+        assert_eq!(parse(&["attach", "--help"]), ParsedCli::AttachHelp);
+        assert_eq!(parse(&["ls", "--help"]), ParsedCli::ListSessionsHelp);
+        assert_eq!(parse(&["kill-server", "--help"]), ParsedCli::KillServerHelp);
+        assert_eq!(
+            parse(&["--daemon", "--socket", "/tmp/d.sock"]),
+            ParsedCli::DaemonServer {
+                socket_path: Some(PathBuf::from("/tmp/d.sock")),
+                log_path: None,
+            }
+        );
+
+        let parse_err = |argv: &[&str]| {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            parse_main_args(&owned, None).expect_err("expected CLI parse error")
+        };
+        assert_eq!(parse_err(&["--daemon", "--no-daemon"]).0, 2);
+        assert_eq!(parse_err(&["--daemon", "foo.rs"]).0, 2);
+        assert_eq!(parse_err(&["--socket"]).0, 2);
+        assert_eq!(parse_err(&["ls", "--bogus"]).0, 2);
+        assert_eq!(parse_err(&["kill-server", "--bogus"]).0, 2);
+        assert_eq!(parse_err(&["attach", "ws1", "ws2"]).0, 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }

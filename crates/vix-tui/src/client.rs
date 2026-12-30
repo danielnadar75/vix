@@ -42,6 +42,7 @@ pub struct AttachOptions {
     pub launch_cwd: PathBuf,
     pub target_workspace: Option<PathBuf>,
     pub open_files: Vec<PathBuf>,
+    pub open_explorer_dir: Option<PathBuf>,
     pub log_path: Option<PathBuf>,
 }
 
@@ -278,6 +279,7 @@ fn perform_attach_handshake(
         launch_cwd: opts.launch_cwd.clone(),
         target_workspace: opts.target_workspace.clone(),
         open_files: opts.open_files.clone(),
+        open_explorer_dir: opts.open_explorer_dir.clone(),
     };
 
     if let Err(err) = write_ipc_message(&mut stream, &attach_msg) {
@@ -1030,6 +1032,7 @@ mod tests {
                 launch_cwd: ws_dir.clone(),
                 target_workspace: Some(ws_dir.clone()),
                 open_files: Vec::new(),
+                open_explorer_dir: None,
                 log_path: None,
             },
         )
@@ -1168,6 +1171,7 @@ mod tests {
                 launch_cwd: tmp.path().to_path_buf(),
                 target_workspace: None,
                 open_files: Vec::new(),
+                open_explorer_dir: None,
                 log_path: None,
             },
         )
