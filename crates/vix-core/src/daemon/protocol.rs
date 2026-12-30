@@ -358,7 +358,7 @@ fn validate_socket_path_shape(sock_path: &Path) -> io::Result<&Path> {
         })
 }
 
-fn validate_parent_dir_metadata(
+fn validate_parent_dir_identity(
     parent: &Path,
     meta: &fs::Metadata,
     expected_uid: u32,
@@ -388,6 +388,15 @@ fn validate_parent_dir_metadata(
             ),
         ));
     }
+    Ok(())
+}
+
+fn validate_parent_dir_metadata(
+    parent: &Path,
+    meta: &fs::Metadata,
+    expected_uid: u32,
+) -> io::Result<()> {
+    validate_parent_dir_identity(parent, meta, expected_uid)?;
     let mode = meta.mode() & 0o777;
     if mode != 0o700 {
         return Err(io::Error::new(
@@ -398,6 +407,30 @@ fn validate_parent_dir_metadata(
                 mode
             ),
         ));
+    }
+    Ok(())
+}
+
+fn harden_created_socket_parent(parent: &Path, expected_uid: u32) -> io::Result<()> {
+    let sym_meta = fs::symlink_metadata(parent)?;
+    validate_parent_dir_identity(parent, &sym_meta, expected_uid)?;
+    if (sym_meta.mode() & 0o777) != 0o700 {
+        let dir_file = File::open(parent)?;
+        let fd_meta = dir_file.metadata()?;
+        if fd_meta.dev() != sym_meta.dev()
+            || fd_meta.ino() != sym_meta.ino()
+            || !fd_meta.is_dir()
+            || fd_meta.uid() != expected_uid
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket directory '{}' changed during permission hardening",
+                    parent.display()
+                ),
+            ));
+        }
+        dir_file.set_permissions(Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -423,7 +456,7 @@ pub fn ensure_secure_socket_parent(sock_path: &Path) -> io::Result<PathBuf> {
             builder.mode(0o700);
             match builder.create(parent) {
                 Ok(()) => {
-                    fs::set_permissions(parent, Permissions::from_mode(0o700))?;
+                    harden_created_socket_parent(parent, expected_uid)?;
                 }
                 Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(create_err) => return Err(create_err),
@@ -579,8 +612,15 @@ mod tests {
     impl ShortTempDir {
         fn new(tag: &str) -> Self {
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("vx_{tag}_{}_{seq}", std::process::id()));
+            let base = if Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let path = base.join(format!("vx_{tag}_{}_{seq}", std::process::id()));
             fs::create_dir_all(&path).expect("create isolated temp dir");
+            fs::set_permissions(&path, Permissions::from_mode(0o700))
+                .expect("set 0700 on short temp dir");
             Self { path }
         }
 
@@ -930,5 +970,41 @@ mod tests {
             .expect("third try_acquire io ok")
             .expect("try_acquire must succeed again after first guard drops");
         drop(guard2);
+
+        // fd-verified post-create hardening (umask fallback) upgrades 0600 dir via fchmod
+        // while refusing symlinks or non-directories without touching symlink targets.
+        let umask_dir = tmp.path().join("umask600");
+        fs::create_dir(&umask_dir).unwrap();
+        fs::set_permissions(&umask_dir, Permissions::from_mode(0o600)).unwrap();
+
+        let sym_to_umask = tmp.path().join("sym_umask");
+        symlink(&umask_dir, &sym_to_umask).unwrap();
+        assert_eq!(
+            harden_created_socket_parent(&sym_to_umask, expected_uid)
+                .expect_err("symlink must be rejected before opening fd")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            fs::symlink_metadata(&umask_dir).unwrap().mode() & 0o777,
+            0o600,
+            "symlink target permissions must remain untouched"
+        );
+
+        let reg_file = tmp.path().join("not_a_dir");
+        fs::write(&reg_file, b"x").unwrap();
+        assert_eq!(
+            harden_created_socket_parent(&reg_file, expected_uid)
+                .expect_err("regular file must be rejected")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        harden_created_socket_parent(&umask_dir, expected_uid)
+            .expect("fchmod on verified open dir fd should succeed");
+        assert_eq!(
+            fs::symlink_metadata(&umask_dir).unwrap().mode() & 0o777,
+            0o700
+        );
     }
 }
