@@ -101,6 +101,18 @@ pub use workspace::{BufferSummary, Document, Pane, PaneView, TabSummary, Workspa
 
 pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
+pub mod ui_layout;
+pub use ui_layout::{
+    IconColorRole, MouseDragState, PaneInnerLayoutRect, PaneLayoutRect, SIDEBAR_TAB_LEADING,
+    SIDEBAR_TAB_SEP, SIDEBAR_TABS, SidebarLayoutRect, TablineBg, TablineFg, TablineHitLayout,
+    TablinePlan, TablineSpan, TablineStyle, WorkspaceAreasRect, build_tabline_plan,
+    compute_layout_rect, compute_pane_layout_rect, compute_pane_layout_with_header_rect,
+    compute_sidebar_layout_rect, compute_tabline_hit_layout_rect,
+    compute_workspace_areas_full_rect, compute_workspace_areas_rect,
+    compute_workspace_areas_with_explorer_rect, iter_display_clusters, layout_rect_contains,
+    resolve_entry_icon, sanitize_single_line, should_show_pane_header, sidebar_tab_at_col_rect,
+    truncate_styled_segments, truncate_to_width,
+};
 pub mod git;
 pub use git::*;
 pub mod osc;

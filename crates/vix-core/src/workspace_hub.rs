@@ -743,6 +743,26 @@ impl WorkspaceHub {
         }
     }
 
+    pub fn sync_viewport_area(&mut self, terminal_area: crate::layout_tree::LayoutRect) {
+        self.active.sync_viewport_area(terminal_area);
+    }
+
+    pub fn route_mouse_event(
+        &mut self,
+        m: crate::key::MouseEvent,
+        terminal_area: crate::layout_tree::LayoutRect,
+        drag: &mut crate::ui_layout::MouseDragState,
+    ) -> bool {
+        let prev_ws_id = self.active_id.clone();
+        let dirty = self.active.route_mouse_event(m, terminal_area, drag);
+        self.flush_pending_workspace_action();
+        let ws_changed = self.active_id != prev_ws_id;
+        if ws_changed || self.active.has_modal_prompt() {
+            *drag = crate::ui_layout::MouseDragState::default();
+        }
+        dirty || ws_changed
+    }
+
     pub fn unregister_workspace(&mut self, id: &WorkspaceId) -> Result<(), String> {
         if self.records.len() <= 1 && &self.active_id == id {
             return Err("Cannot remove the only remaining workspace".to_string());

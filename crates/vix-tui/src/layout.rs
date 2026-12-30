@@ -1,4 +1,29 @@
 use ratatui::layout::Rect;
+use vix_core::{
+    LayoutRect, compute_layout_rect, compute_pane_layout_rect,
+    compute_pane_layout_with_header_rect, compute_sidebar_layout_rect,
+    compute_workspace_areas_full_rect, compute_workspace_areas_rect,
+    compute_workspace_areas_with_explorer_rect, sidebar_tab_at_col_rect,
+};
+pub use vix_core::{SIDEBAR_TAB_LEADING, SIDEBAR_TAB_SEP, SIDEBAR_TABS, should_show_pane_header};
+
+pub(crate) const fn to_layout_rect(r: Rect) -> LayoutRect {
+    LayoutRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+pub(crate) const fn from_layout_rect(r: LayoutRect) -> Rect {
+    Rect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceAreas {
@@ -7,6 +32,18 @@ pub struct WorkspaceAreas {
     pub workspace: Rect,
     pub status: Rect,
     pub command: Rect,
+}
+
+impl From<vix_core::WorkspaceAreasRect> for WorkspaceAreas {
+    fn from(w: vix_core::WorkspaceAreasRect) -> Self {
+        Self {
+            tabline: w.tabline.map(from_layout_rect),
+            explorer: w.explorer.map(from_layout_rect),
+            workspace: from_layout_rect(w.workspace),
+            status: from_layout_rect(w.status),
+            command: from_layout_rect(w.command),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +56,19 @@ pub struct SidebarLayout {
     pub divider: Option<Rect>,
 }
 
+impl From<vix_core::SidebarLayoutRect> for SidebarLayout {
+    fn from(s: vix_core::SidebarLayoutRect) -> Self {
+        Self {
+            full: from_layout_rect(s.full),
+            tabs_row: s.tabs_row.map(from_layout_rect),
+            filter_row: s.filter_row.map(from_layout_rect),
+            body: from_layout_rect(s.body),
+            footer_row: s.footer_row.map(from_layout_rect),
+            divider: s.divider.map(from_layout_rect),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneInnerLayout {
     pub pane: Rect,
@@ -29,174 +79,42 @@ pub struct PaneInnerLayout {
     pub gutter_digits: usize,
 }
 
+impl From<vix_core::PaneInnerLayoutRect> for PaneInnerLayout {
+    fn from(p: vix_core::PaneInnerLayoutRect) -> Self {
+        Self {
+            pane: from_layout_rect(p.pane),
+            header: p.header.map(from_layout_rect),
+            content: from_layout_rect(p.content),
+            gutter: from_layout_rect(p.gutter),
+            text: from_layout_rect(p.text),
+            gutter_digits: p.gutter_digits,
+        }
+    }
+}
+
 pub fn compute_workspace_areas_full(
     area: Rect,
     explorer_visible: bool,
     tabline_visible: bool,
 ) -> WorkspaceAreas {
-    let mut command = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-    let mut status = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
-
-    if area.height == 0 {
-        command.height = 0;
-        status.height = 0;
-        status.y = area.y;
-        command.y = area.y;
-    } else if area.height == 1 {
-        status.height = 0;
-        status.y = area.y;
-    }
-
-    let (tabline, content_y, workspace_height) = if tabline_visible && area.height >= 4 {
-        (
-            Some(Rect::new(area.x, area.y, area.width, 1)),
-            area.y + 1,
-            area.height.saturating_sub(3),
-        )
-    } else {
-        (None, area.y, area.height.saturating_sub(2))
-    };
-
-    let (explorer, workspace) = if explorer_visible && area.width >= 20 {
-        let explorer_width = 28.min(area.width / 2);
-        (
-            Some(Rect::new(
-                area.x,
-                content_y,
-                explorer_width,
-                workspace_height,
-            )),
-            Rect::new(
-                area.x + explorer_width,
-                content_y,
-                area.width.saturating_sub(explorer_width),
-                workspace_height,
-            ),
-        )
-    } else {
-        (
-            None,
-            Rect::new(area.x, content_y, area.width, workspace_height),
-        )
-    };
-
-    WorkspaceAreas {
-        tabline,
-        explorer,
-        workspace,
-        status,
-        command,
-    }
+    compute_workspace_areas_full_rect(to_layout_rect(area), explorer_visible, tabline_visible)
+        .into()
 }
 
 pub fn compute_workspace_areas_with_explorer(area: Rect, explorer_visible: bool) -> WorkspaceAreas {
-    compute_workspace_areas_full(area, explorer_visible, false)
+    compute_workspace_areas_with_explorer_rect(to_layout_rect(area), explorer_visible).into()
 }
 
 pub fn compute_workspace_areas(area: Rect) -> WorkspaceAreas {
-    compute_workspace_areas_full(area, false, false)
+    compute_workspace_areas_rect(to_layout_rect(area)).into()
 }
 
 pub fn compute_sidebar_layout(exp_rect: Rect, transparent_bg: bool) -> SidebarLayout {
-    let (usable_w, divider) = if transparent_bg && exp_rect.width >= 2 && exp_rect.height > 0 {
-        (
-            exp_rect.width - 1,
-            Some(Rect::new(
-                exp_rect.right() - 1,
-                exp_rect.y,
-                1,
-                exp_rect.height,
-            )),
-        )
-    } else {
-        (exp_rect.width, None)
-    };
-
-    if exp_rect.width == 0 || exp_rect.height == 0 {
-        return SidebarLayout {
-            full: exp_rect,
-            tabs_row: None,
-            filter_row: None,
-            body: Rect::new(exp_rect.x, exp_rect.y, usable_w, 0),
-            footer_row: None,
-            divider,
-        };
-    }
-
-    let filter_row = if exp_rect.height >= 3 {
-        Some(Rect::new(
-            exp_rect.x,
-            exp_rect.y.saturating_add(1),
-            usable_w,
-            1,
-        ))
-    } else {
-        None
-    };
-
-    let (tabs_row, body, footer_row) = match exp_rect.height {
-        1 => (None, Rect::new(exp_rect.x, exp_rect.y, usable_w, 1), None),
-        2 => (
-            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y.saturating_add(1), usable_w, 1),
-            None,
-        ),
-        3 => (
-            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, 1),
-            None,
-        ),
-        4 => (
-            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, 1),
-            Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
-        ),
-        h => (
-            Some(Rect::new(exp_rect.x, exp_rect.y, usable_w, 1)),
-            Rect::new(exp_rect.x, exp_rect.y.saturating_add(2), usable_w, h - 4),
-            Some(Rect::new(exp_rect.x, exp_rect.bottom() - 1, usable_w, 1)),
-        ),
-    };
-
-    SidebarLayout {
-        full: exp_rect,
-        tabs_row,
-        filter_row,
-        body,
-        footer_row,
-        divider,
-    }
+    compute_sidebar_layout_rect(to_layout_rect(exp_rect), transparent_bg).into()
 }
 
-pub const SIDEBAR_TAB_LEADING: &str = "  ";
-pub const SIDEBAR_TAB_SEP: &str = "  ";
-pub const SIDEBAR_TABS: [(vix_core::SidebarKind, &str); 4] = [
-    (vix_core::SidebarKind::Workspaces, "ws"),
-    (vix_core::SidebarKind::Files, "files"),
-    (vix_core::SidebarKind::Git, "git"),
-    (vix_core::SidebarKind::Agents, "inbox"),
-];
-
 pub fn sidebar_tab_at_col(tabs_row: Rect, col: u16) -> Option<vix_core::SidebarKind> {
-    if tabs_row.width == 0
-        || tabs_row.height == 0
-        || col < tabs_row.x
-        || col >= tabs_row.x.saturating_add(tabs_row.width)
-    {
-        return None;
-    }
-    let rel = (col - tabs_row.x) as usize;
-    let sep_len = SIDEBAR_TAB_SEP.len();
-    let sep_mid = sep_len.div_ceil(2);
-    let mut cursor = SIDEBAR_TAB_LEADING.len();
-    for (idx, &(kind, label)) in SIDEBAR_TABS.iter().enumerate() {
-        let label_end = cursor + label.len();
-        if idx + 1 == SIDEBAR_TABS.len() || rel < label_end + sep_mid {
-            return Some(kind);
-        }
-        cursor = label_end + sep_len;
-    }
-    None
+    sidebar_tab_at_col_rect(to_layout_rect(tabs_row), col)
 }
 
 pub fn compute_pane_layout_with_header(
@@ -204,46 +122,11 @@ pub fn compute_pane_layout_with_header(
     line_count: usize,
     show_header: bool,
 ) -> PaneInnerLayout {
-    let (header, content) = if show_header && pane_rect.height >= 2 && pane_rect.width > 0 {
-        (
-            Some(Rect::new(pane_rect.x, pane_rect.y, pane_rect.width, 1)),
-            Rect::new(
-                pane_rect.x,
-                pane_rect.y.saturating_add(1),
-                pane_rect.width,
-                pane_rect.height.saturating_sub(1),
-            ),
-        )
-    } else {
-        (None, pane_rect)
-    };
-
-    let gutter_digits = line_count.to_string().len().max(2);
-    let gutter_width = (gutter_digits as u16 + 3).min(content.width);
-    let gutter = Rect::new(content.x, content.y, gutter_width, content.height);
-    let text = Rect::new(
-        content.x.saturating_add(gutter_width),
-        content.y,
-        content.width.saturating_sub(gutter_width),
-        content.height,
-    );
-
-    PaneInnerLayout {
-        pane: pane_rect,
-        header,
-        content,
-        gutter,
-        text,
-        gutter_digits,
-    }
-}
-
-pub fn should_show_pane_header(state: &vix_core::AppState, effective_pane_count: usize) -> bool {
-    effective_pane_count > 1 || state.has_zoomed_pane()
+    compute_pane_layout_with_header_rect(to_layout_rect(pane_rect), line_count, show_header).into()
 }
 
 pub fn compute_pane_layout(pane_rect: Rect, line_count: usize) -> PaneInnerLayout {
-    compute_pane_layout_with_header(pane_rect, line_count, false)
+    compute_pane_layout_rect(to_layout_rect(pane_rect), line_count).into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,15 +140,14 @@ pub struct PaneLayout {
 }
 
 pub fn compute_layout(area: Rect, line_count: usize) -> PaneLayout {
-    let areas = compute_workspace_areas_full(area, false, true);
-    let inner = compute_pane_layout(areas.workspace, line_count);
+    let l = compute_layout_rect(to_layout_rect(area), line_count);
     PaneLayout {
-        pane: inner.pane,
-        gutter: inner.gutter,
-        text: inner.text,
-        status: areas.status,
-        command: areas.command,
-        gutter_digits: inner.gutter_digits,
+        pane: from_layout_rect(l.pane),
+        gutter: from_layout_rect(l.gutter),
+        text: from_layout_rect(l.text),
+        status: from_layout_rect(l.status),
+        command: from_layout_rect(l.command),
+        gutter_digits: l.gutter_digits,
     }
 }
 
