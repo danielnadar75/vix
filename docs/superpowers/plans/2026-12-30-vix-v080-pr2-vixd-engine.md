@@ -219,8 +219,10 @@ cargo test --workspace --locked && \
 cargo test -p vix-core --no-default-features --locked && \
 cargo test -p vix-tui --no-default-features --locked && \
 cargo test -p vix --no-default-features --locked && \
-! cargo tree -p vix --no-default-features --locked | grep -q tree-sitter && \
-! cargo tree -p vix-core --locked | grep -qE 'ratatui|crossterm'
+vix_tree=$(cargo tree -p vix --no-default-features --locked) && \
+! printf '%s\n' "$vix_tree" | grep -q tree-sitter && \
+core_tree=$(cargo tree -p vix-core --locked) && \
+! printf '%s\n' "$core_tree" | grep -qE 'ratatui|crossterm'
 ```
 Expected: ALL 8 commands exit `0` with 0 warnings.
 

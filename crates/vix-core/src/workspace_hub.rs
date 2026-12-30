@@ -518,6 +518,36 @@ impl WorkspaceHub {
         (dirty, live_agents, live_terms)
     }
 
+    fn app_state_urgent_agent_count(state: &AppState) -> usize {
+        use crate::terminal_buf::{BufferKind, TerminalMeta};
+
+        fn is_urgent_agent(meta: &TerminalMeta) -> bool {
+            meta.kind == BufferKind::Agent
+                && (meta.needs_attention
+                    || matches!(
+                        meta.status,
+                        crate::osc::AgentState::Blocked | crate::osc::AgentState::Error
+                    ))
+        }
+
+        let mut count = usize::from(
+            state
+                .terminal
+                .as_ref()
+                .is_some_and(|s| is_urgent_agent(&s.meta)),
+        );
+        count += state
+            .other_docs
+            .values()
+            .filter(|doc| {
+                doc.terminal
+                    .as_ref()
+                    .is_some_and(|s| is_urgent_agent(&s.meta))
+            })
+            .count();
+        count
+    }
+
     pub fn live_session_count(&self) -> usize {
         let (_, active_agents, active_terms) = Self::app_state_session_counts(&self.active);
         let parked_total: usize = self
@@ -595,7 +625,7 @@ impl WorkspaceHub {
                         dirty,
                         agents,
                         terms,
-                        s.urgent_session_count(true),
+                        Self::app_state_urgent_agent_count(s),
                     )
                 } else {
                     (0, 0, 0, 0, 0)
@@ -4320,6 +4350,115 @@ mod tests {
         // Force :q! still quits cleanly when explicitly requested.
         let out_q_force = hub.dispatch(Command::ExecuteExCommand("q!".to_string()));
         assert_eq!(out_q_force, DispatchOutcome::Quit);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detach_clears_terminal_copy_mode_selection_and_status_report_filters_urgent_agents() {
+        use crate::command::Command;
+        use crate::daemon::DAEMON_PROTOCOL_VERSION;
+        use crate::key::{KeyCode, KeyEvent, Mode, Modifiers};
+        use crate::terminal_buf::{BufferKind, TerminalSession};
+
+        let tmp = make_temp_dir("detach_copy_sel");
+        let ws_active = tmp.join("ws_active");
+        let ws_parked = tmp.join("ws_parked");
+        fs::create_dir_all(&ws_active).unwrap();
+        fs::create_dir_all(&ws_parked).unwrap();
+
+        let cfg = Config::default();
+        let state = AppState::new_in(ws_active.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state);
+        hub.set_daemon_mode(true);
+
+        let mut active_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        active_agent.meta.status = crate::osc::AgentState::Blocked;
+        hub.active_mut().attach_terminal_session(active_agent, None);
+
+        let mut copy_term = TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        copy_term.feed_bytes(b"copy mode selection text\r\n");
+        copy_term.meta.needs_attention = true;
+        hub.active_mut().attach_terminal_session(copy_term, None);
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+        assert_eq!(hub.active().mode, Mode::Normal);
+
+        hub.handle_key(KeyEvent::plain(KeyCode::Char('v')));
+        hub.handle_key(KeyEvent::plain(KeyCode::Char('l')));
+        assert_eq!(hub.active().mode, Mode::Visual);
+        assert!(
+            hub.active()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .vi_selection_abs_row_range()
+                .is_some(),
+            "expected active terminal Copy-Mode visual selection before <leader>D"
+        );
+        let snap_before = hub.active().terminal.as_ref().unwrap().snapshot();
+        assert!(
+            snap_before.cells.iter().flatten().any(|c| c.selected),
+            "expected selected cells in snapshot before <leader>D"
+        );
+
+        hub.handle_key(KeyEvent::plain(KeyCode::Char(' ')));
+        hub.handle_key(KeyEvent::new(KeyCode::Char('D'), Modifiers::SHIFT));
+        assert_eq!(
+            hub.take_daemon_request(),
+            Some(HubDaemonRequest::DetachActiveClient)
+        );
+        assert_eq!(hub.active().mode, Mode::Normal);
+        assert_eq!(
+            hub.active()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .vi_selection_abs_row_range(),
+            None,
+            "<leader>D must clear TerminalSession Copy-Mode selection"
+        );
+        let snap_after = hub.active().terminal.as_ref().unwrap().snapshot();
+        assert!(
+            !snap_after.cells.iter().flatten().any(|c| c.selected),
+            "snapshot must have zero selected cells after <leader>D"
+        );
+
+        // Add parked workspace with both an urgent Agent and an urgent Terminal.
+        let ws_active_id = hub.active_id().clone();
+        let ws_parked_id = hub.add_and_switch(&ws_parked).unwrap();
+        let mut parked_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        parked_agent.meta.status = crate::osc::AgentState::Error;
+        hub.active_mut().attach_terminal_session(parked_agent, None);
+        let mut parked_shell =
+            TerminalSession::new_headless(80, 24, "/bin/sh", BufferKind::Terminal);
+        parked_shell.meta.needs_attention = true;
+        hub.active_mut().attach_terminal_session(parked_shell, None);
+        hub.switch_to_id(&ws_active_id).unwrap();
+
+        let report = hub.status_report(Path::new("/tmp/vix-1000/vixd.sock"), 1);
+        assert_eq!(report.protocol_version, DAEMON_PROTOCOL_VERSION);
+        let active_summary = report
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_active_id.0)
+            .expect("active workspace summary");
+        assert_eq!(active_summary.live_agent_count, 1);
+        assert_eq!(active_summary.live_terminal_count, 1);
+        assert_eq!(
+            active_summary.urgent_agent_count, 1,
+            "urgent BufferKind::Terminal must not inflate active urgent_agent_count"
+        );
+        let parked_summary = report
+            .workspaces
+            .iter()
+            .find(|w| w.id == ws_parked_id.0)
+            .expect("parked workspace summary");
+        assert_eq!(parked_summary.live_agent_count, 1);
+        assert_eq!(parked_summary.live_terminal_count, 1);
+        assert_eq!(
+            parked_summary.urgent_agent_count, 1,
+            "urgent BufferKind::Terminal must not inflate parked urgent_agent_count"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

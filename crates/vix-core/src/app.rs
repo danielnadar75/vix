@@ -8536,8 +8536,7 @@ impl AppState {
                     self.mode,
                     Mode::Visual | Mode::VisualLine | Mode::VisualBlock
                 ) {
-                    self.visual_anchor = None;
-                    self.mode = Mode::Normal;
+                    let _ = self.dispatch(Command::ExitVisual);
                 }
                 if self.in_workspace_hub {
                     self.pending_workspace_action = Some(PendingWorkspaceAction::DetachClient);

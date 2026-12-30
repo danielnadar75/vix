@@ -19,6 +19,111 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
 
+mod unix_path_serde {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct NonUtf8BytesRef<'a> {
+        #[serde(rename = "__non_utf8_bytes")]
+        bytes: &'a [u8],
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NonUtf8BytesOwned {
+        #[serde(rename = "__non_utf8_bytes")]
+        bytes: Vec<u8>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireUnixPath {
+        Utf8(String),
+        NonUtf8(NonUtf8BytesOwned),
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(utf8) = path.to_str() {
+            serializer.serialize_str(utf8)
+        } else {
+            NonUtf8BytesRef {
+                bytes: path.as_os_str().as_bytes(),
+            }
+            .serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        match WireUnixPath::deserialize(deserializer)? {
+            WireUnixPath::Utf8(s) => Ok(PathBuf::from(s)),
+            WireUnixPath::NonUtf8(raw) => Ok(PathBuf::from(OsString::from_vec(raw.bytes))),
+        }
+    }
+}
+
+mod opt_unix_path_serde {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct PathRef<'a>(#[serde(with = "super::unix_path_serde")] &'a Path);
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct PathOwned(#[serde(with = "super::unix_path_serde")] PathBuf);
+
+    pub fn serialize<S: Serializer>(
+        opt: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        opt.as_deref().map(PathRef).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PathBuf>, D::Error> {
+        Ok(Option::<PathOwned>::deserialize(deserializer)?.map(|p| p.0))
+    }
+}
+
+mod vec_unix_path_serde {
+    use std::path::{Path, PathBuf};
+
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct PathRef<'a>(#[serde(with = "super::unix_path_serde")] &'a Path);
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct PathOwned(#[serde(with = "super::unix_path_serde")] PathBuf);
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(paths.len()))?;
+        for path in paths {
+            seq.serialize_element(&PathRef(path.as_path()))?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PathBuf>, D::Error> {
+        Ok(Vec::<PathOwned>::deserialize(deserializer)?
+            .into_iter()
+            .map(|p| p.0)
+            .collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClientToDaemon {
     Attach {
@@ -26,8 +131,11 @@ pub enum ClientToDaemon {
         binary_version: String,
         cols: u16,
         rows: u16,
+        #[serde(with = "unix_path_serde")]
         launch_cwd: PathBuf,
+        #[serde(with = "opt_unix_path_serde")]
         target_workspace: Option<PathBuf>,
+        #[serde(with = "vec_unix_path_serde")]
         open_files: Vec<PathBuf>,
     },
     InputKey(KeyEvent),
@@ -75,6 +183,7 @@ pub struct DaemonStatusReport {
     pub protocol_version: u32,
     pub binary_version: String,
     pub pid: u32,
+    #[serde(with = "unix_path_serde")]
     pub socket_path: PathBuf,
     pub attached_clients: usize,
     pub workspaces: Vec<DaemonWorkspaceSummary>,
@@ -84,6 +193,7 @@ pub struct DaemonStatusReport {
 pub struct DaemonWorkspaceSummary {
     pub id: String,
     pub name: String,
+    #[serde(with = "unix_path_serde")]
     pub root_dir: PathBuf,
     pub is_active: bool,
     pub is_open: bool,
@@ -248,45 +358,81 @@ pub fn read_ipc_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Res
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid IPC JSON: {e}")))
 }
 
-pub fn current_effective_uid() -> u32 {
+pub fn try_current_effective_uid() -> io::Result<u32> {
     static EFFECTIVE_UID: OnceLock<u32> = OnceLock::new();
-    *EFFECTIVE_UID.get_or_init(detect_effective_uid)
+    if let Some(&uid) = EFFECTIVE_UID.get() {
+        return Ok(uid);
+    }
+    let uid = detect_effective_uid()?;
+    let _ = EFFECTIVE_UID.set(uid);
+    Ok(*EFFECTIVE_UID.get().unwrap_or(&uid))
 }
 
-fn detect_effective_uid() -> u32 {
+pub fn current_effective_uid() -> u32 {
+    try_current_effective_uid().unwrap_or(u32::MAX)
+}
+
+fn detect_effective_uid() -> io::Result<u32> {
     if let Ok(meta) = fs::metadata("/proc/self") {
-        return meta.uid();
+        return Ok(meta.uid());
     }
 
-    let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let base_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
 
-    for attempt in 0..64u32 {
-        let probe_path = tmp_dir.join(format!(".vix-uid-{pid}-{base_nanos}-{attempt}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe_path)
-        {
-            Ok(file) => {
-                let uid = file.metadata().map(|m| m.uid()).ok();
-                drop(file);
-                let _ = fs::remove_file(&probe_path);
-                if let Some(u) = uid {
-                    return u;
+    let mut candidate_dirs = vec![PathBuf::from("/tmp")];
+    let env_tmp = std::env::temp_dir();
+    if !candidate_dirs.iter().any(|d| d == &env_tmp) {
+        candidate_dirs.push(env_tmp);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        && !candidate_dirs.iter().any(|d| d == &home)
+    {
+        candidate_dirs.push(home);
+    }
+
+    let mut last_err: Option<io::Error> = None;
+    for dir in candidate_dirs {
+        for attempt in 0..32u32 {
+            let probe_path = dir.join(format!(".vix-uid-{pid}-{base_nanos}-{attempt}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe_path)
+            {
+                Ok(file) => {
+                    let meta_res = file.metadata();
+                    drop(file);
+                    let _ = fs::remove_file(&probe_path);
+                    match meta_res {
+                        Ok(meta) => return Ok(meta.uid()),
+                        Err(e) => {
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
         }
     }
 
-    fs::metadata(&tmp_dir).map(|m| m.uid()).unwrap_or(0)
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unable to determine current effective uid",
+        )
+    }))
 }
 
 pub fn resolve_default_socket_path() -> PathBuf {
@@ -314,7 +460,7 @@ pub fn resolve_socket_path_with(
         return PathBuf::from(explicit);
     }
 
-    let candidate = if let Some(rt) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
+    let candidate = if let Some(rt) = xdg_runtime_dir.filter(|s| Path::new(s).is_absolute()) {
         PathBuf::from(rt).join("vix").join("vixd.sock")
     } else {
         state_dir.join("run").join("vixd.sock")
@@ -435,16 +581,152 @@ fn harden_created_socket_parent(parent: &Path, expected_uid: u32) -> io::Result<
     Ok(())
 }
 
+fn unmapped_userns_overflow_uid() -> Option<u32> {
+    static OVERFLOW_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *OVERFLOW_UID.get_or_init(|| {
+        let ovf: u32 = fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let uid_map = fs::read_to_string("/proc/self/uid_map").ok()?;
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for line in uid_map.lines() {
+            let mut parts = line.split_whitespace();
+            let inside_start: u64 = parts.next()?.parse().ok()?;
+            let _outside_start: u64 = parts.next()?.parse().ok()?;
+            let count: u64 = parts.next()?.parse().ok()?;
+            ranges.push((inside_start, count));
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+        let is_mapped = |u: u32| -> bool {
+            let u64_val = u64::from(u);
+            ranges
+                .iter()
+                .any(|&(start, count)| u64_val >= start && u64_val < start.saturating_add(count))
+        };
+        if !is_mapped(0) && !is_mapped(ovf) {
+            Some(ovf)
+        } else {
+            None
+        }
+    })
+}
+
+fn is_trusted_ancestor_owner(owner_uid: u32, expected_uid: u32) -> bool {
+    owner_uid == 0 || owner_uid == expected_uid || unmapped_userns_overflow_uid() == Some(owner_uid)
+}
+
+fn validate_ancestors_above(parent: &Path, expected_uid: u32) -> io::Result<()> {
+    let abs_parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+
+    let mut cur_opt = abs_parent.parent();
+    let mut deepest_existing: Option<&Path> = None;
+    while let Some(cur) = cur_opt {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(_) => {
+                deepest_existing = Some(cur);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                cur_opt = cur.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let Some(existing_anc) = deepest_existing else {
+        return Ok(());
+    };
+
+    let canon = fs::canonicalize(existing_anc)?;
+    for anc in canon.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(anc)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("socket ancestor '{}' is not a directory", anc.display()),
+            ));
+        }
+        let owner_uid = meta.uid();
+        if !is_trusted_ancestor_owner(owner_uid, expected_uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket ancestor directory '{}' is owned by uid {owner_uid} (expected 0 or {expected_uid})",
+                    anc.display()
+                ),
+            ));
+        }
+        let mode = meta.mode();
+        let group_or_world_writable = (mode & 0o022) != 0;
+        let sticky = (mode & 0o1000) != 0;
+        if group_or_world_writable && !sticky {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket ancestor directory '{}' has insecure permissions {:04o} (group/world-writable without sticky bit)",
+                    anc.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_missing_ancestors_0700(dir: &Path, expected_uid: u32) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur_opt = Some(dir);
+    while let Some(cur) = cur_opt {
+        if cur.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                cur_opt = cur.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for to_create in missing.into_iter().rev() {
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&to_create) {
+            Ok(()) => {
+                harden_created_socket_parent(&to_create, expected_uid)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_secure_socket_parent(sock_path: &Path) -> io::Result<PathBuf> {
     let parent = validate_socket_path_shape(sock_path)?;
-    let expected_uid = current_effective_uid();
+    let expected_uid = try_current_effective_uid()?;
+
+    validate_ancestors_above(parent, expected_uid)?;
 
     if let Some(grandparent) = parent.parent().filter(|gp| !gp.as_os_str().is_empty())
         && fs::symlink_metadata(grandparent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     {
-        let mut gp_builder = DirBuilder::new();
-        gp_builder.recursive(true).mode(0o700);
-        gp_builder.create(grandparent)?;
+        create_missing_ancestors_0700(grandparent, expected_uid)?;
     }
 
     match fs::symlink_metadata(parent) {
@@ -467,15 +749,17 @@ pub fn ensure_secure_socket_parent(sock_path: &Path) -> io::Result<PathBuf> {
         Err(e) => return Err(e),
     }
 
+    validate_ancestors_above(parent, expected_uid)?;
     Ok(parent.to_path_buf())
 }
 
 pub fn verify_secure_socket_for_connect(sock_path: &Path) -> io::Result<()> {
     let parent = validate_socket_path_shape(sock_path)?;
-    let expected_uid = current_effective_uid();
+    let expected_uid = try_current_effective_uid()?;
 
     let parent_meta = fs::symlink_metadata(parent)?;
     validate_parent_dir_metadata(parent, &parent_meta, expected_uid)?;
+    validate_ancestors_above(parent, expected_uid)?;
 
     let sock_meta = fs::symlink_metadata(sock_path)?;
     if sock_meta.file_type().is_symlink() {
@@ -514,6 +798,31 @@ pub fn verify_secure_socket_for_connect(sock_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub fn lock_path_for_socket(sock_path: &Path) -> io::Result<PathBuf> {
+    let Some(file_name) = sock_path.file_name().filter(|n| !n.is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("socket path '{}' has no file name", sock_path.display()),
+        ));
+    };
+    let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "socket path '{}' must have a parent directory",
+                sock_path.display()
+            ),
+        ));
+    };
+    if file_name == OsStr::new("vixd.sock") {
+        Ok(parent.join("vixd.lock"))
+    } else {
+        let mut lock_name = file_name.to_os_string();
+        lock_name.push(".lock");
+        Ok(parent.join(lock_name))
+    }
+}
+
 #[derive(Debug)]
 pub struct DaemonLockGuard {
     _file: File,
@@ -522,11 +831,24 @@ pub struct DaemonLockGuard {
 
 impl DaemonLockGuard {
     pub fn try_acquire(sock_dir: &Path) -> io::Result<Option<Self>> {
-        let expected_uid = current_effective_uid();
+        Self::try_acquire_for_socket(&sock_dir.join("vixd.sock"))
+    }
+
+    pub fn try_acquire_for_socket(sock_path: &Path) -> io::Result<Option<Self>> {
+        let lock_path = lock_path_for_socket(sock_path)?;
+        let sock_dir = lock_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "lockfile '{}' must have a parent directory",
+                    lock_path.display()
+                ),
+            )
+        })?;
+        let expected_uid = try_current_effective_uid()?;
         let dir_meta = fs::symlink_metadata(sock_dir)?;
         validate_parent_dir_metadata(sock_dir, &dir_meta, expected_uid)?;
-
-        let lock_path = sock_dir.join("vixd.lock");
+        validate_ancestors_above(sock_dir, expected_uid)?;
         if let Ok(existing) = fs::symlink_metadata(&lock_path) {
             if existing.file_type().is_symlink() {
                 return Err(io::Error::new(
@@ -835,10 +1157,11 @@ mod tests {
         let probe_file = tmp.path().join("uid_probe");
         fs::write(&probe_file, b"").unwrap();
         let expected_uid = fs::metadata(&probe_file).unwrap().uid();
+        assert_eq!(try_current_effective_uid().unwrap(), expected_uid);
         assert_eq!(current_effective_uid(), expected_uid);
         assert!(!resolve_default_socket_path().as_os_str().is_empty());
 
-        // Precedence: VIX_SOCKET > XDG_RUNTIME_DIR > <state_dir>/run/vixd.sock
+        // Precedence: VIX_SOCKET > absolute XDG_RUNTIME_DIR > <state_dir>/run/vixd.sock
         let short_state = Path::new("/tmp/state/vix");
         assert_eq!(
             resolve_socket_path_with(
@@ -857,6 +1180,10 @@ mod tests {
                 1000,
             ),
             PathBuf::from("/run/user/1000/vix/vixd.sock")
+        );
+        assert_eq!(
+            resolve_socket_path_with(None, Some(OsStr::new("relative/run")), short_state, 1000,),
+            PathBuf::from("/tmp/state/vix/run/vixd.sock")
         );
         assert_eq!(
             resolve_socket_path_with(None, None, short_state, 1000),
@@ -1006,5 +1333,144 @@ mod tests {
             fs::symlink_metadata(&umask_dir).unwrap().mode() & 0o777,
             0o700
         );
+
+        // Non-sticky 0777 ancestor container must be rejected with PermissionDenied by BOTH
+        // ensure_secure_socket_parent and verify_secure_socket_for_connect, whereas 0700 under
+        // sticky /tmp succeeds.
+        let shared_0777 = tmp.path().join("shared_0777");
+        fs::create_dir(&shared_0777).unwrap();
+        fs::set_permissions(&shared_0777, Permissions::from_mode(0o777)).unwrap();
+        let nested_in_0777 = shared_0777.join("vix").join("vixd.sock");
+        assert_eq!(
+            ensure_secure_socket_parent(&nested_in_0777)
+                .expect_err("non-sticky 0777 ancestor must be rejected before creating leaf")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(!shared_0777.join("vix").exists());
+
+        fs::create_dir(shared_0777.join("vix")).unwrap();
+        fs::set_permissions(shared_0777.join("vix"), Permissions::from_mode(0o700)).unwrap();
+        let unsafe_listener = UnixListener::bind(&nested_in_0777).unwrap();
+        fs::set_permissions(&nested_in_0777, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            ensure_secure_socket_parent(&nested_in_0777)
+                .expect_err("existing 0700 leaf inside non-sticky 0777 ancestor must fail")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            verify_secure_socket_for_connect(&nested_in_0777)
+                .expect_err("verify_secure_socket_for_connect must reject non-sticky 0777 ancestor")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        drop(unsafe_listener);
+
+        // Per-socket lockfile naming maps vixd.sock -> vixd.lock and <name> -> <name>.lock.
+        assert_eq!(
+            lock_path_for_socket(&parent_ok.join("vixd.sock")).unwrap(),
+            parent_ok.join("vixd.lock")
+        );
+        assert_eq!(
+            lock_path_for_socket(&parent_ok.join("a.sock")).unwrap(),
+            parent_ok.join("a.sock.lock")
+        );
+        assert_eq!(
+            lock_path_for_socket(&parent_ok.join("b.sock")).unwrap(),
+            parent_ok.join("b.sock.lock")
+        );
+        let lock_a = DaemonLockGuard::try_acquire_for_socket(&parent_ok.join("a.sock"))
+            .unwrap()
+            .expect("acquire lock_a");
+        let lock_b = DaemonLockGuard::try_acquire_for_socket(&parent_ok.join("b.sock"))
+            .unwrap()
+            .expect("acquire lock_b alongside lock_a in same 0700 dir");
+        assert!(
+            DaemonLockGuard::try_acquire_for_socket(&parent_ok.join("a.sock"))
+                .unwrap()
+                .is_none()
+        );
+        drop(lock_a);
+        drop(lock_b);
+    }
+
+    #[test]
+    fn non_utf8_unix_paths_round_trip_losslessly_while_utf8_paths_remain_plain_strings() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_dir = PathBuf::from(OsString::from_vec(b"/tmp/bad_\xff_dir".to_vec()));
+        let bad_file = PathBuf::from(OsString::from_vec(b"sub/f_\xfe\x80.rs".to_vec()));
+        let utf8_file = PathBuf::from("src/clean_utf8.rs");
+
+        let attach_non_utf8 = ClientToDaemon::Attach {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.8.0-test".to_string(),
+            cols: 80,
+            rows: 24,
+            launch_cwd: bad_dir.clone(),
+            target_workspace: Some(bad_dir.clone()),
+            open_files: vec![utf8_file.clone(), bad_file.clone()],
+        };
+        let attach_json =
+            serde_json::to_string(&attach_non_utf8).expect("serialize non-utf8 Attach");
+        assert!(
+            attach_json.contains("\"__non_utf8_bytes\""),
+            "non-UTF-8 path must serialize as __non_utf8_bytes object: {attach_json}"
+        );
+        assert!(
+            attach_json.contains("\"src/clean_utf8.rs\""),
+            "valid UTF-8 path must remain plain JSON string: {attach_json}"
+        );
+        let attach_decoded: ClientToDaemon =
+            serde_json::from_str(&attach_json).expect("deserialize non-utf8 Attach");
+        assert_eq!(attach_decoded, attach_non_utf8);
+
+        let attach_none_ws = ClientToDaemon::Attach {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.8.0-test".to_string(),
+            cols: 80,
+            rows: 24,
+            launch_cwd: PathBuf::from("/tmp/plain_utf8"),
+            target_workspace: None,
+            open_files: Vec::new(),
+        };
+        let utf8_json = serde_json::to_string(&attach_none_ws).unwrap();
+        assert!(!utf8_json.contains("__non_utf8_bytes"));
+        assert!(utf8_json.contains("\"/tmp/plain_utf8\""));
+        assert_eq!(
+            serde_json::from_str::<ClientToDaemon>(&utf8_json).unwrap(),
+            attach_none_ws
+        );
+
+        let bad_sock = PathBuf::from(OsString::from_vec(b"/tmp/vix_\xff/vixd.sock".to_vec()));
+        let report_msg = DaemonToClient::SessionsReport(DaemonStatusReport {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: "0.8.0-test".to_string(),
+            pid: 99,
+            socket_path: bad_sock.clone(),
+            attached_clients: 1,
+            workspaces: vec![DaemonWorkspaceSummary {
+                id: "ws_raw".to_string(),
+                name: "raw".to_string(),
+                root_dir: bad_dir.clone(),
+                is_active: true,
+                is_open: true,
+                tab_count: 1,
+                dirty_buffer_count: 0,
+                live_agent_count: 0,
+                live_terminal_count: 0,
+                urgent_agent_count: 0,
+            }],
+        });
+        let frame = encode_ipc_frame(&report_msg).expect("encode IPC frame with non-utf8 paths");
+        let mut rbuf = IpcReadBuffer::new();
+        rbuf.push_bytes(&frame).unwrap();
+        let decoded_report = rbuf
+            .next_frame::<DaemonToClient>()
+            .unwrap()
+            .expect("decoded SessionsReport");
+        assert_eq!(decoded_report, report_msg);
     }
 }

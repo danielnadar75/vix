@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use crate::buffer::expand_tilde;
 use crate::command::Command;
 use crate::daemon::protocol::{
     ClientToDaemon, DAEMON_PROTOCOL_VERSION, DaemonLockGuard, DaemonToClient, IpcReadBuffer,
-    MAX_IPC_FRAME_BYTES, current_effective_uid, encode_ipc_frame, ensure_secure_socket_parent,
+    MAX_IPC_FRAME_BYTES, encode_ipc_frame, ensure_secure_socket_parent, try_current_effective_uid,
 };
 use crate::layout_tree::LayoutRect;
 use crate::ui_frame::{DaemonFrameEncoder, UiFrame};
@@ -27,7 +27,13 @@ const DEFAULT_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_INBOUND_CAP: usize = 128;
 const MAX_INBOUND_BATCH_PER_CLIENT: usize = 32;
 const MAX_PENDING_CONTROL_ITEMS: usize = 32;
+const MAX_CLIENT_COLS: u16 = 1000;
+const MAX_CLIENT_ROWS: u16 = 500;
 const MAX_IN_FLIGHT_WRITE_BYTES: usize = MAX_IPC_FRAME_BYTES + 64;
+
+fn clamp_client_dims(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.min(MAX_CLIENT_COLS), rows.min(MAX_CLIENT_ROWS))
+}
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const EXPLORER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SHUTDOWN_DRAIN_BUDGET: Duration = Duration::from_millis(150);
@@ -99,6 +105,7 @@ struct ClientConn {
     nonblock_sync: Arc<NonblockSync>,
     attached: bool,
     closing_after_flush: bool,
+    control_overflowed: bool,
     cols: u16,
     rows: u16,
     last_active_seq: u64,
@@ -137,6 +144,7 @@ impl ClientConn {
             nonblock_sync,
             attached: false,
             closing_after_flush: false,
+            control_overflowed: false,
             cols: 80,
             rows: 24,
             last_active_seq: 0,
@@ -186,12 +194,18 @@ impl ClientConn {
     }
 
     fn has_pending_outbound(&self) -> bool {
+        if self.control_overflowed {
+            return false;
+        }
         !self.in_flight_write.is_empty()
             || !self.pending_control.is_empty()
             || (self.attached && !self.closing_after_flush && self.frame_dirty)
     }
 
     fn queue_control(&mut self, msg: DaemonToClient) {
+        if self.control_overflowed {
+            return;
+        }
         if matches!(msg, DaemonToClient::ClipboardOsc52(_))
             && self.pending_control.len() >= MAX_PENDING_CONTROL_ITEMS
             && let Some(pos) = self
@@ -201,6 +215,26 @@ impl ClientConn {
         {
             self.pending_control.remove(pos);
         }
+        if self.pending_control.len() >= MAX_PENDING_CONTROL_ITEMS {
+            let is_terminal_close_msg = matches!(
+                msg,
+                DaemonToClient::Detached { .. }
+                    | DaemonToClient::SessionEnded
+                    | DaemonToClient::AttachRejected { .. }
+                    | DaemonToClient::KillServerAck { ok: true, .. }
+            );
+            if is_terminal_close_msg {
+                self.pending_control.pop_front();
+            } else {
+                self.control_overflowed = true;
+                self.attached = false;
+                self.frame_dirty = false;
+                self.closing_after_flush = true;
+                self.pending_control.clear();
+                self.in_flight_write.clear();
+                return;
+            }
+        }
         self.pending_control.push_back(msg);
     }
 
@@ -208,6 +242,10 @@ impl ClientConn {
     where
         F: FnMut() -> UiFrame,
     {
+        if self.control_overflowed {
+            self.stalled_since = None;
+            return false;
+        }
         if !self.has_pending_outbound() {
             self.stalled_since = None;
             return !self.closing_after_flush;
@@ -380,6 +418,7 @@ pub struct DaemonServer {
 
 struct DaemonServerInner {
     socket_path: PathBuf,
+    bound_socket_identity: (u64, u64),
     listener: UnixListener,
     hub: WorkspaceHub,
     write_stall_timeout: Duration,
@@ -406,12 +445,12 @@ impl std::fmt::Debug for DaemonServer {
 
 impl DaemonServer {
     pub fn bind(socket_path: PathBuf, mut hub: WorkspaceHub) -> io::Result<DaemonBindOutcome> {
-        let parent = ensure_secure_socket_parent(&socket_path)?;
-        let Some(lock_guard) = DaemonLockGuard::try_acquire(&parent)? else {
+        let _parent = ensure_secure_socket_parent(&socket_path)?;
+        let Some(lock_guard) = DaemonLockGuard::try_acquire_for_socket(&socket_path)? else {
             return Ok(DaemonBindOutcome::AlreadyRunning);
         };
 
-        let expected_uid = current_effective_uid();
+        let expected_uid = try_current_effective_uid()?;
         match fs::symlink_metadata(&socket_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -439,6 +478,9 @@ impl DaemonServer {
                         ),
                     ));
                 }
+                if meta.file_type().is_socket() && UnixStream::connect(&socket_path).is_ok() {
+                    return Ok(DaemonBindOutcome::AlreadyRunning);
+                }
                 fs::remove_file(&socket_path)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -450,6 +492,23 @@ impl DaemonServer {
             let _ = fs::remove_file(&socket_path);
             return Err(err);
         }
+        let bound_meta = match fs::symlink_metadata(&socket_path) {
+            Ok(m) if !m.file_type().is_symlink() && m.file_type().is_socket() => m,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "bound socket '{}' was replaced during startup",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(err);
+            }
+        };
+        let bound_socket_identity = (bound_meta.dev(), bound_meta.ino());
 
         hub.set_daemon_mode(true);
         let (signal_tx, signal_rx) = mpsc::channel();
@@ -457,6 +516,7 @@ impl DaemonServer {
         Ok(DaemonBindOutcome::Bound(Self {
             inner: Box::new(DaemonServerInner {
                 socket_path,
+                bound_socket_identity,
                 listener,
                 hub,
                 write_stall_timeout: DEFAULT_WRITE_STALL_TIMEOUT,
@@ -517,6 +577,7 @@ impl DaemonServerInner {
         }
 
         let accept_listener = self.listener.try_clone()?;
+        accept_listener.set_nonblocking(true)?;
         let acceptor_stop = Arc::new(AtomicBool::new(false));
         let acceptor_stop_bg = Arc::clone(&acceptor_stop);
         let acceptor_tx = self.signal_tx.clone();
@@ -531,6 +592,7 @@ impl DaemonServerInner {
                         if acceptor_stop_bg.load(Ordering::Acquire) {
                             break;
                         }
+                        let _ = stream.set_nonblocking(false);
                         if acceptor_tx.send(ServerSignal::Accepted(stream)).is_err() {
                             break;
                         }
@@ -539,9 +601,7 @@ impl DaemonServerInner {
                         if acceptor_stop_bg.load(Ordering::Acquire) {
                             break;
                         }
-                        if e.kind() == io::ErrorKind::Interrupted
-                            || e.kind() == io::ErrorKind::WouldBlock
-                        {
+                        if e.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
                         thread::sleep(Duration::from_millis(5));
@@ -684,9 +744,17 @@ impl DaemonServerInner {
 
         self.drain_final_control_messages();
 
-        // Stop acceptor BEFORE unlinking socket_path so a local dummy connect wakes accept() in 0ms.
+        // Stop acceptor BEFORE unlinking socket_path; only wake-connect if socket_path still
+        // matches our bound (dev, ino) so we never poke a replacement socket, while nonblocking
+        // accept_listener exits within <=5ms even if socket_path was unlinked or replaced.
         acceptor_stop.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.socket_path);
+        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
+            && meta.file_type().is_socket()
+            && !meta.file_type().is_symlink()
+            && (meta.dev(), meta.ino()) == self.bound_socket_identity
+        {
+            let _ = UnixStream::connect(&self.socket_path);
+        }
         let _ = acceptor_join.join();
 
         let remaining: Vec<ClientConn> = std::mem::take(&mut self.clients).into_values().collect();
@@ -890,6 +958,7 @@ impl DaemonServerInner {
                     self.apply_attach_open_files(&launch_cwd, &open_files);
                 }
 
+                let (cols, rows) = clamp_client_dims(cols, rows);
                 if let Some(client) = self.clients.get_mut(&cid) {
                     client.cols = cols;
                     client.rows = rows;
@@ -985,6 +1054,7 @@ impl DaemonServerInner {
                 self.resolve_post_dispatch_outcome(cid, outcome, true)
             }
             ClientToDaemon::Resize { cols, rows } => {
+                let (cols, rows) = clamp_client_dims(cols, rows);
                 let Some(client) = self.clients.get_mut(&cid) else {
                     return MsgProcessOutcome::none();
                 };
@@ -993,8 +1063,8 @@ impl DaemonServerInner {
                 if !client.attached || client.closing_after_flush {
                     return MsgProcessOutcome::none();
                 }
-                // Passive secondary clients only record their new dimensions; ONLY the active
-                // sizing client updates WorkspaceHub's viewport on Resize (preventing ping-pong).
+                // Passive secondary clients record their new dimensions and repaint from
+                // the latest frame without promoting active_sizing_client or resizing WorkspaceHub.
                 if self.active_sizing_client == Some(cid) {
                     let rect = LayoutRect {
                         x: 0,
@@ -1006,6 +1076,7 @@ impl DaemonServerInner {
                     self.hub.sync_viewport_area(rect);
                     MsgProcessOutcome::dirty()
                 } else {
+                    client.frame_dirty = true;
                     MsgProcessOutcome::none()
                 }
             }
@@ -1225,8 +1296,9 @@ impl DaemonServerInner {
     fn cleanup_socket_and_unlock(&mut self) {
         if self.lock_guard.is_some() {
             if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
-                && !meta.file_type().is_dir()
+                && meta.file_type().is_socket()
                 && !meta.file_type().is_symlink()
+                && (meta.dev(), meta.ino()) == self.bound_socket_identity
             {
                 let _ = fs::remove_file(&self.socket_path);
             }
@@ -1317,7 +1389,6 @@ impl Drop for DaemonServerHandle {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -1356,6 +1427,8 @@ mod tests {
             };
             let path = base.join(format!("vxd_{tag}_{}_{seq}", std::process::id()));
             fs::create_dir_all(&path).expect("create short isolated temp dir");
+            fs::set_permissions(&path, Permissions::from_mode(0o700))
+                .expect("set 0700 on isolated temp dir");
             Self { path }
         }
 
@@ -2215,5 +2288,176 @@ mod tests {
             .join()
             .expect("DaemonServer::run must exit cleanly on KillServer");
         assert!(!sock_path.exists(), "KillServer must unlink vixd.sock");
+    }
+
+    #[test]
+    fn multiple_sockets_coexist_in_one_dir_and_live_socket_probe_plus_inode_guard_protect_running_server()
+     {
+        let tmp = TempDirGuard::new("coex");
+        let shared_dir = tmp.path().join("run");
+        let sock_a = shared_dir.join("a.sock");
+        let sock_b = shared_dir.join("b.sock");
+
+        let srv_a = match DaemonServer::bind(sock_a.clone(), make_hub_in(tmp.path(), "a\n"))
+            .expect("bind a.sock")
+        {
+            DaemonBindOutcome::Bound(s) => s,
+            DaemonBindOutcome::AlreadyRunning => panic!("expected a.sock to bind"),
+        };
+        let handle_a = srv_a.spawn_in_thread();
+
+        let srv_b = match DaemonServer::bind(sock_b.clone(), make_hub_in(tmp.path(), "b\n"))
+            .expect("bind b.sock in same 0700 dir")
+        {
+            DaemonBindOutcome::Bound(s) => s,
+            DaemonBindOutcome::AlreadyRunning => {
+                panic!("b.sock must use distinct lockfile from a.sock")
+            }
+        };
+        let handle_b = srv_b.spawn_in_thread();
+
+        // Simulate macOS tmp_cleaner deleting a.sock.lock while server A is still live:
+        // a competing DaemonServer::bind(sock_a) must probe connect() and return AlreadyRunning
+        // WITHOUT unlinking server A's live socket!
+        let lock_a = shared_dir.join("a.sock.lock");
+        assert!(lock_a.exists());
+        fs::remove_file(&lock_a).expect("simulate lockfile removal");
+        let competing = DaemonServer::bind(sock_a.clone(), make_hub_in(tmp.path(), "competing\n"))
+            .expect("competing bind io");
+        assert!(
+            matches!(competing, DaemonBindOutcome::AlreadyRunning),
+            "live-socket connect probe must return AlreadyRunning when lockfile was removed"
+        );
+        let mut probe_a = UnixStream::connect(&sock_a).expect("a.sock must remain live");
+        probe_a
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write_ipc_message(&mut probe_a, &ClientToDaemon::ListSessions).unwrap();
+        assert!(matches!(
+            read_ipc_message::<_, DaemonToClient>(&mut probe_a).unwrap(),
+            Some(DaemonToClient::SessionsReport(_))
+        ));
+        drop(probe_a);
+
+        // Verify (dev, ino) check in cleanup_socket_and_unlock: if sock_b path was replaced by
+        // another socket inode, shutting down handle_b must NOT unlink the replacement socket!
+        fs::remove_file(&sock_b).unwrap();
+        let replacement_listener = UnixListener::bind(&sock_b).unwrap();
+        let rep_meta = fs::symlink_metadata(&sock_b).unwrap();
+
+        handle_b.shutdown();
+        handle_b.join().expect("handle_b clean exit");
+        let after_meta = fs::symlink_metadata(&sock_b).expect("replacement socket preserved");
+        assert_eq!(
+            (after_meta.dev(), after_meta.ino()),
+            (rep_meta.dev(), rep_meta.ino())
+        );
+        drop(replacement_listener);
+        let _ = fs::remove_file(&sock_b);
+
+        handle_a.shutdown();
+        handle_a.join().expect("handle_a clean exit");
+        assert!(!sock_a.exists());
+    }
+
+    #[test]
+    fn attach_and_resize_clamp_oversized_dimensions_and_control_queue_cap_evicts_flooding_client() {
+        let tmp = TempDirGuard::new("clamp");
+        let sock_path = tmp.path().join("run").join("vixd.sock");
+        let server = match DaemonServer::bind(sock_path.clone(), make_hub_in(tmp.path(), "hello\n"))
+            .expect("bind")
+        {
+            DaemonBindOutcome::Bound(s) => s,
+            DaemonBindOutcome::AlreadyRunning => panic!("unexpected AlreadyRunning"),
+        };
+        let handle = server.spawn_in_thread();
+
+        // 1. Attach with u16::MAX x u16::MAX -> clamped to 1000 x 500 without OOM.
+        let mut cache_a = ClientFrameCache::new();
+        let (mut stream_a, init_delta_a) =
+            attach_client(&sock_path, u16::MAX, u16::MAX, tmp.path(), None);
+        let frame_a = cache_a.apply_delta(init_delta_a).unwrap().clone();
+        assert_eq!(frame_a.terminal_area.width, MAX_CLIENT_COLS);
+        assert_eq!(frame_a.terminal_area.height, MAX_CLIENT_ROWS);
+
+        // Resize to (0, 0) preserves 0; Resize to (5000, 3000) clamps to (1000, 500); then set (100, 30).
+        write_ipc_message(&mut stream_a, &ClientToDaemon::Resize { cols: 0, rows: 0 }).unwrap();
+        let frame_zero = read_next_frame(&mut stream_a, &mut cache_a);
+        assert_eq!(frame_zero.terminal_area.width, 0);
+        assert_eq!(frame_zero.terminal_area.height, 0);
+
+        write_ipc_message(
+            &mut stream_a,
+            &ClientToDaemon::Resize {
+                cols: 5000,
+                rows: 3000,
+            },
+        )
+        .unwrap();
+        let frame_clamped = read_next_frame(&mut stream_a, &mut cache_a);
+        assert_eq!(frame_clamped.terminal_area.width, MAX_CLIENT_COLS);
+        assert_eq!(frame_clamped.terminal_area.height, MAX_CLIENT_ROWS);
+
+        write_ipc_message(
+            &mut stream_a,
+            &ClientToDaemon::Resize {
+                cols: 100,
+                rows: 30,
+            },
+        )
+        .unwrap();
+        let _ = read_next_frame(&mut stream_a, &mut cache_a);
+
+        // Passive secondary Client B attaches (promoting B to 80x24), then A reclaims (100x30);
+        // when passive B sends Resize, B receives a dirty frame immediately while hub stays 100x30.
+        let mut cache_b = ClientFrameCache::new();
+        let (mut stream_b, init_delta_b) = attach_client(&sock_path, 80, 24, tmp.path(), None);
+        cache_b.apply_delta(init_delta_b).unwrap();
+        let _ = read_next_frame(&mut stream_a, &mut cache_a);
+
+        write_ipc_message(
+            &mut stream_a,
+            &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Char('l'))),
+        )
+        .unwrap();
+        let _ = read_next_frame(&mut stream_a, &mut cache_a);
+        let _ = read_next_frame(&mut stream_b, &mut cache_b);
+
+        write_ipc_message(
+            &mut stream_b,
+            &ClientToDaemon::Resize { cols: 70, rows: 22 },
+        )
+        .unwrap();
+        let passive_repaint = read_next_frame(&mut stream_b, &mut cache_b);
+        assert_eq!(passive_repaint.terminal_area.width, 100);
+        assert_eq!(passive_repaint.terminal_area.height, 30);
+
+        // 2. Unit-check ClientConn::queue_control hard cap directly: > MAX_PENDING_CONTROL_ITEMS
+        // non-terminal control items marks control_overflowed and causes flush_outbound to return false.
+        let (c_side, _s_side) = UnixStream::pair().unwrap();
+        let (sig_tx, _sig_rx) = mpsc::channel();
+        let mut conn = ClientConn::spawn(c_side, sig_tx).unwrap();
+        let dummy_report = DaemonToClient::KillServerAck {
+            ok: false,
+            message: "busy".to_string(),
+        };
+        for _ in 0..MAX_PENDING_CONTROL_ITEMS {
+            conn.queue_control(dummy_report.clone());
+        }
+        assert!(!conn.control_overflowed);
+        assert_eq!(conn.pending_control.len(), MAX_PENDING_CONTROL_ITEMS);
+        conn.queue_control(dummy_report);
+        assert!(conn.control_overflowed);
+        assert!(conn.pending_control.is_empty());
+        assert!(
+            !conn.flush_outbound(Duration::from_secs(1), || unreachable!()),
+            "overflowed client must be evicted immediately on flush_outbound"
+        );
+        conn.shutdown_and_join();
+
+        drop(stream_a);
+        drop(stream_b);
+        handle.shutdown();
+        handle.join().expect("clean shutdown");
     }
 }
