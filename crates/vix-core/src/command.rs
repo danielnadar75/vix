@@ -640,6 +640,10 @@ pub enum Command {
         row: u16,
     },
     AlternateBuffer,
+    DetachClient,
+    KillServer {
+        force: bool,
+    },
 }
 
 /// Parsed ex-command actions supported in Milestone 2.
@@ -738,6 +742,10 @@ pub enum ExCommand {
     NextTab,
     PrevTab,
     AlternateBuffer,
+    Detach,
+    KillServer {
+        force: bool,
+    },
 }
 
 /// Errors arising during ex-command line parsing.
@@ -1315,6 +1323,22 @@ pub fn parse_ex_command(input: &str) -> Result<ExCommand, ExParseError> {
             }
         }
         "tabr" | "tabrename" => Ok(ExCommand::TabRename(rest.to_string())),
+        "detach" | "det" => {
+            if rest.is_empty() {
+                Ok(ExCommand::Detach)
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
+        "kill-server" | "kill-server!" | "killserver" | "killserver!" => {
+            if rest.is_empty() {
+                Ok(ExCommand::KillServer {
+                    force: cmd.ends_with('!'),
+                })
+            } else {
+                Err(ExParseError::UnknownCommand(format!("{cmd} {rest}")))
+            }
+        }
         _ => Err(ExParseError::UnknownCommand(cmd.to_string())),
     }
 }

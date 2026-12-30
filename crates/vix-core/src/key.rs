@@ -683,6 +683,12 @@ impl KeyMapper {
                     }
                     PendingState::Leader => {
                         self.clear_pending();
+                        if !event.modifiers.has_non_shift()
+                            && (event.code == KeyCode::Char('D')
+                                || (event.modifiers.shift && event.code == KeyCode::Char('d')))
+                        {
+                            return Some(Command::DetachClient);
+                        }
                         if event.code == KeyCode::Char('g') {
                             return Some(Command::ToggleGit);
                         }
@@ -877,6 +883,12 @@ impl KeyMapper {
                     }
                     PendingState::Leader => {
                         self.clear_pending();
+                        if !event.modifiers.has_non_shift()
+                            && (event.code == KeyCode::Char('D')
+                                || (event.modifiers.shift && event.code == KeyCode::Char('d')))
+                        {
+                            return Some(Command::DetachClient);
+                        }
                         if event.code == KeyCode::Char('g') {
                             return Some(Command::ToggleGit);
                         }
@@ -1069,6 +1081,12 @@ impl KeyMapper {
                     }
                     PendingState::Leader => {
                         self.clear_pending();
+                        if !event.modifiers.has_non_shift()
+                            && (event.code == KeyCode::Char('D')
+                                || (event.modifiers.shift && event.code == KeyCode::Char('d')))
+                        {
+                            return Some(Command::DetachClient);
+                        }
                         if event.code == KeyCode::Char('e') {
                             return Some(Command::ToggleExplorer);
                         }
@@ -1214,6 +1232,12 @@ impl KeyMapper {
             Mode::AgentsSidebar => {
                 if self.pending_state == PendingState::Leader {
                     self.clear_pending();
+                    if !event.modifiers.has_non_shift()
+                        && (event.code == KeyCode::Char('D')
+                            || (event.modifiers.shift && event.code == KeyCode::Char('d')))
+                    {
+                        return Some(Command::DetachClient);
+                    }
                     return match event.code {
                         KeyCode::Char('a') => Some(Command::ToggleAgentsPanel),
                         KeyCode::Char('e') => Some(Command::ToggleExplorer),
@@ -1330,6 +1354,12 @@ impl KeyMapper {
                     }
                     PendingState::Leader => {
                         self.clear_pending();
+                        if !event.modifiers.has_non_shift()
+                            && (event.code == KeyCode::Char('D')
+                                || (event.modifiers.shift && event.code == KeyCode::Char('d')))
+                        {
+                            return Some(Command::DetachClient);
+                        }
                         return match event.code {
                             KeyCode::Char('w') => Some(Command::ToggleWorkspacesSidebar),
                             KeyCode::Char('e') => Some(Command::ToggleExplorer),
@@ -1776,94 +1806,108 @@ impl KeyMapper {
                             _ => return None,
                         }
                     }
-                    PendingState::Leader => match c {
-                        'a' => {
+                    PendingState::Leader => {
+                        if c == 'D' {
                             self.clear_pending();
-                            return Some(Command::ToggleAgentsPanel);
+                            return Some(Command::DetachClient);
                         }
-                        'b' => {
-                            self.clear_pending();
-                            return Some(Command::OpenPicker(crate::picker::PickerKind::Buffers));
-                        }
-                        'c' => {
-                            self.clear_pending();
-                            return Some(Command::TabNew { path: None });
-                        }
-                        'd' => {
-                            self.clear_pending();
-                            return Some(Command::OpenDiagnostics);
-                        }
-                        'e' => {
-                            self.clear_pending();
-                            return Some(Command::ToggleExplorer);
-                        }
-                        'g' => {
-                            self.clear_pending();
-                            return Some(Command::ToggleGit);
-                        }
-                        'w' => {
-                            self.clear_pending();
-                            return Some(Command::ToggleWorkspacesSidebar);
-                        }
-                        't' => {
-                            self.clear_pending();
-                            return Some(Command::OpenTerminal {
-                                command: None,
-                                as_agent: false,
-                                split: None,
-                            });
-                        }
-                        'T' => {
-                            self.clear_pending();
-                            return Some(Command::TabTerm {
-                                command: None,
-                                as_agent: false,
-                            });
-                        }
-                        'z' => {
-                            self.clear_pending();
-                            return Some(Command::ToggleZoomPane);
-                        }
-                        'v' => {
-                            self.clear_pending();
-                            return Some(Command::SplitPane {
-                                axis: crate::layout_tree::SplitAxis::Vertical,
-                                path: None,
-                            });
-                        }
-                        's' => {
-                            self.clear_pending();
-                            return Some(Command::SplitPane {
-                                axis: crate::layout_tree::SplitAxis::Horizontal,
-                                path: None,
-                            });
-                        }
-                        'q' => {
-                            self.clear_pending();
-                            return Some(Command::ClosePane { force: false });
-                        }
-                        'h' => {
-                            self.clear_pending();
-                            return Some(Command::PrevTab);
-                        }
-                        'l' => {
-                            self.clear_pending();
-                            return Some(Command::NextTab);
-                        }
-                        '1'..='9' => {
-                            self.clear_pending();
-                            return Some(Command::SelectTabByIndex((c as usize) - ('0' as usize)));
-                        }
-                        'f' => {
-                            self.pending_state = PendingState::LeaderFind;
-                            self.refresh_display();
-                            return None;
-                        }
-                        _ => {
+                        if mode != Mode::Normal {
                             self.clear_pending();
                             return None;
                         }
-                    },
+                        match c {
+                            'a' => {
+                                self.clear_pending();
+                                return Some(Command::ToggleAgentsPanel);
+                            }
+                            'b' => {
+                                self.clear_pending();
+                                return Some(Command::OpenPicker(
+                                    crate::picker::PickerKind::Buffers,
+                                ));
+                            }
+                            'c' => {
+                                self.clear_pending();
+                                return Some(Command::TabNew { path: None });
+                            }
+                            'd' => {
+                                self.clear_pending();
+                                return Some(Command::OpenDiagnostics);
+                            }
+                            'e' => {
+                                self.clear_pending();
+                                return Some(Command::ToggleExplorer);
+                            }
+                            'g' => {
+                                self.clear_pending();
+                                return Some(Command::ToggleGit);
+                            }
+                            'w' => {
+                                self.clear_pending();
+                                return Some(Command::ToggleWorkspacesSidebar);
+                            }
+                            't' => {
+                                self.clear_pending();
+                                return Some(Command::OpenTerminal {
+                                    command: None,
+                                    as_agent: false,
+                                    split: None,
+                                });
+                            }
+                            'T' => {
+                                self.clear_pending();
+                                return Some(Command::TabTerm {
+                                    command: None,
+                                    as_agent: false,
+                                });
+                            }
+                            'z' => {
+                                self.clear_pending();
+                                return Some(Command::ToggleZoomPane);
+                            }
+                            'v' => {
+                                self.clear_pending();
+                                return Some(Command::SplitPane {
+                                    axis: crate::layout_tree::SplitAxis::Vertical,
+                                    path: None,
+                                });
+                            }
+                            's' => {
+                                self.clear_pending();
+                                return Some(Command::SplitPane {
+                                    axis: crate::layout_tree::SplitAxis::Horizontal,
+                                    path: None,
+                                });
+                            }
+                            'q' => {
+                                self.clear_pending();
+                                return Some(Command::ClosePane { force: false });
+                            }
+                            'h' => {
+                                self.clear_pending();
+                                return Some(Command::PrevTab);
+                            }
+                            'l' => {
+                                self.clear_pending();
+                                return Some(Command::NextTab);
+                            }
+                            '1'..='9' => {
+                                self.clear_pending();
+                                return Some(Command::SelectTabByIndex(
+                                    (c as usize) - ('0' as usize),
+                                ));
+                            }
+                            'f' => {
+                                self.pending_state = PendingState::LeaderFind;
+                                self.refresh_display();
+                                return None;
+                            }
+                            _ => {
+                                self.clear_pending();
+                                return None;
+                            }
+                        }
+                    }
                     PendingState::LeaderFind => {
                         self.clear_pending();
                         match c {
@@ -2138,7 +2182,10 @@ impl KeyMapper {
                         && self.pending_state == PendingState::None
                         && self.pending_op.is_none()
                         && self.pre_count.is_none()
-                        && mode == Mode::Normal =>
+                        && matches!(
+                            mode,
+                            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                        ) =>
                     {
                         self.pending_state = PendingState::Leader;
                         self.refresh_display();
