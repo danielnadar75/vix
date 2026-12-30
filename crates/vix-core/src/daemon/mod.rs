@@ -1,4 +1,5 @@
 pub mod protocol;
+pub mod server;
 
 pub use protocol::{
     ClientToDaemon, DAEMON_PROTOCOL_VERSION, DaemonLockGuard, DaemonStatusReport, DaemonToClient,
@@ -7,3 +8,4 @@ pub use protocol::{
     resolve_default_socket_path, resolve_socket_path_with, verify_secure_socket_for_connect,
     write_ipc_message,
 };
+pub use server::{DaemonBindOutcome, DaemonServer, DaemonServerHandle};
