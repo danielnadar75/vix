@@ -24,7 +24,14 @@
 # Also configurable at runtime via :set clipboard=unnamedplus | unnamed | ""
 # clipboard = "unnamedplus"
 
-# Tip: Task Tabs, Split Blocks & Terminal/Agent buffers are built-in:
+# Tip: Persistent Sessions (vixd), Task Tabs, Split Blocks & Terminal/Agent buffers are built-in:
+#   vix / vix <dir> / vix f1 f2                    Auto-spawn & attach to persistent background vixd server
+#   vix <file>                                     In-process zero-chrome Pure Editor fast path (never spawns vixd; also $EDITOR)
+#   <leader>D / :detach (:det)                     Detach TUI client while workspaces, PTYs/agents, LSP, and buffers keep running
+#   :kill-server[!] (:killserver[!])               Stop background vixd server from inside the editor
+#   vix attach [target] / vix a [target]           Reattach to running vixd (optional workspace name, ID, or path)
+#   vix ls [--json] / vix kill-server [--force]    Inspect or stop vixd from the CLI (--socket <PATH> or VIX_SOCKET)
+#   vix --no-daemon [file ...]                     Run standalone in-process WorkspaceHub without vixd
 #   <leader>c / :tabnew [path]                     New Task Tab (<leader>1..9, <leader>h/l, gt/gT, ]t/[t)
 #   <leader>T / :tabterm [cmd] / :tabagent [cmd]   New Task Tab running terminal or AI agent
 #   :tabc[!] / :tabo[!] / :tabr [name]             Close / isolate / rename Task Tab

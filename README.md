@@ -97,9 +97,25 @@ man ./man/vix.1
 # Install the man page system-wide
 sudo cp man/vix.1 /usr/local/share/man/man1/ && sudo mandb
 
-# Launch vix with File Explorer open at a directory
+# Launch vix (auto-spawns and attaches to persistent background vixd server)
+vix
 vix .
 vix path/to/project
+
+# Single-file or $EDITOR fast path (in-process Pure Editor mode, never spawns vixd)
+vix src/main.rs
+
+# Attach, inspect, or stop the background vixd session server
+vix attach                  # Reattach to active workspace (alias: vix a)
+vix a my-project            # Reattach and switch to workspace by name, ID, or path
+vix ls                      # List running workspaces, dirty buffers, and live sessions
+vix ls --json               # Machine-readable JSON session report
+vix kill-server             # Stop vixd (refuses if unsaved buffers or live sessions exist)
+vix kill-server --force     # Force-stop vixd and terminate active sessions
+
+# Run standalone in-process without vixd, or use a custom Unix socket
+vix --no-daemon [file ...]
+VIX_SOCKET=/tmp/custom-vixd.sock vix --socket /tmp/custom-vixd.sock
 
 # Update vix in-place to latest GitHub release (or specific version)
 vix --update [version]
@@ -321,6 +337,8 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | `:TermRestart` / `:TermResume` | Restart or resume an exited terminal or agent buffer in-place (uses signed `OSC 7577` argv when present; also `R` in Normal mode or Agents sidebar) |
 | `:TermRestart!` | Force a fresh restart of an exited terminal or agent buffer in-place, bypassing any `OSC 7577` resume metadata |
 | `:Agents` | Toggle unified `Agents & Terminals` left-dock sidebar (`:Agent` / `:agents` aliases) |
+| `:detach` / `:det` | Detach the TUI client while workspaces, Task Tabs, live PTYs/agents, LSP servers, and unsaved buffers keep running in `vixd` (also `<leader>D`) |
+| `:kill-server[!]` | Stop the background `vixd` session server from inside the editor (`:killserver[!]` alias; `!` forces shutdown with unsaved buffers or live sessions) |
 | `:theme [name]` | Open interactive live-preview theme picker (no args) or apply `<name>` with `Tab` completion (`:colorscheme`, `:colo` aliases) |
 | `:source [file]` | Reload configuration (`:so`, `:reload` aliases) |
 | `:perf` | Open performance telemetry buffer |
@@ -334,13 +352,20 @@ Live streaming search across **project files** (`.gitignore`-aware, walking the 
 | **History** | `Up` / `Down` (separate histories for search and command) |
 | **Autocomplete** | `Tab` / `Shift+Tab` completion for file paths (`:e` / `:w` / `:wq`), help topics (`:help` / `:h`), theme names (`:theme` / `:colorscheme` / `:colo`), and language names (`:lang` / `:ft` / `:filetype`) |
 
-### Workspaces, Task Tabs, Split Blocks & Buffers
-`vix` organizes each workspace as **`Workspace → Task Tab → Split Block`**. Layouts persist automatically per workspace under `$XDG_STATE_HOME/vix/layouts/<ws_id>.json` (default `~/.local/state/vix/layouts/<ws_id>.json`) across restarts and cold workspace switches — saving Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in their saved `cwd` via `R` in Agents/Terminals or `:TermRestart`). Launching `vix <file>` with a single file starts **Pure Editor mode** (`tabline = false` unless set in `~/.vixrc` or revealed via `:tabnew` / `:set tabline`) and never loads or overwrites the workspace's saved layout.
+### Workspaces, Persistent Sessions (`vixd`), Task Tabs, Split Blocks & Buffers
+`vix` organizes each workspace as **`Workspace → Task Tab → Split Block`**. Launching `vix`, `vix <dir>`, or `vix <file1> <file2> ...` automatically starts (if needed) and attaches to the local **`vixd`** background session server over a `0700`-secured Unix domain socket (`$XDG_RUNTIME_DIR/vix/vixd.sock` or `~/.local/state/vix/run/vixd.sock`, overridable via `--socket <PATH>` or `VIX_SOCKET`). Press **`<leader>D`** or run **`:detach`** (`:det`) at any time to exit the TUI client while all workspaces, Task Tabs, Split Blocks, live PTY terminals/AI agents, LSP servers, and unsaved buffers stay alive in the background — then resume instantly with `vix attach [target]` (`vix a [target]`) or `vix`. Inspect active workspaces and sessions from the shell with `vix ls [--json]`, stop the daemon with `vix kill-server [--force]` (or `:kill-server[!]`), or pass `--no-daemon` to run standalone in-process.
+
+Layouts also persist automatically per workspace on disk under `$XDG_STATE_HOME/vix/layouts/<ws_id>.json` (default `~/.local/state/vix/layouts/<ws_id>.json`) across full daemon restarts and cold workspace switches — saving Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in their saved `cwd` via `R` in Agents/Terminals or `:TermRestart`). Launching `vix <file>` with a single file (or via `$EDITOR="vix"` for `COMMIT_EDITMSG` / `git-rebase-todo`) runs in-process in **Pure Editor mode** (`tabline = false` unless set in `~/.vixrc` or revealed via `:tabnew` / `:set tabline`), never spawns `vixd`, and never loads or overwrites the workspace's saved layout.
 
 | Command/Key | Action |
 |---|---|
-| `vix <file>` | Zero-chrome Pure Editor mode (no tabline or layout persistence override) |
-| `vix file1 file2` | CLI multi-file workbench load |
+| `vix` / `vix <dir>` / `vix file1 file2` | Auto-spawn and attach to persistent `vixd` workbench session |
+| `vix <file>` | In-process zero-chrome Pure Editor fast path (never spawns `vixd` or overrides saved layout) |
+| `vix --no-daemon [file ...]` | Run standalone in-process `WorkspaceHub` without `vixd` |
+| `<leader>D` / `:detach` (`:det`) | Detach client from `vixd` while keeping all live sessions and buffers running |
+| `vix attach [target]` (`vix a`) | Reattach to running `vixd` (optionally switching to workspace name, ID, or path) |
+| `vix ls [--json]` | List running `vixd` workspaces, tab counts, dirty buffers, and live sessions |
+| `vix kill-server [--force]` / `:kill-server[!]` | Gracefully stop `vixd` (refuses if dirty buffers or live sessions exist unless `--force` / `!`) |
 | `<leader>c` / `:tabnew [path]` | Open a new Task Tab (`:tabe` / `:tabedit` aliases) |
 | `<leader>T` / `:tabterm [cmd]` / `:tabagent [cmd]` | Open a new Task Tab running a terminal or AI agent |
 | `<leader>h` / `<leader>l` / `gT` / `gt` / `]t` / `[t` | Previous / next Task Tab (`{count}gt`, `:tabp` / `:tabn`) |
@@ -476,4 +501,4 @@ The following standard Vim features are **not** supported yet:
 - In-buffer regex `/` search & `:s` substitute (project-wide regex is available via `<leader>fg` / `:Rg`)
 - Macros (`q` / `@`), folding
 - LSP autocomplete, rename, and code actions (deferred non-goals)
-- Client-server daemon (`vix-server` + `vix ctl` / MCP) — **Milestone 8**
+- External automation / MCP control plane (`vix ctl` / MCP; persistent local `vixd` TUI sessions are built-in via `vix attach`, `vix ls`, `vix kill-server`, and `<leader>D` / `:detach`)
