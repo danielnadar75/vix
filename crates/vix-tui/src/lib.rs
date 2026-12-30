@@ -15,9 +15,9 @@ pub use layout::{
     compute_workspace_areas, compute_workspace_areas_full, compute_workspace_areas_with_explorer,
     should_show_pane_header, sidebar_tab_at_col,
 };
-pub use render::{render, render_hub};
+pub use render::{render, render_hub, render_ui_frame};
 pub use telemetry::{DEFAULT_HANG_THRESHOLD, FlightRecorder, json_escape};
-pub use terminal::{TerminalGuard, sync_viewport};
+pub use terminal::{TerminalGuard, cursor_style_for_ui_frame, sync_viewport};
 pub use theme::Theme;
 pub use vix_core::MouseDragState;
 
@@ -34,6 +34,13 @@ struct InputOutcome {
     redraw: bool,
 }
 
+pub(crate) fn resolve_theme_for_ui_frame(ui: &vix_core::UiFrame) -> Theme {
+    Theme::by_name(&ui.theme_name)
+        .unwrap_or_default()
+        .with_transparency(ui.transparent_bg)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_theme(state: &AppState) -> Theme {
     Theme::by_name(&state.theme_name)
         .unwrap_or_default()
@@ -228,20 +235,21 @@ pub fn run_hub_with_log(
     loop {
         if needs_redraw {
             let sz = guard.terminal_mut().size()?;
-            hub.sync_viewport_area(vix_core::LayoutRect {
+            let term_rect = vix_core::LayoutRect {
                 x: 0,
                 y: 0,
                 width: sz.width,
                 height: sz.height,
-            });
+            };
+            hub.sync_viewport_area(term_rect);
 
             let t0 = Instant::now();
             hub.active_mut().ensure_syntax_ready();
-            let theme = resolve_theme(hub.active());
-            guard
-                .draw_sync_with_style(terminal::cursor_style_for_state(hub.active()), |frame| {
-                    render_hub(frame, &hub, &theme)
-                })?;
+            let ui = hub.build_ui_frame(term_rect);
+            let theme = resolve_theme_for_ui_frame(&ui);
+            guard.draw_sync_with_style(terminal::cursor_style_for_ui_frame(&ui), |frame| {
+                render_ui_frame(frame, &ui, &theme)
+            })?;
             let render_us = t0.elapsed().as_micros() as u64;
             hub.active_mut().record_render_us(render_us);
             if let Some(r) = &recorder {

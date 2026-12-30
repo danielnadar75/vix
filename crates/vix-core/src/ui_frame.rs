@@ -33,6 +33,7 @@ use crate::workspaces_sidebar::{WorkspacesPromptKind, WorkspacesSidebarItem};
 use crate::worktree::WorktreeBaseMode;
 use crate::wrap::{VisualRow, cursor_visual_pos};
 use serde::{Deserialize, Serialize};
+pub use serde_json;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
