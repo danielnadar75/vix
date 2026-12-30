@@ -55,14 +55,19 @@ pub(crate) fn cursor_style_for_mode(mode: Mode) -> SetCursorStyle {
     }
 }
 
+pub fn cursor_style_for_ui_frame(ui: &vix_core::UiFrame) -> SetCursorStyle {
+    match ui.cursor_shape {
+        vix_core::CursorShape::SteadyBlock => SetCursorStyle::SteadyBlock,
+        vix_core::CursorShape::SteadyBar => SetCursorStyle::SteadyBar,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn cursor_style_for_state(state: &AppState) -> SetCursorStyle {
-    if state.mode == Mode::GlobalSearch && state.global_search().is_some_and(|gs| gs.nav_mode) {
-        return SetCursorStyle::SteadyBlock;
+    match vix_core::cursor_shape_for_state(state) {
+        vix_core::CursorShape::SteadyBlock => SetCursorStyle::SteadyBlock,
+        vix_core::CursorShape::SteadyBar => SetCursorStyle::SteadyBar,
     }
-    if state.is_sidebar_filter_editing() {
-        return SetCursorStyle::SteadyBar;
-    }
-    cursor_style_for_mode(state.mode)
 }
 
 pub struct TerminalGuard {
