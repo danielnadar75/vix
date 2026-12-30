@@ -6,13 +6,13 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use vix_core::{
     ClientFrameCache, ClientToDaemon, DAEMON_PROTOCOL_VERSION, DaemonStatusReport, DaemonToClient,
-    IpcReadBuffer, Mode, UiFrame, WorkspaceBodyFrame, current_effective_uid, read_ipc_message,
+    IpcReadBuffer, Mode, UiFrame, WorkspaceBodyFrame, read_ipc_message, try_current_effective_uid,
     verify_secure_socket_for_connect, write_ipc_message,
 };
 
@@ -34,6 +34,8 @@ const ACTIVE_INPUT_POLL: Duration = Duration::from_millis(4);
 const IDLE_INPUT_POLL: Duration = Duration::from_millis(16);
 const ACTIVE_POLL_WINDOW: Duration = Duration::from_millis(250);
 const MAX_INPUT_DRAIN_BATCH: usize = 16;
+const READER_CHANNEL_CAP: usize = 64;
+const READER_SEND_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttachOptions {
@@ -60,7 +62,9 @@ pub enum ClientExitOutcome {
 }
 
 fn is_transient_socket_chmod_race(socket_path: &Path) -> bool {
-    let expected_uid = current_effective_uid();
+    let Ok(expected_uid) = try_current_effective_uid() else {
+        return false;
+    };
     let Some(parent) = socket_path.parent() else {
         return false;
     };
@@ -237,7 +241,7 @@ struct PendingAttachedStream {
 impl PendingAttachedStream {
     fn into_session(self) -> io::Result<ClientSession> {
         let reader_stream = self.stream.try_clone()?;
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(READER_CHANNEL_CAP);
         let closed_flag = Arc::new(AtomicBool::new(false));
         let reader_closed = Arc::clone(&closed_flag);
 
@@ -247,7 +251,7 @@ impl PendingAttachedStream {
 
         Ok(ClientSession {
             writer: self.stream,
-            rx,
+            rx: Some(rx),
             closed_flag,
             reader_join: Some(reader_join),
             cache: ClientFrameCache::new(),
@@ -321,9 +325,32 @@ fn perform_attach_handshake(
     }
 }
 
+fn send_reader_event(
+    tx: &SyncSender<ReaderEvent>,
+    closed_flag: &AtomicBool,
+    mut event: ReaderEvent,
+) -> bool {
+    loop {
+        if closed_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(returned)) => {
+                event = returned;
+                if closed_flag.load(Ordering::Acquire) {
+                    return false;
+                }
+                thread::sleep(READER_SEND_POLL);
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
 fn run_daemon_reader(
     mut reader: UnixStream,
-    tx: Sender<ReaderEvent>,
+    tx: SyncSender<ReaderEvent>,
     closed_flag: Arc<AtomicBool>,
 ) {
     let mut rbuf = IpcReadBuffer::new();
@@ -336,25 +363,25 @@ fn run_daemon_reader(
         match reader.read(&mut chunk) {
             Ok(0) => {
                 if !closed_flag.load(Ordering::Acquire) {
-                    let _ = tx.send(ReaderEvent::Eof);
+                    let _ = send_reader_event(&tx, &closed_flag, ReaderEvent::Eof);
                 }
                 break;
             }
             Ok(n) => {
                 if let Err(err) = rbuf.push_bytes(&chunk[..n]) {
-                    let _ = tx.send(ReaderEvent::Error(err));
+                    let _ = send_reader_event(&tx, &closed_flag, ReaderEvent::Error(err));
                     break;
                 }
                 loop {
                     match rbuf.next_frame::<DaemonToClient>() {
                         Ok(Some(msg)) => {
-                            if tx.send(ReaderEvent::Message(msg)).is_err() {
+                            if !send_reader_event(&tx, &closed_flag, ReaderEvent::Message(msg)) {
                                 return;
                             }
                         }
                         Ok(None) => break,
                         Err(err) => {
-                            let _ = tx.send(ReaderEvent::Error(err));
+                            let _ = send_reader_event(&tx, &closed_flag, ReaderEvent::Error(err));
                             return;
                         }
                     }
@@ -363,7 +390,7 @@ fn run_daemon_reader(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if !closed_flag.load(Ordering::Acquire) {
-                    let _ = tx.send(ReaderEvent::Error(e.to_string()));
+                    let _ = send_reader_event(&tx, &closed_flag, ReaderEvent::Error(e.to_string()));
                 }
                 break;
             }
@@ -381,7 +408,7 @@ pub(crate) struct SessionPoll {
 
 pub(crate) struct ClientSession {
     writer: UnixStream,
-    rx: Receiver<ReaderEvent>,
+    rx: Option<Receiver<ReaderEvent>>,
     closed_flag: Arc<AtomicBool>,
     reader_join: Option<JoinHandle<()>>,
     cache: ClientFrameCache,
@@ -518,16 +545,26 @@ impl ClientSession {
         osc52_out: &mut W,
     ) -> SessionPoll {
         let mut poll = SessionPoll::default();
+        let Some(rx) = self.rx.take() else {
+            poll.exit = Some(ClientExitOutcome::ConnectionLost(
+                "daemon session closed".to_string(),
+            ));
+            return poll;
+        };
 
         if !wait.is_zero() {
-            match self.rx.recv_timeout(wait) {
+            match rx.recv_timeout(wait) {
                 Ok(first) => {
                     self.apply_reader_event(first, &mut poll, osc52_out);
                     if poll.exit.is_some() {
+                        self.rx = Some(rx);
                         return poll;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => return poll,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.rx = Some(rx);
+                    return poll;
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     poll.exit = Some(ClientExitOutcome::ConnectionLost(
                         "daemon reader disconnected".to_string(),
@@ -538,7 +575,7 @@ impl ClientSession {
         }
 
         loop {
-            match self.rx.try_recv() {
+            match rx.try_recv() {
                 Ok(ev) => {
                     self.apply_reader_event(ev, &mut poll, osc52_out);
                     if poll.exit.is_some() {
@@ -555,11 +592,13 @@ impl ClientSession {
             }
         }
 
+        self.rx = Some(rx);
         poll
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.closed_flag.store(true, Ordering::Release);
+        self.rx.take();
         let _ = self.writer.shutdown(Shutdown::Both);
         if let Some(jh) = self.reader_join.take() {
             let _ = jh.join();
@@ -586,31 +625,21 @@ fn record_redacted_client_input(
     current_mode: Option<Mode>,
     send_us: u64,
 ) {
-    let is_terminal = current_mode.unwrap_or(Mode::Terminal) == Mode::Terminal;
     let mode_str = current_mode
         .map(|m| format!("{m:?}"))
         .unwrap_or_else(|| "Unknown".to_string());
 
+    // Never branch on the cached `current_mode` to expose raw keys or mouse coordinates:
+    // queued input immediately following `Enter` or `i` on a terminal pane reaches the
+    // daemon in `Mode::Terminal` before the next `UiFrame` arrives on the client.
     match input {
-        TuiInput::Key(k) => {
-            let label = if is_terminal {
-                "TerminalKey".to_string()
-            } else {
-                format!("{k:?}")
-            };
-            recorder.begin_op(&label, &mode_str, &[]);
-            let cmd = if is_terminal {
-                "SendTerminalKey"
-            } else {
-                "InputKey"
-            };
-            recorder.end_op(&label, Some(cmd), send_us);
+        TuiInput::Key(_) => {
+            recorder.begin_op("ClientKey", &mode_str, &[]);
+            recorder.end_op("ClientKey", Some("InputKey"), send_us);
         }
         TuiInput::Mouse(_) => {
-            if !is_terminal {
-                recorder.begin_op("Mouse", &mode_str, &[]);
-                recorder.end_op("Mouse", Some("InputMouse"), send_us);
-            }
+            recorder.begin_op("ClientMouse", &mode_str, &[]);
+            recorder.end_op("ClientMouse", Some("InputMouse"), send_us);
         }
         TuiInput::Paste(text) => {
             let cmd = format!("PasteText({}B)", text.len());
@@ -657,10 +686,12 @@ pub fn run_attached_client(
 
     let mut stdout = io::stdout();
     let mut last_activity = Instant::now();
+    let mut local_resize_pending = false;
     let mut pending_poll = session.poll_events(INITIAL_FRAME_WAIT, &mut stdout);
 
     let outcome = loop {
-        if pending_poll.frame_updated {
+        if pending_poll.frame_updated || local_resize_pending {
+            local_resize_pending = false;
             last_activity = Instant::now();
             if pending_poll.exit.is_none()
                 && let Some(ui) = session.current_frame()
@@ -700,10 +731,14 @@ pub fn run_attached_client(
                     map_crossterm_event_with_kitty(event, guard.kitty_enabled())
                 {
                     let cur_mode = session.current_frame().map(|f| f.mode);
+                    let is_resize = matches!(tui_input, TuiInput::Resize { .. });
                     let t0 = Instant::now();
                     let to_record = recorder.as_ref().map(|_| tui_input.clone());
                     match session.send_input(tui_input) {
                         Ok(()) => {
+                            if is_resize {
+                                local_resize_pending = true;
+                            }
                             if let (Some(r), Some(inp)) = (&recorder, &to_record) {
                                 record_redacted_client_input(
                                     r,
@@ -1378,19 +1413,93 @@ mod tests {
                 Some(Mode::Terminal),
                 10,
             );
+
+            // Rapid Enter + password while cached frame is still Mode::Normal (before daemon's
+            // Mode::Terminal frame arrives) MUST also never leak raw keystrokes.
+            record_redacted_client_input(
+                &recorder,
+                &TuiInput::Key(KeyEvent::plain(KeyCode::Enter)),
+                Some(Mode::Normal),
+                12,
+            );
+            for ch in "s3cr3t!".chars() {
+                record_redacted_client_input(
+                    &recorder,
+                    &TuiInput::Key(KeyEvent::plain(KeyCode::Char(ch))),
+                    Some(Mode::Normal),
+                    8,
+                );
+            }
+            record_redacted_client_input(
+                &recorder,
+                &TuiInput::Mouse(vix_core::MouseEvent {
+                    kind: vix_core::MouseKind::Down(vix_core::MouseButton::Left),
+                    col: 44,
+                    row: 11,
+                    modifiers: Modifiers::NONE,
+                }),
+                Some(Mode::Normal),
+                9,
+            );
         }
 
         let content = fs::read_to_string(&log_path).unwrap();
-        assert!(content.contains("\"input\":\"TerminalKey\""));
-        assert!(content.contains("\"cmd\":\"SendTerminalKey\""));
+        assert!(content.contains("\"input\":\"ClientKey\""));
+        assert!(content.contains("\"cmd\":\"InputKey\""));
+        assert!(content.contains("\"input\":\"ClientMouse\""));
+        assert!(content.contains("\"cmd\":\"InputMouse\""));
+        assert!(content.contains("\"input\":\"PasteText(...)\""));
         assert!(content.contains("\"cmd\":\"PasteText(22B)\""));
         assert!(
             !content.contains("Char('Z')")
+                && !content.contains("s3cr3t")
+                && !content.contains("Char('s')")
                 && !content.contains("SUPER_SECRET_PASTE_123")
                 && !content.contains("col: 33")
-                && !content.contains("InputMouse"),
-            "terminal input leaked into client flight log: {content}"
+                && !content.contains("col: 44"),
+            "sensitive client input leaked into flight log: {content}"
         );
+    }
+
+    #[test]
+    fn bounded_reader_sync_channel_exits_cleanly_on_shutdown_when_full() {
+        let (client_stream, mut daemon_side) = UnixStream::pair().expect("socketpair");
+        let flood_thread = thread::spawn(move || {
+            let _attach: ClientToDaemon = read_ipc_message(&mut daemon_side).unwrap().unwrap();
+            write_ipc_message(
+                &mut daemon_side,
+                &DaemonToClient::AttachAck {
+                    protocol_version: DAEMON_PROTOCOL_VERSION,
+                    binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+            )
+            .unwrap();
+            let _ = daemon_side.set_write_timeout(Some(Duration::from_millis(50)));
+            for i in 0..(READER_CHANNEL_CAP * 3) {
+                if write_ipc_message(
+                    &mut daemon_side,
+                    &DaemonToClient::ClipboardOsc52(format!("clip-{i}")),
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut session = ClientSession::attach(client_stream, 80, 24, &AttachOptions::default())
+            .expect("attach io")
+            .expect("AttachAck");
+        // Allow reader thread to fill bounded 64-item sync_channel without client polling.
+        thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        session.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "ClientSession::shutdown must not deadlock when bounded sync_channel(64) is full"
+        );
+        flood_thread.join().expect("join flood_thread");
     }
 
     #[test]
