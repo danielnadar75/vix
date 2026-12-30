@@ -8783,7 +8783,7 @@ impl AppState {
                 self.set_message(MessageKind::Info, format!("{} buffer(s) written", written));
             }
             Command::WriteQuitAll => {
-                if self.has_parked_workspaces {
+                if self.in_workspace_hub || self.has_parked_workspaces {
                     self.pending_workspace_action = Some(PendingWorkspaceAction::WriteQuitAll);
                     return DispatchOutcome::Continue;
                 }
