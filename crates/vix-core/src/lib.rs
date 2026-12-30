@@ -12,6 +12,7 @@ pub mod app;
 pub mod buffer;
 pub mod command;
 pub mod config;
+pub mod daemon;
 pub mod explorer;
 pub mod global_search;
 pub mod help;
@@ -30,14 +31,21 @@ pub mod workspace_hub;
 pub mod workspaces_sidebar;
 pub mod worktree;
 pub mod wrap;
+pub use daemon::{
+    ClientToDaemon, DAEMON_PROTOCOL_VERSION, DaemonLockGuard, DaemonStatusReport, DaemonToClient,
+    DaemonWorkspaceSummary, IpcReadBuffer, MAX_IPC_FRAME_BYTES, MAX_UNIX_SOCKET_PATH_BYTES,
+    current_effective_uid, encode_ipc_frame, ensure_secure_socket_parent, read_ipc_message,
+    resolve_default_socket_path, resolve_socket_path_with, verify_secure_socket_for_connect,
+    write_ipc_message,
+};
 pub use layout_persistence::{
     LAYOUT_VERSION, PersistedPane, PersistedSessionKind, PersistedSplitNode, PersistedTab,
     PersistedWorkspaceLayout, layout_file_path_for_store, load_workspace_layout,
     remove_workspace_layout, save_workspace_layout,
 };
 pub use workspace_hub::{
-    GlobalAttentionToast, RecentWorkspaceEntry, WorkspaceHub, WorkspaceId, WorkspaceKind,
-    WorkspaceRecord, default_workspaces_store_path,
+    GlobalAttentionToast, HubDaemonRequest, RecentWorkspaceEntry, WorkspaceHub, WorkspaceId,
+    WorkspaceKind, WorkspaceRecord, default_workspaces_store_path,
 };
 pub use workspaces_sidebar::{
     WorkspacesPrompt, WorkspacesPromptKind, WorkspacesSidebarItem, WorkspacesSidebarState,

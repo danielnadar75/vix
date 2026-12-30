@@ -380,6 +380,10 @@ pub enum PendingWorkspaceAction {
     JumpUrgentAgent {
         next: bool,
     },
+    DetachClient,
+    KillServer {
+        force: bool,
+    },
 }
 
 struct LayoutRestoreCtx<'a> {
@@ -6399,7 +6403,7 @@ impl AppState {
                 if self.pane_count() > 1 || self.tabs.len() > 1 {
                     let _ = self.dispatch(Command::ClosePane { force });
                     return DispatchOutcome::Continue;
-                } else if self.has_parked_workspaces {
+                } else if self.in_workspace_hub || self.has_parked_workspaces {
                     self.pending_workspace_action =
                         Some(PendingWorkspaceAction::QuitOrPark { force });
                     return DispatchOutcome::Continue;
@@ -6661,6 +6665,12 @@ impl AppState {
                 }
                 Ok(ExCommand::AlternateBuffer) => {
                     return self.dispatch(Command::AlternateBuffer);
+                }
+                Ok(ExCommand::Detach) => {
+                    return self.dispatch(Command::DetachClient);
+                }
+                Ok(ExCommand::KillServer { force }) => {
+                    return self.dispatch(Command::KillServer { force });
                 }
                 Ok(ExCommand::Empty) => {}
                 Ok(ExCommand::Perf) => {
@@ -8152,6 +8162,10 @@ impl AppState {
                 } else if self.tabs.len() > 1 {
                     self.close_active_tab();
                     return DispatchOutcome::Continue;
+                } else if self.in_workspace_hub || self.has_parked_workspaces {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::QuitOrPark { force });
+                    return DispatchOutcome::Continue;
                 } else {
                     if !force && self.any_doc_dirty() {
                         self.set_message(
@@ -8517,6 +8531,34 @@ impl AppState {
                     self.set_message(MessageKind::Error, "E23: No alternate file");
                 }
             }
+            Command::DetachClient => {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
+                    self.visual_anchor = None;
+                    self.mode = Mode::Normal;
+                }
+                if self.in_workspace_hub {
+                    self.pending_workspace_action = Some(PendingWorkspaceAction::DetachClient);
+                } else {
+                    self.set_message(
+                        MessageKind::Info,
+                        "Not attached to vixd (running standalone — use :q to quit)",
+                    );
+                }
+            }
+            Command::KillServer { force } => {
+                if self.in_workspace_hub {
+                    self.pending_workspace_action =
+                        Some(PendingWorkspaceAction::KillServer { force });
+                } else {
+                    self.set_message(
+                        MessageKind::Info,
+                        "Not attached to vixd (running standalone — use :qa to quit)",
+                    );
+                }
+            }
             Command::NextBuffer => {
                 let mut summaries = self.visible_tabline_summaries();
                 if summaries.is_empty() {
@@ -8689,7 +8731,7 @@ impl AppState {
                 self.set_message(MessageKind::Info, text);
             }
             Command::QuitAll { force } => {
-                if self.has_parked_workspaces {
+                if self.in_workspace_hub || self.has_parked_workspaces {
                     self.pending_workspace_action = Some(PendingWorkspaceAction::QuitAll { force });
                     return DispatchOutcome::Continue;
                 }

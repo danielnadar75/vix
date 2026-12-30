@@ -69,6 +69,12 @@ pub struct GlobalAttentionToast {
     pub toast: AttentionToast,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum HubDaemonRequest {
+    DetachActiveClient,
+    KillServer { force: bool },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct StoreFile {
     version: u32,
@@ -337,6 +343,8 @@ pub struct WorkspaceHub {
     parked: BTreeMap<WorkspaceId, AppState>,
     layout_load_failed: HashSet<WorkspaceId>,
     global_toast: Option<GlobalAttentionToast>,
+    daemon_mode: bool,
+    pending_daemon_request: Option<HubDaemonRequest>,
 }
 
 impl WorkspaceHub {
@@ -355,6 +363,8 @@ impl WorkspaceHub {
             parked: BTreeMap::new(),
             layout_load_failed: HashSet::new(),
             global_toast: None,
+            daemon_mode: false,
+            pending_daemon_request: None,
         };
         hub.sync_active_ui_snapshot();
         hub
@@ -397,6 +407,8 @@ impl WorkspaceHub {
             parked: BTreeMap::new(),
             layout_load_failed: HashSet::new(),
             global_toast: None,
+            daemon_mode: false,
+            pending_daemon_request: None,
         };
         if let Some(warn) = load_warning {
             hub.active.set_message(MessageKind::Error, warn);
@@ -460,6 +472,174 @@ impl WorkspaceHub {
 
     pub fn clear_global_toast(&mut self) {
         self.global_toast = None;
+    }
+
+    pub fn set_daemon_mode(&mut self, enabled: bool) {
+        self.daemon_mode = enabled;
+        if !enabled {
+            self.pending_daemon_request = None;
+        }
+    }
+
+    pub fn is_daemon_mode(&self) -> bool {
+        self.daemon_mode
+    }
+
+    pub fn take_daemon_request(&mut self) -> Option<HubDaemonRequest> {
+        self.pending_daemon_request.take()
+    }
+
+    pub fn open_workspace_count(&self) -> usize {
+        self.open_order.len()
+    }
+
+    fn app_state_session_counts(state: &AppState) -> (usize, usize, usize) {
+        use crate::terminal_buf::BufferKind;
+        let dirty = usize::from(state.is_dirty())
+            + state.other_docs.values().filter(|d| d.is_dirty()).count();
+        let mut live_agents = 0usize;
+        let mut live_terms = 0usize;
+        if let Some(session) = state.terminal.as_ref().filter(|s| s.is_live()) {
+            match session.meta.kind {
+                BufferKind::Agent => live_agents += 1,
+                BufferKind::Terminal => live_terms += 1,
+                BufferKind::File => {}
+            }
+        }
+        for doc in state.other_docs.values() {
+            if let Some(session) = doc.terminal.as_ref().filter(|s| s.is_live()) {
+                match session.meta.kind {
+                    BufferKind::Agent => live_agents += 1,
+                    BufferKind::Terminal => live_terms += 1,
+                    BufferKind::File => {}
+                }
+            }
+        }
+        (dirty, live_agents, live_terms)
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        let (_, active_agents, active_terms) = Self::app_state_session_counts(&self.active);
+        let parked_total: usize = self
+            .parked
+            .values()
+            .map(|s| {
+                let (_, agents, terms) = Self::app_state_session_counts(s);
+                agents + terms
+            })
+            .sum();
+        active_agents + active_terms + parked_total
+    }
+
+    pub fn any_dirty_or_live(&self) -> Option<String> {
+        let mut reasons = Vec::new();
+        for id in &self.open_order {
+            let Some(state) = (if id == &self.active_id {
+                Some(&self.active)
+            } else {
+                self.parked.get(id)
+            }) else {
+                continue;
+            };
+            let (dirty, live_agents, live_terms) = Self::app_state_session_counts(state);
+            let live = live_agents + live_terms;
+            if dirty == 0 && live == 0 {
+                continue;
+            }
+            let ws_name = self.workspace_name_for(id);
+            let detail = match (dirty > 0, live > 0) {
+                (true, true) => {
+                    format!("{dirty} unsaved buffer(s) & {live} live session(s)")
+                }
+                (true, false) => format!("{dirty} unsaved buffer(s)"),
+                (false, true) => format!("{live} live session(s)"),
+                (false, false) => continue,
+            };
+            reasons.push(format!("{ws_name} ({detail})"));
+        }
+        if reasons.is_empty() {
+            None
+        } else {
+            Some(reasons.join(", "))
+        }
+    }
+
+    pub fn status_report(
+        &self,
+        socket_path: &Path,
+        attached_clients: usize,
+    ) -> crate::daemon::DaemonStatusReport {
+        use crate::daemon::{DAEMON_PROTOCOL_VERSION, DaemonStatusReport, DaemonWorkspaceSummary};
+
+        let mut workspaces = Vec::new();
+        for id in &self.open_order {
+            let state = if id == &self.active_id {
+                Some(&self.active)
+            } else {
+                self.parked.get(id)
+            };
+            let rec = self.records.iter().find(|r| &r.id == id);
+            let name = rec
+                .map(|r| r.name.clone())
+                .or_else(|| state.map(|s| workspace_display_name(&s.root_dir)))
+                .unwrap_or_else(|| id.0.clone());
+            let root_dir = rec
+                .map(|r| r.root_dir.clone())
+                .or_else(|| state.map(|s| s.root_dir.clone()))
+                .unwrap_or_default();
+            let (tab_count, dirty_buffer_count, live_agent_count, live_terminal_count, urgent) =
+                if let Some(s) = state {
+                    let (dirty, agents, terms) = Self::app_state_session_counts(s);
+                    (
+                        s.tab_count(),
+                        dirty,
+                        agents,
+                        terms,
+                        s.urgent_session_count(true),
+                    )
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+            workspaces.push(DaemonWorkspaceSummary {
+                id: id.0.clone(),
+                name,
+                root_dir,
+                is_active: id == &self.active_id,
+                is_open: state.is_some(),
+                tab_count,
+                dirty_buffer_count,
+                live_agent_count,
+                live_terminal_count,
+                urgent_agent_count: urgent,
+            });
+        }
+
+        for rec in &self.records {
+            if self.open_order.contains(&rec.id) {
+                continue;
+            }
+            workspaces.push(DaemonWorkspaceSummary {
+                id: rec.id.0.clone(),
+                name: rec.name.clone(),
+                root_dir: rec.root_dir.clone(),
+                is_active: false,
+                is_open: false,
+                tab_count: 0,
+                dirty_buffer_count: 0,
+                live_agent_count: 0,
+                live_terminal_count: 0,
+                urgent_agent_count: 0,
+            });
+        }
+
+        DaemonStatusReport {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            pid: std::process::id(),
+            socket_path: socket_path.to_path_buf(),
+            attached_clients,
+            workspaces,
+        }
     }
 
     fn workspace_name_for(&self, id: &WorkspaceId) -> String {
@@ -1089,6 +1269,13 @@ impl WorkspaceHub {
             return DispatchOutcome::Continue;
         }
         if self.parked.is_empty() {
+            if self.daemon_mode && !force && self.active.has_live_terminals() {
+                self.active.set_message(
+                    MessageKind::Error,
+                    "Live terminal/agent session active — press <leader>D (:detach) to keep running, or :q! to kill",
+                );
+                return DispatchOutcome::Continue;
+            }
             let _ = self.save_all_layouts();
             return DispatchOutcome::Quit;
         }
@@ -1352,6 +1539,29 @@ impl WorkspaceHub {
                 self.jump_urgent_agent(next);
                 DispatchOutcome::Continue
             }
+            PendingWorkspaceAction::DetachClient => {
+                if self.daemon_mode {
+                    let _ = self.save_all_layouts();
+                    self.pending_daemon_request = Some(HubDaemonRequest::DetachActiveClient);
+                } else {
+                    self.active.set_message(
+                        MessageKind::Info,
+                        "Not attached to vixd (running standalone — use :q to quit)",
+                    );
+                }
+                DispatchOutcome::Continue
+            }
+            PendingWorkspaceAction::KillServer { force } => {
+                if self.daemon_mode {
+                    self.pending_daemon_request = Some(HubDaemonRequest::KillServer { force });
+                } else {
+                    self.active.set_message(
+                        MessageKind::Info,
+                        "Not attached to vixd (running standalone — use :qa to quit)",
+                    );
+                }
+                DispatchOutcome::Continue
+            }
         }
     }
 
@@ -1378,6 +1588,13 @@ impl WorkspaceHub {
                     format!(
                         "E37: Unsaved changes in workspace '{ws_name}' ({buf_name}) — <leader>fw to review or :qa! to override"
                     ),
+                );
+                return DispatchOutcome::Continue;
+            }
+            if self.daemon_mode && self.live_session_count() > 0 {
+                self.active.set_message(
+                    MessageKind::Error,
+                    "Live terminal/agent session active — press <leader>D (:detach) to keep running, or :qa! to kill",
                 );
                 return DispatchOutcome::Continue;
             }
@@ -3823,6 +4040,213 @@ mod tests {
             "close_active_workspace must propagate outgoing layout save failure onto surviving workspace, got: {:?}",
             hub.active().message
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn leader_big_d_and_ex_detach_kill_server_commands_route_cleanly_in_standalone_and_daemon_modes()
+     {
+        use crate::command::{ExCommand, parse_ex_command};
+        use crate::daemon::DAEMON_PROTOCOL_VERSION;
+        use crate::key::{KeyCode, KeyEvent, KeyMapper, Mode, Modifiers};
+
+        let tmp = make_temp_dir("daemon_cmds");
+        let ws = tmp.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Ex parser coverage for :detach / :det and :kill-server[!] / :killserver[!]
+        assert_eq!(parse_ex_command("detach"), Ok(ExCommand::Detach));
+        assert_eq!(parse_ex_command("det"), Ok(ExCommand::Detach));
+        assert!(parse_ex_command("detach extra").is_err());
+        assert_eq!(
+            parse_ex_command("kill-server"),
+            Ok(ExCommand::KillServer { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("killserver"),
+            Ok(ExCommand::KillServer { force: false })
+        );
+        assert_eq!(
+            parse_ex_command("kill-server!"),
+            Ok(ExCommand::KillServer { force: true })
+        );
+        assert_eq!(
+            parse_ex_command("killserver!"),
+            Ok(ExCommand::KillServer { force: true })
+        );
+        assert!(parse_ex_command("kill-server extra").is_err());
+
+        // 2. <leader>D maps to Command::DetachClient across Normal/Visual and all sidebars/diff.
+        for mode in [
+            Mode::Normal,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::Explorer,
+            Mode::GitSidebar,
+            Mode::GitDiff,
+            Mode::AgentsSidebar,
+            Mode::WorkspacesSidebar,
+        ] {
+            let mut km = KeyMapper::new(' ');
+            assert_eq!(
+                km.map(mode, KeyEvent::plain(KeyCode::Char(' '))),
+                None,
+                "leader prefix in {mode:?}"
+            );
+            assert_eq!(
+                km.map(mode, KeyEvent::new(KeyCode::Char('D'), Modifiers::SHIFT)),
+                Some(Command::DetachClient),
+                "<Space>D with SHIFT in {mode:?}"
+            );
+
+            assert_eq!(km.map(mode, KeyEvent::plain(KeyCode::Char(' '))), None);
+            assert_eq!(
+                km.map(mode, KeyEvent::plain(KeyCode::Char('D'))),
+                Some(Command::DetachClient),
+                "<Space>D plain in {mode:?}"
+            );
+        }
+
+        // 3. Standalone WorkspaceHub (daemon_mode == false): Continue + clear status message, never quits.
+        let cfg = Config::default();
+        let state = AppState::new_in(ws.clone(), vec![Buffer::empty()], &cfg);
+        let mut hub = WorkspaceHub::from_single(state);
+        assert!(!hub.is_daemon_mode());
+        assert_eq!(hub.take_daemon_request(), None);
+
+        assert_eq!(
+            hub.handle_key(KeyEvent::plain(KeyCode::Char(' '))),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.handle_key(KeyEvent::new(KeyCode::Char('D'), Modifiers::SHIFT)),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.take_daemon_request(), None);
+        assert!(
+            hub.active()
+                .message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("standalone")),
+            "msg={:?}",
+            hub.active().message
+        );
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("det".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.take_daemon_request(), None);
+        assert!(hub.active().message.is_some());
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("kill-server".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.take_daemon_request(), None);
+        assert!(hub.active().message.is_some());
+
+        // 4. Daemon WorkspaceHub (daemon_mode == true): queues HubDaemonRequest and guards last-workspace :q.
+        hub.set_daemon_mode(true);
+        assert!(hub.is_daemon_mode());
+
+        assert_eq!(
+            hub.handle_key(KeyEvent::plain(KeyCode::Char(' '))),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.handle_key(KeyEvent::plain(KeyCode::Char('D'))),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.take_daemon_request(),
+            Some(HubDaemonRequest::DetachActiveClient)
+        );
+        assert_eq!(hub.take_daemon_request(), None);
+
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("detach".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.take_daemon_request(),
+            Some(HubDaemonRequest::DetachActiveClient)
+        );
+
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("kill-server".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.take_daemon_request(),
+            Some(HubDaemonRequest::KillServer { force: false })
+        );
+
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("kill-server!".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.take_daemon_request(),
+            Some(HubDaemonRequest::KillServer { force: true })
+        );
+
+        // Attach a live headless agent session on the sole open workspace.
+        assert_eq!(hub.any_dirty_or_live(), None);
+        let live_agent = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        hub.active_mut().attach_terminal_session(live_agent, None);
+        hub.active_mut().dispatch(Command::ExitTerminalMode);
+
+        assert_eq!(hub.open_workspace_count(), 1);
+        assert_eq!(hub.live_session_count(), 1);
+        assert!(hub.any_dirty_or_live().is_some());
+
+        let sock_path = Path::new("/tmp/vix-1000/vixd.sock");
+        let report = hub.status_report(sock_path, 2);
+        assert_eq!(report.protocol_version, DAEMON_PROTOCOL_VERSION);
+        assert_eq!(report.socket_path, sock_path);
+        assert_eq!(report.attached_clients, 2);
+        assert_eq!(report.workspaces.len(), 1);
+        assert!(report.workspaces[0].is_active);
+        assert!(report.workspaces[0].is_open);
+        assert_eq!(report.workspaces[0].live_agent_count, 1);
+        assert_eq!(report.workspaces[0].live_terminal_count, 0);
+
+        // Non-force :q, <leader>q, and :qa on the last open workspace with a live session warn instead of killing it.
+        hub.active_mut().message = None;
+        let out_q = hub.dispatch(Command::ExecuteExCommand("q".to_string()));
+        assert_eq!(out_q, DispatchOutcome::Continue);
+        assert_eq!(hub.live_session_count(), 1);
+        assert!(
+            hub.active()
+                .message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("session") || m.text.contains("detach")),
+            "expected live-session warning on :q in daemon mode, got: {:?}",
+            hub.active().message
+        );
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ClosePane { force: false }),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.live_session_count(), 1);
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("qa".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.live_session_count(), 1);
+
+        // Force :q! still quits cleanly when explicitly requested.
+        let out_q_force = hub.dispatch(Command::ExecuteExCommand("q!".to_string()));
+        assert_eq!(out_q_force, DispatchOutcome::Quit);
 
         let _ = fs::remove_dir_all(&tmp);
     }
