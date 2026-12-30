@@ -137,6 +137,12 @@ pub enum ClientToDaemon {
         target_workspace: Option<PathBuf>,
         #[serde(with = "vec_unix_path_serde")]
         open_files: Vec<PathBuf>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "opt_unix_path_serde"
+        )]
+        open_explorer_dir: Option<PathBuf>,
     },
     InputKey(KeyEvent),
     InputMouse(MouseEvent),
@@ -1014,6 +1020,17 @@ mod tests {
                 launch_cwd: PathBuf::from("/tmp/repo"),
                 target_workspace: Some(PathBuf::from("/tmp/repo")),
                 open_files: vec![PathBuf::from("src/lib.rs")],
+                open_explorer_dir: None,
+            },
+            ClientToDaemon::Attach {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: "0.8.0-test".to_string(),
+                cols: 120,
+                rows: 40,
+                launch_cwd: PathBuf::from("/tmp/repo"),
+                target_workspace: Some(PathBuf::from("/tmp/repo")),
+                open_files: Vec::new(),
+                open_explorer_dir: Some(PathBuf::from("/tmp/repo/src")),
             },
             ClientToDaemon::InputKey(KeyEvent::new(KeyCode::Char('D'), Modifiers::SHIFT)),
             ClientToDaemon::InputMouse(MouseEvent {
@@ -1440,6 +1457,7 @@ mod tests {
             launch_cwd: bad_dir.clone(),
             target_workspace: Some(bad_dir.clone()),
             open_files: vec![utf8_file.clone(), bad_file.clone()],
+            open_explorer_dir: Some(bad_dir.clone()),
         };
         let attach_json =
             serde_json::to_string(&attach_non_utf8).expect("serialize non-utf8 Attach");
@@ -1463,6 +1481,7 @@ mod tests {
             launch_cwd: PathBuf::from("/tmp/plain_utf8"),
             target_workspace: None,
             open_files: Vec::new(),
+            open_explorer_dir: None,
         };
         let utf8_json = serde_json::to_string(&attach_none_ws).unwrap();
         assert!(!utf8_json.contains("__non_utf8_bytes"));

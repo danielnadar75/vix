@@ -444,7 +444,14 @@ impl std::fmt::Debug for DaemonServer {
 }
 
 impl DaemonServer {
-    pub fn bind(socket_path: PathBuf, mut hub: WorkspaceHub) -> io::Result<DaemonBindOutcome> {
+    pub fn bind(socket_path: PathBuf, hub: WorkspaceHub) -> io::Result<DaemonBindOutcome> {
+        Self::try_bind_with(socket_path, || Ok(hub))
+    }
+
+    pub fn try_bind_with<F>(socket_path: PathBuf, build_hub: F) -> io::Result<DaemonBindOutcome>
+    where
+        F: FnOnce() -> io::Result<WorkspaceHub>,
+    {
         let _parent = ensure_secure_socket_parent(&socket_path)?;
         let Some(lock_guard) = DaemonLockGuard::try_acquire_for_socket(&socket_path)? else {
             return Ok(DaemonBindOutcome::AlreadyRunning);
@@ -510,6 +517,13 @@ impl DaemonServer {
         };
         let bound_socket_identity = (bound_meta.dev(), bound_meta.ino());
 
+        let mut hub = match build_hub() {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = fs::remove_file(&socket_path);
+                return Err(err);
+            }
+        };
         hub.set_daemon_mode(true);
         let (signal_tx, signal_rx) = mpsc::channel();
 
@@ -913,6 +927,7 @@ impl DaemonServerInner {
                 launch_cwd,
                 target_workspace,
                 open_files,
+                open_explorer_dir,
             } => {
                 let my_bin_ver = env!("CARGO_PKG_VERSION");
                 if protocol_version != DAEMON_PROTOCOL_VERSION || binary_version != my_bin_ver {
@@ -949,6 +964,9 @@ impl DaemonServerInner {
                 }
                 if !open_files.is_empty() {
                     self.apply_attach_open_files(&launch_cwd, &open_files);
+                }
+                if let Some(dir) = open_explorer_dir {
+                    self.apply_attach_open_explorer(&launch_cwd, &dir);
                 }
 
                 let (cols, rows) = clamp_client_dims(cols, rows);
@@ -1208,6 +1226,19 @@ impl DaemonServerInner {
                 path: first,
                 force: false,
             });
+        }
+    }
+
+    fn apply_attach_open_explorer(&mut self, launch_cwd: &Path, dir: &Path) {
+        let expanded = expand_tilde(dir);
+        let resolved = if expanded.is_absolute() || launch_cwd.as_os_str().is_empty() {
+            expanded
+        } else {
+            launch_cwd.join(expanded)
+        };
+        if resolved.is_dir() {
+            let canon = resolved.canonicalize().unwrap_or(resolved);
+            self.hub.active_mut().open_explorer_at(canon);
         }
     }
 
@@ -1471,6 +1502,7 @@ mod tests {
                 launch_cwd: launch_cwd.to_path_buf(),
                 target_workspace,
                 open_files: Vec::new(),
+                open_explorer_dir: None,
             },
         )
         .expect("send Attach");
@@ -2153,6 +2185,7 @@ mod tests {
                 launch_cwd: tmp.path().to_path_buf(),
                 target_workspace: None,
                 open_files: Vec::new(),
+                open_explorer_dir: None,
             },
         )
         .unwrap();
@@ -2217,6 +2250,7 @@ mod tests {
                 launch_cwd: ws2_dir.clone(),
                 target_workspace: Some(ws2_dir.clone()),
                 open_files: vec![PathBuf::from("lib.rs")],
+                open_explorer_dir: None,
             },
         )
         .unwrap();
@@ -2532,5 +2566,67 @@ mod tests {
         drop(stream_b);
         handle.shutdown();
         handle.join().expect("clean shutdown");
+    }
+
+    #[test]
+    fn attach_with_open_explorer_dir_opens_files_sidebar_in_explorer_mode() {
+        let tmp = TempDirGuard::new("ex");
+        let sock_path = tmp.path().join("run").join("vixd.sock");
+        let sub_dir = tmp.path().join("ws").join("src");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("mod.rs"), "pub mod a;\n").unwrap();
+
+        let hub = make_hub_in(tmp.path(), "fn root() {}\n");
+        let server = match DaemonServer::bind(sock_path.clone(), hub).expect("bind ex") {
+            DaemonBindOutcome::Bound(s) => s,
+            DaemonBindOutcome::AlreadyRunning => panic!("unexpected AlreadyRunning"),
+        };
+        let handle = server.spawn_in_thread();
+
+        let mut stream = UnixStream::connect(&sock_path).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write_ipc_message(
+            &mut stream,
+            &ClientToDaemon::Attach {
+                protocol_version: DAEMON_PROTOCOL_VERSION,
+                binary_version: env!("CARGO_PKG_VERSION").to_string(),
+                cols: 100,
+                rows: 30,
+                launch_cwd: tmp.path().join("ws"),
+                target_workspace: Some(tmp.path().join("ws")),
+                open_files: Vec::new(),
+                open_explorer_dir: Some(PathBuf::from("src")),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            read_ipc_message::<_, DaemonToClient>(&mut stream).unwrap(),
+            Some(DaemonToClient::AttachAck { .. })
+        ));
+        let Some(DaemonToClient::Frame(delta)) =
+            read_ipc_message::<_, DaemonToClient>(&mut stream).unwrap()
+        else {
+            panic!("expected initial Frame");
+        };
+        let mut cache = ClientFrameCache::new();
+        let frame = cache.apply_delta(*delta).unwrap();
+        assert_eq!(frame.mode, crate::key::Mode::Explorer);
+        let sidebar = frame.sidebar.as_ref().expect("Explorer sidebar visible");
+        assert_eq!(sidebar.active_tab, crate::app::SidebarKind::Files);
+        match &sidebar.body {
+            crate::ui_frame::SidebarBodyFrame::Files { rows, .. } => {
+                assert!(
+                    rows.iter().any(|r| r.name == "mod.rs"),
+                    "expected src/mod.rs in Explorer entries, got {rows:?}"
+                );
+            }
+            other => panic!("expected Explorer sidebar body, got {other:?}"),
+        }
+
+        drop(stream);
+        handle.shutdown();
+        handle.join().unwrap();
     }
 }

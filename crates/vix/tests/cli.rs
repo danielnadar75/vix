@@ -811,3 +811,511 @@ fn test_review_cli_terminal_kind_and_session_filters_e2e() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_daemon_e2e_spawn_ls_concurrent_race_dirty_guard_and_kill_server() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use vix_core::{
+        BufferKind, ClientFrameCache, ClientToDaemon, DAEMON_PROTOCOL_VERSION, DaemonToClient,
+        KeyCode, KeyEvent, Mode, SidebarBodyFrame, SidebarKind, TerminalSession, read_ipc_message,
+        write_ipc_message,
+    };
+    use vix_tui::connect_to_daemon_with_backoff;
+
+    static DAEMON_E2E_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct DaemonTestGuard {
+        root: PathBuf,
+        sock_path: PathBuf,
+        state_dir: PathBuf,
+        home_dir: PathBuf,
+        ws_dir: PathBuf,
+        children: Vec<Child>,
+    }
+
+    impl DaemonTestGuard {
+        fn new() -> Self {
+            let seq = DAEMON_E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+            let base = if Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                env::temp_dir()
+            };
+            let root = base.join(format!("vxc_{}_{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let sock_dir = root.join("r");
+            let state_dir = root.join("st");
+            let home_dir = root.join("hm");
+            let ws_dir = root.join("ws");
+            fs::create_dir_all(&sock_dir).unwrap();
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&home_dir).unwrap();
+            fs::create_dir_all(ws_dir.join(".git")).unwrap();
+            fs::write(ws_dir.join("main.rs"), "fn main() {}\n").unwrap();
+            Self {
+                sock_path: sock_dir.join("vixd.sock"),
+                root,
+                state_dir,
+                home_dir,
+                ws_dir,
+                children: Vec::new(),
+            }
+        }
+
+        fn cmd(&self) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_vix"));
+            cmd.current_dir(&self.ws_dir)
+                .env("HOME", &self.home_dir)
+                .env("VIX_STATE_DIR", &self.state_dir)
+                .env_remove("VIX_SOCKET")
+                .env_remove("VIX_LOG");
+            cmd
+        }
+    }
+
+    impl Drop for DaemonTestGuard {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_vix"))
+                .args(["kill-server", "--force", "--socket"])
+                .arg(&self.sock_path)
+                .env("HOME", &self.home_dir)
+                .env("VIX_STATE_DIR", &self.state_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    let mut guard = DaemonTestGuard::new();
+
+    // 1. Before daemon starts: `vix ls` prints `"No vixd server running."` (exit 0)
+    // and `vix ls --json` prints valid JSON with `"running": false` (exit 0).
+    let ls_before = guard
+        .cmd()
+        .args(["ls", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(
+        ls_before.status.success(),
+        "vix ls before start failed: stderr={}",
+        String::from_utf8_lossy(&ls_before.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(ls_before.stdout).unwrap().trim(),
+        "No vixd server running."
+    );
+
+    let ls_json_before = guard
+        .cmd()
+        .args(["ls", "--json", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(ls_json_before.status.success());
+    let parsed_before: serde_json::Value =
+        serde_json::from_slice(&ls_json_before.stdout).expect("valid JSON from vix ls --json");
+    assert_eq!(parsed_before["running"], serde_json::Value::Bool(false));
+
+    // 2. `vix attach` and `vix a` before start exit 1 with stderr mentioning `"No vixd server running"`.
+    for sub in ["attach", "a"] {
+        let att = guard
+            .cmd()
+            .args([sub, "--socket"])
+            .arg(&guard.sock_path)
+            .output()
+            .unwrap();
+        assert_eq!(att.status.code(), Some(1));
+        let stderr = String::from_utf8(att.stderr).unwrap();
+        assert!(
+            stderr.contains("No vixd server running"),
+            "unexpected stderr for `vix {sub}`: {stderr}"
+        );
+    }
+
+    // Pre-spawn file validation: invalid multi-file dir invocation must exit non-zero WITHOUT
+    // spawning a background daemon!
+    let bad_multi = guard
+        .cmd()
+        .arg("--socket")
+        .arg(&guard.sock_path)
+        .arg(&guard.ws_dir)
+        .arg("other.rs")
+        .output()
+        .unwrap();
+    assert!(!bad_multi.status.success());
+    assert!(
+        !guard.sock_path.exists(),
+        "invalid args must not spawn vixd"
+    );
+
+    // 3. Spawn 4 concurrent `vix --daemon --socket <sock>` processes:
+    // 3 losers exit 0 cleanly while 1 winner stays alive listening on `<sock>`.
+    for _ in 0..4 {
+        let child = guard
+            .cmd()
+            .arg("--daemon")
+            .arg("--socket")
+            .arg(&guard.sock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn vix --daemon");
+        guard.children.push(child);
+    }
+
+    // Wait for winning daemon socket to become connectable and 3 losers to exit 0.
+    let probe_stream = connect_to_daemon_with_backoff(&guard.sock_path, Duration::from_secs(3))
+        .expect("winning vixd must bind and listen");
+    drop(probe_stream);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exited_zero = 0usize;
+    let mut still_running = 0usize;
+    while Instant::now() < deadline {
+        exited_zero = 0;
+        still_running = 0;
+        for child in &mut guard.children {
+            match child.try_wait().expect("try_wait daemon child") {
+                Some(status) => {
+                    assert!(
+                        status.success(),
+                        "losing vix --daemon exited non-zero: {status}"
+                    );
+                    exited_zero += 1;
+                }
+                None => still_running += 1,
+            }
+        }
+        if exited_zero == 3 && still_running == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        (exited_zero, still_running),
+        (3, 1),
+        "expected 3 losers exiting 0 and 1 live vixd winner"
+    );
+
+    let ls_json_live = guard
+        .cmd()
+        .args(["ls", "--json", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(ls_json_live.status.success());
+    let live_val: serde_json::Value =
+        serde_json::from_slice(&ls_json_live.stdout).expect("valid live JSON");
+    assert_eq!(live_val["running"], serde_json::Value::Bool(true));
+    assert!(live_val["pid"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        live_val["workspaces"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "expected non-empty workspaces array: {live_val}"
+    );
+
+    // 4. Attach programmatic client over UnixStream with `open_explorer_dir: Some(ws_dir)`,
+    // verify Explorer is visible, open & dirty a buffer (`Enter` -> `i` -> `'x'` -> `Esc`), then disconnect.
+    let mut client = UnixStream::connect(&guard.sock_path).expect("connect programmatic client");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let canon_ws = guard.ws_dir.canonicalize().unwrap();
+    write_ipc_message(
+        &mut client,
+        &ClientToDaemon::Attach {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            cols: 100,
+            rows: 30,
+            launch_cwd: canon_ws.clone(),
+            target_workspace: Some(canon_ws.clone()),
+            open_files: vec![PathBuf::from("main.rs")],
+            open_explorer_dir: Some(canon_ws),
+        },
+    )
+    .unwrap();
+
+    assert!(matches!(
+        read_ipc_message::<_, DaemonToClient>(&mut client).unwrap(),
+        Some(DaemonToClient::AttachAck { .. })
+    ));
+    let mut cache = ClientFrameCache::new();
+    let read_frame = |stream: &mut UnixStream, cache: &mut ClientFrameCache| {
+        loop {
+            match read_ipc_message::<_, DaemonToClient>(stream)
+                .expect("read msg")
+                .expect("non-EOF msg")
+            {
+                DaemonToClient::Frame(delta) => {
+                    return cache.apply_delta(*delta).expect("apply_delta").clone();
+                }
+                _ => continue,
+            }
+        }
+    };
+
+    let init_frame = read_frame(&mut client, &mut cache);
+    assert_eq!(init_frame.mode, Mode::Explorer);
+    let sidebar = init_frame
+        .sidebar
+        .as_ref()
+        .expect("Explorer sidebar must be visible");
+    assert_eq!(sidebar.active_tab, SidebarKind::Files);
+    assert!(matches!(&sidebar.body, SidebarBodyFrame::Files { .. }));
+
+    // Focus editor (`Esc` -> Mode::Normal), enter Insert (`i`), type `'x'`, exit to Normal (`Esc`).
+    write_ipc_message(
+        &mut client,
+        &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Esc)),
+    )
+    .unwrap();
+    write_ipc_message(
+        &mut client,
+        &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Char('i'))),
+    )
+    .unwrap();
+    write_ipc_message(
+        &mut client,
+        &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Char('x'))),
+    )
+    .unwrap();
+    write_ipc_message(
+        &mut client,
+        &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Esc)),
+    )
+    .unwrap();
+
+    loop {
+        let f = read_frame(&mut client, &mut cache);
+        if f.mode == Mode::Normal
+            && f.status_bar
+                .as_ref()
+                .is_some_and(|s| s.file_label.contains("[+]"))
+        {
+            break;
+        }
+    }
+    drop(client);
+
+    // 5. `vix ls` reports `dirty: 1`.
+    let ls_dirty = guard
+        .cmd()
+        .args(["ls", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(ls_dirty.status.success());
+    let ls_dirty_stdout = String::from_utf8(ls_dirty.stdout).unwrap();
+    assert!(
+        ls_dirty_stdout.contains("dirty: 1"),
+        "expected `dirty: 1` in vix ls output, got:\n{ls_dirty_stdout}"
+    );
+
+    // 6. `vix kill-server --socket <sock>` exits 1 with stderr refusing due to unsaved buffers,
+    // while `vixd` stays alive!
+    let kill_refused = guard
+        .cmd()
+        .args(["kill-server", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert_eq!(kill_refused.status.code(), Some(1));
+    let refused_stderr = String::from_utf8(kill_refused.stderr).unwrap();
+    assert!(
+        refused_stderr.contains("unsaved buffer"),
+        "expected unsaved buffer refusal on stderr, got: {refused_stderr}"
+    );
+    assert!(guard.sock_path.exists(), "vixd socket must remain alive");
+
+    // 7. `vix kill-server --force --socket <sock>` exits 0, stops `vixd`, unlinks `<sock>`,
+    // and subsequent `vix ls` prints `"No vixd server running."`!
+    let kill_forced = guard
+        .cmd()
+        .args(["kill-server", "--force", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(
+        kill_forced.status.success(),
+        "force kill-server failed: stderr={}",
+        String::from_utf8_lossy(&kill_forced.stderr)
+    );
+    assert!(
+        !guard.sock_path.exists(),
+        "kill-server --force must unlink vixd.sock before returning"
+    );
+
+    let ls_after = guard
+        .cmd()
+        .args(["ls", "--socket"])
+        .arg(&guard.sock_path)
+        .output()
+        .unwrap();
+    assert!(ls_after.status.success());
+    assert_eq!(
+        String::from_utf8(ls_after.stdout).unwrap().trim(),
+        "No vixd server running."
+    );
+
+    // 8. Real PTY E2E auto-spawn (`vix . --socket <sock>`), `VIX_SOCKET` env resolution,
+    // `<Space>D` detach stdout banner, PTY close (`SIGHUP`) survival, and `vix attach <name>`.
+    fn sh_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    let vix_q = sh_quote(env!("CARGO_BIN_EXE_vix"));
+    let sock_q = sh_quote(&guard.sock_path.to_string_lossy());
+    let home_q = sh_quote(&guard.home_dir.to_string_lossy());
+    let state_q = sh_quote(&guard.state_dir.to_string_lossy());
+
+    let pty_cmd = format!("HOME={home_q} VIX_STATE_DIR={state_q} {vix_q} . --socket {sock_q}");
+    let mut pty = TerminalSession::spawn(
+        Some(&format!("/bin/sh -c {}", sh_quote(&pty_cmd))),
+        Some(&guard.ws_dir),
+        120,
+        28,
+        BufferKind::Terminal,
+    )
+    .expect("spawn PTY for auto-spawn attach");
+
+    // Wait until auto-spawned vixd reports 1 attached client via `VIX_SOCKET` env fallback!
+    let attach_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = pty.poll();
+        let ls_env = guard
+            .cmd()
+            .env("VIX_SOCKET", &guard.sock_path)
+            .args(["ls", "--json"])
+            .output()
+            .unwrap();
+        if ls_env.status.success()
+            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ls_env.stdout)
+            && v["running"] == serde_json::Value::Bool(true)
+            && v["attached_clients"].as_u64() == Some(1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < attach_deadline,
+            "timed out waiting for `vix .` auto-spawned client to attach"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Separate Esc from `<Space>D` so crossterm does not coalesce `\x1b ` as Alt+Space,
+    // or use `:detach\r` / `<Space>D` in Normal mode!
+    pty.write_bytes(b"\x1b").expect("send Esc to focus editor");
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = pty.poll();
+    pty.write_bytes(b" D").expect("send <Space>D to detach");
+
+    let detach_deadline = Instant::now() + Duration::from_secs(5);
+    while pty.is_live() && Instant::now() < detach_deadline {
+        let _ = pty.poll();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !pty.is_live(),
+        "expected `vix .` client to exit on <Space>D"
+    );
+    assert_eq!(pty.meta.exited, Some(0));
+
+    let screen_text: String = pty
+        .snapshot()
+        .cells
+        .iter()
+        .map(|row| row.iter().map(|c| c.ch).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen_text.contains(
+            "[detached from vixd · 1 workspace(s), 0 active session(s) — run 'vix attach' to resume]"
+        ),
+        "expected clean detach banner on primary screen after LeaveAlternateScreen, got:\n{screen_text}"
+    );
+    drop(pty);
+
+    // Auto-spawned vixd (`process_group(0)`) must survive controlling PTY teardown!
+    let ls_survived = guard
+        .cmd()
+        .env("VIX_SOCKET", &guard.sock_path)
+        .args(["ls", "--json"])
+        .output()
+        .unwrap();
+    assert!(ls_survived.status.success());
+    let survived_val: serde_json::Value = serde_json::from_slice(&ls_survived.stdout).unwrap();
+    assert_eq!(survived_val["running"], serde_json::Value::Bool(true));
+    assert_eq!(survived_val["attached_clients"].as_u64(), Some(0));
+
+    // Reattach by workspace name (`vix a ws`) from a different directory (`home_dir`), then detach!
+    let pty_reattach_cmd =
+        format!("HOME={home_q} VIX_STATE_DIR={state_q} {vix_q} a ws --socket {sock_q}");
+    let mut pty2 = TerminalSession::spawn(
+        Some(&format!("/bin/sh -c {}", sh_quote(&pty_reattach_cmd))),
+        Some(&guard.home_dir),
+        120,
+        28,
+        BufferKind::Terminal,
+    )
+    .expect("spawn PTY for `vix a ws`");
+
+    let reattach_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = pty2.poll();
+        let ls_env = guard
+            .cmd()
+            .env("VIX_SOCKET", &guard.sock_path)
+            .args(["ls", "--json"])
+            .output()
+            .unwrap();
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ls_env.stdout)
+            && v["attached_clients"].as_u64() == Some(1)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < reattach_deadline,
+            "timed out waiting for `vix a ws` to attach"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    pty2.write_bytes(b"\x1b").expect("send Esc");
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = pty2.poll();
+    pty2.write_bytes(b" D").expect("send <Space>D");
+    let detach2_deadline = Instant::now() + Duration::from_secs(5);
+    while pty2.is_live() && Instant::now() < detach2_deadline {
+        let _ = pty2.poll();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!pty2.is_live());
+    assert_eq!(pty2.meta.exited, Some(0));
+    drop(pty2);
+
+    // Clean `vix kill-server` (without `--force`) stops the clean auto-spawned daemon and exits 0.
+    let kill_clean = guard
+        .cmd()
+        .env("VIX_SOCKET", &guard.sock_path)
+        .arg("kill-server")
+        .output()
+        .unwrap();
+    assert!(kill_clean.status.success());
+    assert!(!guard.sock_path.exists());
+}
