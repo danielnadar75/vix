@@ -5,6 +5,18 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 .B vix
 [\fIOPTIONS\fR] [\fIFILE\fR ... | \fIDIRECTORY\fR]
 .br
+.B vix attach
+[\fIOPTIONS\fR] [\fIWORKSPACE\fR]
+.br
+.B vix a
+[\fIOPTIONS\fR] [\fIWORKSPACE\fR]
+.br
+.B vix ls
+[\fB\-\-json\fR] [\fB\-\-socket\fR \fIPATH\fR]
+.br
+.B vix kill\-server
+[\fB\-\-force\fR | \fB\-f\fR] [\fB\-\-socket\fR \fIPATH\fR]
+.br
 .B vix review
 \fISUBCOMMAND\fR [\fIARGS\fR ...]
 .br
@@ -12,9 +24,10 @@ vix \- Vi eXpress, a modern Vim-native TUI editor
 \fISUBCOMMAND\fR [\fIARGS\fR ...]
 .SH DESCRIPTION
 Vi eXpress (vix) is a modern Vim-native TUI editor built from scratch in Rust.
+Launching \fBvix\fR, \fBvix\fR \fIDIRECTORY\fR, or \fBvix\fR with multiple files automatically starts (if needed) and attaches to the persistent background \fBvixd\fR session server, keeping workspaces, Task Tabs, Split Blocks, live PTY terminals/AI agents, LSP servers, and unsaved buffers alive across client detaches (\fB<leader>D\fR or \fB:detach\fR). Launching \fBvix\fR \fIFILE\fR with a single file (or via \fB$EDITOR="vix"\fR for \fBCOMMIT_EDITMSG\fR / \fBgit\-rebase\-todo\fR) runs directly in-process in zero-chrome Pure Editor mode without spawning \fBvixd\fR.
 It features native Ghostty/Kitty Keyboard Protocol support, a human-AI Command bus,
-soft line wrapping, automatic matching-bracket highlighting ((), [], {}), a borderless
-buffer tabline, 6 built-in color themes with an interactive live-preview picker, and
+soft line wrapping, automatic matching-bracket highlighting ((), [], {}), Task Tabs and Split Blocks,
+6 built-in color themes with an interactive live-preview picker, and
 Tree-sitter syntax highlighting for 11 built-in languages (Rust, TypeScript/TSX,
 JavaScript/JSX, Go, JSON, Markdown, YAML, TOML including ~/.vixrc, Bash/Shell with
 shebang detection, C, and Python with shebang detection) with manual :lang/:ft override.
@@ -25,6 +38,15 @@ Print help information
 .TP
 \fB\-V\fR, \fB\-\-version\fR
 Print version information
+.TP
+\fB\-\-daemon\fR
+Start the headless background \fBvixd\fR session server explicitly.
+.TP
+\fB\-\-no\-daemon\fR
+Run standalone in-process \fBWorkspaceHub\fR without spawning or attaching to \fBvixd\fR.
+.TP
+\fB\-\-socket\fR \fIPATH\fR
+Override the \fBvixd\fR Unix domain socket path (or set \fBVIX_SOCKET\fR).
 .TP
 \fB\-\-skill\fR
 Print the bundled AI agent skill (\fBskills/vix/SKILL.md\fR) to stdout and exit 0 (e.g. \fBvix \-\-skill > ~/.claude/skills/vix/SKILL.md\fR).
@@ -50,7 +72,7 @@ v, V, Ctrl+v, p/P (paste replaces selection)
 .SS Registers
 "+ (OSC 52 clipboard integration)
 .SS Task Tabs, Split Blocks, Zoom & <leader>
-Vix organizes each workspace as \fBWorkspace \-> Task Tab \-> Split Block\fR. Task Tabs live on Row 0: <leader>c / :tabnew [path] (:tabe, :tabedit), <leader>T / :tabterm [cmd] / :tabagent [cmd], <leader>h / <leader>l (also gT/gt/{count}gt, ]t/[t, :tabp/:tabn), <leader>1\-9 (or mouse click on Row 0 pills; pressing <leader> reveals 1\-9 jump badges), :tabc[!] / :tabclose[!], :tabo[!] / :tabonly[!], :tabr [name] / :tabrename [name]. Split Blocks: <leader>v, <leader>s, <leader>q, <leader>z / Ctrl+w z (Block Zoom toggle), Ctrl+w >/</+/\-/= (resize/equalize; also mouse divider drag), Ctrl+w T (break Block to Task Tab). Per-Block buffer switching: ]b/[b, <leader>b/<leader>fb, Ctrl+^/Ctrl+6/:b# (alternate buffer). Other leader keys: <leader>w (toggle Workspaces sidebar), <leader>fw (workspace picker), ]w / [w (next/prev workspace), <leader>e (toggle file explorer), <leader>g (Git Paired Workbench), <leader>a (toggle Global Agent Inbox), <leader>t (open terminal buffer).
+Vix organizes each workspace as \fBWorkspace \-> Task Tab \-> Split Block\fR. Task Tabs live on Row 0: <leader>c / :tabnew [path] (:tabe, :tabedit), <leader>T / :tabterm [cmd] / :tabagent [cmd], <leader>h / <leader>l (also gT/gt/{count}gt, ]t/[t, :tabp/:tabn), <leader>1\-9 (or mouse click on Row 0 pills; pressing <leader> reveals 1\-9 jump badges), :tabc[!] / :tabclose[!], :tabo[!] / :tabonly[!], :tabr [name] / :tabrename [name]. Split Blocks: <leader>v, <leader>s, <leader>q, <leader>z / Ctrl+w z (Block Zoom toggle), Ctrl+w >/</+/\-/= (resize/equalize; also mouse divider drag), Ctrl+w T (break Block to Task Tab). Per-Block buffer switching: ]b/[b, <leader>b/<leader>fb, Ctrl+^/Ctrl+6/:b# (alternate buffer). Other leader keys: <leader>D (:detach / :det to detach TUI client while vixd keeps sessions running), <leader>w (toggle Workspaces sidebar), <leader>fw (workspace picker), ]w / [w (next/prev workspace), <leader>e (toggle file explorer), <leader>g (Git Paired Workbench), <leader>a (toggle Global Agent Inbox), <leader>t (open terminal buffer).
 .SS Fuzzy Picker
 <leader>ff (Files), <leader>fb (Buffers; press Tab to cycle type filter All/Files/Agents/Terms), :theme / :colo (Themes), :lang / :ft (Languages). Enter opens file/buffer or applies theme/language; Ctrl+v opens vertical split (Files/Buffers); Ctrl+s opens horizontal split in Files/Buffers pickers and saves the chosen theme to ~/.vixrc in the :theme/:colo picker; Ctrl+x opens horizontal split (Files/Buffers); Esc cancels.
 .SS Terminal & Agent Buffers
@@ -62,7 +84,7 @@ Vix organizes each workspace as \fBWorkspace \-> Task Tab \-> Split Block\fR. Ta
 .SS File Explorer
 <leader>e, :Ex, :Explorer, vix <dir>. Navigation: j/k, gg, G, Ctrl+d, Ctrl+u, / (live recursive filter; Enter locks, Esc clears). Actions: Enter/l (open file or expand dir), h (collapse dir or parent), v (open in vertical split), s (open in horizontal split), . (toggle hidden), R (refresh; also auto-refreshes live on filesystem changes), a (create file or directory), r (rename), d (delete), y/x/p (copy/cut/paste with [copy]/[cut] badges), Y (copy relative path), q (close explorer), Ctrl+h/Ctrl+l (switch focus).
 .SH EX COMMANDS
-:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :tabnew (:tabe, :tabedit) [path], :tabterm [cmd], :tabagent [cmd], :tabn (:tabnext), :tabp (:tabprev, :tabprevious), :tabc[!] (:tabclose[!]), :tabo[!] (:tabonly[!]), :tabr (:tabrename) [name], :bn, :bp, :b, :b#, :bd / :bd! (when closing the active buffer, activates the next buffer in order, wrapping from last to first), :ls, :Ex, :Explorer, :Git, :G, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents, :ws [<name|path>|add <path>|wt <branch> [base]|next|prev|close[!]], :tabs all|files|agents|terms, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!, transbg|notransbg|transbg!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
+:e, :w, :wq, :x, :q, :qa, :wa, :wqa, :s, :%s, :'<,'>s, :sp, :vsp, :only, :tabnew (:tabe, :tabedit) [path], :tabterm [cmd], :tabagent [cmd], :tabn (:tabnext), :tabp (:tabprev, :tabprevious), :tabc[!] (:tabclose[!]), :tabo[!] (:tabonly[!]), :tabr (:tabrename) [name], :bn, :bp, :b, :b#, :bd / :bd! (when closing the active buffer, activates the next buffer in order, wrapping from last to first), :ls, :Ex, :Explorer, :Git, :G, :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents, :detach (:det), :kill\-server[!] (:killserver[!]), :ws [<name|path>|add <path>|wt <branch> [base]|next|prev|close[!]], :tabs all|files|agents|terms, :<line>, :noh, :set wrap|nowrap|wrap!, :set rnu|relativenumber|nornu|norelativenumber|rnu!, :set tabline|notabline|tabline! (or tl|notl|tl!), :set transparent_bg|notransparent_bg|transparent_bg! (or trans|notrans|trans!, transbg|notransbg|transbg!), :theme [name], :colorscheme [name], :colo [name], :lang [name|none|auto], :ft [name|none|auto], :filetype [name|none|auto], :source [file], :so [file], :reload, :syntax on|off|toggle, :set syntax|nosyntax, :help [topic], :h [topic], :perf
 (plus prompt editing & Tab completion for file paths, help topics, theme names, and language names)
 .SH CONFIGURATION
 Configuration is stored in \fB~/.vixrc\fR in TOML format:
@@ -96,7 +118,13 @@ User configuration file.
 .TP
 \fB$XDG_STATE_HOME/vix/layouts/<ws_id>.json\fR
 Per-workspace persisted layout (default \fB~/.local/state/vix/layouts/<ws_id>.json\fR) storing Task Tabs, custom tab names, Split Block ratios, zoom state, file cursors, and safe exited terminal/agent placeholders (resumable in saved cwd via \fBR\fR in Agents/Terminals or \fB:TermRestart\fR). Skipped in \fBvix <file>\fR zero-chrome Pure Editor mode.
+.TP
+\fB$XDG_RUNTIME_DIR/vix/vixd.sock\fR
+Default Unix domain socket for the persistent \fBvixd\fR session server (falls back to \fB~/.local/state/vix/run/vixd.sock\fR when \fBXDG_RUNTIME_DIR\fR is unset; overridable via \fB\-\-socket\fR or \fBVIX_SOCKET\fR).
 .SH ENVIRONMENT
+.TP
+\fBVIX_SOCKET\fR
+Override path to the \fBvixd\fR Unix domain socket, equivalent to \fB\-\-socket\fR.
 .TP
 \fBVIX_LOG\fR
 Path to log JSONL telemetry, equivalent to \-\-log
@@ -109,9 +137,27 @@ Open multiple files:
 .IP
 .B vix src/main.rs src/lib.rs
 .PP
-Open directory in file explorer:
+Open directory in file explorer (auto-spawning/attaching to vixd):
 .IP
 .B vix .
+.PP
+Open a single file directly in-process (Pure Editor fast path, no vixd):
+.IP
+.B vix src/main.rs
+.PP
+Reattach to a running vixd session, inspect sessions, or stop vixd:
+.IP
+.B vix attach
+.br
+.B vix a my-project
+.br
+.B vix ls \-\-json
+.br
+.B vix kill\-server
+.PP
+Run standalone in-process without vixd:
+.IP
+.B vix \-\-no\-daemon .
 .PP
 Update vix to latest version:
 .IP

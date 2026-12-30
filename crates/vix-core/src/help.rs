@@ -4,6 +4,8 @@ pub const HELP_TOPICS: &[&str] = &[
     "colorscheme",
     "commands",
     "config",
+    "daemon",
+    "detach",
     "diagnostics",
     "editing",
     "explorer",
@@ -30,6 +32,7 @@ pub const HELP_TOPICS: &[&str] = &[
     "theme",
     "transparent_bg",
     "visual",
+    "vixd",
     "vixrc",
     "windows",
     "workspaces",
@@ -205,9 +208,41 @@ Workspaces, Git Worktrees, Global Agent Inbox, Layout Persistence & Link Preview
     state, file cursors, and safe exited terminal/agent placeholders (resumable
     in saved cwd via R in Agents/Terminals or :TermRestart).
   Pure Editor Mode (vix <file>):
-    Launching with a single file starts with zero chrome (tabline = false unless
-    set in ~/.vixrc or revealed via :tabnew / :set tabline) and never loads or
-    overwrites the workspace's saved layout.
+    Launching with a single file (or via $EDITOR for COMMIT_EDITMSG /
+    git-rebase-todo) runs in-process with zero chrome (tabline = false unless
+    set in ~/.vixrc or revealed via :tabnew / :set tabline), never spawns vixd,
+    and never loads or overwrites the workspace's saved layout.
+
+*daemon* *vixd* *detach*
+Persistent Background Sessions (vixd):
+  vix / vix <dir> / vix <f1> <f2> ...
+                        Auto-spawn (if needed) and attach to the background vixd
+                        session server at the current workspace.
+  vix <file>            Run standalone in-process Pure Editor fast path without
+                        spawning or attaching to vixd (also used for $EDITOR).
+  <leader>D / :detach (:det)
+                        Detach the TUI client while keeping all workspaces,
+                        Task Tabs, Split Blocks, live PTY terminals/agents, LSP
+                        servers, and unsaved buffers running in vixd.
+  :kill-server[!] (:killserver[!])
+                        Stop vixd from inside the editor (refuses if unsaved
+                        buffers or live sessions exist unless ! is given).
+  vix attach [target]   Attach to a running vixd at its active workspace, or
+  vix a [target]        switch to target (workspace name, ID, or path).
+  vix ls [--json] [--socket <PATH>]
+                        List running vixd workspaces, tab counts, dirty buffers,
+                        and live agent/terminal sessions.
+  vix kill-server [--force | -f] [--socket <PATH>]
+                        Gracefully stop vixd (refuses with exit 1 if unsaved
+                        buffers or live sessions exist unless --force).
+  vix --no-daemon [FILE ...]
+                        Run standalone in-process WorkspaceHub without vixd.
+  vix --daemon [--socket <PATH>]
+                        Start the headless background vixd server explicitly.
+  --socket <PATH> / VIX_SOCKET
+                        Override the Unix domain socket path (default:
+                        $XDG_RUNTIME_DIR/vix/vixd.sock or
+                        ~/.local/state/vix/run/vixd.sock).
   Workspaces sidebar keys (pinned-first registration order within locals and each repo's worktrees):
     j / k, gg / G       Navigate workspaces
     /                   Live filter workspaces (Enter locks [NAV], Esc clears)
@@ -297,6 +332,7 @@ Full Ex Command & Prompt Editing/History/Autocomplete Reference:
   :tabnew (:tabe, :tabedit) [path], :tabterm [cmd], :tabagent [cmd]
   :tabn (:tabnext), :tabp (:tabprev, :tabprevious), :tabc[!] (:tabclose[!]), :tabo[!] (:tabonly[!]), :tabr (:tabrename) [name]
   :term [cmd], :vterm [cmd], :sterm [cmd], :agent [cmd], :rename <name>, :TermRestart[!], :TermResume, :Agents
+  :detach (:det), :kill-server[!] (:killserver[!])
   :tabs all|files|agents|terms
   :theme (:colorscheme, :colo) [name], :source (:so), :reload
   :lang (:ft, :filetype) [name|none|auto]
@@ -527,6 +563,7 @@ pub fn find_help_topic_line(topic: &str) -> Option<usize> {
         "term" | "vterm" | "sterm" | "scrollback" | "osc" | "osc7501" | "osc7577" | "hook"
         | "mouse" => "terminal",
         "agent" => "agents",
+        "det" | "attach" | "kill-server" | "killserver" | "sessions" => "daemon",
         _ => "",
     };
 
@@ -555,7 +592,7 @@ mod tests {
 
     #[test]
     fn test_help_topics() {
-        assert_eq!(HELP_TOPICS.len(), 36);
+        assert_eq!(HELP_TOPICS.len(), 39);
         assert!(
             HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
             "HELP_TOPICS must be strictly alphabetical"
@@ -615,6 +652,10 @@ mod tests {
             "hook",
             "agent",
             "tabs",
+            "det",
+            "attach",
+            "kill-server",
+            "killserver",
         ];
         for alias in aliases {
             assert!(
@@ -735,6 +776,39 @@ mod tests {
             assert!(
                 HELP_TEXT.contains(needle),
                 "HELP_TEXT missing v0.7.0 documentation needle: {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_topics_include_daemon_vixd_and_detach_sorted_and_resolved() {
+        assert!(
+            HELP_TOPICS.windows(2).all(|w| w[0] < w[1]),
+            "HELP_TOPICS must be strictly sorted alphabetically"
+        );
+        for required in ["daemon", "detach", "vixd"] {
+            assert!(
+                HELP_TOPICS.contains(&required),
+                "HELP_TOPICS must include {required}"
+            );
+            assert!(
+                find_help_topic_line(required).is_some(),
+                "find_help_topic_line(\"{required}\") must resolve"
+            );
+        }
+        for needle in [
+            "<leader>D",
+            ":detach",
+            ":kill-server",
+            "vix attach",
+            "vix ls",
+            "vix kill-server",
+            "--no-daemon",
+            "VIX_SOCKET",
+        ] {
+            assert!(
+                HELP_TEXT.contains(needle),
+                "HELP_TEXT missing daemon documentation needle: {needle}"
             );
         }
     }

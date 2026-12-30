@@ -31,6 +31,23 @@ fn cli_help_and_version_exit_zero() {
     assert!(stdout.contains("<leader>e"));
     assert!(stdout.contains("review"));
     assert!(stdout.contains("hook"));
+    for needle in [
+        "attach",
+        "ls",
+        "kill-server",
+        "--daemon",
+        "--no-daemon",
+        "--socket",
+        "VIX_SOCKET",
+        "<leader>D",
+        ":detach",
+        ":kill-server",
+    ] {
+        assert!(
+            stdout.contains(needle),
+            "--help stdout missing needle: {needle}"
+        );
+    }
 
     let output = get_bin().arg("--version").output().unwrap();
     assert!(output.status.success());

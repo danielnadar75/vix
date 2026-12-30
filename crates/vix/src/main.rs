@@ -18,10 +18,10 @@ fn print_help() {
         "vix {} — Vi eXpress, a modern Vim-native TUI editor built in Rust
 
 USAGE:
-    vix [OPTIONS] [FILE ...]
-    vix attach [OPTIONS] [WORKSPACE]
+    vix [OPTIONS] [FILE ... | DIRECTORY]
+    vix attach [OPTIONS] [WORKSPACE]   (alias: vix a)
     vix ls [--json] [--socket <PATH>]
-    vix kill-server [--force] [--socket <PATH>]
+    vix kill-server [--force | -f] [--socket <PATH>]
 
 OPTIONS:
     -h, --help       Print help information
@@ -60,7 +60,7 @@ TASK TABS, SPLIT BLOCKS & BUFFERS:
     <leader>v / s / q, <leader>ff / fb / fw
                      Split shortcuts and Fuzzy Picker (files / buffers / workspaces)
     <leader>e, :Ex, vix <dir>
-                     Open file explorer (vix <file> launches zero-chrome Pure Editor mode)
+                     Open file explorer (vix <file> launches in-process Pure Editor mode)
     <leader>g, :Git  Open Git Paired Workbench
     <leader>t, :term / :vterm / :sterm / :agent
                      Open PTY terminal or AI agent buffer (Ctrl+Space: copy mode, c: comment)
@@ -68,6 +68,9 @@ TASK TABS, SPLIT BLOCKS & BUFFERS:
     <leader>fw, :ws  Open Workspaces fuzzy picker (]w/[w: cycle)
     <leader>a, :Agents
                      Toggle Global Agent Inbox (Tab: all/current WS scope)
+    <leader>D, :detach (:det)
+                     Detach client while workspaces, PTYs/agents, and buffers keep running in vixd
+    :kill-server[!]  Stop background vixd daemon from inside the editor (:killserver[!])
     :tabs all|files|agents|terms
                      Filter tabline by buffer kind (Tab filters <leader>fb picker)
 
@@ -80,13 +83,13 @@ OPTIONS & HELP:
     :reload          Reload configuration
     :syntax on|off|toggle
                      Enable, disable, or toggle syntax highlighting
-    :help [topic]    Open built-in help (supports Tab completion)
+    :help [topic]    Open built-in help (supports Tab completion; try :help daemon)
     :h [topic]       Alias for :help
     :perf            Open performance telemetry buffer
     --update [VER]   Update vix to a specific version or latest
     attach [WS]      Attach to running vixd daemon (`vix a`, `<leader>D` / `:detach` to detach)
     ls [--json]      List running vixd workspaces, dirty buffers, and live sessions
-    kill-server      Stop running vixd daemon (`--force` to terminate active sessions)
+    kill-server      Stop running vixd daemon (`--force` / `-f` to terminate active sessions)
     review ...       Manage file & terminal review comments (run `vix review help`)
     hook ...         Emit OSC 7501/7577 agent hooks (run `vix hook --help`)
 
