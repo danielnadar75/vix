@@ -1288,7 +1288,7 @@ impl WorkspaceHub {
     fn resolve_pending_workspace_action(&mut self, outcome: DispatchOutcome) -> DispatchOutcome {
         let Some(action) = self.active.pending_workspace_action.take() else {
             if outcome == DispatchOutcome::Quit {
-                if !self.parked.is_empty() {
+                if !self.parked.is_empty() || self.daemon_mode {
                     return self.quit_or_park_active(false);
                 }
                 let _ = self.save_all_layouts();
@@ -1663,6 +1663,13 @@ impl WorkspaceHub {
         if let Some((ws_name, err)) = first_parked_failure {
             self.active
                 .set_message(MessageKind::Error, format!("Workspace '{ws_name}': {err}"));
+            return DispatchOutcome::Continue;
+        }
+        if self.daemon_mode && self.live_session_count() > 0 {
+            self.active.set_message(
+                MessageKind::Error,
+                "All buffers written; live terminal/agent session active — press <leader>D (:detach) to keep running, or :qa! to kill",
+            );
             return DispatchOutcome::Continue;
         }
         let _ = self.save_all_layouts();
@@ -4240,6 +4247,72 @@ mod tests {
         hub.active_mut().message = None;
         assert_eq!(
             hub.dispatch(Command::ExecuteExCommand("qa".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(hub.live_session_count(), 1);
+
+        // Open a file alongside the live background agent (which moves to `other_docs`),
+        // dirty it, and verify `:wq` and `:wqa` write to disk while keeping `Continue`
+        // and preserving the live session in `daemon_mode`.
+        let tracked_file = ws.join("notes.txt");
+        fs::write(&tracked_file, "v1\n").unwrap();
+        assert_eq!(
+            hub.dispatch(Command::OpenFile {
+                path: tracked_file.clone(),
+                force: false,
+            }),
+            DispatchOutcome::Continue
+        );
+        hub.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.dispatch(Command::InsertChar('A'));
+        hub.dispatch(Command::ExitInsertMode);
+        assert!(hub.active().is_dirty());
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("wq".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(fs::read_to_string(&tracked_file).unwrap(), "Av1\n");
+        assert!(!hub.active().any_doc_dirty());
+        assert_eq!(hub.live_session_count(), 1);
+        assert!(
+            hub.active()
+                .message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("session") || m.text.contains("detach")),
+            "expected live-session warning on :wq in daemon mode, got: {:?}",
+            hub.active().message
+        );
+
+        hub.dispatch(Command::EnterInsertMode(InsertPosition::BeforeCursor));
+        hub.dispatch(Command::InsertChar('B'));
+        hub.dispatch(Command::ExitInsertMode);
+        assert!(hub.active().is_dirty());
+
+        hub.active_mut().message = None;
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("wqa".to_string())),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(fs::read_to_string(&tracked_file).unwrap(), "BAv1\n");
+        assert!(!hub.active().any_doc_dirty());
+        assert_eq!(hub.live_session_count(), 1);
+        assert!(
+            hub.active()
+                .message
+                .as_ref()
+                .is_some_and(|m| m.text.contains("session") || m.text.contains("detach")),
+            "expected live-session warning on :wqa in daemon mode, got: {:?}",
+            hub.active().message
+        );
+
+        assert_eq!(
+            hub.dispatch(Command::SaveAndQuit { path: None }),
+            DispatchOutcome::Continue
+        );
+        assert_eq!(
+            hub.dispatch(Command::ExecuteExCommand("xa".to_string())),
             DispatchOutcome::Continue
         );
         assert_eq!(hub.live_session_count(), 1);
