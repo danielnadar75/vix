@@ -744,17 +744,10 @@ impl DaemonServerInner {
 
         self.drain_final_control_messages();
 
-        // Stop acceptor BEFORE unlinking socket_path; only wake-connect if socket_path still
-        // matches our bound (dev, ino) so we never poke a replacement socket, while nonblocking
-        // accept_listener exits within <=5ms even if socket_path was unlinked or replaced.
+        // Stop acceptor BEFORE unlinking socket_path. Because accept_listener is nonblocking
+        // and polls acceptor_stop after at most a 5ms WouldBlock sleep, joining completes
+        // promptly without risking a blocking wake-up connect() if the listen backlog is full.
         acceptor_stop.store(true, Ordering::Release);
-        if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
-            && meta.file_type().is_socket()
-            && !meta.file_type().is_symlink()
-            && (meta.dev(), meta.ino()) == self.bound_socket_identity
-        {
-            let _ = UnixStream::connect(&self.socket_path);
-        }
         let _ = acceptor_join.join();
 
         let remaining: Vec<ClientConn> = std::mem::take(&mut self.clients).into_values().collect();
@@ -1135,7 +1128,7 @@ impl DaemonServerInner {
             match req {
                 HubDaemonRequest::DetachActiveClient => {
                     let resized = self.detach_client(cid);
-                    return if resized {
+                    return if dirty || resized {
                         MsgProcessOutcome::dirty()
                     } else {
                         MsgProcessOutcome::none()
@@ -2454,6 +2447,86 @@ mod tests {
             "overflowed client must be evicted immediately on flush_outbound"
         );
         conn.shutdown_and_join();
+
+        drop(stream_a);
+        drop(stream_b);
+        handle.shutdown();
+        handle.join().expect("clean shutdown");
+    }
+
+    #[test]
+    fn detach_command_repaints_remaining_same_size_client() {
+        let tmp = TempDirGuard::new("detach_repaint");
+        let sock_path = tmp.path().join("run").join("vixd.sock");
+        let hub = make_hub_in(tmp.path(), "hello world\n");
+
+        let server = match DaemonServer::bind(sock_path.clone(), hub).expect("bind detach_repaint")
+        {
+            DaemonBindOutcome::Bound(s) => s,
+            DaemonBindOutcome::AlreadyRunning => panic!("unexpected AlreadyRunning"),
+        };
+        let handle = server.spawn_in_thread();
+
+        let mut cache_a = ClientFrameCache::new();
+        let (mut stream_a, init_delta_a) = attach_client(&sock_path, 100, 30, tmp.path(), None);
+        cache_a.apply_delta(init_delta_a).unwrap();
+
+        let mut cache_b = ClientFrameCache::new();
+        let (mut stream_b, init_delta_b) = attach_client(&sock_path, 100, 30, tmp.path(), None);
+        cache_b.apply_delta(init_delta_b).unwrap();
+
+        for ch in ":detach".chars() {
+            write_ipc_message(
+                &mut stream_a,
+                &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Char(ch))),
+            )
+            .unwrap();
+        }
+        let mut saw_command = false;
+        for _ in 0..16 {
+            let f = read_next_frame(&mut stream_b, &mut cache_b);
+            if f.mode == crate::key::Mode::Command {
+                saw_command = true;
+                break;
+            }
+        }
+        assert!(
+            saw_command,
+            "Client B must observe Command mode while Client A types :detach"
+        );
+
+        write_ipc_message(
+            &mut stream_a,
+            &ClientToDaemon::InputKey(KeyEvent::plain(KeyCode::Enter)),
+        )
+        .unwrap();
+
+        let mut saw_detached = false;
+        for _ in 0..16 {
+            match read_ipc_message::<_, DaemonToClient>(&mut stream_a).unwrap() {
+                Some(DaemonToClient::Detached { .. }) => {
+                    saw_detached = true;
+                    break;
+                }
+                Some(DaemonToClient::Frame(_)) => continue,
+                other => panic!("unexpected message waiting for Detached: {other:?}"),
+            }
+        }
+        assert!(saw_detached, "Client A must receive Detached ack");
+
+        // Wait until Client B receives the post-:detach clean Normal-mode frame (not stuck in Command mode).
+        let mut clean_normal = false;
+        for _ in 0..16 {
+            let f = read_next_frame(&mut stream_b, &mut cache_b);
+            if f.mode == crate::key::Mode::Normal {
+                clean_normal = true;
+                break;
+            }
+        }
+        assert!(
+            clean_normal,
+            "remaining same-size client must immediately receive a clean Normal-mode frame after :detach"
+        );
 
         drop(stream_a);
         drop(stream_b);

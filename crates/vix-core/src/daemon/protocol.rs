@@ -581,6 +581,36 @@ fn harden_created_socket_parent(parent: &Path, expected_uid: u32) -> io::Result<
     Ok(())
 }
 
+fn parse_host_root_overflow_uid(uid_map: &str, ovf: u32) -> Option<u32> {
+    let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
+    for line in uid_map.lines() {
+        let mut parts = line.split_whitespace();
+        let inside_start: u64 = parts.next()?.parse().ok()?;
+        let outside_start: u64 = parts.next()?.parse().ok()?;
+        let count: u64 = parts.next()?.parse().ok()?;
+        ranges.push((inside_start, outside_start, count));
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    let outside_is_mapped = |u: u64| -> bool {
+        ranges
+            .iter()
+            .any(|&(_, out_start, count)| u >= out_start && u < out_start.saturating_add(count))
+    };
+    let inside_is_mapped = |u: u32| -> bool {
+        let u64_val = u64::from(u);
+        ranges.iter().any(|&(in_start, _, count)| {
+            u64_val >= in_start && u64_val < in_start.saturating_add(count)
+        })
+    };
+    if !outside_is_mapped(0) && !inside_is_mapped(ovf) {
+        Some(ovf)
+    } else {
+        None
+    }
+}
+
 fn unmapped_userns_overflow_uid() -> Option<u32> {
     static OVERFLOW_UID: OnceLock<Option<u32>> = OnceLock::new();
     *OVERFLOW_UID.get_or_init(|| {
@@ -590,33 +620,55 @@ fn unmapped_userns_overflow_uid() -> Option<u32> {
             .parse()
             .ok()?;
         let uid_map = fs::read_to_string("/proc/self/uid_map").ok()?;
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for line in uid_map.lines() {
-            let mut parts = line.split_whitespace();
-            let inside_start: u64 = parts.next()?.parse().ok()?;
-            let _outside_start: u64 = parts.next()?.parse().ok()?;
-            let count: u64 = parts.next()?.parse().ok()?;
-            ranges.push((inside_start, count));
-        }
-        if ranges.is_empty() {
-            return None;
-        }
-        let is_mapped = |u: u32| -> bool {
-            let u64_val = u64::from(u);
-            ranges
-                .iter()
-                .any(|&(start, count)| u64_val >= start && u64_val < start.saturating_add(count))
-        };
-        if !is_mapped(0) && !is_mapped(ovf) {
-            Some(ovf)
-        } else {
-            None
-        }
+        parse_host_root_overflow_uid(&uid_map, ovf)
     })
 }
 
-fn is_trusted_ancestor_owner(owner_uid: u32, expected_uid: u32) -> bool {
-    owner_uid == 0 || owner_uid == expected_uid || unmapped_userns_overflow_uid() == Some(owner_uid)
+fn check_ancestor_chain_entries(
+    entries: &[(&Path, u32, u32, bool)],
+    expected_uid: u32,
+    host_root_overflow_uid: Option<u32>,
+) -> io::Result<()> {
+    let mut allow_host_root_overflow = host_root_overflow_uid.is_some();
+    for &(anc, owner_uid, mode, is_dir) in entries {
+        if !is_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("socket ancestor '{}' is not a directory", anc.display()),
+            ));
+        }
+        let group_or_world_writable = (mode & 0o022) != 0;
+        let sticky = (mode & 0o1000) != 0;
+        if group_or_world_writable && !sticky {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket ancestor directory '{}' has insecure permissions {:04o} (group/world-writable without sticky bit)",
+                    anc.display(),
+                    mode & 0o7777
+                ),
+            ));
+        }
+        if owner_uid == 0 || owner_uid == expected_uid {
+            if owner_uid != 0 && (mode & 0o200) != 0 {
+                allow_host_root_overflow = false;
+            }
+        } else if allow_host_root_overflow && host_root_overflow_uid == Some(owner_uid) {
+            // Host-root-owned system prefix above any writable/sticky boundary.
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "socket ancestor directory '{}' is owned by uid {owner_uid} (expected 0 or {expected_uid})",
+                    anc.display()
+                ),
+            ));
+        }
+        if group_or_world_writable {
+            allow_host_root_overflow = false;
+        }
+    }
+    Ok(())
 }
 
 fn validate_ancestors_above(parent: &Path, expected_uid: u32) -> io::Result<()> {
@@ -649,42 +701,18 @@ fn validate_ancestors_above(parent: &Path, expected_uid: u32) -> io::Result<()> 
     };
 
     let canon = fs::canonicalize(existing_anc)?;
-    for anc in canon.ancestors() {
-        if anc.as_os_str().is_empty() {
-            continue;
-        }
+    let mut ancestors: Vec<&Path> = canon
+        .ancestors()
+        .filter(|anc| !anc.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+
+    let mut entries: Vec<(&Path, u32, u32, bool)> = Vec::with_capacity(ancestors.len());
+    for anc in ancestors {
         let meta = fs::symlink_metadata(anc)?;
-        if !meta.file_type().is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("socket ancestor '{}' is not a directory", anc.display()),
-            ));
-        }
-        let owner_uid = meta.uid();
-        if !is_trusted_ancestor_owner(owner_uid, expected_uid) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "socket ancestor directory '{}' is owned by uid {owner_uid} (expected 0 or {expected_uid})",
-                    anc.display()
-                ),
-            ));
-        }
-        let mode = meta.mode();
-        let group_or_world_writable = (mode & 0o022) != 0;
-        let sticky = (mode & 0o1000) != 0;
-        if group_or_world_writable && !sticky {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "socket ancestor directory '{}' has insecure permissions {:04o} (group/world-writable without sticky bit)",
-                    anc.display(),
-                    mode & 0o7777
-                ),
-            ));
-        }
+        entries.push((anc, meta.uid(), meta.mode(), meta.file_type().is_dir()));
     }
-    Ok(())
+    check_ancestor_chain_entries(&entries, expected_uid, unmapped_userns_overflow_uid())
 }
 
 fn create_missing_ancestors_0700(dir: &Path, expected_uid: u32) -> io::Result<()> {
@@ -1472,5 +1500,82 @@ mod tests {
             .unwrap()
             .expect("decoded SessionsReport");
         assert_eq!(decoded_report, report_msg);
+    }
+
+    #[test]
+    fn parse_host_root_overflow_uid_handles_host_and_userns_maps() {
+        assert_eq!(
+            parse_host_root_overflow_uid("0 0 4294967295\n", 65534),
+            None
+        );
+        assert_eq!(
+            parse_host_root_overflow_uid("0 1000 1\n", 65534),
+            Some(65534)
+        );
+        assert_eq!(
+            parse_host_root_overflow_uid("1000 1000 1\n", 65534),
+            Some(65534)
+        );
+        assert_eq!(parse_host_root_overflow_uid("65534 1000 1\n", 65534), None);
+    }
+
+    #[test]
+    fn check_ancestor_chain_allows_userns_root_prefix_but_rejects_peer_inside_sticky_dir() {
+        let root = Path::new("/");
+        let tmp = Path::new("/tmp");
+        let home = Path::new("/home");
+        let home_user = Path::new("/home/user");
+        let peer_dir = Path::new("/tmp/peer_1001");
+
+        check_ancestor_chain_entries(
+            &[(root, 65534, 0o755, true), (tmp, 65534, 0o1777, true)],
+            0,
+            Some(65534),
+        )
+        .expect("root-prefix / and sticky /tmp should be allowed");
+
+        check_ancestor_chain_entries(
+            &[
+                (root, 65534, 0o755, true),
+                (home, 65534, 0o755, true),
+                (home_user, 0, 0o755, true),
+            ],
+            0,
+            Some(65534),
+        )
+        .expect("root-prefix / and /home leading to mapped uid 0 should be allowed");
+
+        let err = check_ancestor_chain_entries(
+            &[
+                (root, 65534, 0o755, true),
+                (tmp, 65534, 0o1777, true),
+                (peer_dir, 65534, 0o755, true),
+            ],
+            0,
+            Some(65534),
+        )
+        .expect_err("peer directory owned by overflowuid inside sticky /tmp must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Rootless sandbox layout: read-only / owned by expected_uid (1000, 0o555) above host-root /tmp (65534, 0o1777).
+        check_ancestor_chain_entries(
+            &[(root, 1000, 0o555, true), (tmp, 65534, 0o1777, true)],
+            1000,
+            Some(65534),
+        )
+        .expect("read-only userns / above sticky host-root /tmp should be allowed");
+        let err = check_ancestor_chain_entries(
+            &[
+                (root, 1000, 0o555, true),
+                (tmp, 65534, 0o1777, true),
+                (peer_dir, 65534, 0o755, true),
+            ],
+            1000,
+            Some(65534),
+        )
+        .expect_err(
+            "peer directory owned by overflowuid inside sticky /tmp must still be rejected",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
