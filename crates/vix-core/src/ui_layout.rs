@@ -536,6 +536,21 @@ pub fn iter_display_clusters(s: &str) -> Vec<(usize, usize, usize, &str)> {
     out
 }
 
+fn collect_sanitized_clusters(clusters: &[(usize, usize, usize, &str)], cap: usize) -> String {
+    let mut out = String::with_capacity(cap);
+    for &(_, _, w, cl) in clusters {
+        if w == 0 && cl.chars().all(char::is_control) {
+            continue;
+        }
+        if cl == "\t" {
+            out.push(' ');
+        } else {
+            out.push_str(cl);
+        }
+    }
+    out
+}
+
 pub fn truncate_to_width(s: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
@@ -543,36 +558,14 @@ pub fn truncate_to_width(s: &str, max_w: usize) -> String {
     let clusters = iter_display_clusters(s);
     let total_w: usize = clusters.iter().map(|&(_, _, w, _)| w).sum();
     if total_w <= max_w {
-        let mut out = String::with_capacity(s.len());
-        for (_, _, w, cl) in clusters {
-            if w == 0 && cl.chars().all(char::is_control) {
-                continue;
-            }
-            if cl == "\t" {
-                out.push(' ');
-            } else {
-                out.push_str(cl);
-            }
-        }
-        return out;
+        return collect_sanitized_clusters(&clusters, s.len());
     }
     let trimmed = s.trim_end();
     if trimmed.len() < s.len() {
         let trimmed_clusters = iter_display_clusters(trimmed);
         let trimmed_w: usize = trimmed_clusters.iter().map(|&(_, _, w, _)| w).sum();
         if trimmed_w <= max_w {
-            let mut out = String::with_capacity(trimmed.len());
-            for (_, _, w, cl) in trimmed_clusters {
-                if w == 0 && cl.chars().all(char::is_control) {
-                    continue;
-                }
-                if cl == "\t" {
-                    out.push(' ');
-                } else {
-                    out.push_str(cl);
-                }
-            }
-            return out;
+            return collect_sanitized_clusters(&trimmed_clusters, trimmed.len());
         }
     }
     let mut out = String::new();
@@ -1849,14 +1842,34 @@ mod tests {
         );
     }
 
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("{prefix}_{}_{ts}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn sync_viewport_area_and_mouse_routing_work_purely_in_vix_core() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base_tmp = std::env::temp_dir().join(format!("vix_core_ui_layout_{ts}"));
-        let dir = base_tmp.join("alpha_repo");
+        let base_tmp = TempDirGuard::new("vix_core_ui_layout");
+        let dir = base_tmp.path().join("alpha_repo");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("one.rs"), "hello world\nsecond line\n").unwrap();
         std::fs::write(dir.join("two.rs"), "beta gamma\ndelta\n").unwrap();
@@ -2082,7 +2095,5 @@ mod tests {
         );
         let after_h = h_state.effective_pane_rects(ws_80x21);
         assert_eq!(after_h[1].1.height, before_h[1].1.height + 4);
-
-        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
