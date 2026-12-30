@@ -101,6 +101,21 @@ pub use workspace::{BufferSummary, Document, Pane, PaneView, TabSummary, Workspa
 
 pub mod telemetry;
 pub use telemetry::{CMD_CAP, CommandRecord, PerfRecorder, PerfStats, RING_CAP, SLOW_THRESHOLD_US};
+pub mod ui_frame;
+pub use ui_frame::{
+    AgentsPromptModalFrame, AgentsSidebarRowFrame, ClientFrameCache, CommandBarFrame, CursorShape,
+    DaemonFrameEncoder, EditorPaneFrame, ExplorerPromptModalFrame, ExplorerRowFrame,
+    GitCommitRowFrame, GitDiffFrame, GitDiffRowFrame, GitDiffRowKindFrame, GitPromptModalFrame,
+    GitSidebarBodyFrame, GitStatusRowFrame, GlobalSearchBadgeKind, GlobalSearchModalFrame,
+    GlobalSearchPreviewFrame, GlobalSearchRowFrame, HoverPopupFrame, LspPickerModalFrame,
+    LspPickerRowFrame, PaneContentFrame, PaneFrame, PaneHeaderFrame, PaneSlotDelta,
+    PickerModalFrame, PickerRowFrame, ScreenCursor, SidebarBodyFrame, SidebarFrame,
+    SidebarSubHeaderFrame, StatusBarFrame, TermCommentPopupFrame, TerminalCommentStripFrame,
+    TerminalPaneFrame, UiFrame, UiFrameDelta, WelcomeFrame, WelcomeRecentEntry, WorkspaceBodyDelta,
+    WorkspaceBodyFrame, WorkspacesPromptModalFrame, WorkspacesSidebarRowFrame,
+    cursor_shape_for_state, tail_window_to_width, terminal_session_status_badges,
+    wrap_comment_visual_lines, wrap_input_with_cursor,
+};
 pub mod ui_layout;
 pub use ui_layout::{
     IconColorRole, MouseDragState, PaneInnerLayoutRect, PaneLayoutRect, SIDEBAR_TAB_LEADING,

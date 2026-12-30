@@ -36,7 +36,7 @@ pub struct LspTextEdit {
     pub new_text: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticSeverity {
     Error = 1,
     Warning = 2,

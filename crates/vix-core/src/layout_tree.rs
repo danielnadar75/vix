@@ -13,7 +13,7 @@ pub struct TabId(pub usize);
 pub const MAX_SPLIT_DEPTH: usize = 32;
 
 /// Horizontal = top/bottom `:sp`, Vertical = left/right `:vsp`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SplitAxis {
     Horizontal,
     Vertical,
@@ -25,7 +25,7 @@ pub struct SplitDragHandle {
     pub axis: SplitAxis,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct LayoutRect {
     pub x: u16,
     pub y: u16,

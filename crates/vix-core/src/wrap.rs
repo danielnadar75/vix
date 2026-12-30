@@ -1,9 +1,10 @@
 use crate::buffer::Buffer;
 use crate::highlight::StyledSegment;
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VisualRow {
     pub line_idx: usize,
     pub is_first_row: bool,
