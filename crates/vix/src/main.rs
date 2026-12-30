@@ -704,9 +704,18 @@ mod tests {
     fn cli_routing_classification_preserves_single_file_and_git_editor_in_process_bypass() {
         use crate::daemon_cli::{LaunchMode, ParsedCli, classify_launch_mode, parse_main_args};
 
-        let base =
-            std::env::temp_dir().join(format!("vix_cli_routing_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base_guard = TempDirGuard(
+            std::env::temp_dir().join(format!("vix_cli_routing_test_{}", std::process::id())),
+        );
+        let base = &base_guard.0;
+        let _ = std::fs::remove_dir_all(base);
         let repo = base.join("repo");
         let src_dir = repo.join("src");
         let git_dir = repo.join(".git");
@@ -838,7 +847,5 @@ mod tests {
         assert_eq!(parse_err(&["ls", "--bogus"]).0, 2);
         assert_eq!(parse_err(&["kill-server", "--bogus"]).0, 2);
         assert_eq!(parse_err(&["attach", "ws1", "ws2"]).0, 2);
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

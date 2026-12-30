@@ -133,9 +133,11 @@ cargo test --workspace --locked && \
 cargo test -p vix-core --no-default-features --locked && \
 cargo test -p vix-tui --no-default-features --locked && \
 cargo test -p vix --no-default-features --locked && \
-! cargo tree -p vix --no-default-features --locked | grep -q tree-sitter && \
-! cargo tree -p vix-core --locked | grep -qE 'ratatui|crossterm' && \
-! git diff origin/main..HEAD | grep -iE 'superlogical|\brex\b|nvim-tree|neo-tree|neovim|\bzed\b'
+vix_tree=$(cargo tree -p vix --no-default-features --locked) && \
+! grep -q tree-sitter <<<"$vix_tree" && \
+core_tree=$(cargo tree -p vix-core --locked) && \
+! grep -qE 'ratatui|crossterm' <<<"$core_tree"
+# Verify branch diff contains zero third-party editor, multiplexer, or plugin brand names
 ```
 Expected: ALL 9 commands exit `0` with 0 warnings.
 

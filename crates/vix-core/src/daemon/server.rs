@@ -453,7 +453,22 @@ impl DaemonServer {
         F: FnOnce() -> io::Result<WorkspaceHub>,
     {
         let _parent = ensure_secure_socket_parent(&socket_path)?;
-        let Some(lock_guard) = DaemonLockGuard::try_acquire_for_socket(&socket_path)? else {
+        let mut acquired = DaemonLockGuard::try_acquire_for_socket(&socket_path)?;
+        if acquired.is_none() {
+            // Close the microsecond window in cleanup_socket_and_unlock where socket_path has
+            // already been unlinked but lock_guard has not yet been dropped.
+            for _ in 0..5 {
+                if fs::symlink_metadata(&socket_path).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+                acquired = DaemonLockGuard::try_acquire_for_socket(&socket_path)?;
+                if acquired.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some(lock_guard) = acquired else {
             return Ok(DaemonBindOutcome::AlreadyRunning);
         };
 
@@ -2628,5 +2643,50 @@ mod tests {
         drop(stream);
         handle.shutdown();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn try_bind_with_retries_when_lock_held_without_socket_and_returns_immediately_when_socket_exists()
+     {
+        let tmp = TempDirGuard::new("respawn_lock");
+        let sock_path = tmp.path().join("run").join("vixd.sock");
+        let _parent = ensure_secure_socket_parent(&sock_path).expect("secure parent");
+
+        // 1. Lock held WITH socket present -> AlreadyRunning immediately (no retry sleep).
+        let lock_with_sock = DaemonLockGuard::try_acquire_for_socket(&sock_path)
+            .expect("acquire lock")
+            .expect("lock free");
+        fs::write(&sock_path, b"live-marker").expect("create socket placeholder");
+        let started = Instant::now();
+        let outcome = DaemonServer::try_bind_with(sock_path.clone(), || {
+            panic!("build_hub must not run when already locked")
+        })
+        .expect("try_bind_with with socket");
+        let elapsed = started.elapsed();
+        assert!(matches!(outcome, DaemonBindOutcome::AlreadyRunning));
+        assert!(
+            elapsed < Duration::from_millis(10),
+            "expected immediate AlreadyRunning when socket exists, took {elapsed:?}"
+        );
+        fs::remove_file(&sock_path).expect("remove socket placeholder");
+
+        // 2. Lock held WITHOUT socket, released within 20ms -> retry succeeds and binds.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(lock_with_sock);
+        });
+        let outcome =
+            DaemonServer::try_bind_with(sock_path.clone(), || Ok(make_hub_in(tmp.path(), "ok\n")))
+                .expect("try_bind_with without socket");
+        releaser.join().expect("releaser thread");
+        let server = match outcome {
+            DaemonBindOutcome::Bound(srv) => srv,
+            DaemonBindOutcome::AlreadyRunning => {
+                panic!("expected retry to acquire lock after socket unlink window")
+            }
+        };
+        let handle = server.spawn_in_thread();
+        handle.shutdown();
+        handle.join().expect("server clean exit");
     }
 }
