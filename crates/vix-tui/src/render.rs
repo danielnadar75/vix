@@ -2006,27 +2006,20 @@ fn render_lsp_picker(
 
     let narrow = inner.width < 56;
     let mut detail_rect = None;
-    if !picker.selected_detail.is_empty() {
-        let detail_lines = picker
-            .selected_detail
-            .lines()
-            .count()
-            .clamp(1, (inner.height as usize / 3).max(1));
-        let h = detail_lines as u16;
-        if inner.height > h + 2 {
-            if narrow {
-                detail_rect = Some(Rect::new(
-                    inner.x,
-                    inner.y + inner.height - h,
-                    inner.width,
-                    h,
-                ));
-                inner.height -= h + 1;
-            } else {
-                let lw = inner.width / 2;
-                let pw = inner.width.saturating_sub(lw + 1);
-                detail_rect = Some(Rect::new(inner.x + lw + 1, inner.y, pw, h));
-            }
+    let h = picker.detail_box_height;
+    if h > 0 && !picker.detail_lines.is_empty() && inner.height > h + 2 {
+        if narrow {
+            detail_rect = Some(Rect::new(
+                inner.x,
+                inner.y + inner.height - h,
+                inner.width,
+                h,
+            ));
+            inner.height -= h + 1;
+        } else {
+            let lw = inner.width / 2;
+            let pw = inner.width.saturating_sub(lw + 1);
+            detail_rect = Some(Rect::new(inner.x + lw + 1, inner.y, pw, h));
         }
     }
 
@@ -2052,20 +2045,13 @@ fn render_lsp_picker(
     };
 
     if let Some(d_rect) = detail_rect {
-        let wrapped_detail = vix_core::lsp::ui_state::wrap_hover_lines(
-            &picker
-                .selected_detail
-                .lines()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
-            d_rect.width as usize,
-        );
-        for (i, (line, _)) in wrapped_detail
-            .into_iter()
+        for (i, line) in picker
+            .detail_lines
+            .iter()
             .take(d_rect.height as usize)
             .enumerate()
         {
-            let disp = truncate_to_width(&line, d_rect.width as usize);
+            let disp = truncate_to_width(line, d_rect.width as usize);
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     disp,

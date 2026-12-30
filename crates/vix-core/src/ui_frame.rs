@@ -594,7 +594,9 @@ pub struct LspPickerRowFrame {
 pub struct LspPickerModalFrame {
     pub kind: LspPickerKind,
     pub total_items: usize,
-    pub selected_detail: String,
+    pub detail_box_height: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_lines: Vec<String>,
     pub rows: Vec<LspPickerRowFrame>,
     pub preview_lines: Vec<PreviewLine>,
 }
@@ -1678,32 +1680,43 @@ fn build_pane_frame(
             snap.cursor.0 = snap.cursor.0.saturating_sub(start_snap_row);
         }
 
-        let comment_strips: Vec<TerminalCommentStripFrame> = raw_strips
-            .into_iter()
-            .filter_map(|mut s| {
-                if s.vis_row >= start_snap_row && s.vis_row < end_snap_row {
-                    s.vis_row -= start_snap_row;
-                    Some(s)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
         let mut screen_y = 0usize;
+        let mut kept_rows = 0usize;
         let mut vi_cursor_screen_row: Option<usize> = None;
+        let mut comment_strips: Vec<TerminalCommentStripFrame> = Vec::new();
+        let mut raw_strips: Vec<Option<TerminalCommentStripFrame>> =
+            raw_strips.into_iter().map(Some).collect();
+
         for row_idx in 0..snap.cells.len() {
             if screen_y >= viewport_h {
                 break;
             }
+            kept_rows = row_idx + 1;
             if show_vi_cursor && snap.vi_cursor.is_some_and(|(r, _)| r == row_idx) {
                 vi_cursor_screen_row = Some(screen_y);
             }
             screen_y += 1;
-            for strip in comment_strips.iter().filter(|s| s.vis_row == row_idx) {
-                screen_y = (screen_y + strip.wrapped_lines.len()).min(viewport_h);
+            let orig_row = start_snap_row + row_idx;
+            for slot in &mut raw_strips {
+                if screen_y >= viewport_h {
+                    break;
+                }
+                if slot.as_ref().is_some_and(|s| s.vis_row == orig_row)
+                    && let Some(mut s) = slot.take()
+                {
+                    s.vis_row = row_idx;
+                    let remaining = viewport_h - screen_y;
+                    if s.wrapped_lines.len() > remaining {
+                        s.wrapped_lines.truncate(remaining);
+                    }
+                    screen_y += s.wrapped_lines.len();
+                    if !s.wrapped_lines.is_empty() {
+                        comment_strips.push(s);
+                    }
+                }
             }
         }
+        snap.cells.truncate(kept_rows);
 
         let mut cursor_offset = None;
         if view.is_active && state.term_comment_prompt.is_none() && viewport_h > 0 && max_w > 0 {
@@ -1864,11 +1877,8 @@ fn build_pane_frame(
                     } else {
                         let disp_col = view.buffer.display_col_for_grapheme(bl, bc);
                         let left_col = view.viewport.left_col;
-                        (disp_col >= left_col && disp_col < left_col + text_w).then_some((
-                            bl,
-                            0,
-                            disp_col - left_col,
-                        ))
+                        (disp_col >= left_col && disp_col < left_col.saturating_add(text_w))
+                            .then(|| (bl, 0, disp_col - left_col))
                     }
                 };
                 [map_pos(b1), map_pos(b2)]
@@ -3463,11 +3473,13 @@ fn build_lsp_picker_modal_frame(state: &AppState, area: LayoutRect) -> Option<Ls
     let gap_top = u16::from(content_h >= 6);
     let body_y = 1 + gap_top;
     let body_end = if has_footer { content_h - 1 } else { content_h };
-    let selected_item = picker.selected_item();
-    let selected_detail = selected_item
-        .map(|it| it.detail.clone())
-        .unwrap_or_default();
+    let selected_detail = picker
+        .selected_item()
+        .map(|it| it.detail.as_str())
+        .unwrap_or("");
 
+    let mut detail_box_height = 0u16;
+    let mut detail_lines = Vec::new();
     let mut rows = Vec::new();
     let mut preview_lines = Vec::new();
     if body_y < body_end {
@@ -3475,15 +3487,34 @@ fn build_lsp_picker_modal_frame(state: &AppState, area: LayoutRect) -> Option<Ls
         let narrow = content_w < 56;
         let mut detail_h_used = 0u16;
         if !selected_detail.is_empty() {
-            let detail_lines = selected_detail
+            let max_detail_h = (inner_h as usize / 3).max(1);
+            let h = selected_detail
                 .lines()
+                .take(max_detail_h)
                 .count()
-                .clamp(1, (inner_h as usize / 3).max(1)) as u16;
-            if inner_h > detail_lines + 2 {
-                if narrow {
-                    inner_h -= detail_lines + 1;
+                .clamp(1, max_detail_h) as u16;
+            if inner_h > h + 2 {
+                detail_box_height = h;
+                let d_rect_width = if narrow {
+                    content_w as usize
                 } else {
-                    detail_h_used = detail_lines + 1;
+                    content_w.saturating_sub(content_w / 2 + 1) as usize
+                };
+                let src_lines: Vec<String> = selected_detail
+                    .lines()
+                    .take(h as usize)
+                    .map(str::to_string)
+                    .collect();
+                let wrapped = crate::lsp::ui_state::wrap_hover_lines(&src_lines, d_rect_width);
+                detail_lines = wrapped
+                    .into_iter()
+                    .take(h as usize)
+                    .map(|(line, _)| truncate_to_width(&line, d_rect_width))
+                    .collect();
+                if narrow {
+                    inner_h -= h + 1;
+                } else {
+                    detail_h_used = h + 1;
                 }
             }
         }
@@ -3534,7 +3565,8 @@ fn build_lsp_picker_modal_frame(state: &AppState, area: LayoutRect) -> Option<Ls
     Some(LspPickerModalFrame {
         kind: picker.kind.clone(),
         total_items: picker.items.len(),
-        selected_detail,
+        detail_box_height,
+        detail_lines,
         rows,
         preview_lines,
     })
@@ -4156,7 +4188,110 @@ mod tests {
         assert_eq!(hp.total_lines, 5_000);
         assert!(serde_json::to_string(&frame).unwrap().len() < 32_768);
 
-        // 4) Tiny terminal sizes never panic (even with active hover popup and picker)
+        // 4) Terminal comment strip with 5,000 lines is clipped to <= viewport_h (< 32 KiB)
+        let mut comment_term = TerminalSession::new_headless(80, 24, "claude", BufferKind::Agent);
+        let _ = comment_term.feed_bytes(b"line_00\r\nline_01\r\n");
+        comment_term.enter_vi_mode();
+        comment_term.add_comment_anchor(crate::terminal_buf::TerminalCommentAnchor {
+            comment_id: 1,
+            monotonic_row: 0,
+            end_monotonic_row: 0,
+            detached: false,
+            in_alt_screen: false,
+            line_text: "line_00".to_string(),
+            body: (0..5_000)
+                .map(|i| format!("review comment line {i}: detailed feedback on output"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            resolved: false,
+            delivered: false,
+            author: "human".to_string(),
+            store_path: None,
+        });
+        let mut term_state = AppState::new(Buffer::empty(), &Config::default());
+        term_state.attach_terminal_session(comment_term, None);
+        term_state.dispatch(Command::ExitTerminalMode);
+        term_state.sync_viewport_area(area);
+        term_state.dispatch(Command::Move {
+            dir: Direction::Up,
+            count: 2,
+        });
+        let term_frame = term_state.build_ui_frame(area);
+        let WorkspaceBodyFrame::Panes { ref panes, .. } = term_frame.body else {
+            panic!("expected Panes body for terminal");
+        };
+        let PaneContentFrame::Terminal(ref tp) = panes[0].content else {
+            panic!("expected Terminal pane content");
+        };
+        assert!(!tp.comment_strips.is_empty());
+        let strip_line_total: usize = tp
+            .comment_strips
+            .iter()
+            .map(|s| s.wrapped_lines.len())
+            .sum();
+        assert!(
+            strip_line_total <= tp.inner.content.height as usize,
+            "terminal comment strips ({strip_line_total} lines) must be <= viewport_h ({})",
+            tp.inner.content.height
+        );
+        assert!(
+            tp.snapshot.cells.len() + strip_line_total <= tp.inner.content.height as usize,
+            "kept terminal rows + comment lines must fit viewport_h"
+        );
+        let term_json = serde_json::to_string(&term_frame).unwrap();
+        assert!(
+            term_json.len() < 32_768,
+            "UiFrame JSON with 5,000-line terminal comment ({} bytes) must be < 32_768 bytes",
+            term_json.len()
+        );
+
+        // 5) Mode::LspPicker (OpenDiagnostics) with a 5,000-line diagnostic message stays < 32 KiB
+        let diag_tmp = TempDirGuard::new("vix_uiframe_diag");
+        let diag_path = diag_tmp.path().join("diag_target.rs");
+        std::fs::write(&diag_path, "fn main() {}\n").unwrap();
+        let mut diag_state = AppState::new(
+            Buffer::from_text("fn main() {}\n", Some(diag_path.clone())),
+            &Config::default(),
+        );
+        diag_state.root_dir = diag_tmp.path().to_path_buf();
+        diag_state.lsp.diagnostics.insert(
+            diag_path,
+            vec![LspDiagnostic {
+                range: LspRange {
+                    start: LspPosition {
+                        line: 0,
+                        character: 0,
+                    },
+                    end: LspPosition {
+                        line: 0,
+                        character: 2,
+                    },
+                },
+                severity: Some(DiagnosticSeverity::Error),
+                message: (0..5_000)
+                    .map(|i| format!("compiler diagnostic note {i}: trait bound unsatisfied"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            }],
+        );
+        diag_state.dispatch(Command::OpenDiagnostics);
+        assert_eq!(diag_state.mode, crate::Mode::LspPicker);
+        diag_state.sync_viewport_area(area);
+        let diag_frame = diag_state.build_ui_frame(area);
+        let lpm = diag_frame
+            .lsp_picker_modal
+            .as_ref()
+            .expect("lsp picker modal");
+        assert!(lpm.detail_box_height > 0);
+        assert!(lpm.detail_lines.len() <= lpm.detail_box_height as usize);
+        let diag_json = serde_json::to_string(&diag_frame).unwrap();
+        assert!(
+            diag_json.len() < 32_768,
+            "UiFrame JSON with 5,000-line diagnostic ({} bytes) must be < 32_768 bytes",
+            diag_json.len()
+        );
+
+        // 6) Tiny terminal sizes never panic (even with active hover popup and LSP picker)
         for &(w, h) in &[(0, 0), (1, 1), (4, 2), (12, 5)] {
             let tiny = LayoutRect {
                 x: 0,
@@ -4170,6 +4305,62 @@ mod tests {
             let mut cache = ClientFrameCache::new();
             let d = enc.encode_delta(tf.clone());
             assert_eq!(cache.apply_delta(d).unwrap(), &tf);
+
+            diag_state.sync_viewport_area(tiny);
+            let dtf = diag_state.build_ui_frame(tiny);
+            let mut d_enc = DaemonFrameEncoder::new();
+            let mut d_cache = ClientFrameCache::new();
+            let dd = d_enc.encode_delta(dtf.clone());
+            assert_eq!(d_cache.apply_delta(dd).unwrap(), &dtf);
         }
+    }
+
+    #[test]
+    fn nowrap_horizontally_scrolled_matching_brackets_never_underflow() {
+        let text = format!("({})\n", "a".repeat(100));
+        let mut state = AppState::new(Buffer::from_text(&text, None), &Config::default());
+        state.wrap = false;
+        let area = LayoutRect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 24,
+        };
+
+        // Cursor on closing `)` at col 101 -> scrolls `left_col > 0`, opening `(` at col 0 is offscreen left.
+        state.dispatch(Command::Move {
+            dir: Direction::Right,
+            count: 101,
+        });
+        state.sync_viewport_area(area);
+        assert!(state.viewport.left_col > 0);
+        let frame_right = state.build_ui_frame(area);
+        let WorkspaceBodyFrame::Panes { ref panes, .. } = frame_right.body else {
+            panic!("expected Panes body");
+        };
+        let PaneContentFrame::Editor(ref ed_right) = panes[0].content else {
+            panic!("expected Editor pane");
+        };
+        assert_eq!(
+            ed_right.bracket_targets,
+            [Some((0, 0, 101 - state.viewport.left_col)), None]
+        );
+
+        // Also verify `[None, Some(...)]` when cursor is at `(0, 0)` while `left_col > 0`
+        // (before `sync_viewport_area` resets `left_col`, e.g. scrolled right with closing `)` visible).
+        state.cursor.col = 0;
+        state.viewport.left_col = 30;
+        let frame_left_offscreen = state.build_ui_frame(area);
+        let WorkspaceBodyFrame::Panes {
+            panes: ref panes_left,
+            ..
+        } = frame_left_offscreen.body
+        else {
+            panic!("expected Panes body");
+        };
+        let PaneContentFrame::Editor(ref ed_left) = panes_left[0].content else {
+            panic!("expected Editor pane");
+        };
+        assert_eq!(ed_left.bracket_targets, [None, Some((0, 0, 101 - 30))]);
     }
 }
